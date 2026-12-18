@@ -38,7 +38,8 @@ static void check_console(uint8_t *data, size_t length, Route route) {
     check("-v",Route::silent,false,true);
     check("-V -verbose x-v -v=1 serial=3",Route::silent);
     check("console=serial0,115200 quiet\t-v -v",route,false,true);
-    check("-v\r\nconsole=serial0,115200",route,route!=Route::silent,true);
+    check("-v\r\nconsole=serial0,115200",route,false,true);
+    check("console=serial0,115200 -v",route,false,true);
     check("-v console=tty1",Route::silent,false,true);
     line[3]=0;
     assert(!boot_console(data,limit).requests);

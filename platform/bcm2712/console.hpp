@@ -3,7 +3,7 @@
 
 namespace pectin::console {
 enum class Route : uint64_t { silent, debug, header };
-// Stage 1 receives the route in x0 and these independent requests in x1.
+// Stage 1 receives the route in x0 and the selected mode in x1.
 struct Boot {
     enum : uint64_t { verboseUart = 1, textVideo = 2 };
     Route route;

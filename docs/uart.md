@@ -1,6 +1,6 @@
 # UART debugging
 
-**For a full macOS kernel log, remove only `quiet` from `BOOT/cmdline.txt`.** No rebuild is needed.
+**For a full macOS kernel log, remove `quiet` from the default `BOOT/cmdline.txt` and omit `-v`.** No rebuild is needed.
 
 For [boot messages on HDMI](runtime.md#verbose-startup-on-hdmi), keep `quiet` and add `-v` instead.
 

@@ -123,9 +123,10 @@ is installed.
 | `-v` | HDMI text with UART disabled |
 | `console=serial0,115200` | Graphics and [full UART logging](uart.md) |
 
-Use one verbose destination at a time. [ARM XNU](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm/arm_init.c)
-can switch the active console to serial when full UART logging is requested.
-It does not guarantee mirroring to HDMI.
+With `-v`, HDMI takes priority even if you omit `quiet`. An enabled UART
+still carries brief startup messages. Stage 1 omits `serial=3` because
+[ARM XNU](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm/arm_init.c)
+would switch the active console to serial.
 
 Stage 1 still draws the first logo. The firmware option changes the display
 flag passed to [XNU’s console initialization](https://github.com/apple-oss-distributions/xnu/blob/main/pexpert/arm/pe_init.c).

@@ -45,7 +45,9 @@ extern "C" pectin::console::Boot boot_console(const uint8_t *tree, uintptr_t lim
         if (token(word,i-begin,"-v")) text=true;
     }
     console::Boot boot{serial ? route : console::Route::silent, 0};
-    if (boot.route!=console::Route::silent && !quiet) boot.requests |= console::Boot::verboseUart;
-    if (text) boot.requests |= console::Boot::textVideo;
+    // serial=3 would switch XNU away from video. Keep the early UART
+    // transmitter, but only ask for the serial console on graphical boots.
+    if (text) boot.requests = console::Boot::textVideo;
+    else if (boot.route!=console::Route::silent && !quiet) boot.requests = console::Boot::verboseUart;
     return boot;
 }
