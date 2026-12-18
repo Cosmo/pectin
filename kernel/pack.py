@@ -884,7 +884,8 @@ msg_id_active: .ascii "[pectin:boot] factory serial published"
 .balign 4
 """
 
-    # Stage 1 adds serial=3 only when requested in the firmware bootargs.
+    # Preserve the 26B131 kernel profile. The firmware's separate -v token
+    # selects boot_args.Video.v_display, not another XNU command-line flag.
     parts = ["debug=0x14e", "-v", "-noprogressonce", "keepsyms=1", "-vm_compressor_wk_sw"]
     if args.cpus != 4:
         parts.append(f"cpus={args.cpus}")
@@ -926,7 +927,7 @@ real_start:
     mov     sp, x1
     ldr     x1, ={hex(EL2_PA)}
     bl      boot_console
-    mov     x25, x1                   /* preserve verbosity across firmware queries */
+    mov     x25, x1                   /* console::Boot requests, preserved across firmware queries */
     mov     x17, x19
     mov     x20, xzr
     cmp     w0, #2
@@ -1133,7 +1134,7 @@ console_recorded:
     /* Leave the command terminated unless this UART can transmit.
      * Byte stores work before the MMU even at an unaligned command end. */
     cbz     x20, serial_done
-    cbz     x25, serial_done
+    tbz     x25, #0, serial_done      /* verboseUart */
     ldr     x9, ={hex(BA_PA + arguments.serial_slot())}
     adr     x10, serial_suffix
 serial_copy:
@@ -1156,11 +1157,14 @@ serial_done:
     .endif
 
     /* Patch boot_args.Video at {hex(BA_PA)} + 40 with the live VideoCore HDMI FB */
-    cbz     x26, skip_fb_ba
     ldr     x1, ={hex(BA_PA)}
+    /* ARM PE_create_console selects text for v_display == 0. Keep the
+     * encoded graphics default unless the firmware requested textVideo. */
+    tbz     x25, #1, display_selected
+    str     xzr, [x1, #48]
+display_selected:
+    cbz     x26, skip_fb_ba
     str     x26, [x1, #40]
-    mov     x2, #1
-    str     x2, [x1, #48]
     str     x27, [x1, #56]
     str     x22, [x1, #64]
     str     x23, [x1, #72]

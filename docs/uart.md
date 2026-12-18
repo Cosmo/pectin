@@ -2,6 +2,8 @@
 
 **For a full macOS kernel log, remove only `quiet` from `BOOT/cmdline.txt`.** No rebuild is needed.
 
+For [boot messages on HDMI](runtime.md#verbose-startup-on-hdmi), keep `quiet` and add `-v` instead.
+
 ## Capture a boot log
 
 1. [Mount BOOT](runtime.md#maintaining-the-boot-volume) on the Pi or, if it won’t start, on another Mac.

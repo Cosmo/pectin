@@ -31,6 +31,7 @@ namespace pectin::display {
 namespace {
 
 inline constexpr uint32_t kPEGraphicsMode = 1u;
+inline constexpr uint32_t kPETextMode = 2u;
 inline constexpr uint32_t kProvInstanceSize = 0x180u;
 inline constexpr uint32_t kMfbInstanceSize  = 0x2000u;
 inline constexpr uint32_t kUcInstanceSize   = 0x280u;
@@ -2345,6 +2346,10 @@ bool register_display() noexcept {
 
     PE_Video vid{};
     const IOReturn kr = kpi_IOPlatformExpert_getConsoleInfo(platform, &vid);
+    // Preserve the booter's selection across both framebuffer replacements.
+    // PE_Video uses a boolean, while setConsoleInfo takes an operation code.
+    const bool text = kr == kIOReturnSuccess && vid.v_display == 0;
+    const auto consoleMode = text ? kPETextMode : kPEGraphicsMode;
 
     /* Choose boot resolution: pi5_res=WxH > EDID preferred > VC 0x00040003 > Stage-1 PE_Video > 1920x1080 */
     uint32_t req_w = 1920u, req_h = 1080u;
@@ -2400,12 +2405,12 @@ bool register_display() noexcept {
         vid.v_width    = static_cast<unsigned long>(fbi.width);
         vid.v_height   = static_cast<unsigned long>(fbi.height);
         vid.v_depth    = static_cast<unsigned long>(fbi.depth);
-        vid.v_display  = 1ul; /* kPEGraphicsMode */
+        vid.v_display  = text ? 0ul : 1ul;
         vid.v_length   = static_cast<unsigned long>(fbi.size);
         // XNU initialize_screen uses bit 0 to identify a physical address after VM startup.
         auto console = vid;
         console.v_baseAddr |= 1ul;
-        kpi_IOPlatformExpert_setConsoleInfo(platform, &console, kPEGraphicsMode);
+        kpi_IOPlatformExpert_setConsoleInfo(platform, &console, consoleMode);
         g_primary.fb_frame_bytes = fbi.pitch * fbi.height;
         g_primary.fb_double_buffered = (fbi.virtual_height >= fbi.height * 2u) &&
                                (fbi.size >= g_primary.fb_frame_bytes * 2u);
@@ -2624,9 +2629,9 @@ bool register_display() noexcept {
                 vid.v_width    = static_cast<unsigned long>(g_primary.fb.width);
                 vid.v_height   = static_cast<unsigned long>(g_primary.fb.height);
                 vid.v_depth    = 32ul;
-                vid.v_display  = 1ul;
+                vid.v_display  = text ? 0ul : 1ul;
                 vid.v_length   = g_primary.fb_frame_bytes;
-                kpi_IOPlatformExpert_setConsoleInfo(platform, &vid, kPEGraphicsMode);
+                kpi_IOPlatformExpert_setConsoleInfo(platform, &vid, consoleMode);
                 klog("[pectin:disp] Native KMS boot mode active (HDMI%u): %ux%u@%u.%03uHz pa=0x%llx stride=%u\n",
                      g_primary.port, g_primary.fb.width, g_primary.fb.height,
                      g_primary.active_refresh_mhz / 1000u, g_primary.active_refresh_mhz % 1000u,

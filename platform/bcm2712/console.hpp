@@ -3,7 +3,13 @@
 
 namespace pectin::console {
 enum class Route : uint64_t { silent, debug, header };
-struct Boot { Route route; uint64_t verbose; };
+// Stage 1 receives the route in x0 and these independent requests in x1.
+struct Boot {
+    enum : uint64_t { verboseUart = 1, textVideo = 2 };
+    Route route;
+    uint64_t requests;
+};
+static_assert(sizeof(Boot) == 16);
 constexpr char debugNode[] = "/soc@107c000000/serial@7d001000";
 constexpr char headerNode[] = "/axi/pcie@1000120000/rp1/serial@30000";
 

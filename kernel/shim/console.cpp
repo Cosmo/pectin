@@ -15,7 +15,6 @@ bool token(const uint8_t *start, unsigned length, const char (&word)[N]) {
 }
 }
 
-// AAPCS64 returns the route in x0 and verbosity in x1.
 extern "C" pectin::console::Boot boot_console(const uint8_t *tree, uintptr_t limit) {
     using namespace pectin;
     const uintptr_t start=reinterpret_cast<uintptr_t>(tree);
@@ -26,11 +25,10 @@ extern "C" pectin::console::Boot boot_console(const uint8_t *tree, uintptr_t lim
     const auto args=t.get("/chosen","bootargs");
     if (!args.size || args.bytes[args.size-1]) return {};
 
-    // Only the firmware-selected serial port is supported. Never forward
-    // arbitrary firmware arguments to the macOS kernel.
+    // HDMI selection is independent of the UART alias and transmitter.
+    // Never forward arbitrary firmware arguments to the macOS kernel.
     const auto route=console::select(t);
-    if (route==console::Route::silent) return {};
-    bool serial=false, quiet=false;
+    bool serial=false, quiet=false, text=false;
     for (unsigned i=0; i<args.size-1;) {
         if (space(args.bytes[i])) { ++i; continue; }
         const unsigned begin=i;
@@ -44,7 +42,10 @@ extern "C" pectin::console::Boot boot_console(const uint8_t *tree, uintptr_t lim
             (route==console::Route::debug && token(word,i-begin,"console=ttyAMA10,115200")) ||
             (route==console::Route::header && token(word,i-begin,"console=ttyAMA0,115200"))) serial=true;
         if (token(word,i-begin,"quiet")) quiet=true;
+        if (token(word,i-begin,"-v")) text=true;
     }
-    if (!serial) return {};
-    return {route, !quiet};
+    console::Boot boot{serial ? route : console::Route::silent, 0};
+    if (boot.route!=console::Route::silent && !quiet) boot.requests |= console::Boot::verboseUart;
+    if (text) boot.requests |= console::Boot::textVideo;
+    return boot;
 }

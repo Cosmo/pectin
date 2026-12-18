@@ -107,6 +107,34 @@ macOS normally leaves the Pi’s FAT32 `BOOT` partition unmounted. It may be hid
 
 After startup, check that Finder loads, the intended system disk is active and the expected graphics driver is in use.
 
+### Verbose startup on HDMI
+
+The default startup shows the pectin wordmark followed by the macOS progress screen.
+To request the native macOS text console, add a separate lowercase `-v` to the
+single line in the installed `BOOT/cmdline.txt`. Keep the drive’s existing
+`root=PARTUUID=…` and the default `quiet`. Unmount BOOT before restarting.
+Remove `-v` to restore graphical startup. No rebuild is needed once this kernel
+is installed.
+
+| Options alongside the existing root selector | Startup output requested |
+| --- | --- |
+| `console=serial0,115200 quiet` | Graphics and brief UART messages (default) |
+| `console=serial0,115200 quiet -v` | HDMI text and brief UART messages |
+| `-v` | HDMI text with UART disabled |
+| `console=serial0,115200` | Graphics and [full UART logging](uart.md) |
+
+Use one verbose destination at a time. [ARM XNU](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm/arm_init.c)
+can switch the active console to serial when full UART logging is requested.
+It does not guarantee mirroring to HDMI.
+
+Stage 1 still draws the first logo. The firmware option changes the display
+flag passed to [XNU’s console initialization](https://github.com/apple-oss-distributions/xnu/blob/main/pexpert/arm/pe_init.c).
+The kernel image already contains its own `-v`. The display driver preserves
+the selected mode when it replaces the framebuffer. Firmware and early
+loader messages remain on UART. On hardware, check for text before and after
+the HDMI mode change, then verify the login screen and desktop. Repeat
+without `-v` to check the normal progress screen.
+
 ### Checking the boot display
 
 When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `framebuffer_ignore_alpha=1` from [config.txt](../config/config.txt). These [firmware settings](https://www.raspberrypi.com/documentation/computers/legacy_config_txt.html#framebuffer_depth) double the framebuffer size compared with 16-bit pixels. On a Pi 500+ at 1920×1080, the [mailbox](https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface) reported 32-bit pixels with only 3840 bytes per row. Stage 1 and the driver check the pitch and allocation before writing.

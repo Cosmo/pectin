@@ -7,6 +7,7 @@
 
 using namespace pectin;
 using console::Route;
+using console::Boot;
 
 static void check_console(uint8_t *data, size_t length, Route route) {
     const uintptr_t limit=reinterpret_cast<uintptr_t>(data)+length;
@@ -14,15 +15,16 @@ static void check_console(uint8_t *data, size_t length, Route route) {
     assert(args.bytes && args.size>72);
     auto *line=data+(args.bytes-data);
     const auto initial=boot_console(data,limit);
-    assert(initial.route==route && !initial.verbose);
+    assert(initial.route==route && !initial.requests);
     assert(boot_console(data,limit-1).route==Route::silent);
-    auto check=[&](const char *text, Route expected, bool verbose=false) {
+    auto check=[&](const char *text, Route expected, bool verbose=false, bool video=false) {
         const auto n=strlen(text);
         assert(n<args.size);
         memset(line,' ',args.size-1);
         memcpy(line,text,n);
         auto result=boot_console(data,limit);
-        assert(result.route==expected && result.verbose==verbose);
+        assert(result.route==expected);
+        assert(result.requests==((verbose ? Boot::verboseUart : 0u) | (video ? Boot::textVideo : 0u)));
     };
     check("root=PARTUUID=11111111-2222-3333-4444-555555555555",Route::silent);
     check("quiet console=tty1 serial=3",Route::silent);
@@ -33,8 +35,17 @@ static void check_console(uint8_t *data, size_t length, Route route) {
     check("console=ttyAMA10,115200",route==Route::debug ? route : Route::silent,route==Route::debug);
     check("console=ttyAMA0,115200",route==Route::header ? route : Route::silent,route==Route::header);
     check("console=serial0,115200",route,route!=Route::silent);
+    check("-v",Route::silent,false,true);
+    check("-V -verbose x-v -v=1 serial=3",Route::silent);
+    check("console=serial0,115200 quiet\t-v -v",route,false,true);
+    check("-v\r\nconsole=serial0,115200",route,route!=Route::silent,true);
+    check("-v console=tty1",Route::silent,false,true);
+    line[3]=0;
+    assert(!boot_console(data,limit).requests);
+    line[3]='c';
     line[args.size-1]='x';
-    assert(boot_console(data,limit).route==Route::silent);
+    const auto malformed=boot_console(data,limit);
+    assert(malformed.route==Route::silent && !malformed.requests);
 }
 
 int main(int argc,char **argv) {
