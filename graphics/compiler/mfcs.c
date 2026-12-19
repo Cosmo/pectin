@@ -6557,10 +6557,7 @@ struct mfrp_pass {
    struct mfrp_output output;
    struct mfrp_ticket *ticket;
    struct mf_submit_cl submitted;
-   uint64_t receipt;               /* 0 while a shared pass waits in the compositor's job */
-   const void *share;              /* the compositor's surface it can join, until the pass ends */
-   bool shared;                    /* it has joined */
-   bool writes;                    /* a shader writes memory */
+   uint64_t receipt;
    bool post_sync;
    struct mf_job job;
    struct mf_job_pool *pool;
@@ -7455,43 +7452,12 @@ rp_copies_ok(struct mfrp_pass *ps)
    return ok;
 }
 
-static int (*g_call_job)(const void *surface, struct mf_job *part, uint64_t *receipt);
-static void (*g_submit_jobs)(void);
-
-void
-mfrp_set_shared_jobs(int (*call)(const void *surface, struct mf_job *part, uint64_t *receipt), void (*submit)(void))
-{
-   pthread_mutex_lock(&g_lock);
-   g_call_job = call;
-   g_submit_jobs = submit;
-   pthread_mutex_unlock(&g_lock);
-}
-
-void
-mfrp_pass_share(struct mfrp_pass *ps, const void *surface)
-{
-   ps->share = surface;
-}
-
-/* The queue number of a submitted pass. A shared one is sent off now if that has not happened. */
-static uint64_t
-rp_receipt(struct mfrp_pass *ps)
-{
-   uint64_t receipt = __atomic_load_n(&ps->receipt, __ATOMIC_ACQUIRE);
-   if (!receipt) {
-      g_submit_jobs();
-      receipt = __atomic_load_n(&ps->receipt, __ATOMIC_ACQUIRE);
-   }
-   return receipt ? receipt : MF_PART_FAILED;
-}
-
 static void
 rp_retire_locked(void)
 {
    struct mfrp_pass *ps = in_flight[0];
    bool ok = rp_copies_ok(ps);
-   const uint64_t receipt = rp_receipt(ps);
-   ok &= receipt != MF_PART_FAILED && mf_iokit_finish_cl(g_kio_used, &ps->submitted, receipt, ps->post_sync);
+   ok &= mf_iokit_finish_cl(g_kio_used, &ps->submitted, ps->receipt, ps->post_sync);
    rp_mark_store(ps, ok);
    if (!ok) {
       for (uint32_t i = 0; i < ps->nrt; i++)
@@ -7741,17 +7707,6 @@ rp_copy_shadows(struct mfrp_pass *ps, char *err, size_t err_size)
       struct rp_shadow *sh = &ps->shadow[ps->nshadow_copied];
       if (!sh->needs_copy)
          continue;
-      /* A shared pass that still waits for its submission must sample the copy as it is now. */
-      for (unsigned i = 0; i < in_flight_count; ++i) {
-         struct mfrp_pass *prior = in_flight[i];
-         if (__atomic_load_n(&prior->receipt, __ATOMIC_ACQUIRE))
-            continue;
-         for (uint32_t k = 0; k < prior->nshadow; ++k)
-            if (prior->shadow[k].dst.bo->handle == sh->dst.bo->handle) {
-               (void)rp_receipt(prior);
-               break;
-            }
-      }
       /* A queued copy runs after the jobs submitted before it. A direct one, and a sync by the CPU, wait. */
       const bool queued = rp_queues(ps) && sh->dst.bo->no_sync;
       if (!queued || !sh->src.bo->no_sync)
@@ -7801,7 +7756,7 @@ mfrp_track_output(struct mfrp_pass *ps, struct mfrp_output output)
 /* The pass can submit intermediate jobs while recording a draw. Every store
  * needs to participate, even if the encoder is discarded before pass_end. */
 static bool
-rp_wait_inputs(const struct mfrp_pass *ps)
+rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
 {
    // All client allocations are in wraps. Recheck here because another
    // encoder can submit between two draws. Job-private allocations remain
@@ -7817,53 +7772,12 @@ rp_wait_inputs(const struct mfrp_pass *ps)
          if (bo->binning && !mf_iokit_wait_writer(g_kio_used, bo->handle))
             return false;
       }
-   return true;
-}
-
-/* Whether the pass can be on its way while the CPU goes on. */
-static bool
-rp_can_queue(const struct mfrp_pass *ps)
-{
    const struct mf_bo *target = ps->job.rt[0].surf.bo;
    const bool tracked = !ps->output.mark || (target && ps->output.sid &&
       ps->output.sid == target->surface_id && ps->output.handle == target->handle);
-   return rp_queues(ps) && tracked && ps->nrt == 1 && !ps->zs_on && ps->samples == 1 && ps->layers == 1 &&
-          ps->njobs == 1;
-}
-
-static void
-rp_in_flight(struct mfrp_pass *ps)
-{
-   __atomic_add_fetch(&ps->ticket->outstanding, 1u, __ATOMIC_RELEASE);
-   in_flight[in_flight_count] = ps;
-   ++in_flight_count;
-   ++g_kio_used->render_pending;
-}
-
-/* The pass's draws become part of the compositor's job on the same surface. */
-static bool
-rp_share(struct mfrp_pass *ps)
-{
-   if (!ps->share || !g_call_job || ps->writes || ps->failed || !rp_can_queue(ps) || !rp_wait_inputs(ps))
-      return false;
-   if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
-   if (!g_call_job(ps->share, &ps->job, &ps->receipt))
-      return false;
-   ps->shared = true;
    rp_mark_store(ps, true);
-   rp_in_flight(ps);
-   return true;
-}
-
-static bool
-rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
-{
-   if (ps->share && g_submit_jobs)
-      g_submit_jobs();   /* earlier draws to the same surface */
-   if (!rp_wait_inputs(ps))
-      return false;
-   rp_mark_store(ps, true);
-   if (rp_can_queue(ps)) {
+   if (rp_queues(ps) && tracked && ps->nrt == 1 &&
+       !ps->zs_on && ps->samples == 1 && ps->layers == 1 && ps->njobs == 1) {
       if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
 #if PECTIN_GRAPHICS_DIAGNOSTICS
       /* A traced pass runs alone, so that its copies and its job can be timed apart. */
@@ -7886,10 +7800,13 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
          for (uint32_t b = 0; b < c->used; ++b)
             if (!c->bo[b].shared_read) mf_iokit_note_write(c->bo[b].handle, ps->receipt);
       ps->submitted = *sub;
-      rp_in_flight(ps);
+      __atomic_add_fetch(&ps->ticket->outstanding, 1u, __ATOMIC_RELEASE);
+      in_flight[in_flight_count] = ps;
+      ++in_flight_count;
 #if PECTIN_GRAPHICS_DIAGNOSTICS
       if (g_log) logf_("mfrp: submitted with %u pending renders", (unsigned)in_flight_count);
 #endif
+      ++g_kio_used->render_pending;
 #if PECTIN_GRAPHICS_DIAGNOSTICS
       if (traced) {
          mf_iokit_wait_seqno(g_kio_used, ps->receipt);
@@ -8871,7 +8788,6 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       snprintf(err, err_size, "%s: draw encoding failed", p->name);
       goto out_free;
    }
-   ps->writes |= !p->vs.read_only || !p->fs.read_only;
    if (p->qc_fixed_position && ps->job.draw_count <= ARRAY_SIZE(ps->qc) && ps->njobs == 1 &&
        (dr->primitive == 3 || dr->primitive == 4) && !dr->vertex_start && !dr->base_vertex &&
        !dr->base_instance && dr->instance_count == 1 && dr->vertex_count >= 3 && dr->vertex_count <= 192 &&
@@ -9098,16 +9014,15 @@ mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_
       ok = 0;
    if (ok) {
       const uint64_t t0 = mf_perf_now_ns();
-      const bool shared = !root && rp_share(ps);
-      if (!shared && !mf_job_end(&ps->job, &sub)) {
+      if (!mf_job_end(&ps->job, &sub)) {
          snprintf(err, err_size, "render job encoding failed (%u BOs)", ps->job.bo_count);
          ok = 0;
-      } else if (!shared && !rp_submit_render(ps, &sub)) {
+      } else if (!rp_submit_render(ps, &sub)) {
          snprintf(err, err_size, "render job submit failed (kr 0x%x)", rp_last_kr());
          ok = 0;
       } else {
          rp_zs_invalidate(ps);
-         if (!ps->receipt && !ps->shared) ps->gpu_us += rp_last_job_us();
+         if (!ps->receipt) ps->gpu_us += rp_last_job_us();
          if (gpu_us)
             *gpu_us = ps->gpu_us;
          for (uint32_t i = 0; i < ps->nrt; i++) {
@@ -9122,7 +9037,7 @@ mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_
          }
       }
       const uint64_t ns = mf_perf_now_ns() - t0;
-      mf_perf_record_mfrp(ns, ok ? &ps->job : NULL, MF_RP_FINAL, ps->receipt || ps->shared ? in_flight_count : 0);
+      mf_perf_record_mfrp(ns, ok ? &ps->job : NULL, MF_RP_FINAL, ps->receipt ? in_flight_count : 0);
       if (mf_perf_tracing() && ps->rts[0].surf.bo) {
          mf_perf_trace("P%ux%u/h%u/d%u:%llu", ps->width, ps->height, ps->rts[0].surf.bo->handle,
                        ps->draws_done + ps->job.draw_count, (unsigned long long)(ns / 1000));
@@ -9133,11 +9048,10 @@ mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_
                           ps->job.perf_st_emit, ps->job.perf_st_grid);
       }
    }
-   const bool queued = ps->shared || ps->receipt;
    logf_("mfrp: pass %ux%u, %u draws in %u job(s), %u BOs in the last: %s (%llu us)", ps->width, ps->height,
          ps->draws_done + ps->job.draw_count, ps->njobs, ps->job.bo_count, ok ? "done" : err,
          (unsigned long long)ps->gpu_us);
-   if (!queued) rp_pass_free_locked(ps);
+   if (!ps->receipt) rp_pass_free_locked(ps);
    pthread_mutex_unlock(&g_lock);
    return ok;
 }
