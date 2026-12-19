@@ -5335,24 +5335,35 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
          p->attr_off[n] = a->offset;
       }
    }
-   /* 26B131 fixed_vert_lph_spc: the AIR always returns buffer(2)'s
-    * float4x4 times attribute(0) as position. Only trust the inspected AIR,
-    * never a shader name or a guessed layout. */
-   if (d->vs_bitcode && d->vs_size == 11536 && !d->vs_linked_count && d->vs_name &&
-       !strcmp(d->vs_name, "fixed_vert_lph_spc") &&
+   /* These 26B131 vertex shaders always return buffer(2)'s float4x4 times
+    * attribute(0) as position. Only trust the inspected AIR, never a shader
+    * name or a guessed layout. */
+   static const struct {
+      const char *name;
+      uint32_t size;
+      uint8_t digest[32];
+   } fixed_position[] = {
+      { "fixed_vert_lph_spc", 11536, {
+         0x2f, 0x96, 0xbd, 0xab, 0x73, 0xe9, 0x05, 0x34, 0x35, 0x7d, 0x2b, 0xdd, 0x96, 0x98, 0x9d, 0xd4,
+         0x06, 0xd5, 0x0d, 0x1d, 0xe3, 0x59, 0xe9, 0x54, 0x48, 0x33, 0xbd, 0x01, 0xc7, 0x0e, 0xcc, 0xb6 } },
+      { "variable_blur_vert_lph", 3952, {
+         0x58, 0x45, 0xf0, 0x5c, 0x46, 0x83, 0xa0, 0x10, 0xe5, 0x1d, 0x05, 0xdf, 0xdb, 0xc2, 0x03, 0xdd,
+         0x43, 0x2c, 0x21, 0xa3, 0x8f, 0x3f, 0x43, 0xb7, 0x19, 0xf1, 0xe0, 0x0a, 0x1f, 0x24, 0xb2, 0x3d } },
+   };
+   if (d->vs_bitcode && !d->vs_linked_count && d->vs_name &&
        p->nattrs && p->attr_loc[0] == 0 && d->attr[0].format == 31 && d->attr[0].buffer == 1 &&
        d->attr[0].offset == 0 && d->layout[1].stride == 48 && d->layout[1].step_function == 1 &&
        d->layout[1].step_rate == 1 && (p->vs.info.buffer_mask & 4)) {
-      static const uint8_t expected[32] = {
-         0x2f, 0x96, 0xbd, 0xab, 0x73, 0xe9, 0x05, 0x34, 0x35, 0x7d, 0x2b, 0xdd, 0x96, 0x98, 0x9d, 0xd4,
-         0x06, 0xd5, 0x0d, 0x1d, 0xe3, 0x59, 0xe9, 0x54, 0x48, 0x33, 0xbd, 0x01, 0xc7, 0x0e, 0xcc, 0xb6
-      };
-      struct mesa_blake3 hash;
-      uint8_t digest[32];
-      _mesa_blake3_init(&hash);
-      _mesa_blake3_update(&hash, d->vs_bitcode, d->vs_size);
-      _mesa_blake3_final(&hash, digest);
-      p->qc_fixed_position = !memcmp(digest, expected, sizeof(digest));
+      for (unsigned i = 0; i < ARRAY_SIZE(fixed_position); i++) {
+         if (d->vs_size != fixed_position[i].size || strcmp(d->vs_name, fixed_position[i].name))
+            continue;
+         struct mesa_blake3 hash;
+         uint8_t digest[32];
+         _mesa_blake3_init(&hash);
+         _mesa_blake3_update(&hash, d->vs_bitcode, d->vs_size);
+         _mesa_blake3_final(&hash, digest);
+         p->qc_fixed_position = !memcmp(digest, fixed_position[i].digest, sizeof(digest));
+      }
    }
    // Capture before the translated templates are released on either
    // a cache hit or a fresh translation. Stores and atomics set this flag.
@@ -6540,6 +6551,8 @@ struct rp_chunk {
    struct mf_bo bo[];
 };
 
+/* A desktop pass with more draws than this renders the whole bounding box of its draws. */
+#define RP_BOUND_DRAWS 64
 struct mfrp_pass {
    struct mfrp_output output;
    struct mfrp_ticket *ticket;
@@ -6595,7 +6608,7 @@ struct mfrp_pass {
       uint32_t voff, moff, ioff, n, index_bytes, vertex_bytes;
       struct mf_rect clip;
       bool strip;
-   } qc[16];
+   } qc[RP_BOUND_DRAWS];
    uint64_t gpu_us;
 };
 

@@ -383,8 +383,8 @@ static void separated_triangles(void)
    CHECK(dst);
    struct mf_rt_target rt = {.load = MF_LOAD_LOAD, .store = true};
    mf_surface_init_raster(&rt.surf, dst, 0, w, h, w*4, fmt);
-   enum { LIST, TWO, UNKNOWN, SHORT, BAD_W, STRIP, CLEAR, CLIPPED, MIXED, FULL };
-   for (unsigned mode = LIST; mode <= FULL; ++mode) {
+   enum { LIST, TWO, UNKNOWN, SHORT, BAD_W, STRIP, CLEAR, CLIPPED, MIXED, FULL, MANY, TOO_MANY };
+   for (unsigned mode = LIST; mode <= TOO_MANY; ++mode) {
       struct mfrp_pass *p = calloc(1, sizeof(*p));
       CHECK(p);
       p->width = w; p->height = h;
@@ -404,6 +404,10 @@ static void separated_triangles(void)
          p->qc[1] = p->qc[0];
          p->qc[1].ioff = 3*sizeof(uint16_t);
       }
+      if (mode == MANY || mode == TOO_MANY) {
+         j->draw_count = RP_BOUND_DRAWS + (mode == TOO_MANY);
+         for (unsigned i = 1; i < RP_BOUND_DRAWS; ++i) p->qc[i] = p->qc[0];
+      }
       if (mode == CLIPPED) j->bb_x1 = 64;
       if (mode == MIXED || mode == FULL) {
          p->qc[1] = p->qc[0];
@@ -415,7 +419,7 @@ static void separated_triangles(void)
       mfrp_ws_bound_draws(p, unmapped, NULL);
       struct mf_submit_cl cmd;
       CHECK(mf_job_end(j, &cmd));
-      if (mode == LIST || mode == TWO || mode == MIXED) {
+      if (mode == LIST || mode == TWO || mode == MIXED || mode == MANY) {
          CHECK(j->perf_st_emit == (mode == MIXED ? 3 : 2));
          CHECK(!j->store_bounds.x0 && !j->store_bounds.y0);
          CHECK(j->store_bounds.x1 == w && j->store_bounds.y1 == h);

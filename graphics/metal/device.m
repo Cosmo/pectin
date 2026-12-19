@@ -12671,6 +12671,8 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     const BOOL cleared = !e->_airPass && rv_gpu_take_clear(dst);
     if (PECTIN_GRAPHICS_DIAGNOSTICS && settle)
         mf_perf_trace("W%x/%ux%u/%s", texMirrors, mt.width, mt.height, w->fn);
+    if (PECTIN_GRAPHICS_DIAGNOSTICS && mt.width >= 1280 && mt.height >= 720)
+        mf_perf_trace("S%s", w->spec);
     if (settle) mfws_flush();
     else mfws_submit();
     /* The AIR render pass samples these textures without writing to them. Upload after
