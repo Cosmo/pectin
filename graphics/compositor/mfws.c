@@ -128,6 +128,18 @@ draw_streams(uint32_t vertex_bytes, uint32_t param_bytes)
    };
 }
 
+/* The bytes from the start of the shared page that the batch can have written. A stream that moved to its
+ * own buffer may count too much here, never too little. */
+static uint32_t
+compact_used(void)
+{
+   if (g_batch.upload_sm_used)
+      return MIN2(COMPACT_UPLOAD + g_batch.upload_sm_used, COMPACT_BYTES);
+   if (g_batch.param_used)
+      return MIN2(COMPACT_PARAMS + g_batch.param_used, COMPACT_UPLOAD);
+   return MIN2(g_batch.vb_used, COMPACT_PARAMS);
+}
+
 // Switching from a shared page to dedicated storage can add up to two
 // handles. Count those only near the submission limit.
 static bool
@@ -2366,7 +2378,7 @@ submit_batch_locked(bool wait_all)
          const int job_load = (int)jb->load;
          mf_perf_record_job(target_px, render_px, job_load);
          const struct sub_slot *const own = &g_slots[g_cur_slot];
-         mf_bo_wrote(own->compact, COMPACT_BYTES);
+         mf_bo_wrote(own->compact, compact_used());
          mf_bo_wrote(own->vb, g_batch.vb_used);
          mf_bo_wrote(own->params, g_batch.param_used);
          mf_bo_wrote(own->upload_sm, g_batch.upload_sm_used);

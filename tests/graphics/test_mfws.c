@@ -1259,6 +1259,18 @@ coverage_test(uint32_t conn, int hardware)
 }
 
 /* Jobs with a large CPU texture take turns with a few upload buffers, each with the bytes of its draw. */
+/* the bytes that the last job names for one of its buffers */
+static uint32_t
+last_upload(const struct mf_offline *gpu, const char *name)
+{
+   const struct mf_submit_cl *last = &gpu->cl[gpu->cl_count - 1];
+   for (unsigned b = 0; b < last->bo_handle_count; ++b)
+      for (unsigned i = 0; i < gpu->bo_count; ++i)
+         if (gpu->bos[i] && gpu->bos[i]->handle == last->bo_handles[b] && !strcmp(gpu->bos[i]->name, name))
+            return last->bo_upload_bytes[b];
+   return 0;
+}
+
 static int
 large_uploads(uint32_t conn, const struct mf_offline *gpu)
 {
@@ -1304,6 +1316,20 @@ large_uploads(uint32_t conn, const struct mf_offline *gpu)
       seen |= 1u << (draws - first);
    }
    if (found != buffers || seen != (1u << buffers) - 1) return 1;
+   /* the page that small streams share: vertices, parameters from 2 KiB on, small uploads from 6 KiB on */
+   enum { COMPACT_PARAMS = 2048, COMPACT_UPLOAD = 6144, COMPACT_BYTES = 16384 };
+   const uint32_t streams = last_upload(gpu, "draw_streams");
+   if (streams <= COMPACT_PARAMS || streams > COMPACT_UPLOAD) return 1;
+   struct mfws_surface small = cpu;
+   small.width = small.height = 16;
+   small.len = small.pitch * 16;
+   const struct rtex part = { (const uint8_t *)pixels, 16, 16, width * 4, MFWS_FMT_BGRA8, 1, 0 };
+   struct rdraw one = draw;
+   one.t[0] = &part;
+   if (!gpu_rdraw(conn, surf(dst[0], 64, 64, 64 * 4, 4), &one, &small)) return 2;
+   mfws_flush();
+   const uint32_t packed = last_upload(gpu, "draw_streams");
+   if (packed < COMPACT_UPLOAD + 16 * 16 * 4 || packed > COMPACT_BYTES) return 1;
    for (unsigned i = 0; i < 2; ++i) mf_bo_destroy(&g_dev, dst[i]);
    free(pixels);
    puts("PASS large uploads take turns with their buffers");
