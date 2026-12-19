@@ -56,6 +56,26 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
           "render target writes reach only the requested mip");
     [enc endEncoding];
   }
+  /* MetalPerformanceShaders makes a new heap and tries again for as long as a heap gives no texture. */
+  MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+  hd.size = 1u << 20; hd.storageMode = MTLStorageModePrivate;
+  id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+  MTLTextureDescriptor *hs = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+      width:64 height:64 mipmapped:NO];
+  hs.storageMode = MTLStorageModePrivate;
+  CHECK(heap && [heap newBufferWithLength:256 options:MTLResourceStorageModePrivate], "heap gives a buffer");
+  int made = 0;
+  for (int i = 0; i < 64; ++i) @autoreleasepool {
+    id<MTLTexture> ht = [heap newTextureWithDescriptor:hs];
+    made += ht && ht.width == 64 && ht.height == 64 && ht.pixelFormat == MTLPixelFormatBGRA8Unorm;
+  }
+  CHECK(made == 64, "a heap gives a texture every time");
+  hs.width = hs.height = 2048;
+  CHECK([heap newTextureWithDescriptor:hs] != nil, "a heap gives a texture larger than itself");
+  [heap setPurgeableState:MTLPurgeableStateEmpty];
+  [heap setPurgeableState:MTLPurgeableStateNonVolatile];
+  hs.width = hs.height = 64;
+  CHECK([heap newTextureWithDescriptor:hs] != nil, "a purged heap gives a texture");
   /* QuartzCore adds a completed handler for every surface of a frame. */
   id<MTLCommandBuffer> many = [[dev newCommandQueue] commandBuffer];
   __block int scheduledRuns = 0, completedRuns = 0, inOrder = 1;

@@ -48,6 +48,7 @@ extern void *calloc(size_t n, size_t sz);
 extern void free(void *p);
 extern void *realloc(void *p, size_t n);
 extern void *memcpy(void *dst, const void *src, size_t n);
+extern void *memmove(void *dst, const void *src, size_t n);
 extern void *memset(void *dst, int c, size_t n);
 extern int memcmp(const void *a, const void *b, size_t n);
 extern int printf(const char *fmt, ...);
@@ -138,6 +139,7 @@ extern int dladdr(const void *addr, PectinDlInfo *info);
 
 static int gIsWindowServer = 0;
 #include "diagnostics.h"
+#include "heap_cache.h"
 
 static void pectin_public_log(const char *msg) {
     struct __attribute__((packed)) {
@@ -548,6 +550,8 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     NSUInteger _rvImgs, _rvDepth, _rvBaseSlice;
     NSUInteger _ioPlane;   /* retained IOSurface root owns the selected plane */
     mach_vm_address_t _ownedBoMap;   /* never set on texture views, imports or scanout wrappers */
+    PectinV3DHeap *_rvHeap;          /* retained: gets the memory back on release (WindowServer) */
+    uint64_t _rvHeapBytes;           /* allocated for it, at least _allocationBytes */
 }
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -903,6 +907,7 @@ struct RvFcVal { char name[64]; int index; unsigned dt; unsigned size; uint8_t b
     int _lock;
     struct rv_span { NSUInteger off, len; } *_used;   /* automatic heaps: ranges in use, by offset */
     NSUInteger _nUsed, _capUsed;
+    struct rv_heap_cache _kept;       /* WindowServer: memory of released textures */
 }
 - (id)device;
 - (NSUInteger)size;
@@ -1617,6 +1622,7 @@ PECTIN_RESOLVE_FALLBACK
 - (id)newBufferWithBytesNoCopy:(void *)ptr length:(NSUInteger)length options:(NSUInteger)options deallocator:(id)dealloc;
 - (id)newTextureWithDescriptor:(id)desc;
 - (id)newTextureWithDescriptor:(id)desc iosurface:(void *)iosurface plane:(NSUInteger)plane;
+- (id)rvNewTexture:(id)desc heap:(PectinV3DHeap *)heap;
 - (id)newDefaultLibrary;
 - (id)newLibraryWithSource:(NSString *)src options:(id)opts error:(NSError **)err;
 - (id)newLibraryWithData:(id)data error:(NSError **)err;
@@ -3814,11 +3820,11 @@ static void rv_unmap_owned_bo(mach_port_t conn, uint32_t handle, mach_vm_address
 /* currentAllocatedSize: up when a buffer gets its memory, down when it gives it back */
 static void rv_note_alloc(int64_t bytes) { __atomic_add_fetch(&gDev.allocatedBytes, (uint64_t)bytes, __ATOMIC_RELAXED); }
 extern int sched_yield(void);
-extern void *memmove(void *dst, const void *src, size_t n);
 static inline void rv_heap_lock(int *l) { while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
 static inline void rv_heap_unlock(int *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
 static int gRvMapLock;
 static void rv_heap_release_range(PectinV3DHeap *h, NSUInteger off);
+static BOOL rv_heap_keep_texture(PectinV3DHeap *h, PectinV3DTexture *t);
 static BOOL rv_owned_buffer(PectinV3DBuffer *b);
 /* The CPU's view of a buffer, mapped when first asked for; NULL if there is none. */
 static void *rv_buf_cpu(PectinV3DBuffer *b) {
@@ -4005,6 +4011,7 @@ extern void mfws_submit(void);
 extern void mfws_flush_for(const uint32_t *handles, unsigned n);
 extern int mfws_submit_async(void);
 extern uint64_t mfws_submit_nowait(void);
+extern void mf_perf_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern int mfws_wait_job(uint64_t seq);
 static BOOL rv_gpu_clear(PectinV3DTexture *dstTex, float r, float g, float b, float a);
 static BOOL rv_gpu_take_clear(PectinV3DTexture *t);
@@ -4139,6 +4146,11 @@ PECTIN_RESOLVE_FALLBACK
         if (_label) [_label release];
         [super dealloc];
         return;
+    }
+    if (_rvHeap) {
+        retire_texture(self);   /* first: the next texture may get the memory at once */
+        if (rv_heap_keep_texture(_rvHeap, self)) { _boHandle = 0; _gpuVa = 0; _ownedBoMap = 0; _contents = NULL; }
+        [_rvHeap release]; _rvHeap = nil;
     }
     if (_boHandle) {
         mfrp_wait_resource(_boHandle);
@@ -4807,6 +4819,56 @@ static BOOL rv_heap_gap(PectinV3DHeap *h, NSUInteger len, NSUInteger align, NSUI
     if (largest) *largest = big;
     return found;
 }
+/* QuartzCore takes every blur and shadow surface from a heap and releases it after use. The heap
+ * keeps that memory (rv_heap_cache_limit) because a new BO is zeroed and mapped by the kernel.
+ * The contents of a new heap texture are undefined in Metal, so nothing has to be cleared.
+ * GPU work that still uses the memory needs no wait here. The queues order work by BO handle,
+ * as for a texture that is drawn again, and the BO stays mapped. */
+static void rv_heap_free_mem(const struct rv_heap_mem *m) {
+    mfws_submit();   /* the open job may use it */
+    mfcs_invalidate_bo(m->handle);
+    rv_unmap_owned_bo(gDev.conn, m->handle, m->map);
+    rv_release_bo(gDev.conn, m->handle);
+}
+static void rv_heap_drop_kept(PectinV3DHeap *h) {
+    struct rv_heap_cache old;
+    rv_heap_lock(&h->_lock);
+    old = h->_kept;
+    h->_kept.count = 0; h->_kept.bytes = 0; h->_kept.peak = h->_kept.used;
+    rv_heap_unlock(&h->_lock);
+    for (uint32_t i = 0; i < old.count; ++i) rv_heap_free_mem(&old.entry[i]);
+}
+static BOOL rv_heap_keep_texture(PectinV3DHeap *h, PectinV3DTexture *t) {
+    rv_heap_lock(&h->_lock);
+    h->_kept.used -= t->_rvHeapBytes;
+    rv_heap_unlock(&h->_lock);
+    if (!t->_boHandle || !t->_ownedBoMap || t->_uifBoHandle || t->_csMirH) return NO;
+    const struct rv_heap_mem m = { .bytes = t->_rvHeapBytes, .map = t->_ownedBoMap,
+        .handle = t->_boHandle, .va = t->_gpuVa,
+        .cpu_dirty = t->_cpuDirty, .needs_cpu_sync = t->_gpuNeedsCpuSync };
+    struct rv_heap_mem old;
+    for (;;) {
+        rv_heap_lock(&h->_lock);
+        const uint64_t limit = rv_heap_cache_limit(&h->_kept, h->_size);
+        const BOOL full = rv_heap_cache_evict(&h->_kept, &m, limit, &old);
+        const BOOL kept = !full && rv_heap_cache_keep(&h->_kept, &m, limit);
+        rv_heap_unlock(&h->_lock);
+        if (!full) return kept;
+        rv_heap_free_mem(&old);
+    }
+}
+static BOOL rv_heap_reuse(PectinV3DHeap *h, PectinV3DTexture *t) {
+    struct rv_heap_mem m;
+    rv_heap_lock(&h->_lock);
+    const BOOL found = rv_heap_cache_take(&h->_kept, t->_allocationBytes, &m);
+    if (found) rv_heap_cache_use(&h->_kept, m.bytes);
+    rv_heap_unlock(&h->_lock);
+    if (!found) return NO;
+    t->_boHandle = m.handle; t->_gpuVa = m.va; t->_rvHeapBytes = m.bytes;
+    t->_ownedBoMap = m.map; t->_contents = (void *)(uintptr_t)m.map;
+    t->_cpuDirty = m.cpu_dirty; t->_gpuNeedsCpuSync = m.needs_cpu_sync;
+    return YES;
+}
 static id rv_heap_buffer(PectinV3DHeap *h, NSUInteger length, BOOL placed, NSUInteger off) {
     const NSUInteger len = ((length ? length : 4) + RV_HEAP_ALIGN - 1) & ~(NSUInteger)(RV_HEAP_ALIGN - 1);
     PectinV3DBuffer *b = nil;
@@ -4843,7 +4905,7 @@ static id rv_heap_buffer(PectinV3DHeap *h, NSUInteger length, BOOL placed, NSUIn
 
 @implementation PectinV3DHeap
 PECTIN_RESOLVE_FALLBACK
-- (void)dealloc { if (_label) [_label release]; if (_back) [_back release]; free(_used); [super dealloc]; }
+- (void)dealloc { rv_heap_drop_kept(self); if (_label) [_label release]; if (_back) [_back release]; free(_used); [super dealloc]; }
 - (id)device { return _device; }
 - (NSUInteger)size { return _size ? _size : (64UL * 1024UL * 1024UL); }
 - (NSUInteger)usedSize { return _usedSize; }
@@ -4872,9 +4934,12 @@ PECTIN_RESOLVE_FALLBACK
     id b = _type ? rv_heap_buffer(self, length, YES, offset) : nil;
     return b ? b : [_device newBufferWithLength:length options:options];
 }
-- (id)newTextureWithDescriptor:(id)desc { return [_device newTextureWithDescriptor:desc]; }
+- (id)newTextureWithDescriptor:(id)desc { return [_device rvNewTexture:desc heap:gIsWindowServer && !_type ? self : nil]; }
 - (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)offset { (void)offset; return [_device newTextureWithDescriptor:desc]; }
-- (NSUInteger)setPurgeableState:(NSUInteger)state { return state; }
+- (NSUInteger)setPurgeableState:(NSUInteger)state {
+    if (state == 3 || state == 4) rv_heap_drop_kept(self);   /* volatile, empty */
+    return state;
+}
 @end
 
 @implementation PectinV3DFence
@@ -11481,7 +11546,8 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
     }
     return NO;
 }
-- (id)newTextureWithDescriptor:(id)desc {
+- (id)newTextureWithDescriptor:(id)desc { return [self rvNewTexture:desc heap:nil]; }
+- (id)rvNewTexture:(id)desc heap:(PectinV3DHeap *)heap {
     NSUInteger w = 256, h = 256, pf = 80;
     if (desc && !rv_tex_desc_ok(desc, NO, "newTextureWithDescriptor:")) return nil;
     if (desc) { w = [desc width]; h = [desc height]; pf = [desc pixelFormat]; }
@@ -11554,8 +11620,25 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
           (pf == 63u /* RG16Uint render targets */ && w >= 8 && h >= 8 && bytes <= 16u * 1024u * 1024u) ||
           ((pf == 1u || pf == 10u || pf == 11u) && w >= 8 && h >= 8 && bytes <= 4u * 1024u * 1024u)));
     if (wantHwBo && gDev.conn) {
-        uint64_t in1 = bytes, out3[3] = {0, 0, 0}; uint32_t oc = 3;
+        if (heap) {
+            tex->_rvHeap = [heap retain];
+            const BOOL reused = rv_heap_reuse(heap, tex);
+            if (PECTIN_GRAPHICS_DIAGNOSTICS)
+                mf_perf_trace("H%lux%lu/f%lu/%c/k%u/m%lu", (unsigned long)w, (unsigned long)h, (unsigned long)pf,
+                              reused ? 'r' : 'n', heap->_kept.count, (unsigned long)(heap->_size >> 20));
+            if (reused) {
+                texture_resource_id(tex);
+                return rv_tex_swizzled(tex, desc);
+            }
+        }
+        uint64_t in1 = heap ? rv_heap_alloc_bytes(bytes) : bytes, out3[3] = {0, 0, 0}; uint32_t oc = 3;
         if (IOConnectCallScalarMethod(gDev.conn, 2, &in1, 1, out3, &oc) == KERN_SUCCESS) {
+            if (heap) {
+                tex->_rvHeapBytes = in1;
+                rv_heap_lock(&heap->_lock);
+                rv_heap_cache_use(&heap->_kept, in1);
+                rv_heap_unlock(&heap->_lock);
+            }
             tex->_boHandle = (uint32_t)out3[0]; tex->_gpuVa = (uint32_t)out3[1];
             mach_vm_address_t addr = 0; mach_vm_size_t sz = 0;
             if (IOConnectMapMemory64(gDev.conn, tex->_boHandle, mach_task_self(), &addr, &sz, kIOMapAnywhere | 0x300u) == KERN_SUCCESS && addr) {

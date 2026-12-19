@@ -7247,7 +7247,8 @@ perf_frames_log(const struct mf_perf_counters *c)
    }
    if (traced) {
       /* the events of the traced frame, in order: J<w>x<h>/h<target handle>/d<draws>/L<load>/r<rendered px>:<us>
-       * (render job, waited alone), C<kernel>:<us> (compute), T<us> (shadow TFU), F<us> (a wait for mfws work) */
+       * (render job, waited alone), C<kernel>:<us> (compute), T<us> (shadow TFU), F<us> (a wait for mfws work),
+       * H<w>x<h>/f<pixel format>/<r: reused, n: new>/k<kept textures>/m<heap MiB> (heap texture) */
       static char tb[8192 + 16];
       size_t tn = mf_perf_trace_take(tb + 6, sizeof(tb) - 7);
       memcpy(tb, "trace ", 6);
