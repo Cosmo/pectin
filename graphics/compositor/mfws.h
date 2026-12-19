@@ -286,6 +286,9 @@ int mfws_onepass(const struct mfws_surface *src, uint32_t bgra_handle, int (*rec
 /* Queue one fullscreen clear (fuses with following draws on the same target).
  * 1 = queued; 0 = declined (pending GPU work has been flushed). */
 int mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4]);
+/* Hands over a clear of 'dst' to transparent black that is not submitted yet. 1: the caller's next
+ * pass on 'dst' must start with that clear. */
+int mfws_take_clear(const struct mfws_surface *dst);
 
 /* Submit any active batch asynchronously (uAPI v2) without draining inflight slots.
  * Returns 1 if GPU work remains pending asynchronously, 0 if GPU is idle. */
@@ -293,6 +296,9 @@ int mfws_submit_async(void);
 
 /* Submit pending GPU work and wait for it. */
 void mfws_flush(void);
+/* Hands everything drawn so far to the GPU without waiting. GPU work submitted later sees the result, as
+ * the kernel runs the jobs in order. Before the CPU touches the memory, mfws_flush is still needed. */
+void mfws_submit(void);
 /* clearkeep: submit and wait for everything, like mfws_flush, except a held clear (clearfold) whose
  * target is none of 'handles': the caller runs GPU work that uses exactly these BOs. */
 void mfws_flush_for(const uint32_t *handles, unsigned n);

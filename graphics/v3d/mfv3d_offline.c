@@ -25,7 +25,7 @@ off_bo_alloc_ex(void *ctx, uint32_t size, const char *name, bool need_map, struc
          return false;
       memset(mem, 0, size);
    }
-   out->handle = o->bo_count + 1;
+   out->handle = ++o->last_handle;
    out->offset = o->next_va;
    out->size = size;
    out->map = mem;

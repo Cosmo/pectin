@@ -1,6 +1,7 @@
 /* mfv3d_iokit.c - libmfv3d backend over IOAccelV3DUserClient (see mfv3d_iokit.h). */
 #include "mfv3d_iokit.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -77,6 +78,50 @@ iokit_probe(struct mf_iokit *k, FILE *log)
    return true;
 }
 
+/* Buffers written by queued jobs, oldest first. 'done': every job up to it has finished. 'dropped': the
+ * newest job whose entry had to make room, so any buffer may depend on it. */
+static struct {
+   pthread_mutex_t lock;
+   struct { uint32_t handle; uint64_t seqno; } job[64];
+   uint32_t count;
+   uint64_t done, dropped;
+} g_writes = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static void
+writes_remove_locked(uint32_t i)
+{
+   memmove(&g_writes.job[i], &g_writes.job[i + 1], (--g_writes.count - i) * sizeof(g_writes.job[0]));
+}
+
+static void
+writes_finished(uint64_t seqno)
+{
+   pthread_mutex_lock(&g_writes.lock);
+   if (seqno > g_writes.done)
+      g_writes.done = seqno;
+   for (uint32_t i = g_writes.count; i--;)
+      if (g_writes.job[i].seqno <= g_writes.done)
+         writes_remove_locked(i);
+   pthread_mutex_unlock(&g_writes.lock);
+}
+
+void
+mf_iokit_note_write(uint32_t handle, uint64_t seqno)
+{
+   pthread_mutex_lock(&g_writes.lock);
+   for (uint32_t i = g_writes.count; i--;)
+      if (g_writes.job[i].handle == handle)
+         writes_remove_locked(i);
+   if (g_writes.count == sizeof(g_writes.job) / sizeof(g_writes.job[0])) {
+      if (g_writes.job[0].seqno > g_writes.dropped)
+         g_writes.dropped = g_writes.job[0].seqno;
+      writes_remove_locked(0);
+   }
+   g_writes.job[g_writes.count].handle = handle;
+   g_writes.job[g_writes.count++].seqno = seqno;
+   pthread_mutex_unlock(&g_writes.lock);
+}
+
 /* v2: wait for a seqno; true if it retired and did not fail on the GPU. */
 static bool
 v2_wait(struct mf_iokit *k, uint64_t seqno)
@@ -90,11 +135,27 @@ v2_wait(struct mf_iokit *k, uint64_t seqno)
       k->last_kr = kr;
       return false;
    }
+   writes_finished(seqno);
    if (out[2] == seqno) {   /* last_failed */
       k->last_kr = 0xe00002ca; /* kIOReturnIOError, as v1 reports a GPU failure */
       return false;
    }
    return true;
+}
+
+bool
+mf_iokit_wait_writer(struct mf_iokit *k, uint32_t handle)
+{
+   uint64_t seqno = 0;
+   pthread_mutex_lock(&g_writes.lock);
+   if (g_writes.dropped > g_writes.done)
+      seqno = g_writes.dropped;
+   for (uint32_t i = 0; i < g_writes.count; i++)
+      if (g_writes.job[i].handle == handle && g_writes.job[i].seqno > seqno)
+         seqno = g_writes.job[i].seqno;
+   pthread_mutex_unlock(&g_writes.lock);
+   /* a job that failed has ended too, and its own renderer reports the failure */
+   return !seqno || v2_wait(k, seqno) || k->last_kr != (uint32_t)kIOReturnTimeout;
 }
 
 void
@@ -221,6 +282,53 @@ sync_handles(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t n
    return ok;
 }
 
+static uint64_t
+submit_queued(struct mf_iokit *k, uint32_t method, const void *request, size_t bytes, enum mf_perf_kcall kind)
+{
+   uint64_t seq = 0;
+   uint32_t oc = 1;
+   uint64_t t0 = mf_perf_now_ns();
+   kern_return_t kr = IOConnectCallMethod(k->conn, method, NULL, 0, request, bytes, &seq, &oc, NULL, NULL);
+   mf_perf_record_kcall(kind, mf_perf_now_ns() - t0, 0);
+   if (kr == kIOReturnBusy && k->last_seqno) {
+      mf_perf_record_kcall(MF_PERF_K_BUSY, 0, 0);
+      /* the kernel caps an application's queued jobs (WindowServer keeps reserved slots):
+       * wait for this client's last job, then submit once more */
+      (void)v2_wait(k, k->last_seqno);
+      oc = 1;
+      seq = 0;
+      t0 = mf_perf_now_ns();
+      kr = IOConnectCallMethod(k->conn, method, NULL, 0, request, bytes, &seq, &oc, NULL, NULL);
+      mf_perf_record_kcall(kind, mf_perf_now_ns() - t0, 0);
+   }
+   if (kr != KERN_SUCCESS || !seq) {
+      k->last_kr = kr;
+      return 0;
+   }
+   k->last_seqno = seq;
+   return seq;
+}
+
+static PectinTfuJob
+tfu_request(const struct mf_submit_tfu *s)
+{
+   return (PectinTfuJob){
+      .icfg = s->icfg, .iia = s->iia, .iis = s->iis, .ica = s->ica, .iua = s->iua,
+      .ioa = s->ioa, .ios = s->ios, .ioc = s->v71_ioc,
+      .coef = { s->coef[0], s->coef[1], s->coef[2], s->coef[3] },
+   };
+}
+
+/* before a job: the CPU's sync of a buffer comes after the queued job that writes it */
+static bool
+pre_sync_handles(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t nosync_mask)
+{
+   for (uint32_t i = 0; i < n; i++)
+      if (handles[i] && !mf_skip_pre_sync(nosync_mask, i) && !mf_iokit_wait_writer(k, handles[i]))
+         return false;
+   return sync_handles(k, handles, n, nosync_mask);
+}
+
 uint64_t
 mf_iokit_submit_cl_async(struct mf_iokit *k, const struct mf_submit_cl *s, bool *out_need_post_sync)
 {
@@ -236,7 +344,7 @@ mf_iokit_submit_cl_async(struct mf_iokit *k, const struct mf_submit_cl *s, bool 
    if (s->prefer_userspace_sync) {
       /* Pre-sync only the non-nosync BOs (skipping pre-synced large textures like big_cache);
        * still pass the full bo_handles[] list so the kernel pins every BO during execution. */
-      if (!sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_nosync_mask))
+      if (!pre_sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_nosync_mask))
          return 0;
       r2.flags = 0;
       if (out_need_post_sync)
@@ -246,28 +354,22 @@ mf_iokit_submit_cl_async(struct mf_iokit *k, const struct mf_submit_cl *s, bool 
    }
    r2.bo_count = s->bo_handle_count;
    memcpy(r2.bo_handles, s->bo_handles, s->bo_handle_count * sizeof(uint32_t));
-   uint64_t seq = 0;
-   uint32_t oc = 1;
-   uint64_t t0 = mf_perf_now_ns();
-   kern_return_t kr = IOConnectCallMethod(k->conn, PECTIN_SUBMIT_CL2, NULL, 0, &r2, sizeof(r2),
-                                          &seq, &oc, NULL, NULL);
-   mf_perf_record_kcall(MF_PERF_K_CL_SUBMIT, mf_perf_now_ns() - t0, 0);
-   if (kr == kIOReturnBusy && k->last_seqno) {
-      mf_perf_record_kcall(MF_PERF_K_BUSY, 0, 0);
-      /* the kernel caps an application's queued jobs (WindowServer keeps reserved slots):
-       * wait for this client's last job, then submit once more */
-      (void)v2_wait(k, k->last_seqno);
-      oc = 1;
-      seq = 0;
-      t0 = mf_perf_now_ns();
-      kr = IOConnectCallMethod(k->conn, PECTIN_SUBMIT_CL2, NULL, 0, &r2, sizeof(r2), &seq, &oc, NULL, NULL);
-      mf_perf_record_kcall(MF_PERF_K_CL_SUBMIT, mf_perf_now_ns() - t0, 0);
-   }
-   if (kr != KERN_SUCCESS || !seq) {
-      k->last_kr = kr;
+   return submit_queued(k, PECTIN_SUBMIT_CL2, &r2, sizeof(r2), MF_PERF_K_CL_SUBMIT);
+}
+
+uint64_t
+mf_iokit_submit_tfu_async(struct mf_iokit *k, const struct mf_submit_tfu *s)
+{
+   if (!k->has_v2 || !mf_skip_pre_sync(s->bo_post_nosync_mask, 0) ||
+       !pre_sync_handles(k, s->bo_handles, 4, s->bo_pre_nosync_mask))
       return 0;
-   }
-   k->last_seqno = seq;
+   PectinQueuedTfu r = { .tfu = tfu_request(s) };
+   for (uint32_t i = 0; i < 4; i++)
+      if (s->bo_handles[i])
+         r.bo_handles[r.bo_count++] = s->bo_handles[i];
+   const uint64_t seq = submit_queued(k, PECTIN_SUBMIT_TFU2, &r, sizeof(r), MF_PERF_K_TFU);
+   if (seq)
+      mf_iokit_note_write(s->bo_handles[0], seq);
    return seq;
 }
 
@@ -326,13 +428,12 @@ static bool
 io_submit_tfu(void *ctx, const struct mf_submit_tfu *s)
 {
    struct mf_iokit *k = ctx;
+   for (uint32_t i = 0; i < 4; i++)
+      if (s->bo_handles[i] && !mf_iokit_wait_writer(k, s->bo_handles[i]))
+         return false;
    if (!sync_handles(k, s->bo_handles, 4, s->bo_pre_nosync_mask))
       return false;
-   PectinTfuJob req = {
-      .icfg = s->icfg, .iia = s->iia, .iis = s->iis, .ica = s->ica, .iua = s->iua,
-      .ioa = s->ioa, .ios = s->ios, .ioc = s->v71_ioc,
-      .coef = { s->coef[0], s->coef[1], s->coef[2], s->coef[3] },
-   };
+   PectinTfuJob req = tfu_request(s);
    uint64_t us = 0;
    uint32_t oc = 1;
    const uint64_t t0 = mf_perf_now_ns();

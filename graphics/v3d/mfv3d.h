@@ -43,6 +43,7 @@ struct mf_bo {
    bool no_post_sync; /* skip post-job cache sync (GPU->GPU handoff; pre-sync still runs if !no_sync) */
    bool client_mapped;/* wrapped client BO that is CPU-mapped in the kernel (for prefer_userspace_sync) */
    bool shared_read;  /* render wrapper only, all bindings proven read-only on an owned BO */
+   bool binning;      /* render wrapper only, the geometry step may access it */
    char name[32];
    uint32_t surface_id; /* IOSurface aliases can have distinct GPU handles. */
 };

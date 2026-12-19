@@ -428,6 +428,10 @@ struct mfrp_ticket { uint32_t outstanding, failed; };
 void mfrp_enqueue(struct mfrp_pass *pass, struct mfrp_ticket *ticket);
 int mfrp_finish(struct mfrp_ticket *ticket);
 void mfrp_wait_resource(uint32_t handle);
+/* The same for an IOSurface, which can be in use under several handles. */
+void mfrp_wait_surface(uint32_t handle, uint32_t sid);
+/* Waits only for passes that may write the buffer, before the CPU reads it. va: its GPU address. */
+void mfrp_wait_writes(uint32_t handle, uint32_t va);
 /* Cross from tracked desktop passes to an engine without resource bindings. */
 void mfrp_desktop_barrier(void);
 /* Finish encoding. A queued pass owns all its scratch until retirement. */

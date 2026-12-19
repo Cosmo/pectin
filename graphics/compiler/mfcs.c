@@ -6565,6 +6565,7 @@ struct mfrp_pass {
       struct mf_miptree mt;
       struct shadow_cache_ent *cache_ent;
       bool needs_copy;
+      uint64_t receipts[MFCS_MAX_LEVELS]; /* queued copies, one per level, checked once the pass has run */
    } shadow[RP_MAX_SHADOWS];
    uint32_t nshadow;
    uint32_t nshadow_copied;        /* shadows the TFU has filled (before an earlier job) */
@@ -6599,7 +6600,8 @@ struct mfrp_pass {
 };
 
 /* job pools (control lists, tile state) reused across passes */
-#define RP_MAX_POOLS 4
+#define RP_MAX_POOLS 8
+#define RP_APP_POOLS 4   /* an application's pools can hold the large lists */
 /* Keep one pool available for building the next pass. Submitted passes
  * retain their job, tile memory, uploads, pinned images and BO wrappers. */
 static struct mfrp_pass *in_flight[RP_MAX_POOLS - 1];
@@ -6608,14 +6610,30 @@ static void rp_retire_locked(void);
 static struct mf_job_pool *g_rp_pools[RP_MAX_POOLS];
 static bool g_rp_pool_busy[RP_MAX_POOLS];
 
+static bool
+rp_window_server(void)
+{
+   static int known = -1;
+   if (known < 0) {
+      const char *prog = getprogname();
+      known = prog && !strcmp(prog, "WindowServer");
+   }
+   return known;
+}
+
+static unsigned
+rp_pool_limit(void)
+{
+   return rp_window_server() ? RP_MAX_POOLS : RP_APP_POOLS;
+}
+
 /* A capacity break stores the current attachment and reloads it. Keep
  * layered, MSAA, depth/stencil and multiple-target apps on the large
  * lists to minimize intermediate stores. */
 static bool
 rp_compact(const struct mfrp_pass_desc *d, uint32_t nrt)
 {
-   const char *prog = getprogname();
-   if (prog && !strcmp(prog, "WindowServer"))
+   if (rp_window_server())
       return true;
    const char *test = getenv("MFRP_COMPACT_TEST");
    if (test && !strcmp(test, "0"))
@@ -6627,10 +6645,10 @@ rp_compact(const struct mfrp_pass_desc *d, uint32_t nrt)
 static struct mf_job_pool *
 rp_pool_get(bool compact)
 {
-   /* Reuse a matching idle pool first. Keep the four-pool limit across
+   /* Reuse a matching idle pool first. Keep the pool limit across
     * both classes. Only resize an idle slot when all slots exist. */
    unsigned empty = RP_MAX_POOLS, idle = RP_MAX_POOLS, pick = RP_MAX_POOLS;
-   for (unsigned i = 0; i < RP_MAX_POOLS; i++) {
+   for (unsigned i = 0; i < rp_pool_limit(); i++) {
       if (g_rp_pool_busy[i])
          continue;
       if (!g_rp_pools[i]) {
@@ -6929,7 +6947,7 @@ static int
 tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface *dst_l0,
                        uint32_t levels, uint32_t copy_mask, const uint32_t level_offset[MFCS_MAX_LEVELS],
                        const uint32_t level_pitch[MFCS_MAX_LEVELS], const struct mf_miptree *mt,
-                       uint32_t width, uint32_t height, uint32_t mtl, char *err, size_t err_size)
+                       uint32_t width, uint32_t height, uint32_t mtl, uint64_t *receipts, char *err, size_t err_size)
 {
    if (mf_perf_tracing() && width >= 1280 && height >= 720)
       mf_perf_trace("S%u.%u/f%u/%ux%u/l%u/c%u", src_l0->bo->handle, src_l0->offset, mtl, width, height,
@@ -6960,7 +6978,8 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
          }
          if (tfu.bo_handles[1])
             tfu.bo_pre_nosync_mask |= (1u << 1);
-         if (!g_dev.ops->submit_tfu(g_dev.backend, &tfu)) {
+         if (receipts ? !(receipts[l] = mf_iokit_submit_tfu_async(g_kio_used, &tfu))
+                      : !g_dev.ops->submit_tfu(g_dev.backend, &tfu)) {
             snprintf(err, err_size, "mip level %u copy for sampling failed (%ux%u, format %u)", l, dst.width,
                      dst.height, mtl);
             mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
@@ -6970,7 +6989,12 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
       mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
       return 1;
    }
-   if (!mf_tfu_raster_to_uif(&g_dev, src_l0, dst_l0, &tfu) || !g_dev.ops->submit_tfu(g_dev.backend, &tfu)) {
+   bool ok = mf_tfu_raster_to_uif(&g_dev, src_l0, dst_l0, &tfu);
+   if (ok && receipts)
+      ok = (receipts[0] = mf_iokit_submit_tfu_async(g_kio_used, &tfu)) != 0;
+   else if (ok)
+      ok = g_dev.ops->submit_tfu(g_dev.backend, &tfu);
+   if (!ok) {
       snprintf(err, err_size, "texture copy for sampling failed (%ux%u, format %u)", width, height, mtl);
       mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
       return 0;
@@ -7006,7 +7030,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
                mf_surface_init_raster(&src, &raster, bt->offset, bt->width, bt->height, bt->pitch, mf);
                if (!tfu_fill_shadow_locked(&src, &ent->dst, lvls, dirty, ent->level_offset,
                                            ent->level_pitch, &ent->mt, bt->width, bt->height,
-                                           bt->pixel_format, err, err_size)) {
+                                           bt->pixel_format, NULL, err, err_size)) {
                   ent->valid = false;
                   return 0;
                }
@@ -7058,7 +7082,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
       lpit[l] = bt->level_pitch[l];
    }
    if (!tfu_fill_shadow_locked(&src_surf, &dst_surf, lvls, UINT32_MAX, loff, lpit, &mt,
-                               bt->width, bt->height, bt->pixel_format, err, err_size)) {
+                               bt->width, bt->height, bt->pixel_format, NULL, err, err_size)) {
       rp_bo_give_locked(dst_bo);
       return 0;
    }
@@ -7310,6 +7334,7 @@ static struct mf_bo *
 rp_wrap_buffer(struct mfrp_pass *ps, const struct mfcs_buffer *b, bool read_only)
 {
    struct mf_bo *bo = rp_wrap_ex(ps, b->handle, b->va, ~0u, false, false, b->owned_bo && read_only);
+   if (bo) bo->binning = true;
    if (bo && b->surface_id) bo->surface_id = b->surface_id;
    return bo;
 }
@@ -7391,11 +7416,30 @@ rp_mark_store(const struct mfrp_pass *ps, bool ok)
    out->mark(out->sid, out->width, out->height, r.x0, r.y0, r.x1, r.y1);
 }
 
+/* The outcome of the pass's queued texture copies. They ran before its render job. */
+static bool
+rp_copies_ok(struct mfrp_pass *ps)
+{
+   bool ok = true;
+   for (uint32_t i = 0; i < ps->nshadow_copied; i++) {
+      struct rp_shadow *sh = &ps->shadow[i];
+      for (uint32_t l = 0; l < sh->levels; l++) {
+         if (sh->receipts[l] && !mf_iokit_wait_seqno(g_kio_used, sh->receipts[l])) {
+            shadow_cache_invalidate_locked(sh->handle, 0);
+            ok = false;
+         }
+         sh->receipts[l] = 0;
+      }
+   }
+   return ok;
+}
+
 static void
 rp_retire_locked(void)
 {
    struct mfrp_pass *ps = in_flight[0];
-   bool ok = mf_iokit_finish_cl(g_kio_used, &ps->submitted, ps->receipt, ps->post_sync);
+   bool ok = rp_copies_ok(ps);
+   ok &= mf_iokit_finish_cl(g_kio_used, &ps->submitted, ps->receipt, ps->post_sync);
    rp_mark_store(ps, ok);
    if (!ok) {
       for (uint32_t i = 0; i < ps->nrt; i++)
@@ -7433,6 +7477,10 @@ rp_wait_storage_locked(uint32_t handle, uint32_t va, bool shared_read, uint32_t 
    if (!handle && !sid) return;
    for (unsigned i = in_flight_count; i; --i) {
       const struct mfrp_pass *ps = in_flight[i - 1];
+      if (sid && sid == ps->output.sid) {
+         while (i--) rp_retire_locked();
+         return;
+      }
       for (const struct rp_chunk *c = ps->wraps; c; c = c->next) {
          for (uint32_t b = 0; b < c->used; ++b) {
             const struct mf_bo *prior = &c->bo[b];
@@ -7464,6 +7512,24 @@ mfrp_wait_resource(uint32_t handle)
    if (!handle || !in_flight_count) return;
    pthread_mutex_lock(&g_lock);
    rp_wait_handle_locked(handle);
+   pthread_mutex_unlock(&g_lock);
+}
+
+void
+mfrp_wait_surface(uint32_t handle, uint32_t sid)
+{
+   if (!in_flight_count) return;
+   pthread_mutex_lock(&g_lock);
+   rp_wait_storage_locked(handle, 0, false, sid);
+   pthread_mutex_unlock(&g_lock);
+}
+
+void
+mfrp_wait_writes(uint32_t handle, uint32_t va)
+{
+   if (!handle || !in_flight_count) return;
+   pthread_mutex_lock(&g_lock);
+   rp_wait_access_locked(handle, va, true);
    pthread_mutex_unlock(&g_lock);
 }
 
@@ -7608,6 +7674,13 @@ rp_job_begin(struct mfrp_pass *ps)
    return !ps->job.failed;
 }
 
+/* The pass's jobs and copies can go into the kernel's queue without waiting for them. */
+static bool
+rp_queues(const struct mfrp_pass *ps)
+{
+   return ps->ticket && g_kio_used && g_kio_used->queued_compute;
+}
+
 /* Fill the shadow copies the job about to run samples (TFU, raster -> UIF). */
 static int
 rp_copy_shadows(struct mfrp_pass *ps, char *err, size_t err_size)
@@ -7616,11 +7689,15 @@ rp_copy_shadows(struct mfrp_pass *ps, char *err, size_t err_size)
       struct rp_shadow *sh = &ps->shadow[ps->nshadow_copied];
       if (!sh->needs_copy)
          continue;
-      rp_wait_storage_locked(sh->handle, sh->src.bo->offset, sh->src.bo->shared_read, sh->src.bo->surface_id);
+      /* A queued copy runs after the jobs submitted before it. A direct one, and a sync by the CPU, wait. */
+      const bool queued = rp_queues(ps) && sh->dst.bo->no_sync;
+      if (!queued || !sh->src.bo->no_sync)
+         rp_wait_storage_locked(sh->handle, sh->src.bo->offset, sh->src.bo->shared_read, sh->src.bo->surface_id);
       const uint32_t dirty = sh->cache_ent ? shadow_dirty_for_view(sh->cache_ent, sh->levels) : 0;
       if (!tfu_fill_shadow_locked(&sh->src, &sh->dst, sh->levels, dirty ? dirty : UINT32_MAX,
                                   sh->level_offset, sh->level_pitch,
-                                  &sh->mt, sh->width, sh->height, sh->mtl, err, err_size))
+                                  &sh->mt, sh->width, sh->height, sh->mtl, queued ? sh->receipts : NULL,
+                                  err, err_size))
          return 0;
       sh->needs_copy = false;
       if (sh->cache_ent) {
@@ -7666,21 +7743,32 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
    // All client allocations are in wraps. Recheck here because another
    // encoder can submit between two draws. Job-private allocations remain
    // in the pool and are never handed out until the receipt is complete.
-   for (const struct rp_chunk *c = ps->wraps; c && in_flight_count; c = c->next)
-      for (uint32_t b = 0; b < c->used; ++b)
-         rp_wait_storage_locked(c->bo[b].handle, c->bo[b].offset, c->bo[b].shared_read, c->bo[b].surface_id);
+   // The kernel renders in submission order, but it can start this job's
+   // geometry step while the previous job still renders. Wait for memory
+   // that step may access, and for memory the CPU syncs before the job.
+   for (const struct rp_chunk *c = ps->wraps; c && g_kio_used; c = c->next)
+      for (uint32_t b = 0; b < c->used; ++b) {
+         const struct mf_bo *bo = &c->bo[b];
+         if (bo->binning || !bo->no_sync)
+            rp_wait_storage_locked(bo->handle, bo->offset, bo->shared_read, bo->surface_id);
+         if (bo->binning && !mf_iokit_wait_writer(g_kio_used, bo->handle))
+            return false;
+      }
    const struct mf_bo *target = ps->job.rt[0].surf.bo;
    const bool tracked = !ps->output.mark || (target && ps->output.sid &&
       ps->output.sid == target->surface_id && ps->output.handle == target->handle);
    rp_mark_store(ps, true);
-   if (ps->ticket && g_kio_used && g_kio_used->queued_compute && tracked && ps->nrt == 1 &&
+   if (rp_queues(ps) && tracked && ps->nrt == 1 &&
        !ps->zs_on && ps->samples == 1 && ps->layers == 1 && ps->njobs == 1) {
-      if (in_flight_count == RP_MAX_POOLS - 1) rp_retire_locked();
+      if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
       ps->receipt = mf_iokit_submit_cl_async(g_kio_used, sub, &ps->post_sync);
       if (!ps->receipt) {
          rp_mark_store(ps, false);
          return false;
       }
+      for (const struct rp_chunk *c = ps->wraps; c; c = c->next)
+         for (uint32_t b = 0; b < c->used; ++b)
+            if (!c->bo[b].shared_read) mf_iokit_note_write(c->bo[b].handle, ps->receipt);
       ps->submitted = *sub;
       __atomic_add_fetch(&ps->ticket->outstanding, 1u, __ATOMIC_RELEASE);
       in_flight[in_flight_count] = ps;
@@ -7692,6 +7780,7 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
       return true;
    }
    bool ok = g_dev.ops->submit_cl(g_dev.backend, sub);
+   ok &= rp_copies_ok(ps);
    rp_mark_store(ps, ok);
    return ok;
 }
@@ -7812,7 +7901,7 @@ mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size)
    memset(rts, 0, sizeof(rts));
    uint32_t nrt = 0;
    pthread_mutex_lock(&g_lock);
-   if (in_flight_count == RP_MAX_POOLS - 1) rp_retire_locked();
+   if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
       const struct mfrp_attachment *a = &d->color[i];
       if (!a->pixel_format)
@@ -8045,6 +8134,7 @@ rp_bind_stage(struct mfrp_pass *ps, const struct mfrp_pipeline *p, const struct 
        * Any CPU-dirty alias still overrides no_sync in rp_wrap_ex. */
       ubos[tex_base + t] = rp_wrap_ex(ps, bt->handle, bt->va, tex_byte_span(bt),
                                      bt->gpu_clean != 0, true, bt->owned_bo && st->read_only);
+      if (ubos[tex_base + t] && tex_base == RP_UBO_VS_TEX) ubos[tex_base + t]->binning = true;
       if (ubos[tex_base + t] && bt->surface_id) ubos[tex_base + t]->surface_id = bt->surface_id;
       offs[tex_base + t] = bt->offset;
       if (!ubos[tex_base + t]) {
@@ -8059,7 +8149,6 @@ static const struct mf_surface *
 rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf, char *err, size_t err_size)
 {
    const uint32_t lvls = bt->levels > 1 ? bt->levels : 1;
-   rp_wait_storage_locked(bt->handle, bt->va, bt->owned_bo, bt->surface_id);
    for (uint32_t i = 0; i < ps->nshadow; i++) {
       const struct rp_shadow *sh = &ps->shadow[i];
       if (sh->handle == bt->handle && sh->offset == bt->offset && sh->pitch == bt->pitch &&

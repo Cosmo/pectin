@@ -990,6 +990,30 @@ test_clearfold_synctrack(uint32_t conn, struct mf_offline *off)
       fails++;
    }
 
+   /* another renderer takes over the clear of A, held or still open; B's draw is submitted as usual */
+   for (int held = 0; held < 2; held++) {
+      const uint32_t before = off->cl_count;
+      mfws_clear(conn, &sa, z4);
+      if (held) {
+         memset(&d, 0, sizeof(d));
+         d.dst = sb; d.fs = MFWS_FS_COLOR; d.clip_x1 = 64; d.clip_y1 = 64; d.verts = v; d.count = 4; d.strip = 1;
+         mfws_draw(conn, &d);
+      }
+      const bool other = mfws_take_clear(&sb), first = mfws_take_clear(&sa), second = mfws_take_clear(&sa);
+      mfws_flush();
+      if (other || !first || second || off->cl_count - before != (uint32_t)held) {
+         printf("FAIL clearfold: taken clear (%d): %d %d %d, %u jobs\n", held, other, first, second, off->cl_count - before);
+         fails++;
+      }
+   }
+   /* a coloured clear stays with the compositor */
+   mfws_clear(conn, &sa, c);
+   if (mfws_take_clear(&sa)) {
+      printf("FAIL clearfold: a coloured clear was handed over\n");
+      fails++;
+   }
+   mfws_flush();
+
    /* synctrack: T (CPU-written, gen 77) is synced by the first job only; gen 78 is synced again */
    struct mfws_surface st = surf(bt, 64, 64, 256, 4);
    st.gpu_clean = 0;
@@ -1015,7 +1039,7 @@ test_clearfold_synctrack(uint32_t conn, struct mf_offline *off)
       printf("FAIL synctrack: no-sync bits %u %u %u (want 0 1 0)\n", mask_bit[0], mask_bit[1], mask_bit[2]);
       fails++;
    }
-   printf("clearfold/synctrack: %s\n", fails ? "FAILED" : "3 clear-fold + 3 sync cases checked");
+   printf("clearfold/synctrack: %s\n", fails ? "FAILED" : "6 clear-fold + 3 sync cases checked");
    g_fail += fails;
 }
 
@@ -1232,6 +1256,41 @@ static int
 coverage_test(uint32_t conn, int hardware)
 {
    return coverage_grid(conn, hardware, 64, 64) || coverage_grid(conn, hardware, 448, 128);
+}
+
+/* Jobs with a large CPU texture take turns with a few upload buffers, each with the bytes of its draw. */
+static int
+large_uploads(uint32_t conn, const struct mf_offline *gpu)
+{
+   enum { width = 1024, height = 512, buffers = 8, draws = 3 * buffers };
+   struct mf_bo *dst[2] = { mf_bo_create(&g_dev, 64 * 64 * 4, "large upload destination"),
+                            mf_bo_create(&g_dev, 64 * 64 * 4, "large upload destination") };
+   uint32_t *pixels = calloc(width * height, 4);
+   if (!dst[0] || !dst[1] || !pixels) return 2;
+   const struct rtex src = { (const uint8_t *)pixels, width, height, width * 4, MFWS_FMT_BGRA8, 1, 0 };
+   const struct mfws_surface cpu = { .width = width, .height = height, .pitch = width * 4, .len = width * height * 4,
+      .bpp = 4, .fmt = MFWS_FMT_BGRA8, .cpu = pixels, .normalized = 1 };
+   const struct rdraw draw = { .x1 = 64, .y1 = 64, .col = {1,1,1,1},
+      .uv = {{0,0,1,1}}, .op = MFWS_OP_IMG, .in = {MFWS_IN_TEX}, .t = {&src} };
+   for (unsigned i = 0; i < draws; ++i) {
+      pixels[0] = i + 1;
+      if (!gpu_rdraw(conn, surf(dst[i % 2], 64, 64, 64 * 4, 4), &draw, &cpu)) return 2;
+   }
+   mfws_flush();
+   unsigned found = 0, seen = 0;
+   for (unsigned i = 0; i < gpu->bo_count; ++i) {
+      const struct mf_bo *bo = gpu->bos[i];
+      if (!bo || strcmp(bo->name, "mfws_upload_lg")) continue;
+      const uint32_t first = *(const uint32_t *)bo->map;
+      if (first <= draws - buffers || first > draws) return 1;
+      ++found;
+      seen |= 1u << (draws - first);
+   }
+   if (found != buffers || seen != (1u << buffers) - 1) return 1;
+   for (unsigned i = 0; i < 2; ++i) mf_bo_destroy(&g_dev, dst[i]);
+   free(pixels);
+   puts("PASS large uploads take turns with their buffers");
+   return 0;
 }
 
 // A stream of small independent redraws, followed by a single larger pass.
@@ -3109,6 +3168,7 @@ main(int argc, char **argv)
          } else return 2;
       }
       if (short_draws(conn, 0)) return 1;
+      if (large_uploads(conn, &off)) return 1;
       printf(g_fail ? "FAILED\n" : "PASSED (offline: compile + encode)\n");
       return g_fail ? 1 : 0;
    }

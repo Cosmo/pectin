@@ -511,6 +511,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     uint32_t _csMirH, _csMirVa;
     void *_csMirMap;
     NSUInteger _csMirLen;
+    uint64_t _csMirGen;   /* the contents it holds (rv_tex_gen) */
     /* texture view (newTextureViewWithPixelFormat:...): the texture whose storage
      * this one reads under another pixel format; retained. Storage ivars are
      * copies of the root's, never owned (see -dealloc, -rvViewWithPixelFormat:...). */
@@ -680,6 +681,11 @@ static inline void rv_tex_mark_cpu_wrote(PectinV3DTexture *t) {
     if (r->_iosurface) r->_lastIosurfSeed = IOSurfaceGetSeed(r->_iosurface);
     r->_contentGen = ++gPectinTexGen;
     rv_tex_damage_all(r);
+}
+/* The 2D path draws next: copies made of the contents so far are out of date. */
+static inline void rv_tex_new_contents(PectinV3DTexture *t) {
+    PectinV3DTexture *r = rv_tex_root(t);
+    if (r) r->_contentGen = ++gPectinTexGen;
 }
 /* a draw whose rectangles the caller reports to rv_sd_draw() */
 static inline void rv_tex_finish_gpu_draw(PectinV3DTexture *t, int skippedPostSync, uint64_t gen) {
@@ -3813,10 +3819,13 @@ static inline void rv_heap_lock(int *l) { while (__atomic_exchange_n(l, 1, __ATO
 static inline void rv_heap_unlock(int *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
 static int gRvMapLock;
 static void rv_heap_release_range(PectinV3DHeap *h, NSUInteger off);
+static BOOL rv_owned_buffer(PectinV3DBuffer *b);
 /* The CPU's view of a buffer, mapped when first asked for; NULL if there is none. */
 static void *rv_buf_cpu(PectinV3DBuffer *b) {
     if (gIsWindowServer && b && b->_iosurface) mfrp_desktop_barrier();
-    if (b) mfrp_wait_resource(b->_boHandle);
+    /* WindowServer fills the free part of a buffer while passes still read the rest, as Metal allows. */
+    if (gIsWindowServer && rv_owned_buffer(b)) mfrp_wait_writes(b->_boHandle, b->_gpuVa);
+    else if (b) mfrp_wait_resource(b->_boHandle);
     if (!b || b->_contents || (!b->_rvNoMap && !b->_rvHeap)) return b ? b->_contents : NULL;
     if (b->_rvHeap) {
         uint8_t *base = (uint8_t *)rv_buf_cpu(b->_rvHeap->_back);
@@ -3847,7 +3856,7 @@ PECTIN_RESOLVE_FALLBACK
     self = [super init];
     if (!self) return nil;
     _device = dev; _conn = conn; _length = len ? len : 4096;
-    if (gDev.useHwBo && _conn) {
+    if ((gDev.useHwBo || gDev.isWindowServer) && _conn) {
         uint64_t in1 = _length, out3[3] = {0, 0, 0};
         uint32_t oc = 3;
         if (IOConnectCallScalarMethod(_conn, 2, &in1, 1, out3, &oc) == KERN_SUCCESS) {
@@ -3992,11 +4001,13 @@ PECTIN_RESOLVE_FALLBACK
 @end
 
 extern void mfws_flush(void);
+extern void mfws_submit(void);
 extern void mfws_flush_for(const uint32_t *handles, unsigned n);
 extern int mfws_submit_async(void);
 extern uint64_t mfws_submit_nowait(void);
 extern int mfws_wait_job(uint64_t seq);
 static BOOL rv_gpu_clear(PectinV3DTexture *dstTex, float r, float g, float b, float a);
+static BOOL rv_gpu_take_clear(PectinV3DTexture *t);
 static BOOL rv_gpu_blit_tex(PectinV3DTexture *src, NSUInteger sx, NSUInteger sy, NSUInteger w, NSUInteger h,
                             PectinV3DTexture *dst, NSUInteger dx, NSUInteger dy);
 static int rv_gpu_cs_copy_base_mip(PectinV3DTexture *src, PectinV3DTexture *dst, const uint8_t *u, NSUInteger ul);
@@ -4034,9 +4045,6 @@ static BOOL rv_buf_gpu(PectinV3DBuffer *b, uint32_t *handle, uint32_t *va) {
     if (!b->_contents || !b->_length) return NO;
     rv_mir_lock();
     {
-        /* WindowServer's buffers live in host memory (useHwBo is off there: its compositor reads
-         * them on the CPU), so a GPU job that binds one - a QuartzCore pass run from its AIR,
-         * a CoreImage kernel - needs the mirror as much as an application's buffer does */
         if (!b->_mirHandle && (gDev.useHwBo || gDev.isWindowServer) && gDev.conn) {
             uint64_t in1 = b->_length, out3[3] = {0, 0, 0};
             uint32_t oc = 3;
@@ -4086,7 +4094,8 @@ static void rv_buf_writeback(PectinV3DBuffer *b) {
 /* a set of mirrored buffers a GPU job uses */
 struct rv_mirror_set { PectinV3DBuffer **b; NSUInteger n, cap, uploaded; };
 static void rv_mirror_note(struct rv_mirror_set *ms, PectinV3DBuffer *b) {
-    if (!b || !b->_mirHandle || (b->_boHandle && b->_gpuVa)) return;
+    /* WindowServer also keeps buffers that need no mirror: rv_ws_air_uploaded reads their vertices. */
+    if (!b || !(b->_boHandle && b->_gpuVa ? gIsWindowServer && rv_owned_buffer(b) : b->_mirHandle != 0)) return;
     for (NSUInteger i = 0; i < ms->n; ++i) if (ms->b[i] == b) return;
     if (ms->n == ms->cap) {
         NSUInteger cap = ms->cap ? ms->cap * 2 : 8;
@@ -5554,9 +5563,21 @@ static BOOL rv_cs_tex_mirror(struct mfcs_texture *mt, PectinV3DTexture *t) {
     mfrp_wait_resource(t->_csMirH);
     memcpy(t->_csMirMap, t->_contents, len);
     uint64_t sh = t->_csMirH; IOConnectCallScalarMethod(gDev.conn, 7 /* sync for the GPU */, &sh, 1, NULL, NULL);
+    t->_csMirGen = rv_tex_gen(t);
     mt->handle = t->_csMirH;
     mt->va = t->_csMirVa;
     mt->offset = 0;
+    return YES;
+}
+/* For a pass that only reads the texture: the mirror as it is, if the texture has not changed since.
+ * Only an upload or a compute dispatch writes it, and both wait for the passes that read it. */
+static BOOL rv_cs_tex_mirrored(struct mfcs_texture *mt, PectinV3DTexture *t) {
+    if (!t->_csMirH || t->_csMirGen != rv_tex_gen(t)) return NO;
+    mt->handle = t->_csMirH;
+    mt->va = t->_csMirVa;
+    mt->offset = 0;
+    mt->gen = t->_csMirGen;
+    mt->gpu_clean = mt->owned_bo = mt->no_post_sync = 1;
     return YES;
 }
 static void rv_cs_tex_writeback(PectinV3DTexture *t) {
@@ -6547,14 +6568,13 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
     }
     const BOOL dynamicShader = fragment_requires_air(fc, fcl);
     const BOOL air = pso && pso->_rvAirState > 0 && gRvForceLegacy != 1 && pt <= 4u && rv_ws_air_allows(self, pso, dynamicShader);
-    if (!air) {
-        rv_ws_air_pass_end(self);
-        mfrp_desktop_barrier();  /* hand-drawn and CPU paths have no AIR resource list */
-    }
+    if (!air) rv_ws_air_pass_end(self);
     if (!pso || (pso->_rvVs == RV_VS_UNKNOWN && !air) || gRvForceLegacy == 1) {
+        mfrp_desktop_barrier();
         ++gRvStatLegacy;
         if (pso && !pso->_rvLogged) pectin_rv_log_pso(pso);
         rv_tex_damage_all(_colorTex);
+        rv_tex_new_contents(_colorTex);
         mfws_flush();
         return NO;
     }
@@ -6578,10 +6598,11 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
         if (rv_ws_air_draw(self, pso, pt, vstart, cnt, indexed, ibObj, ibo, it, bv, dynamicShader)) { ++gRvStatDraws; return YES; }
         /* declined (logged) or still compiling: the hand path draws it, after the pass's draws */
         rv_ws_air_pass_end(self);
-        mfrp_desktop_barrier();
         if (pso->_rvVs == RV_VS_UNKNOWN) {
+            mfrp_desktop_barrier();
             ++gRvStatLegacy;
             rv_tex_damage_all(_colorTex);
+            rv_tex_new_contents(_colorTex);
             mfws_flush();
             return NO;
         }
@@ -7560,6 +7581,7 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
             return YES;
         }
     }
+    mfrp_desktop_barrier();   /* rv_gpu_try has flushed the compositor's draws */
     rv_tex_sync_for_cpu(_colorTex);
     rv_tex_sync_for_cpu(tex0);
     rv_tex_sync_for_cpu(tex1);
@@ -9860,7 +9882,6 @@ static int gPectinCommitLog = 0;
                     }
                 }
                 if (!e->_hwPassActive && loadAct == 2 /* MTLLoadActionClear */) {
-                    mfrp_desktop_barrier();
                     PECTIN_TRACE("renderEnc clear bpp=%lu bgra=0x%x", (unsigned long)bpp, bgra);
                     PECTIN_SHELL_LOG("renderEnc clear %lux%lu(p%lu,io=%p) bgra=0x%08x",
                                    (unsigned long)tex->_width, (unsigned long)tex->_height,
@@ -9868,6 +9889,7 @@ static int gPectinCommitLog = 0;
                     if (gIsWindowServer && rv_gpu_clear(tex, (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha)) {
                         rv_cs_mark(tex->_contents, 0);
                     } else {
+                        mfrp_desktop_barrier();
                         mfws_flush();
                         if (bpp == 4 && (!gDev.useHwBo || !v3d_hw_rcl_clear_bgra(_conn, tex, bgra, &_gpuDurationSec))) {
                             rv_tex_sync_for_cpu(tex);
@@ -10146,6 +10168,7 @@ static void rv_overlap_finish(void *ctx) {
     const int ok = mfws_wait_job(o->seq);
     @autoreleasepool {
         PectinV3DCommandBuffer *cb = o->cb;
+        rv_render_barrier(cb);   /* its passes ran before that job: only collect their result */
         static int sBad = 0;
         if (!ok) {
             if (!cb->_rvErr[0])
@@ -10252,7 +10275,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         lastSource = sid;
         if (fused) {
             converted = 1;
-        } else if (mfws_flush(), nrects >= 0) {
+        } else if (mfws_submit(), nrects >= 0) {
             converted = rv_gpu_copy_rects(source, stage, rects, nrects);
         } else {
             const float rect[4] = {0, 0, (float)(width - 1), (float)(height - 1)};
@@ -10448,9 +10471,13 @@ static int pectin_present_timing_fd(void) {
 }
 
 - (void)commit {
-    /* The scanout converter may read another import of the same IOSurface. */
-    if (gIsWindowServer) mfrp_desktop_barrier();
-    rv_render_barrier(self);
+    /* The job that draws the display's picture is queued behind the passes it depends on. Wait for them
+     * here only if the CPU touches the picture, or if no such job is expected. */
+    const BOOL ordered = gIsWindowServer && gDev.displayDirectedSwaps && _presentTex && !_cpuWrotePresent;
+    if (!ordered) {
+        if (gIsWindowServer) mfrp_desktop_barrier();
+        rv_render_barrier(self);
+    }
     if (!gIsWindowServer && rv_cb_defers(self)) { [self rvCommitDeferred]; return; }
     if (gDev.displayDirectedSwaps && _cpuWrotePresent && _presentTex) {
         mfws_flush();
@@ -10554,8 +10581,13 @@ static int pectin_present_timing_fd(void) {
     uint64_t overlapJob = 0;
     if (gDev.displayDirectedSwaps)
         pectin_stage_dual_scanout(_device, _presentTex, gIsWindowServer && !_sigCount && !_rvDrawableCount && timingFd < 0, &overlapJob);
-    if (!overlapJob)
-    mfws_flush();
+    if (!overlapJob) {
+        mfws_flush();
+        if (ordered) {
+            mfrp_desktop_barrier();
+            rv_render_barrier(self);
+        }
+    }
     if (gDev.displayDirectedSwaps) {
         /* The IOMFB route bypasses doPresent. Count one CA framebuffer
          * per staging commit, excluding captures and offscreen work. */
@@ -10860,6 +10892,7 @@ static int pectin_present_timing_fd(void) {
             return;
         }
         mfws_flush();
+        rv_render_barrier(self);
     }
     if (sDefer) {
         /* experiment: completion handlers of this command buffer run after the NEXT commit */
@@ -11511,9 +11544,11 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
     tex->_rvLevels = levels > 1 ? levels : 1;
     tex->_allocationBytes = total;
     bytes = total; /* _bytesLen describes a single level-zero image */
+    /* MTLTextureUsageRenderTarget: GPU memory at any size, or every pass on it waits for the CPU */
+    const BOOL target = (rv_msg_u(desc, @selector(usage), 0) & 4u) != 0;
     int wantHwBo = gDev.useHwBo || side > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
         (gIsWindowServer &&
-         ((levels > 1 && bytes <= 40u * 1024u * 1024u) ||
+         (((levels > 1 || target) && bytes <= 40u * 1024u * 1024u) ||
           ((pf == 80u || pf == 81u || pf == 70u || pf == 71u || pf == 554u || pf == 555u || pf == 115u) &&
            w >= 64 && h >= 64 && bytes <= 40u * 1024u * 1024u) ||
           (pf == 63u /* RG16Uint render targets */ && w >= 8 && h >= 8 && bytes <= 16u * 1024u * 1024u) ||
@@ -12319,14 +12354,17 @@ static void rv_ws_air_compiling(PectinV3DRenderPipelineState *pso) {
 /* WindowServer's AIR draws to a target collect in one mfrp pass - one V3D render job, as mfws
  * batches the hand paths' draws. The pass runs when the encoder ends, before anything else draws
  * into the target (a hand-path draw, a tile dispatch), when the target changes and after
- * RV_AIR_PASS_DRAWS draws. Buffers are uploaded to their GPU mirrors when it runs (what the GPU
- * reads when the command buffer executes, as on Apple's GPUs); setBytes data is copied at the
- * draw. */
+ * RV_AIR_PASS_DRAWS draws. Its buffers are GPU memory; one without is uploaded to its mirror when the
+ * pass runs. setBytes data is copied at the draw. */
 #define RV_AIR_PASS_DRAWS 256u
 static const void *rv_ws_air_uploaded(void *ctx, uint32_t handle, uint32_t va, size_t *size) {
     const struct rv_mirror_set *ms = ctx;
     for (NSUInteger i = 0; ms && i < ms->uploaded; ++i) {
         PectinV3DBuffer *b = ms->b[i];
+        if (b->_boHandle == handle && b->_gpuVa == va && b->_contents) {
+            *size = b->_length;
+            return b->_contents;
+        }
         if (b->_mirHandle == handle && b->_mirVa == va && b->_mirMap && b->_mirMapLen >= b->_length) {
             *size = b->_length;
             return b->_mirMap;
@@ -12460,7 +12498,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                         bad = "texture without GPU memory";
                         break;
                     }
-                    texMirrors |= 1u << (s * 16 + i);
+                    if (!rv_cs_tex_mirrored(&sb->textures[i], t)) texMirrors |= 1u << (s * 16 + i);
                 }
             }
             if (s) rv_app_sampler(&sb->samplers[i], e->_fragSamp[i]);
@@ -12539,8 +12577,17 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     const int ready = (w->needsShader || dynamicShader) ? 1 : mfrp_draw_ready(&st, err, sizeof(err));
     if (ready < 0) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
     if (ready == 0) { rv_mirror_free(&mir); rv_ws_air_compiling(pso); return NO; }
-    /* Pending GPU work (this target, the textures it samples) lands first. */
-    mfws_flush();
+    /* The compositor's draws run before this pass (this target, the textures it samples). Wait for them
+     * only if the CPU has to read or sync the memory. The wait by buffer handle does not cover an
+     * IOSurface that was drawn under another handle. */
+    BOOL settle = texMirrors != 0 || (mt.surface_id && !mt.gpu_clean);
+    for (int i = 0; i < MFCS_MAX_TEXTURES && !settle; ++i) {
+        const struct mfcs_texture *v = &st.vs.textures[i], *f = &st.fs.textures[i];
+        settle = (v->handle && v->surface_id && !v->gpu_clean) || (f->handle && f->surface_id && !f->gpu_clean);
+    }
+    const BOOL cleared = !e->_airPass && rv_gpu_take_clear(dst);
+    if (settle) mfws_flush();
+    else mfws_submit();
     /* The AIR render pass samples these textures without writing to them. Upload after
      * flushing so the mirror sees the results of any earlier compositor work. */
     if (texMirrors) {
@@ -12550,10 +12597,12 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                 if (!(texMirrors & (1u << (s * 16 + i)))) continue;
                 PectinV3DTexture *t = s ? e->_textures.fragment[i] : e->_textures.vertex[i];
                 if (!rv_cs_tex_mirror(&sb->textures[i], t)) {
+                    if (cleared) rv_gpu_clear(dst, 0, 0, 0, 0);
                     rv_mirror_free(&mir);
                     rv_ws_air_decline(pso, "could not mirror host texture for sampling");
                     return NO;
                 }
+                (void)rv_cs_tex_mirrored(&sb->textures[i], t);
             }
         }
     }
@@ -12567,10 +12616,11 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         ca->width = mt.width; ca->height = mt.height; ca->pitch = mt.pitch;
         ca->gpu_clean = mt.gpu_clean;
         ca->no_post_sync = mt.no_post_sync;
-        ca->load = 1;   /* MTLLoadActionLoad: draw over what earlier draws left */
+        ca->load = cleared ? 2 : 1;   /* MTLLoadActionClear, else load what earlier draws left */
         ca->store = 1;
         pd.width = mt.width; pd.height = mt.height;
         e->_airPass = mfrp_pass_begin(&pd, err, sizeof(err));
+        if (!e->_airPass && cleared) rv_gpu_clear(dst, 0, 0, 0, 0);
         if (!e->_airPass) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
         e->_airDst = [dst retain];
         if (gIsWindowServer && dst->_iosurface && !dst->_viewOf) {

@@ -53,6 +53,14 @@ uint64_t mf_iokit_submit_cl_async(struct mf_iokit *k, const struct mf_submit_cl 
 bool mf_iokit_finish_cl(struct mf_iokit *k, const struct mf_submit_cl *s, uint64_t seqno, bool post);
 /* uAPI v2 wait for a submitted seqno; false on timeout or GPU failure. */
 bool mf_iokit_wait_seqno(struct mf_iokit *k, uint64_t seqno);
+/* uAPI v2 raster copy in the same queue as the render jobs. Returns its seqno, 0 on failure. The
+ * destination must need no CPU cache sync afterwards. */
+uint64_t mf_iokit_submit_tfu_async(struct mf_iokit *k, const struct mf_submit_tfu *s);
+/* The kernel runs queued jobs in order, so GPU work that follows a job needs no wait. The CPU does, and
+ * so does a direct transfer, which does not go through the queue. note_write records the queued job
+ * that writes a buffer, for all renderers. wait_writer waits for it, false if it is still running. */
+void mf_iokit_note_write(uint32_t handle, uint64_t seqno);
+bool mf_iokit_wait_writer(struct mf_iokit *k, uint32_t handle);
 
 #ifdef __cplusplus
 }

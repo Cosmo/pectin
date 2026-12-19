@@ -12,6 +12,7 @@ extern "C" {
 
 struct mf_offline {
    uint32_t next_va;
+   uint32_t last_handle;   /* never reused, like a live one in the kernel */
    struct mf_bo *bos[MF_OFFLINE_MAX_BOS];
    uint32_t bo_count;
    struct mf_submit_cl cl[MF_OFFLINE_MAX_SUBMITS];

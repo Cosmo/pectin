@@ -28,7 +28,9 @@
 #define VERTEX_STRIDE 40u           /* pos2 + uv4 + colour4 floats */
 #define MAX_FOREIGN 40              /* textures + target per batch (job limit is 64 BOs) */
 #define MAX_PIPES 1024
-#define NSUB 4                      /* quad-buffered submission slots for uAPI v2 cross-encoder async pipelining */
+#define NSUB 24                     /* submission slots: jobs the GPU may be behind before the CPU waits.
+                                     * With the passes of mfcs.c they fit the kernel's queue of 64 jobs. */
+#define NLARGE 8                    /* large upload buffers, shared by the slots */
 
 /* ---- state ------------------------------------------------------------------ */
 
@@ -79,7 +81,7 @@ struct sub_slot {
    struct mf_job_pool pool;
    struct mf_bo *blur_uif;  /* reused only after wait_slot_locked */
    struct mf_bo *compact, *vb, *params, *upload_sm, *upload_lg;
-   bool upload_sm_tried, upload_lg_tried;
+   bool upload_sm_tried;
    bool pending;
    uint64_t seqno;
    bool need_post_sync;
@@ -94,6 +96,8 @@ struct sub_slot {
 };
 static struct sub_slot g_slots[NSUB];
 static int g_cur_slot;
+static struct { struct mf_bo *bo; int slot; } g_large[NLARGE];   /* and the slot that used it last */
+static uint32_t g_large_next;
 
 // Cache maintenance operates on whole buffer objects. Pack the beginning
 // of each stream into one page owned by the submission slot. Later records
@@ -2390,6 +2394,9 @@ submit_batch_locked(bool wait_all)
                      go_dead(why);
                   } else {
                      synced_record_locked();
+                     mf_iokit_note_write(g_batch.dst_bo.handle, seq);
+                     if (g_batch.twin_bo.handle)
+                        mf_iokit_note_write(g_batch.twin_bo.handle, seq);
                      struct sub_slot *sl = &g_slots[g_cur_slot];
                      sl->pending = true;
                      sl->seqno = seq;
@@ -2823,13 +2830,22 @@ ensure_upload_bo(int slot, bool large)
 {
    struct sub_slot *sl = &g_slots[slot];
    if (large) {
-      if (!sl->upload_lg_tried) {
-         sl->upload_lg_tried = true;
-         sl->upload_lg = mf_bo_create(&g_dev, UPLOAD_LG_SIZE, "mfws_upload_lg");
-         if (!sl->upload_lg)
-            logf_("mfws: large upload BO (%u bytes) alloc failed", UPLOAD_LG_SIZE);
+      if (g_batch.upload_lg_used)
+         return sl->upload_lg;
+      const uint32_t i = g_large_next;
+      if (g_large[i].bo && g_slots[g_large[i].slot].upload_lg == g_large[i].bo) {
+         wait_slot_locked(g_large[i].slot);
+         g_slots[g_large[i].slot].upload_lg = NULL;
       }
-      return sl->upload_lg;
+      if (!g_large[i].bo)
+         g_large[i].bo = mf_bo_create(&g_dev, UPLOAD_LG_SIZE, "mfws_upload_lg");
+      if (!g_large[i].bo) {
+         logf_("mfws: large upload BO (%u bytes) alloc failed", UPLOAD_LG_SIZE);
+         return NULL;
+      }
+      g_large[i].slot = slot;
+      g_large_next = (i + 1) % NLARGE;
+      return sl->upload_lg = g_large[i].bo;
    }
    if (!sl->upload_sm_tried) {
       sl->upload_sm_tried = true;
@@ -3877,6 +3893,35 @@ mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4])
    return mfws_draw(conn, &d);
 }
 
+static bool
+zero_color(const float c[4])
+{
+   return c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && c[3] == 0.0f;
+}
+
+int
+mfws_take_clear(const struct mfws_surface *dst)
+{
+   if (!g_inited || !dst || !dst->handle)
+      return 0;
+   bool taken = false;
+   pthread_mutex_lock(&g_lock);
+   if (g_dead) {
+      /* nothing is held */
+   } else if (g_pclear.active && same_surface(dst, &g_pclear.dst) && zero_color(g_pclear.color)) {
+      g_pclear.active = false;
+      taken = true;
+   } else if (g_batch.active && g_batch.draws == 0 && g_batch.job.load == MF_LOAD_CLEAR &&
+              same_surface(dst, &g_batch.dst) && zero_color(g_batch.job.clear_color)) {
+      g_batch.active = false;
+      g_big_cache.used_in_batch = false;
+      mf_job_destroy(&g_batch.job);
+      taken = true;
+   }
+   pthread_mutex_unlock(&g_lock);
+   return taken;
+}
+
 int
 mfws_submit_async(void)
 {
@@ -3941,6 +3986,23 @@ mfws_flush(void)
    pthread_mutex_unlock(&g_lock);
    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                         mf_perf_now_ns() - t0, had_work);
+}
+
+void
+mfws_submit(void)
+{
+   if (!g_inited)
+      return;
+   pthread_mutex_lock(&g_lock);
+   if (!has_async_v2()) {
+      flush_locked();
+   } else {
+      pclear_submit_locked();
+      g_pclear_submitting = true;   /* a clear that is still open goes out too */
+      submit_batch_locked(false);
+      g_pclear_submitting = false;
+   }
+   pthread_mutex_unlock(&g_lock);
 }
 
 /* Switch word in pectin_off: "clearkeep" makes this an ordinary mfws_flush again. */
