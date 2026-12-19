@@ -1969,15 +1969,17 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
 
    bool has_store = emit_zs_stores(job, cl, 0);
    if (job->has_color) {
-      mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
-         store.buffer_to_store = RENDER_TARGET_0;
-         store.address = mf_addr(s->bo, s->offset);
-         store.clear_buffer_being_stored = false;
-         store.output_image_format = img_fmt;
-         store.r_b_swap = swap;
-         store.memory_format = mem_format(s->tiling);
-         store.height_in_ub_or_stride = stride_or_ub;
-         store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+      if (!job->copy_only) {
+         mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+            store.buffer_to_store = RENDER_TARGET_0;
+            store.address = mf_addr(s->bo, s->offset);
+            store.clear_buffer_being_stored = false;
+            store.output_image_format = img_fmt;
+            store.r_b_swap = swap;
+            store.memory_format = mem_format(s->tiling);
+            store.height_in_ub_or_stride = stride_or_ub;
+            store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+         }
       }
       has_store = true;
       if (job->has_copy) {
@@ -2038,7 +2040,8 @@ static bool
 cover_usable(const struct mf_job *job)
 {
    return job->tile_cover && job->render_bbox_only && !job->general && !job->has_zs && job->has_color &&
-          job->load == MF_LOAD_LOAD && job->draw_count > 0 && job->cover_draws == job->draw_count;
+          job->load == MF_LOAD_LOAD && (job->draw_count > 0 || job->copy_only) &&
+          job->cover_draws == job->draw_count;
 }
 
 static bool
@@ -2069,11 +2072,11 @@ touch_supertiles(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouc
    }
 }
 
-bool
-mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
+static bool
+job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
 {
    if (job->failed || job->general || job->has_zs || job->has_color1 || job->has_copy || !job->has_color ||
-       !job->draw_count || job->bo_count >= MF_MAX_JOB_BOS || copy->format != job->color.format ||
+       job->bo_count >= MF_MAX_JOB_BOS || copy->format != job->color.format ||
        copy->width != job->width || copy->height != job->height || copy->bo->handle == job->color.bo->handle)
       return false;
    mf_job_add_bo(job, copy->bo);
@@ -2092,6 +2095,21 @@ mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_r
    }
    if (job->tile_cover)
       touch_supertiles(job, rects, n);
+   return true;
+}
+
+bool
+mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
+{
+   return job->draw_count && job_copy(job, copy, rects, n);
+}
+
+bool
+mf_job_copy_only(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
+{
+   if (job->draw_count || job->load != MF_LOAD_LOAD || !job_copy(job, copy, rects, n))
+      return false;
+   job->copy_only = true;
    return true;
 }
 

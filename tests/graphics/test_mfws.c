@@ -1132,6 +1132,35 @@ test_scanout_copy(uint32_t conn, struct mf_offline *off)
    mfws_flush();
    NEXT();
    EXPECT(st.stores == 1);
+
+   /* with the batch gone, a job of its own loads the surface and stores the scanout buffer, only where needed */
+   EXPECT(mfws_copy_tiles(&src, &scan, far, 2));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 1 && st.load_addr[0] == src.va && st.draws == 0);
+   EXPECT(st.stores == 1 && st.store_addr[0] == scan.va && st.supertiles > one && st.supertiles < 8);
+
+   /* it comes after the drawing that is still open, and a later draw does not join it */
+   mfws_draw(conn, &d);
+   EXPECT(mfws_copy_tiles(&src, &scan, none, 1));
+   mfws_flush();
+   at++;
+   NEXT();
+   EXPECT(st.draws == 0 && st.stores == 1 && st.store_addr[0] == scan.va);
+   EXPECT(mfws_copy_tiles(&src, &scan, none, 1));
+   mfws_draw(conn, &d);
+   mfws_flush();
+   at++;
+   NEXT();
+   EXPECT(st.draws == 1 && st.stores == 1 && st.store_addr[0] == src.va);
+
+   /* surfaces that differ are drawn, and nothing is queued for them */
+   struct mfws_surface other = scan;
+   other.height--;
+   EXPECT(!mfws_copy_tiles(&src, &other, none, 1) && !mfws_copy_tiles(&src, &src, none, 1) &&
+          !mfws_copy_tiles(&src, &scan, none, 0));
+   mfws_flush();
+   EXPECT(off->cl_count == at);
 #undef NEXT
 #undef EXPECT
    printf("scanout copy: %s\n", fails ? "FAILED" : "stores, loads and damage checked");

@@ -10341,7 +10341,8 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (fused) {
             converted = 1;
         } else if (mfws_submit(), nrects >= 0) {
-            converted = rv_gpu_copy_rects(source, stage, rects, nrects);
+            converted = rv_gpu_copy_tiles(source, stage, rects, nrects) ||
+                        rv_gpu_copy_rects(source, stage, rects, nrects);
         } else {
             const float rect[4] = {0, 0, (float)(width - 1), (float)(height - 1)};
             (void)rv_gpu_clear(stage, 0.0f, 0.0f, 0.0f, 1.0f);

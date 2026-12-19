@@ -476,7 +476,7 @@ struct mf_job {
    bool color1_out, color1_store;
    /* mf_job_copy: a surface of RT0's format that receives every tile RT0 stores */
    struct mf_surface copy;
-   bool has_copy;
+   bool has_copy, copy_only;   /* copy_only: RT0 itself is only read */
    /* Depth (or packed D24S8) and optional separate stencil. */
    struct mf_zs_target zs[2];
    bool has_zs;
@@ -538,6 +538,8 @@ bool mf_job_begin(struct mf_device *dev, struct mf_job *job, const struct mf_sur
 /* After the last draw: store RT0 to 'copy' too, which has the same format and size. 'copy' receives the
  * tiles the draws touch and those in 'rects'. False: not possible for this job, nothing has changed. */
 bool mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
+/* The same for a job without draws that loads RT0. It leaves RT0 as it is and writes only the copy. */
+bool mf_job_copy_only(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
 /* pixel rectangles (x1, y1 exclusive) of the draw just encoded. 'touch' holds every pixel the draw can
  * write; each 'full' rectangle is written completely, with every channel, whatever was there before. */
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,

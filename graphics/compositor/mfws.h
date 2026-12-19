@@ -282,6 +282,9 @@ int mfws_draw(uint32_t conn, const struct mfws_draw *d);
 void mfws_onepass_pair(const struct mfws_surface *src, const struct mfws_surface *bgra);
 void mfws_onepass_forget(uint32_t bgra_handle);
 int mfws_onepass(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n);
+/* The same between two BGRA8 surfaces when the last batch is gone: a job of its own that copies tiles without a
+ * shader. 0: not done, draw the copy. */
+int mfws_copy_tiles(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n);
 
 /* Queue one fullscreen clear (fuses with following draws on the same target).
  * 1 = queued; 0 = declined (pending GPU work has been flushed). */

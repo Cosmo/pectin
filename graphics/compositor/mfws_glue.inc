@@ -704,6 +704,15 @@ static int rv_gpu_onepass(PectinV3DTexture *src, PectinV3DTexture *dst, int rect
     return 1;
 }
 
+/* Copy the tiles around the changed rectangles as a job of its own, without a shader. 0: not done. */
+static int rv_gpu_copy_tiles(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n) {
+    struct mfws_surface s, t;
+    if (!mfws_enabled() || !rv_gpu_surface(&s, src, 1, NULL) || !rv_gpu_surface(&t, dst, 1, NULL) ||
+        !mfws_copy_tiles(&s, &t, rects, n)) return 0;
+    rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
+    return 1;
+}
+
 static int rv_gpu_copy_quad(PectinV3DTexture *src, PectinV3DTexture *dst,
                             int dx, int dy, int w, int h,
                             float u0, float v0, float u1, float v1,

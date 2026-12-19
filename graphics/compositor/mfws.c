@@ -278,6 +278,7 @@ mfws_init_backend(const struct mf_backend_ops *ops, void *backend, const char *l
  *   tilecover  a pass that loads its target loads and stores its draws' whole bounding box again
  *   videofilter  a film's texels each read their own luma and chroma again
  *   onepass    the display's BGRA copy is made by a second job again
+ *   tilecopy   that second job draws the copy with a shader again
  *   clearfold  a clear-only job is submitted on its own again instead of becoming the next pass's clear
  *   synctrack  a CPU-written texture is cache-synced for every job that samples it again */
 static bool
@@ -2412,7 +2413,8 @@ submit_batch_locked(bool wait_all)
                      go_dead(why);
                   } else {
                      synced_record_locked();
-                     mf_iokit_note_write(g_batch.dst_bo.handle, seq);
+                     if (!g_batch.job.copy_only)
+                        mf_iokit_note_write(g_batch.dst_bo.handle, seq);
                      if (g_batch.twin_bo.handle)
                         mf_iokit_note_write(g_batch.twin_bo.handle, seq);
                      struct sub_slot *sl = &g_slots[g_cur_slot];
@@ -3778,6 +3780,44 @@ copy_locked(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4
       return 0;
    g_batch.ops |= 1u << 31;
    return 1;
+}
+
+/* 'bgra' gets the tiles around 'rects' from 'src', which holds the whole picture. They only pass through the
+ * tile buffer: no shader runs, and the old contents of 'bgra' are not read. */
+static int
+copy_tiles_locked(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n)
+{
+   if (!g_inited || g_dead || n <= 0 || n > 96 || src->fmt != MFWS_FMT_BGRA8 ||
+       bgra->fmt != MFWS_FMT_BGRA8 || src->width != bgra->width || src->height != bgra->height ||
+       !src->handle || !bgra->handle || src->handle == bgra->handle || mfws_off("tilecopy"))
+      return 0;
+   struct mf_rect touch[96];
+   for (int i = 0; i < n; i++)
+      touch[i] = (struct mf_rect){ rects[i][0], rects[i][1], rects[i][2], rects[i][3] };
+   pclear_submit_locked();
+   (void)submit_batch_locked(false);
+   if (g_dead || g_pclear.active || !begin_locked(src, MF_LOAD_LOAD, NULL))
+      return 0;
+   struct mf_surface copy;
+   twin_surface_locked(bgra, &copy);
+   if (!mf_job_copy_only(&g_batch.job, &copy, touch, (uint32_t)n)) {
+      g_batch.active = false;
+      memset(&g_batch.twin_bo, 0, sizeof(g_batch.twin_bo));
+      mf_job_destroy(&g_batch.job);
+      return 0;
+   }
+   g_batch.draws = 1;   /* the batch has work */
+   g_batch.ops |= 1u << 31;
+   return 1;
+}
+
+int
+mfws_copy_tiles(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n)
+{
+   pthread_mutex_lock(&g_lock);
+   const int r = copy_tiles_locked(src, bgra, rects, n);
+   pthread_mutex_unlock(&g_lock);
+   return r;
 }
 
 static int
