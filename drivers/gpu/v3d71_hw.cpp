@@ -1907,6 +1907,22 @@ struct QueuedJob {
     uint32_t bo_handles[kV2MaxJobBos];
 };
 
+// mem_copy and mem_zero work byte by byte. These run for every job, also with the queue locked.
+using JobWord = uint64_t __attribute__((may_alias));
+constexpr uint32_t kJobWords = sizeof(QueuedJob) / sizeof(JobWord);
+static_assert(alignof(QueuedJob) == alignof(JobWord) && sizeof(QueuedJob) % sizeof(JobWord) == 0);
+
+void copy_job(QueuedJob &to, const QueuedJob &from) noexcept {
+    auto *d = reinterpret_cast<JobWord *>(&to);
+    const auto *s = reinterpret_cast<const JobWord *>(&from);
+    for (uint32_t i = 0; i < kJobWords; ++i) d[i] = s[i];
+}
+
+void clear_job(QueuedJob &job) noexcept {
+    auto *d = reinterpret_cast<JobWord *>(&job);
+    for (uint32_t i = 0; i < kJobWords; ++i) d[i] = 0;
+}
+
 struct QueueStorage {
     QueuedJob ring[kQueueDepth];
     uint64_t paired;
@@ -2031,7 +2047,7 @@ void worker_thread(void *) noexcept {
             q.running_owner = pref.owner;
             q.prefetched_owner = 0u;
             kpi_IOLockUnlock(q.lock);
-            mem_copy(&job, &pref, sizeof(job));
+            copy_job(job, pref);
             cur_bcl = pref_bcl;
             has_pref = false;
         } else {
@@ -2048,7 +2064,7 @@ void worker_thread(void *) noexcept {
                 kpi_IOLockSleep(q.lock, &q.count, kThreadUnint);
                 q.worker_sleeping = false;
             }
-            mem_copy(&job, &q.storage->ring[q.head], sizeof(job));
+            copy_job(job, q.storage->ring[q.head]);
             q.storage->ring[q.head].type = kJobFree;
             q.head = (q.head + 1u) % kQueueDepth;
             --q.count;
@@ -2160,7 +2176,7 @@ void worker_thread(void *) noexcept {
                                                                           cand.bo_handles, cand.bo_count);
                             if ((bin || compute) && !cand.cancelled && cand.owner == job.owner &&
                                 (cand.flags & kV2FlagCacheSync) == 0u && g.mappings.idle()) {
-                                mem_copy(&pref, &cand, sizeof(pref));
+                                copy_job(pref, cand);
                                 q.storage->ring[q.head].type = kJobFree;
                                 q.head = (q.head + 1u) % kQueueDepth;
                                 --q.count;
@@ -2422,7 +2438,7 @@ V2Result queue_job(QueuedJob &job, uint64_t *seqno, const uint32_t *written = nu
     if (room) {
         job.seqno = ++q.submitted;
         __atomic_store_n(&q.submitted_atomic, job.seqno, __ATOMIC_RELEASE);
-        mem_copy(&q.storage->ring[(q.head + q.count) % kQueueDepth], &job, sizeof(job));
+        copy_job(q.storage->ring[(q.head + q.count) % kQueueDepth], job);
         ++q.count;
         __atomic_store_n(&q.count_atomic, q.count, __ATOMIC_RELEASE);
         if (q.worker_sleeping) {
@@ -2455,12 +2471,12 @@ void snapshot_locked(QueueStatus &st, uint64_t seq) noexcept {
 V2Result submit_cl_v2(const ClJobReqV2 &req, uintptr_t owner, uint64_t *seqno) noexcept {
     if (owner == kKernelOwner || !seqno) return V2Result::kBadArgs;
     QueuedJob job;
-    mem_zero(&job, sizeof(job));
+    clear_job(job);
     job.type = kJobCl;
     job.flags = req.flags;
     job.bo_count = req.bo_count;
     job.owner = owner;
-    mem_copy(&job.cl, &req.cl, sizeof(job.cl));
+    job.cl = req.cl;
     for (uint32_t i = 0; i < req.bo_count && i < kV2MaxJobBos; ++i) job.bo_handles[i] = req.bo_handles[i];
     return queue_job(job, seqno, (req.flags & PECTIN_JOB_SYNC_WRITTEN) ? req.sync_bytes : nullptr);
 }
@@ -2480,12 +2496,12 @@ V2Result submit_csd_v2(const PectinQueuedCsd &req, uintptr_t owner, uint64_t *se
 V2Result submit_tfu_v2(const TfuJobReqV2 &req, uintptr_t owner, uint64_t *seqno) noexcept {
     if (owner == kKernelOwner || !seqno) return V2Result::kBadArgs;
     QueuedJob job;
-    mem_zero(&job, sizeof(job));
+    clear_job(job);
     job.type = kJobTfu;
     job.flags = req.flags;
     job.bo_count = req.bo_count;
     job.owner = owner;
-    mem_copy(&job.tfu, &req.tfu, sizeof(job.tfu));
+    job.tfu = req.tfu;
     for (uint32_t i = 0; i < req.bo_count && i < kV2MaxJobBos; ++i) job.bo_handles[i] = req.bo_handles[i];
     return queue_job(job, seqno);
 }
