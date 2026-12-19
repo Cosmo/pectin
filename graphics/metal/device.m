@@ -1136,6 +1136,7 @@ struct rv_mirror_set;
     PectinV3DTexture *_airDst;
     struct rv_mirror_set *_airMir;
     uint32_t _airDraws;
+    void *_airShare;   /* the target as struct mfws_surface when the pass can join the compositor's job */
 }
 - (void)setRenderPipelineState:(id)pso;
 - (void)setDepthStencilState:(id)dss;
@@ -7699,6 +7700,7 @@ PECTIN_RESOLVE_FALLBACK
     if (_tileCE) [_tileCE release];
     /* released without -endEncoding (an error in Metal): its AIR draws are dropped */
     if (_airPass) mfrp_pass_abort((struct mfrp_pass *)_airPass);
+    free(_airShare);
     if (_airMir) { rv_mirror_free(_airMir); free(_airMir); }
     if (_airDst) [_airDst release];
     [super dealloc];
@@ -12488,6 +12490,8 @@ static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e) {
         (trackedSurface || (!root->_iosurface && (gIsWindowServer || !e->_airMir || !e->_airMir->n))))
         mfrp_enqueue(pass, &e->_cb->_renderTicket);
     const int ok = rv_end_color_pass(pass, root, &stored, &us, err, sizeof(err));
+    free(e->_airShare);
+    e->_airShare = NULL;
     if (e->_airMir) {
         if (ok && !gIsWindowServer) rv_mirror_writeback(e->_airMir);
         rv_mirror_free(e->_airMir);
@@ -12524,6 +12528,23 @@ static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e) {
                       (unsigned long long)gRvAirStat.declined, (unsigned long long)gRvAirStat.lost,
                       (unsigned long long)nTr, (unsigned long long)nCo, nQ, nTh);
     }
+}
+/* Whether a draw to 'dst' can become part of the compositor's open job on it. That job writes only 'dst', so the
+ * draw must not read 'dst'. Word "sharedjob" in pectin_off: a job of its own again. */
+static BOOL rv_ws_air_shares(struct mfws_surface *s, PectinV3DTexture *dst, const struct mfcs_texture *mt,
+                             const struct mfrp_draw_state *st) {
+    if (!gIsWindowServer || dst->_viewOf || dst->_parentBuf || !mt->gpu_clean || !mt->no_post_sync ||
+        rv_off_word("sharedjob")) return NO;
+    for (int k = 0; k < 2; ++k) {
+        const struct mfrp_stage_bindings *sb = k ? &st->fs : &st->vs;
+        for (int i = 0; i < MFCS_MAX_TEXTURES; ++i)
+            if (sb->textures[i].handle && (sb->textures[i].handle == mt->handle ||
+                (mt->surface_id && sb->textures[i].surface_id == mt->surface_id))) return NO;
+        for (int i = 0; i < 16; ++i)
+            if (sb->buffers[i].handle == mt->handle || (mt->surface_id && sb->buffers[i].surface_id == mt->surface_id))
+                return NO;
+    }
+    return rv_gpu_surface(s, dst, 1, NULL) && s->handle == mt->handle && s->gpu_clean;
 }
 /* One WindowServer draw with the pipeline's AIR, into the encoder's AIR pass: returns NO (with
  * nothing drawn) when it cannot be bound or its variant is not compiled yet. */
@@ -12669,12 +12690,17 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         const struct mfcs_texture *v = &st.vs.textures[i], *f = &st.fs.textures[i];
         settle = (v->handle && v->surface_id && !v->gpu_clean) || (f->handle && f->surface_id && !f->gpu_clean);
     }
+    if (e->_airPass && (e->_airDst != dst || e->_airDraws >= RV_AIR_PASS_DRAWS)) rv_ws_air_pass_end(e);
     const BOOL cleared = !e->_airPass && rv_gpu_take_clear(dst);
+    struct mfws_surface share;
+    BOOL shared = !settle && !cleared && (!e->_airPass || e->_airShare) && rv_ws_air_shares(&share, dst, &mt, &st);
+    if (e->_airShare && !shared) rv_ws_air_pass_end(e);   /* its draws come before this one's inputs are settled */
     if (PECTIN_GRAPHICS_DIAGNOSTICS && settle)
         mf_perf_trace("W%x/%ux%u/%s", texMirrors, mt.width, mt.height, w->fn);
     if (PECTIN_GRAPHICS_DIAGNOSTICS && mt.width >= 1280 && mt.height >= 720)
         mf_perf_trace("S%s", w->spec);
     if (settle) mfws_flush();
+    else if (shared) mfws_submit_others(&share);
     else mfws_submit();
     /* The AIR render pass samples these textures without writing to them. Upload after
      * flushing so the mirror sees the results of any earlier compositor work. */
@@ -12694,7 +12720,6 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
             }
         }
     }
-    if (e->_airPass && (e->_airDst != dst || e->_airDraws >= RV_AIR_PASS_DRAWS)) rv_ws_air_pass_end(e);
     if (!e->_airPass) {
         struct mfrp_pass_desc pd;
         memset(&pd, 0, sizeof(pd));
@@ -12711,6 +12736,14 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         if (!e->_airPass && cleared) rv_gpu_clear(dst, 0, 0, 0, 0);
         if (!e->_airPass) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
         e->_airDst = [dst retain];
+        if (shared && !(e->_airShare = malloc(sizeof(share)))) mfws_submit();
+        if (e->_airShare) {
+            memcpy(e->_airShare, &share, sizeof(share));
+            static int sHooks;
+            if (!__atomic_exchange_n(&sHooks, 1, __ATOMIC_ACQ_REL))
+                mfrp_set_shared_jobs((int (*)(const void *, struct mf_job *, uint64_t *))mfws_call, mfws_submit);
+            mfrp_pass_share((struct mfrp_pass *)e->_airPass, e->_airShare);
+        }
         if (gIsWindowServer && dst->_iosurface && !dst->_viewOf) {
             mfrp_track_output(e->_airPass, (struct mfrp_output){
                 IOSurfaceGetID(dst->_iosurface), dst->_boHandle, (uint32_t)dst->_width,
