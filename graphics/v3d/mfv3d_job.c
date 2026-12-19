@@ -1980,6 +1980,19 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
          store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
       }
       has_store = true;
+      if (job->has_copy) {
+         const struct mf_surface *c = &job->copy;
+         mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+            store.buffer_to_store = RENDER_TARGET_0;
+            store.address = mf_addr(c->bo, c->offset);
+            store.clear_buffer_being_stored = false;
+            store.output_image_format = img_fmt;
+            store.r_b_swap = swap;
+            store.memory_format = mem_format(c->tiling);
+            store.height_in_ub_or_stride = c->tiling == MF_TILING_RASTER ? c->stride : c->padded_height_ub;
+            store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+         }
+      }
       if (job->has_color1 && (!job->color1_out || job->color1_store)) {
          const struct mf_surface *s1 = &job->color1;
          mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
@@ -2038,6 +2051,50 @@ rect_clip(const struct mf_job *job, const struct mf_rect *r, struct mf_rect *o)
    return o->x0 < o->x1 && o->y0 < o->y1;
 }
 
+static void
+touch_supertiles(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch)
+{
+   uint32_t st_w, st_h, fw, fh;
+   supertile_grid(job, &st_w, &st_h, &fw, &fh);
+   const int sw = (int)(st_w * job->tile_w), sh = (int)(st_h * job->tile_h);
+   struct mf_rect r;
+   for (uint32_t i = 0; i < ntouch; i++) {
+      if (!rect_clip(job, &touch[i], &r))
+         continue;
+      for (int y = r.y0 / sh; y <= (r.y1 - 1) / sh; y++)
+         for (int x = r.x0 / sw; x <= (r.x1 - 1) / sw; x++) {
+            const uint32_t b = (uint32_t)y * fw + (uint32_t)x;
+            job->cover_touch[b / 32] |= 1u << (b % 32);
+         }
+   }
+}
+
+bool
+mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
+{
+   if (job->failed || job->general || job->has_zs || job->has_color1 || job->has_copy || !job->has_color ||
+       !job->draw_count || job->bo_count >= MF_MAX_JOB_BOS || copy->format != job->color.format ||
+       copy->width != job->width || copy->height != job->height || copy->bo->handle == job->color.bo->handle)
+      return false;
+   mf_job_add_bo(job, copy->bo);
+   job->copy = *copy;
+   job->has_copy = true;
+   /* The bounding box selects the tiles when some draw did not report its rectangles. */
+   for (uint32_t i = 0; i < n; i++) {
+      struct mf_rect r;
+      if (!rect_clip(job, &rects[i], &r))
+         continue;
+      const bool empty = job->bb_x1 <= job->bb_x0 || job->bb_y1 <= job->bb_y0;
+      if (empty || (uint32_t)r.x0 < job->bb_x0) job->bb_x0 = (uint32_t)r.x0;
+      if (empty || (uint32_t)r.y0 < job->bb_y0) job->bb_y0 = (uint32_t)r.y0;
+      if (empty || (uint32_t)r.x1 > job->bb_x1) job->bb_x1 = (uint32_t)r.x1;
+      if (empty || (uint32_t)r.y1 > job->bb_y1) job->bb_y1 = (uint32_t)r.y1;
+   }
+   if (job->tile_cover)
+      touch_supertiles(job, rects, n);
+   return true;
+}
+
 void
 mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
              const struct mf_rect *full, uint32_t nfull)
@@ -2049,15 +2106,7 @@ mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
    const int sw = (int)(st_w * job->tile_w), sh = (int)(st_h * job->tile_h);
    job->cover_draws++;
    struct mf_rect r;
-   for (uint32_t i = 0; i < ntouch; i++) {
-      if (!rect_clip(job, &touch[i], &r))
-         continue;
-      for (int y = r.y0 / sh; y <= (r.y1 - 1) / sh; y++)
-         for (int x = r.x0 / sw; x <= (r.x1 - 1) / sw; x++) {
-            const uint32_t b = (uint32_t)y * fw + (uint32_t)x;
-            job->cover_touch[b / 32] |= 1u << (b % 32);
-         }
-   }
+   touch_supertiles(job, touch, ntouch);
    if (!nfull)
       return;
    /* Rectangles of one region do not overlap, so their areas within a supertile add up. Without

@@ -10,6 +10,7 @@
 #include "radio_boot_data.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
+#include "vmm_identity.hpp"
 
 namespace pectin::bt {
 
@@ -123,7 +124,6 @@ struct alignas(8) BtUartService {
     uint64_t total_rx_bytes;
 };
 
-bool g_vmm_hide_for_bluetoothd = false;
 CustomMetaClass g_bt_meta{};
 uint64_t *g_bt_vptr = nullptr;
 BtUartService *g_bt = nullptr;
@@ -1073,8 +1073,7 @@ void bt_bringup_thread(void *arg) {
 bool register_bluetooth() noexcept {
     if (g_bt) return true;
 
-    /* Enable per-process kern.hv_vmm_present=0 override for bluetoothd */
-    g_vmm_hide_for_bluetoothd = true;
+    vmm_identity::enable_bluetooth();
 
     auto *s = static_cast<BtUartService *>(kpi_IOMallocData(sizeof(BtUartService)));
     if (!s) return false;
@@ -1162,26 +1161,3 @@ bool register_bluetooth() noexcept {
 }
 
 }  // namespace pectin::bt
-
-/* Hooked at sysctl_hv_vmm_present (0xfffffe000a58961c) by kernel/interfaces/build.py.
- * Returns 0 ONLY for /usr/sbin/bluetoothd on Raspberry Pi 5 so stock macOS bluetoothd
- * enables real hardware UART transport (H4BC) while every other process continues to see
- * the global /defaults vmm-present value unchanged. */
-extern "C" int pectin_hv_vmm_present_hook(void *oidp, void *arg1, int arg2, void *req) {
-    (void)arg1;
-    (void)arg2;
-    int vmm_present = 0;
-    bool hide = false;
-    if (pectin::bt::g_vmm_hide_for_bluetoothd) {
-        char pname[32];
-        pectin::mem_zero(pname, sizeof(pname));
-        kpi_proc_selfname(pname, static_cast<int>(sizeof(pname)));
-        hide = pectin::bt::str_eq(pname, "bluetoothd");
-    }
-    if (!hide) {
-        uint32_t def_val = 0u;
-        (void)kpi_PE_get_default("vmm-present", &def_val, sizeof(def_val));
-        vmm_present = (def_val != 0u) ? 1 : 0;
-    }
-    return kpi_sysctl_handle_int(oidp, &vmm_present, 0, req);
-}

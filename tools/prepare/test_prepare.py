@@ -355,6 +355,9 @@ class Tests(unittest.TestCase):
                 self.assertEqual(login.stat().st_mode & 0o777, 0o644)
                 if ssh:
                     self.assertIs(prefs["GuestEnabled"], False)
+                compositor = login.with_name("com.apple.WindowServer.plist")
+                self.assertEqual(plistlib.loads(compositor.read_bytes()), {"CAEnableIOSurfaceCompression": False})
+                self.assertEqual(compositor.stat().st_mode & 0o777, 0o644)
                 self.assertEqual(overrides.exists(), ssh)
                 key = data / "private/etc/kcpassword"
                 self.assertEqual(key.exists(), auto)

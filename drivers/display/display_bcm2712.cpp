@@ -142,6 +142,7 @@ struct DisplayState {
     uint32_t direct_sid = 0u;
     uint32_t direct_index = 0u;
     uint32_t direct_gen = 0u;
+    Raster direct_layout{};        /* of a picture that the HVS scales, empty at the display's own size */
     uint32_t direct_shown = 0u;    /* the surface of the last flip, if it came this way */
     uint64_t direct_time = 0ULL;
     uint64_t direct_flips = 0ULL;
@@ -1135,12 +1136,13 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
      * Match real Apple Silicon IOMobileFramebufferShim units: MinScaleFraction=2 (0.5x downscale,
      * unlocking 2x Retina HiDPI scaled modes) and MaxScale=4 (4x upscale), capped at V3D 7.1.7's
      * 4096px max 2D texture width so every HiDPI canvas stays GPU-accelerated. */
-    if (OSDictionary *max_src = kpi_OSDictionary_withCapacity(5u)) {
+    if (OSDictionary *max_src = kpi_OSDictionary_withCapacity(6u)) {
         dict_set_u32(max_src, "MaxSrcBufferWidth", 4096u);
         dict_set_u32(max_src, "MaxSrcBufferHeight", 2560u);
         dict_set_u32(max_src, "MaxSrcRectWidth", 4096u);
         dict_set_u32(max_src, "MaxSrcRectTotal", 4096u * 2560u);
         dict_set_u32(max_src, "IOMFBMaxCompressedSizeInBytes", 0u);
+        dict_set_u32(max_src, "IOMFBCompressionSupport", 0u);
         kpi_IORegistryEntry_setPropObj(mfb, "IOMFBMaxSrcPixels", reinterpret_cast<OSObject *>(max_src));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(max_src));
     }
@@ -1430,7 +1432,8 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
         const uint32_t disabled   = in[0x150u / 4u];
         const uint32_t sids[4]    = {in[0x9cu / 4u], in[0xa0u / 4u], in[0xa4u / 4u], in[0xa8u / 4u]};
         if (routed) {
-            for (uint32_t layer = 2u; layer < 4u; ++layer) {
+            // Only the desktop and the cursor have a hardware plane.
+            for (uint32_t layer = 1u; layer < cursor::layer; ++layer) {
                 if ((updates & ~disabled & (1u << layer)) && sids[layer]) return kIOReturnUnsupported;
             }
             if ((updates & 1u) != 0u && (disabled & 1u) == 0u && sids[0] != 0u && st->powered) {
@@ -1962,12 +1965,15 @@ bool create_mobile_framebuffer(DisplayState &d, IOService *prov) noexcept {
     kpi_IORegistryEntry_setPropBool(mfb, "NormalModeActive", true);
     // QuartzCore composites into a single BGRA8 scanout surface.
     kpi_IORegistryEntry_setPropBool(mfb, "IOMFBRGBMultiPlaneSupportKey", false);
-    // 26B131 QuartzCore reads CursorPlane as a layer index on virtual
-    // displays. Reserve one plane for it without splitting desktop content.
-    kpi_IORegistryEntry_setPropU64(mfb, "CursorPlane", cursor::layer, 32u);
+    // The HVS cursor plane is separate from the composited layers. With one
+    // composited layer 26B131 QuartzCore never moves desktop content to a plane.
+    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsGPLite", true);
+    // The HVS path applies no ICC profiles. If this is absent, 26B131 QuartzCore
+    // assumes support and composites in 64-bit w40a, which the scanout rejects.
+    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsICC", false);
     if (auto *layers = kpi_OSDictionary_withCapacity(2u)) {
         dict_set_u32(layers, "FullFrameRequired", 0u);
-        dict_set_u32(layers, "MaxNumLayers", 2u);
+        dict_set_u32(layers, "MaxNumLayers", 1u);
         kpi_IORegistryEntry_setPropObj(mfb, "IOMFBNumLayers", reinterpret_cast<OSObject *>(layers));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(layers));
     }
@@ -3020,7 +3026,7 @@ void direct_show_locked(DisplayState &d, bool good) noexcept {
     d.direct_state = 0u;
     __atomic_store_n(&d.direct_seq, 0ULL, __ATOMIC_SEQ_CST);
     if (!good) d.conversions.failed();
-    if (good && current && owner && scanout_flip_for_display(d, owner, d.direct_index, nullptr) == ScanoutResult::kOk) {
+    if (good && current && owner && scanout_flip_for_display(d, owner, d.direct_index, nullptr, d.direct_layout) == ScanoutResult::kOk) {
         d.direct_shown = d.direct_sid;
         if (++d.direct_flips <= 3u || (d.direct_flips % 36000u) == 0u) {
             klog("[pectin:direct] flip #%llu surface=%u buffer=%u, left out %llu\n",
@@ -3273,6 +3279,7 @@ IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
 
 /* with one monitor, WindowServer's driver converts a finished frame straight into the back buffer and the
  * swap only flips to it, instead of converting into a buffer of its own that the swap then copies (8 MB, 5.7 ms).
+ * A picture of another size goes there with its own row layout, and the HVS scales it.
  * kUnavailable / kBusy: the driver uses the copying way for this frame. */
 ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_t width, uint32_t height,
                              uint32_t pitch, ScanoutBuffer &out, bool &lost) noexcept {
@@ -3285,9 +3292,11 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
     direct_settle_locked(d);
     ScanoutResult r = ScanoutResult::kUnavailable;
     const bool held = direct_held_locked(d);
+    const Raster output{d.fb.width, d.fb.height, d.fb.stride};
+    const Raster layout = Raster::for_direct(width, height, output);
     if (held && d.direct_sid != sid) {
         r = ScanoutResult::kBusy;   /* a finished picture still waits for its swap */
-    } else if (!d.present_failed && d.fb.width == width && d.fb.height == height && d.fb.stride == pitch) {
+    } else if (!d.present_failed && layout.width && layout.pitch == pitch) {
         const uint32_t gen = d.fb_phys_gen;
         if (!held && d.direct_state != 0u) d.conversions.expire();
         if (held && d.direct_state == 2u) d.conversions.supersede();
@@ -3298,6 +3307,7 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
             d.direct_sid = sid;
             d.direct_index = out.index;
             d.direct_gen = gen;
+            d.direct_layout = layout.scaled(output) ? layout : Raster{};
             d.direct_seq = 0ULL;
             d.direct_time = now_usec();
             lost = d.conversions.acquire();
@@ -3307,12 +3317,18 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
     return r;
 }
 
-/* The surface has a new picture in a buffer of the driver's: its next swap has to copy that. */
+/* The surface has a new picture outside the scanout buffers: its next swap has to copy that. */
 void direct_forget(uint32_t sid) noexcept {
     auto &d = g_primary;
     if (!d.present_lock) return;
     kpi_IOLockLock(d.present_lock);
-    if (d.direct_sid == sid) direct_settle_locked(d);
+    if (d.direct_sid == sid) {
+        direct_settle_locked(d);
+        if (d.direct_sid == sid && d.direct_state != 0u) {   // an older picture that was never swapped
+            d.conversions.expire();
+            d.direct_state = 0u;
+        }
+    }
     if (d.direct_shown == sid) d.direct_shown = 0u;
     kpi_IOLockUnlock(d.present_lock);
 }

@@ -463,6 +463,9 @@ struct mf_job {
    /* onepass: RT1 is written by the job's last draw only. It is never loaded, and stored only with
     * color1_store - then every tile the job renders must get that draw. */
    bool color1_out, color1_store;
+   /* mf_job_copy: a surface of RT0's format that receives every tile RT0 stores */
+   struct mf_surface copy;
+   bool has_copy;
    /* Depth (or packed D24S8) and optional separate stencil. */
    struct mf_zs_target zs[2];
    bool has_zs;
@@ -521,6 +524,9 @@ bool mf_job_begin_targets_layers(struct mf_device *dev, struct mf_job *job, stru
 
 bool mf_job_begin(struct mf_device *dev, struct mf_job *job, const struct mf_surface *color,
                   enum mf_load_action load, const float clear_color[4]);
+/* After the last draw: store RT0 to 'copy' too, which has the same format and size. 'copy' receives the
+ * tiles the draws touch and those in 'rects'. False: not possible for this job, nothing has changed. */
+bool mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
 /* pixel rectangles (x1, y1 exclusive) of the draw just encoded. 'touch' holds every pixel the draw can
  * write; each 'full' rectangle is written completely, with every channel, whatever was there before. */
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
@@ -800,6 +806,9 @@ struct mf_cl_stats {
    /* draws binned with CFG_BITS' depth bounds test on, and the last DEPTH_BOUNDS_TEST_LIMITS */
    uint32_t depth_bounds_draws;
    float depth_bounds_min, depth_bounds_max;
+   /* addresses the generic tile lists load from and store to, in order */
+   uint32_t loads, stores;
+   uint32_t load_addr[8], store_addr[8];
 };
 uint32_t mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
                             struct mf_bo *const *bos, uint32_t bo_count,

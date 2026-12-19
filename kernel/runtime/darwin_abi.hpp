@@ -497,7 +497,7 @@ extern const pectin::OSMetaClass kpi_gMetaClass_AppleSMC;
 pectin::IOService *kpi_IORegistryEntry_fromPath(const char *path, const pectin::IORegistryPlane *plane,
                                                char *residual_path, int *residual_length, void *from_entry);
 
-/* Bluetooth CYW43455 UART (IORS232SerialStreamSync + kern.hv_vmm_present per-process override) */
+/* Per-process kern.hv_vmm_present and the Bluetooth CYW43455 UART (IORS232SerialStreamSync) */
 int kpi_sysctl_handle_int(void *oidp, void *arg1, int arg2, void *req);
 void kpi_proc_selfname(char *buf, int size);
 const void *kpi_kauth_cred_get();

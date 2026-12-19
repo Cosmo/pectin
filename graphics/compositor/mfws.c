@@ -61,7 +61,7 @@ static struct {
    struct mfws_surface dst;
    struct mf_bo dst_bo;
    struct mf_surface surf;
-   struct mf_bo twin_bo;                /* onepass: the BGRA copy of dst, RT1 */
+   struct mf_bo twin_bo;                /* onepass: the BGRA copy of dst, RT1 or a second store of RT0 */
    struct mf_job job;
    struct mf_bo foreign[MAX_FOREIGN];
    uint64_t foreign_gen[MAX_FOREIGN];   /* synctrack: content generation sampled (0 = unknown/mixed) */
@@ -2462,12 +2462,27 @@ static uint32_t g_twin_next;
 static const struct mfws_surface *
 twin_of(const struct mfws_surface *dst)
 {
-   if (dst->fmt != MFWS_FMT_RGBA16F || !dst->handle || mfws_off("onepass"))
+   if (!dst->handle || mfws_off("onepass"))
       return NULL;
    for (uint32_t i = 0; i < sizeof(g_twins) / sizeof(g_twins[0]); i++)
       if (g_twins[i].bgra.handle && same_surface(&g_twins[i].src, dst))
          return &g_twins[i].bgra;
    return NULL;
+}
+
+static void
+twin_surface_locked(const struct mfws_surface *twin, struct mf_surface *surface)
+{
+   memset(&g_batch.twin_bo, 0, sizeof(g_batch.twin_bo));
+   g_batch.twin_bo.handle = twin->handle;
+   g_batch.twin_bo.offset = twin->va;
+   g_batch.twin_bo.size = twin->len;
+   g_batch.twin_bo.no_sync = twin->gpu_clean != 0;
+   g_batch.twin_bo.no_post_sync = twin->no_post_sync != 0;
+   g_batch.twin_bo.client_mapped = true;
+   snprintf(g_batch.twin_bo.name, sizeof(g_batch.twin_bo.name), "ws_bgra");
+   mf_surface_init_raster(surface, &g_batch.twin_bo, twin->bo_offset, twin->width, twin->height, twin->pitch,
+                          MF_FORMAT_BGRA8_UNORM);
 }
 
 static bool
@@ -2490,6 +2505,7 @@ begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const flo
    if (g_dead)
       return false;
    memset(&g_batch.dst_bo, 0, sizeof(g_batch.dst_bo));
+   memset(&g_batch.twin_bo, 0, sizeof(g_batch.twin_bo));
    g_batch.dst = *dst;
    g_batch.dst_bo.handle = dst->handle;
    g_batch.dst_bo.offset = dst->va;
@@ -2507,19 +2523,10 @@ begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const flo
                           : dst->fmt == MFWS_FMT_RGBA16F ? MF_FORMAT_RGBA16F
                                                          : MF_FORMAT_BGRA8_UNORM);
    struct mf_surface surf1;
-   const struct mfws_surface *twin = twin_of(dst);
-   if (twin) {
-      memset(&g_batch.twin_bo, 0, sizeof(g_batch.twin_bo));
-      g_batch.twin_bo.handle = twin->handle;
-      g_batch.twin_bo.offset = twin->va;
-      g_batch.twin_bo.size = twin->len;
-      g_batch.twin_bo.no_sync = twin->gpu_clean != 0;
-      g_batch.twin_bo.no_post_sync = twin->no_post_sync != 0;
-      g_batch.twin_bo.client_mapped = true;
-      snprintf(g_batch.twin_bo.name, sizeof(g_batch.twin_bo.name), "ws_bgra");
-      mf_surface_init_raster(&surf1, &g_batch.twin_bo, twin->bo_offset, twin->width, twin->height, twin->pitch,
-                             MF_FORMAT_BGRA8_UNORM);
-   }
+   /* A BGRA8 target needs no second render target: copy_locked stores its tiles twice. */
+   const struct mfws_surface *twin = dst->fmt == MFWS_FMT_RGBA16F ? twin_of(dst) : NULL;
+   if (twin)
+      twin_surface_locked(twin, &surf1);
    if (xr2p)
       mf_surface_init_raster(&surf1, &g_batch.dst_bo, dst->bo_offset + dst->alpha_off, dst->width, dst->height,
                              dst->alpha_pitch, MF_FORMAT_R8_UINT);
@@ -3381,7 +3388,7 @@ draw_locked(const struct mfws_draw *d)
       big_in_use = big_in_use || g_slots[i].used_big_cache;
    if (big_miss && big_in_use) {
       submit_batch_locked(true);
-   } else if (g_batch.active && (!same_surface(&g_batch.dst, &d->dst) || g_batch.job.color1_store || g_batch.vb_used + vbytes > VB_SIZE ||
+   } else if (g_batch.active && (!same_surface(&g_batch.dst, &d->dst) || g_batch.job.color1_store || g_batch.job.has_copy || g_batch.vb_used + vbytes > VB_SIZE ||
                                  g_batch.param_used + param_need > PARAM_SIZE ||
                                  g_batch.upload_sm_used + need_sm > UPLOAD_SM_SIZE ||
                                  g_batch.upload_lg_used + need_lg > UPLOAD_LG_SIZE ||
@@ -3694,7 +3701,7 @@ mfws_onepass_pair(const struct mfws_surface *src, const struct mfws_surface *bgr
    for (uint32_t i = 0; i < sizeof(g_twins) / sizeof(g_twins[0]); i++)
       if (g_twins[i].bgra.handle && g_twins[i].src.handle == src->handle && g_twins[i].src.va == src->va)
          at = i;
-   const bool ok = bgra->handle && src->fmt == MFWS_FMT_RGBA16F && bgra->fmt == MFWS_FMT_BGRA8 && bgra->bpp == 4 &&
+   const bool ok = bgra->handle && (src->fmt == MFWS_FMT_RGBA16F || src->fmt == MFWS_FMT_BGRA8) && bgra->fmt == MFWS_FMT_BGRA8 && bgra->bpp == 4 &&
                    bgra->width == src->width && bgra->height == src->height && bgra->handle != src->handle &&
                    (uint64_t)bgra->bo_offset + (uint64_t)bgra->pitch * bgra->height <= bgra->len;
    if (ok) {
@@ -3710,12 +3717,33 @@ void
 mfws_onepass_forget(uint32_t bgra_handle)
 {
    pthread_mutex_lock(&g_lock);
-   if (g_inited && g_batch.active && g_batch.job.color1_out && g_batch.twin_bo.handle == bgra_handle)
+   if (g_inited && g_batch.active && (g_batch.job.color1_out || g_batch.job.has_copy) &&
+       g_batch.twin_bo.handle == bgra_handle)
       flush_locked(); /* its job names the memory that is about to go */
    for (uint32_t i = 0; i < sizeof(g_twins) / sizeof(g_twins[0]); i++)
       if (g_twins[i].bgra.handle == bgra_handle)
          memset(&g_twins[i], 0, sizeof(g_twins[i]));
    pthread_mutex_unlock(&g_lock);
+}
+
+/* The BGRA8 tiles in the tile buffer are what the display reads: write them to both surfaces. */
+static int
+copy_locked(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n)
+{
+   if (!g_inited || g_dead || !g_batch.active || !g_batch.draws || n <= 0 || n > 96 || !same_surface(&g_batch.dst, src))
+      return 0;
+   const struct mfws_surface *twin = twin_of(src);
+   if (!twin || twin->handle != bgra_handle)
+      return 0;
+   struct mf_rect touch[96];
+   for (int i = 0; i < n; i++)
+      touch[i] = (struct mf_rect){ rects[i][0], rects[i][1], rects[i][2], rects[i][3] };
+   struct mf_surface copy;
+   twin_surface_locked(twin, &copy);
+   if (!mf_job_copy(&g_batch.job, &copy, touch, (uint32_t)n))
+      return 0;
+   g_batch.ops |= 1u << 31;
+   return 1;
 }
 
 static int
@@ -3778,7 +3806,8 @@ int
 mfws_onepass(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n)
 {
    pthread_mutex_lock(&g_lock);
-   const int r = onepass_locked(src, bgra_handle, rects, n);
+   const int r = src->fmt == MFWS_FMT_BGRA8 ? copy_locked(src, bgra_handle, rects, n)
+                                             : onepass_locked(src, bgra_handle, rects, n);
    pthread_mutex_unlock(&g_lock);
    return r;
 }

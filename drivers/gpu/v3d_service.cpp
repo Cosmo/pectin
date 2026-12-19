@@ -318,7 +318,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
         }
         case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch) -> index, gpu va, size, handle
                      *                 (1, surface, index[, seqno]): drawn, or being drawn by that job.
-                     *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss. */
+                     *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss.
+                     *                 (3, surface, 0): has a new picture that its next swap must copy. */
             if (!args->scalarInput || args->scalarInputCount < 3u) return kIOReturnBadArgument;
             const auto *in = args->scalarInput;
             for (uint32_t i = 0; i < args->scalarInputCount && i < 5u; ++i) {
@@ -331,6 +332,11 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 return display::direct_finish(task, owner, sid, static_cast<uint32_t>(in[2]), in[0] == 1u,
                                               args->scalarInputCount > 3u ? in[3] : 0ULL)
                     ? kIOReturnSuccess : kIOReturnUnsupported;
+            }
+            if (in[0] == 3u) {
+                if (!display::owns_dual_presentation(task, owner)) return kIOReturnUnsupported;
+                display::direct_forget(sid);
+                return kIOReturnSuccess;
             }
             if (in[0] != 0u || args->scalarInputCount < 5u || !args->scalarOutput || args->scalarOutputCount < 4u) {
                 return kIOReturnBadArgument;

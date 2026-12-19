@@ -20,6 +20,12 @@ static void display_scaling() {
     static_assert(!Raster::for_copy(1280, 0, hd, UINT32_MAX).width);
     static_assert(Raster::for_copy(1281, 720, hd, UINT32_MAX).pitch == 5184);
     static_assert(Raster::for_copy(1920, 1080, {1920, 1080, 8192}, UINT32_MAX).pitch == 8192);
+    // Drawn in the back buffer: any size that fits in the display's own frame, with the row layout of a copy.
+    constexpr auto own = Raster::for_direct(1920, 1080, hd), smaller = Raster::for_direct(1280, 720, hd);
+    static_assert(own.pitch == 7680 && !own.scaled(hd));
+    static_assert(smaller.width == 1280 && smaller.height == 720 && smaller.pitch == 5120 && smaller.scaled(hd));
+    static_assert(Raster::for_direct(1344, 756, hd).pitch == 5376);
+    static_assert(!Raster::for_direct(2560, 1440, hd).width && !Raster::for_direct(320, 200, hd).width);
     static_assert(hvs::coefficient_word(5) == (240u | 240u << 9));
     for (unsigned i = 0; i < 5; ++i) assert(hvs::coefficient_word(i) == hvs::coefficient_word(10 - i));
     for (bool d0 : {false, true}) {
@@ -108,15 +114,17 @@ static void cursor_scaling() {
 static void cursor_plane() {
     using namespace pectin::display::cursor;
     uint32_t record[0x6e0 / 4]{};
+    // The surface and rectangle arrays of a swap record end at the update mask.
+    static_assert(0x9c + 4 * (layer + 1) == 0xac && 0x10c + 16 * (layer + 1) == 0x14c);
     record[0x14c / 4] = mask;
-    record[0xa0 / 4] = 37;
-    record[0xbc / 4] = 1;
-    record[0xc4 / 4] = 4;
-    record[0xc8 / 4] = 2;
-    record[0x11c / 4] = uint32_t(-2);
-    record[0x120 / 4] = 7;
-    record[0x124 / 4] = 4;
-    record[0x128 / 4] = 2;
+    record[0xa8 / 4] = 37;
+    record[0xdc / 4] = 1;
+    record[0xe4 / 4] = 4;
+    record[0xe8 / 4] = 2;
+    record[0x13c / 4] = uint32_t(-2);
+    record[0x140 / 4] = 7;
+    record[0x144 / 4] = 4;
+    record[0x148 / 4] = 2;
     const auto frame = Update::read(record);
     assert(frame.surface == 37 && frame.destination.x == -2);
     record[0x150 / 4] = mask;

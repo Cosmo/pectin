@@ -259,7 +259,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
      "__ZN21IOAVVideoColorElement16withCapabilitiesE16IOAVStandardTypej22IOAVVideoPixelEncoding26IOAVVideoColorDynamicRange18IOAVVideoColorEOTF20IOAVVideoColorimetrybPK12OSDictionaryS7_S7_PK5OSSet"),
     ("kpi_gMetaClass_IOAVVideoTimingElement", "__ZN22IOAVVideoTimingElement10gMetaClassE"),
     ("kpi_gMetaClass_IOAVVideoColorElement", "__ZN21IOAVVideoColorElement10gMetaClassE"),
-    # Bluetooth CYW43455 UART (IORS232SerialStreamSync + kern.hv_vmm_present per-process override)
+    # Per-process kern.hv_vmm_present and the Bluetooth CYW43455 UART (IORS232SerialStreamSync)
     ("kpi_sysctl_handle_int", "_sysctl_handle_int"),
     ("kpi_proc_selfname", "_proc_selfname"),
     ("kpi_kauth_cred_get", "_kauth_cred_get"),

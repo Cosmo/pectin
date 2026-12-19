@@ -1019,6 +1019,101 @@ test_clearfold_synctrack(uint32_t conn, struct mf_offline *off)
    g_fail += fails;
 }
 
+/* A BGRA8 display surface and its scanout buffer are written by the same job: one load at most, two stores. */
+static void
+test_scanout_copy(uint32_t conn, struct mf_offline *off)
+{
+   enum { SW = 1920, SH = 1080, PITCH = SW * 4, SCAN_PITCH = PITCH + 64 };
+   struct mf_bo *fb = mf_bo_create(&g_dev, PITCH * SH, "display surface");
+   struct mf_bo *back = mf_bo_create(&g_dev, SCAN_PITCH * SH, "scanout");
+   if (!fb || !back) {
+      printf("FAIL scanout copy BOs\n");
+      g_fail++;
+      return;
+   }
+   const struct mfws_surface src = surf(fb, SW, SH, PITCH, 4), scan = surf(back, SW, SH, SCAN_PITCH, 4);
+   const float white[4] = { 1, 1, 1, 1 }, black[4] = { 0, 0, 0, 1 };
+   int none[1][4] = { { 10, 10, 20, 20 } };
+   int far[2][4] = { { 10, 10, 20, 20 }, { 1900, 1000, 1920, 1080 } };
+   struct mfws_vertex v[4];
+   struct mfws_draw d;
+   memset(&d, 0, sizeof(d));
+   d.dst = src; d.fs = MFWS_FS_COLOR; d.clip_x1 = SW; d.clip_y1 = SH; d.verts = v; d.count = 4; d.strip = 1;
+   int fails = 0;
+#define EXPECT(c) do { if (!(c)) { printf("FAIL scanout copy line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+   struct mf_cl_stats st;
+   uint32_t at = off->cl_count;
+   /* exactly one more job, still in its command buffers */
+#define NEXT() do { \
+      EXPECT(off->cl_count == ++at); \
+      memset(&st, 0, sizeof(st)); \
+      EXPECT(!mf_validate_submit(&g_dev, &off->cl[at - 1], off->bos, off->bo_count, &st, stdout)); \
+   } while (0)
+
+   /* unpaired, or nothing queued: the caller copies */
+   rect(v, 8, 8, 40, 40, 0, 0, 1, 1, white);
+   EXPECT(mfws_draw(conn, &d) && !mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.stores == 1 && !cl_has_handle(&off->cl[at - 1], scan.handle, NULL));
+   const uint32_t one = st.supertiles;
+   mfws_onepass_pair(&src, &scan);
+   EXPECT(!mfws_onepass(&src, scan.handle, none, 1));
+
+   /* damage inside the drawn tiles adds a store and nothing else */
+   mfws_draw(conn, &d);
+   EXPECT(!mfws_onepass(&src, scan.handle + 1000, none, 1) && !mfws_onepass(&src, scan.handle, none, 0));
+   EXPECT(mfws_onepass(&src, scan.handle, none, 1) && !mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 1 && st.load_addr[0] == src.va);
+   EXPECT(st.stores == 2 && st.store_addr[0] == src.va && st.store_addr[1] == scan.va && st.supertiles == one);
+
+   /* a later draw belongs to the next picture */
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, none, 1));
+   mfws_draw(conn, &d);
+   mfws_flush();
+   at++;
+   NEXT();
+   EXPECT(st.stores == 1 && !cl_has_handle(&off->cl[at - 1], scan.handle, NULL));
+
+   /* earlier damage elsewhere: its tiles are loaded and stored without a draw */
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, far, 2));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.stores == 2 && st.supertiles > one && st.supertiles < 8 && st.draws == 1);
+
+   /* tiles an opaque draw replaces are not loaded */
+   rect(v, 0, 0, SW, SH, 0, 0, 1, 1, white);
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, far, 2));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 0 && st.stores == 2);
+
+   /* a clear covers the whole surface */
+   rect(v, 8, 8, 40, 40, 0, 0, 1, 1, white);
+   mfws_clear(conn, &src, black);
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 0 && st.stores == 2 && st.supertiles > 100);
+
+   mfws_onepass_forget(scan.handle);
+   mfws_draw(conn, &d);
+   EXPECT(!mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.stores == 1);
+#undef NEXT
+#undef EXPECT
+   printf("scanout copy: %s\n", fails ? "FAILED" : "stores, loads and damage checked");
+   g_fail += fails;
+}
+
 /* 64x64 output on a subregion of a 1080p half-float composite.
  * Measure end-to-end including TFU, after warming the four slots. */
 static int
@@ -3002,6 +3097,7 @@ main(int argc, char **argv)
          g_fail++;
       }
       test_clearfold_synctrack(conn, &off);
+      test_scanout_copy(conn, &off);
       if (argc == 3) {
          struct mf_perf_counters c;
          mf_perf_take_reset(&c);

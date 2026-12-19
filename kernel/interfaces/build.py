@@ -83,6 +83,7 @@ SOURCES = [
     "sysinfo_pi5.cpp",
     "iokit.cpp",
     "root_search.cpp",
+    "vmm_identity.cpp",
 ]
 
 NATIVE_WIFI_SOURCES = (

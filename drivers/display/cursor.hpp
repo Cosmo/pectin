@@ -8,7 +8,8 @@ namespace pectin::display::cursor {
 
 // 26B131 submits a BGRA cursor surface independently of the size of its
 // destination in output pixels. Match the display's advertised RGB scale.
-constexpr unsigned layer = 1;
+// IOMFBSupportsGPLite selects this layer, the same one as on Apple silicon.
+constexpr unsigned layer = 3;
 constexpr uint32_t mask = 1u << layer;
 constexpr unsigned source_side = 128;
 constexpr unsigned source_bytes = source_side * source_side * sizeof(uint32_t);

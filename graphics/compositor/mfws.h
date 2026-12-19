@@ -273,9 +273,9 @@ int mfws_enabled(void);
  * pending GPU work has been flushed, so the caller can draw on the CPU.
  * 'conn' is the stand-in's io_connect_t to the V3D user client. */
 int mfws_draw(uint32_t conn, const struct mfws_draw *d);
-/* onepass: every RGBA16F display surface is also converted to a BGRA8 one of the same size. With the pair
- * known, a batch on 'src' carries 'bgra' as a second render target, and mfws_onepass converts in the open batch, from
- * the tile buffer, instead of a second job that reads the whole surface back.
+/* onepass: every display surface is also written to a BGRA8 scanout buffer of the same size. With the pair
+ * known, mfws_onepass does that in the open batch, from the tile buffer, instead of a second job that reads the surface
+ * back. An RGBA16F batch carries 'bgra' as a second render target and converts. A BGRA8 batch stores its tiles twice.
  * mfws_onepass_pair: remember the pair. mfws_onepass_forget: before the memory of a BGRA copy goes.
  * mfws_onepass: the rectangles {x0, y0, x1, y1} that changed, converted when the batch is flushed. 0: not done, nothing
  * has happened, convert the old way. */

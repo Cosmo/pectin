@@ -118,6 +118,15 @@ chown 0:0 "$login"
 chmod 644 "$login"
 [ "$(plutil -extract SHOWFULLNAME raw "$login")" = true ]
 
+# QuartzCore would allocate AGX-compressed surfaces, which V3D cannot read.
+notice "Configuring WindowServer"
+compositor=$data/Library/Preferences/com.apple.WindowServer.plist
+[ -f "$compositor" ] || plutil -create binary1 "$compositor"
+plutil -replace CAEnableIOSurfaceCompression -bool false "$compositor"
+chown 0:0 "$compositor"
+chmod 644 "$compositor"
+[ "$(plutil -extract CAEnableIOSurfaceCompression raw "$compositor")" = false ]
+
 if [ -f enable-ssh ]; then
     notice "Enabling Remote Login"
     overrides=$data/private/var/db/com.apple.xpc.launchd/disabled.plist

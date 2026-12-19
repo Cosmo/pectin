@@ -1491,7 +1491,7 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
     }
     const auto [width, height, pitch] = raster;
     const auto bytes = pitch * height;
-    layout = width == output.width && height == output.height ? display::Raster{} : raster;
+    layout = raster.scaled(output) ? raster : display::Raster{};
     uint32_t src_pitch = kpi_IOSurface_getBytesPerRow(surf);
     const bool direct = format == kScanoutBgra && src_pitch >= width * 4u &&
                         (src_pitch & 3u) == 0u && src_pitch / 4u <= 0xffffu;

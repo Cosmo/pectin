@@ -24,6 +24,18 @@ struct Raster {
         if (row < 4 * w || row > 0x1ffff || (row & 3) || uint64_t(row) * h > capacity) return {};
         return {w, h, row};
     }
+
+    // A picture that is drawn in the back buffer. It has to fit in the
+    // display's own frame, the part of the buffer that clients have mapped.
+    static constexpr Raster for_direct(uint32_t w, uint32_t h, Raster output) noexcept {
+        if (w == output.width && h == output.height) return output;
+        const uint64_t frame = uint64_t(output.pitch) * output.height;
+        return for_copy(w, h, output, frame < UINT32_MAX ? uint32_t(frame) : UINT32_MAX);
+    }
+
+    constexpr bool scaled(Raster output) const noexcept {
+        return width != output.width || height != output.height;
+    }
 };
 
 struct RejectionStats {

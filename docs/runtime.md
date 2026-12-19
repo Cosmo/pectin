@@ -115,6 +115,27 @@ The first native HDMI mode can change the framebuffer even at the same resolutio
 
 Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md) with the display. HDMI may briefly lose sync. On the Pi 500+ at 1080p60 (26B131), macOS took about 30 seconds to present its first frame after the switch. During that interval the monitor previously showed black. With `copied=1`, it showed the pectin logo until the Apple logo appeared.
 
+### Desktop compositing
+
+macOS 26B131 runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
+
+This identity changes how the desktop is drawn.
+
+- **Compression.** QuartzCore would allocate surfaces in Apple’s GPU compression format, which V3D cannot read. `CAEnableIOSurfaceCompression` must be false in `/Library/Preferences/com.apple.WindowServer.plist`. The installer sets it on new drives.
+- **Framebuffer format.** QuartzCore asks the display driver whether it applies ICC color profiles. Without an answer it assumes so and draws in the 64-bit `w40a` format, which the display driver rejects. The driver applies no profiles and publishes `IOMFBSupportsICC` as false, which keeps the desktop in BGRA.
+- **Scaled modes.** A desktop smaller than the output is drawn straight into the display's back buffer, as one at full size is. The display hardware scales it. A surface larger than the output is still copied.
+- **Cursor.** The display driver publishes a dedicated cursor plane, as Apple silicon does, and one layer for the desktop.
+- **Color.** The desktop is composited with 8 bits per channel instead of half-float. The HDMI output was already limited to 8 bits. Extended-range content is clipped when drawn instead of when converted.
+
+**Set the compression preference on an existing drive before its first start with a kernel that includes this change.** Run this on the Pi while the old kernel is active. It has no effect there.
+
+```sh
+sudo defaults write /Library/Preferences/com.apple.WindowServer CAEnableIOSurfaceCompression -bool false
+sudo chmod 644 /Library/Preferences/com.apple.WindowServer.plist
+```
+
+Update the kernel and `PectinMetal.bundle` together, as for every build. The old pair also works with the preference set.
+
 ## Common build problems
 
 | Symptom | Check |
