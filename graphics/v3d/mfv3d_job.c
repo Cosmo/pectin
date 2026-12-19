@@ -2451,11 +2451,15 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
    submit->qma = job->tile_alloc->offset;
    submit->qms = job->tile_alloc->size;
    submit->qts = job->tile_state->offset;
+   mf_bo_wrote(job->bcl_bo, mf_cl_offset(&job->bcl));
+   mf_bo_wrote(job->rcl_bo, mf_cl_offset(rcl));
+   mf_bo_wrote(job->indirect_bo, mf_cl_offset(&job->indirect));
    uint64_t cl_sync_bytes = 0, cl_skip_bytes = 0;
    for (uint32_t i = 0; i < job->bo_count; i++) {
       struct mf_bo *b = job->bos[i];
       submit->bo_handles[i] = b->handle;
-      const uint64_t bsz = (b->size && b->size != ~0u) ? (uint64_t)b->size : 0;
+      submit->bo_upload_bytes[i] = b->upload_bytes;
+      const uint64_t bsz = b->upload_bytes ? b->upload_bytes : (b->size && b->size != ~0u) ? (uint64_t)b->size : 0;
       const bool mapped = b->map != NULL || b->client_mapped;
       if (b->no_sync && i < 64) {
          submit->bo_nosync_mask |= 1ull << i;

@@ -1277,6 +1277,23 @@ large_uploads(uint32_t conn, const struct mf_offline *gpu)
       if (!gpu_rdraw(conn, surf(dst[i % 2], 64, 64, 64 * 4, 4), &draw, &cpu)) return 2;
    }
    mfws_flush();
+   /* the job names the bytes the CPU wrote in each upload buffer, and nothing for the target */
+   const struct mf_submit_cl *last = &gpu->cl[gpu->cl_count - 1];
+   unsigned uploads = 0;
+   for (unsigned b = 0; b < last->bo_handle_count; ++b)
+      for (unsigned i = 0; i < gpu->bo_count; ++i) {
+         const struct mf_bo *bo = gpu->bos[i];
+         if (!bo || bo->handle != last->bo_handles[b]) continue;
+         const uint32_t bytes = last->bo_upload_bytes[b];
+         if (!strcmp(bo->name, "mfws_upload_lg")) {
+            if (bytes < width * height * 4 || bytes >= width * height * 4 + 65536) return 1;
+            ++uploads;
+         } else if (!strcmp(bo->name, "BCL") || !strcmp(bo->name, "RCL") || !strcmp(bo->name, "indirect")) {
+            if (!bytes || bytes >= bo->size / 2) return 1;
+            ++uploads;
+         } else if (!strcmp(bo->name, "large upload destination") && bytes) return 1;
+      }
+   if (uploads != 4) return 1;
    unsigned found = 0, seen = 0;
    for (unsigned i = 0; i < gpu->bo_count; ++i) {
       const struct mf_bo *bo = gpu->bos[i];

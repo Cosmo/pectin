@@ -29,7 +29,7 @@
 #define MAX_FOREIGN 40              /* textures + target per batch (job limit is 64 BOs) */
 #define MAX_PIPES 1024
 #define NSUB 24                     /* submission slots: jobs the GPU may be behind before the CPU waits.
-                                     * With the passes of mfcs.c they fit the kernel's queue of 64 jobs. */
+                                     * With the passes of mfcs.c they fit the kernel's job queue. */
 #define NLARGE 8                    /* large upload buffers, shared by the slots */
 
 /* ---- state ------------------------------------------------------------------ */
@@ -2365,6 +2365,12 @@ submit_batch_locked(bool wait_all)
          const uint64_t render_px = mf_job_render_px(jb);
          const int job_load = (int)jb->load;
          mf_perf_record_job(target_px, render_px, job_load);
+         const struct sub_slot *const own = &g_slots[g_cur_slot];
+         mf_bo_wrote(own->compact, COMPACT_BYTES);
+         mf_bo_wrote(own->vb, g_batch.vb_used);
+         mf_bo_wrote(own->params, g_batch.param_used);
+         mf_bo_wrote(own->upload_sm, g_batch.upload_sm_used);
+         mf_bo_wrote(own->upload_lg, g_batch.upload_lg_used);
          if (!mf_job_end(&g_batch.job, &sub)) {
             mf_job_destroy(&g_batch.job);
             go_dead("job encoding overflowed");

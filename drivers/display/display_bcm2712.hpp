@@ -31,6 +31,7 @@ bool boot_hdmi_scanout(uint32_t port, BootHdmiScanout &out) noexcept;
 // WindowServer negotiates the display-directed hardware present path on its V3D connection.
 int32_t enable_dual_presentation(void *task, uintptr_t owner) noexcept;
 bool owns_dual_presentation(void *task, uintptr_t owner) noexcept;
+bool owns_dual_presentation(uintptr_t owner) noexcept;
 void release_dual_presentation(uintptr_t owner) noexcept;
 
 bool register_display() noexcept;

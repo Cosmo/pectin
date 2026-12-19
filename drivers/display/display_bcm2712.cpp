@@ -3357,8 +3357,12 @@ void direct_job_done(uint64_t seqno, bool ok) noexcept {
     kpi_IOLockUnlock(d.present_lock);
 }
 
+bool owns_dual_presentation(uintptr_t owner) noexcept {
+    return owner && __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) == owner;
+}
+
 bool owns_dual_presentation(task_t task, uintptr_t owner) noexcept {
-    return owner && task && __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) == owner &&
+    return task && owns_dual_presentation(owner) &&
            __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) == task;
 }
 

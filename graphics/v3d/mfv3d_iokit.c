@@ -290,16 +290,19 @@ submit_queued(struct mf_iokit *k, uint32_t method, const void *request, size_t b
    uint64_t t0 = mf_perf_now_ns();
    kern_return_t kr = IOConnectCallMethod(k->conn, method, NULL, 0, request, bytes, &seq, &oc, NULL, NULL);
    mf_perf_record_kcall(kind, mf_perf_now_ns() - t0, 0);
-   if (kr == kIOReturnBusy && k->last_seqno) {
+   /* The queue is full. Wait for a job in the middle of it, so that the GPU still has work when the
+    * next one arrives, and for a later one if that gave no room. */
+   for (uint64_t behind = PECTIN_QUEUE_JOBS / 2; kr == kIOReturnBusy && k->last_seqno; behind /= 2) {
       mf_perf_record_kcall(MF_PERF_K_BUSY, 0, 0);
-      /* the kernel caps an application's queued jobs (WindowServer keeps reserved slots):
-       * wait for this client's last job, then submit once more */
-      (void)v2_wait(k, k->last_seqno);
+      if (k->last_seqno > behind)
+         (void)v2_wait(k, k->last_seqno - behind);
       oc = 1;
       seq = 0;
       t0 = mf_perf_now_ns();
       kr = IOConnectCallMethod(k->conn, method, NULL, 0, request, bytes, &seq, &oc, NULL, NULL);
       mf_perf_record_kcall(kind, mf_perf_now_ns() - t0, 0);
+      if (!behind)
+         break;
    }
    if (kr != KERN_SUCCESS || !seq) {
       k->last_kr = kr;
@@ -319,7 +322,26 @@ tfu_request(const struct mf_submit_tfu *s)
    };
 }
 
-/* before a job: the CPU's sync of a buffer comes after the queued job that writes it */
+/* before a job: what the kernel syncs with the submission, a buffer that a queued job writes after that job */
+static bool
+job_sync_bytes(struct mf_iokit *k, const struct mf_submit_cl *s, uint32_t *bytes)
+{
+   uint32_t synced = 0, skipped = 0;
+   for (uint32_t i = 0; i < s->bo_handle_count; i++) {
+      if (!s->bo_handles[i] || mf_skip_pre_sync(s->bo_nosync_mask, i)) {
+         skipped++;
+         continue;
+      }
+      if (!s->bo_upload_bytes[i] && !mf_iokit_wait_writer(k, s->bo_handles[i]))
+         return false;
+      bytes[i] = s->bo_upload_bytes[i] ? s->bo_upload_bytes[i] : UINT32_MAX;
+      synced++;
+   }
+   mf_perf_record_sync(0, 0, 0, synced, skipped);
+   return true;
+}
+
+/* before a copy: the CPU's sync of a buffer comes after the queued job that writes it */
 static bool
 pre_sync_handles(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t nosync_mask)
 {
@@ -342,11 +364,11 @@ mf_iokit_submit_cl_async(struct mf_iokit *k, const struct mf_submit_cl *s, bool 
                               .rcl_start = s->rcl_start, .rcl_end = s->rcl_end,
                               .qma = s->qma, .qms = s->qms, .qts = s->qts };
    if (s->prefer_userspace_sync) {
-      /* Pre-sync only the non-nosync BOs (skipping pre-synced large textures like big_cache);
-       * still pass the full bo_handles[] list so the kernel pins every BO during execution. */
-      if (!pre_sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_nosync_mask))
+      /* Only the non-nosync BOs are synced (not pre-synced large textures like big_cache). The
+       * kernel still gets the full bo_handles[] list to pin every BO during execution. */
+      if (!job_sync_bytes(k, s, r2.sync_bytes))
          return 0;
-      r2.flags = 0;
+      r2.flags = PECTIN_JOB_SYNC_WRITTEN;
       if (out_need_post_sync)
          *out_need_post_sync = true;
    } else {
@@ -383,7 +405,11 @@ bool
 mf_iokit_finish_cl(struct mf_iokit *k, const struct mf_submit_cl *s, uint64_t seqno, bool post)
 {
    if (!mf_iokit_wait_seqno(k, seqno)) return false;
-   return !post || sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_nosync_mask);
+   if (!post) return true;
+   uint64_t nosync = s->bo_nosync_mask;   /* the GPU does not write upload memory */
+   for (uint32_t i = 0; i < s->bo_handle_count; i++)
+      if (s->bo_upload_bytes[i]) nosync |= 1ull << i;
+   return sync_handles(k, s->bo_handles, s->bo_handle_count, nosync);
 }
 
 static bool

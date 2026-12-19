@@ -508,6 +508,8 @@ static void releases() {
 
 int main() {
     releases();
+    assert(pectin_queue_room(63, 0) && !pectin_queue_room(64, 0));
+    assert(pectin_queue_room(64, 1) && pectin_queue_room(255, 1) && !pectin_queue_room(256, 1));
     independence();
     converted_sources();
     completions();

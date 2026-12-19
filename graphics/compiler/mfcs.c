@@ -6600,7 +6600,7 @@ struct mfrp_pass {
 };
 
 /* job pools (control lists, tile state) reused across passes */
-#define RP_MAX_POOLS 8
+#define RP_MAX_POOLS 16
 #define RP_APP_POOLS 4   /* an application's pools can hold the large lists */
 /* Keep one pool available for building the next pass. Submitted passes
  * retain their job, tile memory, uploads, pinned images and BO wrappers. */
@@ -6726,6 +6726,7 @@ rp_bo_take_locked(uint32_t size, bool need_map, const char *tag)
       for (uint32_t i = best + 1u; i < g_rp_bo_pool_n; i++)
          g_rp_bo_pool[i - 1u] = g_rp_bo_pool[i];
       g_rp_bo_pool[--g_rp_bo_pool_n] = NULL;
+      b->upload_bytes = 0;
       return b;
    }
    return mf_bo_create_ex(&g_dev, size, tag, need_map);
@@ -7360,6 +7361,7 @@ rp_alloc(struct mfrp_pass *ps, uint32_t size, struct mf_bo **bo, uint32_t *off)
    *bo = ps->arena[ps->narena - 1];
    *off = ps->arena_used;
    ps->arena_used += size;
+   mf_bo_wrote(*bo, ps->arena_used);
    void *p = (uint8_t *)(*bo)->map + *off;
    memset(p, 0, size);
    return p;

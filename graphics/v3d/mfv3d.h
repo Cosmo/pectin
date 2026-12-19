@@ -44,9 +44,18 @@ struct mf_bo {
    bool client_mapped;/* wrapped client BO that is CPU-mapped in the kernel (for prefer_userspace_sync) */
    bool shared_read;  /* render wrapper only, all bindings proven read-only on an owned BO */
    bool binning;      /* render wrapper only, the geometry step may access it */
+   uint32_t upload_bytes; /* the driver's own upload memory, which the GPU only reads: the CPU has written
+                           * this many bytes from its start. 0: any other buffer, synced as a whole */
    char name[32];
    uint32_t surface_id; /* IOSurface aliases can have distinct GPU handles. */
 };
+
+static inline void
+mf_bo_wrote(struct mf_bo *bo, uint32_t bytes)
+{
+   if (bo)
+      bo->upload_bytes = bytes ? bytes : 1;
+}
 
 /* Mirrors struct drm_v3d_submit_cl (Linux include/uapi/drm/v3d_drm.h) so the
  * kernel interface can follow the Linux uAPI one-to-one. */
@@ -59,6 +68,7 @@ struct mf_submit_cl {
    uint32_t bo_handles[MF_MAX_JOB_BOS];
    uint32_t bo_handle_count;
    uint64_t bo_nosync_mask;
+   uint32_t bo_upload_bytes[MF_MAX_JOB_BOS]; /* mf_bo.upload_bytes */
    bool prefer_userspace_sync;    /* v2: bypass K_V2_FLAG_CACHE_SYNC for large mapped no_sync BOs */
 };
 

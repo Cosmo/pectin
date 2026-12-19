@@ -13,6 +13,8 @@ static kern_return_t fake_scalar(mach_port_t, uint32_t, const uint64_t *, uint32
 static char calls[256];            /* R render, T queued copy, t direct copy, S sync, W wait */
 static uint64_t submitted, waited; /* the last job, and the last one waited for */
 static kern_return_t wait_result;
+static int busy;                     /* submissions the kernel still refuses */
+static PectinQueuedCl job;          /* the last render job */
 
 static void call(char c) { const size_t n = strlen(calls); calls[n] = c; calls[n + 1] = 0; }
 
@@ -21,6 +23,12 @@ fake_method(mach_port_t conn, uint32_t method, const uint64_t *in, uint32_t nin,
             uint64_t *out, uint32_t *nout, void *odata, size_t *obytes)
 {
    call(method == PECTIN_SUBMIT_CL2 ? 'R' : method == PECTIN_SUBMIT_TFU2 ? 'T' : method == PECTIN_SUBMIT_TFU ? 't' : '?');
+   if (busy && busy--)
+      return kIOReturnBusy;
+   if (method == PECTIN_SUBMIT_CL2) {
+      CHECK(bytes == sizeof(job));
+      memcpy(&job, data, bytes);
+   }
    if (method == PECTIN_SUBMIT_TFU2) {
       const PectinQueuedTfu *r = data;
       CHECK(bytes == sizeof(*r) && r->bo_count == 2 && r->bo_handles[0] == 8 && r->bo_handles[1] == 7);
@@ -66,14 +74,25 @@ int main(void)
    CHECK(render(8, true) == 3 && !strcmp(calls, "R"));
 
    /* the CPU syncs the copy: it waits for the job that writes it, once */
-   CHECK(render(8, false) == 4 && !strcmp(calls, "WSR") && waited == 2);
-   CHECK(render(8, false) == 5 && !strcmp(calls, "SR"));
-   CHECK(render(7, false) == 6 && !strcmp(calls, "SR"));   /* an earlier job has ended as well */
+   CHECK(render(8, false) == 4 && !strcmp(calls, "WR") && waited == 2);
+   CHECK(job.flags == PECTIN_JOB_SYNC_WRITTEN && job.sync_bytes[0] == UINT32_MAX && !job.sync_bytes[1]);
+   CHECK(render(8, false) == 5 && !strcmp(calls, "R"));
+   CHECK(render(7, false) == 6 && !strcmp(calls, "R"));   /* an earlier job has ended as well */
+
+   /* Upload memory: the written part is synced with the job. Nothing writes it on the GPU, so there is no
+    * wait before and no sync after. A target that the CPU reads is synced on both sides. */
+   const struct mf_submit_cl upload = { .bo_handles = { 20, 21, 22 }, .bo_handle_count = 3, .bo_nosync_mask = 4,
+                                        .bo_upload_bytes = { 100 }, .prefer_userspace_sync = true };
+   bool post = false;
+   calls[0] = 0;
+   CHECK((seq = mf_iokit_submit_cl_async(&io, &upload, &post)) == 7 && post && !strcmp(calls, "R"));
+   CHECK(job.bo_count == 3 && job.sync_bytes[0] == 100 && job.sync_bytes[1] == UINT32_MAX && !job.sync_bytes[2]);
+   CHECK(mf_iokit_finish_cl(&io, &upload, seq, post) && !strcmp(calls, "RWS"));
 
    /* a direct copy does not go through the queue */
-   mf_iokit_note_write(7, 6);
+   mf_iokit_note_write(7, 8);
    calls[0] = 0;
-   CHECK(mf_iokit_ops.submit_tfu(&io, &copy) && !strcmp(calls, "Wt") && waited == 6);
+   CHECK(mf_iokit_ops.submit_tfu(&io, &copy) && !strcmp(calls, "Wt") && waited == 8);
 
    /* a copy whose result the CPU syncs afterwards cannot be queued */
    struct mf_submit_tfu mapped = copy;
@@ -82,7 +101,7 @@ int main(void)
    CHECK(!mf_iokit_submit_tfu_async(&io, &mapped) && !calls[0]);
 
    /* a failed writer has ended, one that still runs has not */
-   mf_iokit_note_write(9, 7);
+   mf_iokit_note_write(9, 9);
    wait_result = kIOReturnIOError;
    CHECK(mf_iokit_wait_writer(&io, 9));
    wait_result = kIOReturnTimeout;
@@ -99,6 +118,16 @@ int main(void)
    CHECK(mf_iokit_wait_writer(&io, 199) && waited == 199);
    calls[0] = 0;
    CHECK(mf_iokit_wait_writer(&io, 150) && !calls[0] && !g_writes.count);
+
+   /* a full queue: wait until half of it is done, then for later jobs */
+   io.last_seqno = submitted = 1000;
+   busy = 1;
+   CHECK(render(7, true) == 1001 && !strcmp(calls, "RWR") && waited == 872);
+   busy = 3;
+   CHECK(render(7, true) == 1002 && !strcmp(calls, "RWRWRWR") && waited == 1001 - 32);
+   busy = 100;
+   CHECK(!render(7, true) && waited == 1002 && io.last_kr == (uint32_t)kIOReturnBusy);
+   busy = 0;
    puts("PASS queued jobs run in order and only the CPU waits for them");
    return 0;
 }

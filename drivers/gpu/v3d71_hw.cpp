@@ -11,7 +11,10 @@
 #include "vc_mailbox.hpp"
 #include "uart_log.hpp"
 
-namespace pectin::display { void direct_job_done(uint64_t seqno, bool ok) noexcept; }
+namespace pectin::display {
+void direct_job_done(uint64_t seqno, bool ok) noexcept;
+bool owns_dual_presentation(uintptr_t owner) noexcept;
+}
 
 namespace pectin::v3d {
 
@@ -1883,7 +1886,7 @@ bool submit_csd(const CsdJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noe
  * ========================================================================= */
 namespace {
 
-constexpr uint32_t kQueueDepth = 64u;
+constexpr uint32_t kQueueDepth = PECTIN_QUEUE_JOBS;
 enum : uint8_t { kJobFree = 0, kJobCl = 1, kJobTfu = 2, kJobCsd = 3 };
 
 struct QueuedJob {
@@ -2365,10 +2368,12 @@ bool include_endpoint(QueuedJob &job, uint32_t address, uint32_t bytes, bool dis
     return true;
 }
 
-V2Result queue_job(QueuedJob &job, uint64_t *seqno) noexcept {
+/* written: bytes at the start of each listed buffer that the CPU has written (PectinQueuedCl::sync_bytes) */
+V2Result queue_job(QueuedJob &job, uint64_t *seqno, const uint32_t *written = nullptr) noexcept {
     if (!g.online) return V2Result::kOffline;
     if (job.bo_count > kV2MaxJobBos) return V2Result::kBadArgs;
     if (!ensure_queue()) return V2Result::kOffline;
+    const uint32_t listed = job.bo_count;
 
     /* 1. validate addresses + BO list and pin, under the V3D lock */
     BoEntry *pinned[kV2MaxJobBos];   /* includes any implicit transfer endpoints */
@@ -2395,6 +2400,7 @@ V2Result queue_job(QueuedJob &job, uint64_t *seqno) noexcept {
         }
         job.private_memory &= bo->kind == kBoKindAlloc && bo->owner == job.owner;
         pinned[held] = bo;
+        if (written && held < listed && written[held] && !bo->kvaddr) valid = false;
     }
     if (!valid) {
         while (held) unpin_bo_locked(*pinned[--held]);
@@ -2402,9 +2408,17 @@ V2Result queue_job(QueuedJob &job, uint64_t *seqno) noexcept {
     kpi_IOLockUnlock(g.lock);
     if (!valid) return V2Result::kRejected;
 
+    /* The pins keep the buffers and their mappings. */
+    for (uint32_t i = 0; written && i < listed; ++i) {
+        const BoEntry &bo = *pinned[i];
+        if (written[i] && (bo.cpu_mapped || !g.d4_opt_enabled))
+            cpu_cache_clean_inv(bo.kvaddr, written[i] < bo.size_bytes ? written[i] : bo.size_bytes);
+    }
+
     /* 2. enqueue */
+    const bool desktop = display::owns_dual_presentation(job.owner);
     kpi_IOLockLock(q.lock);
-    const bool room = q.count < kQueueDepth;
+    const bool room = pectin_queue_room(q.count, desktop);
     if (room) {
         job.seqno = ++q.submitted;
         __atomic_store_n(&q.submitted_atomic, job.seqno, __ATOMIC_RELEASE);
@@ -2448,7 +2462,7 @@ V2Result submit_cl_v2(const ClJobReqV2 &req, uintptr_t owner, uint64_t *seqno) n
     job.owner = owner;
     mem_copy(&job.cl, &req.cl, sizeof(job.cl));
     for (uint32_t i = 0; i < req.bo_count && i < kV2MaxJobBos; ++i) job.bo_handles[i] = req.bo_handles[i];
-    return queue_job(job, seqno);
+    return queue_job(job, seqno, (req.flags & PECTIN_JOB_SYNC_WRITTEN) ? req.sync_bytes : nullptr);
 }
 
 V2Result submit_csd_v2(const PectinQueuedCsd &req, uintptr_t owner, uint64_t *seqno) noexcept {
