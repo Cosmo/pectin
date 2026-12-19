@@ -958,6 +958,30 @@ struct rv_cb_op {
     uint64_t value;
 };
 enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
+/* Handlers of a command buffer, in the order they were added. None may be lost: QuartzCore releases
+ * the surfaces of a frame in completed handlers, one for each. */
+struct rv_handlers { id *list; int n, cap; };
+static void rv_handlers_add(struct rv_handlers *h, id block) {
+    if (h->n == h->cap) {
+        h->cap = h->cap ? 2 * h->cap : 32;
+        h->list = realloc(h->list, (size_t)h->cap * sizeof(id));
+        if (!h->list) __builtin_trap();
+    }
+    h->list[h->n++] = [block copy];
+}
+static struct rv_handlers rv_handlers_take(struct rv_handlers *h) {
+    const struct rv_handlers taken = *h;
+    memset(h, 0, sizeof(*h));
+    return taken;
+}
+static void rv_handlers_free(struct rv_handlers h) {
+    for (int i = 0; i < h.n; ++i) [h.list[i] release];
+    free(h.list);
+}
+static void rv_handlers_run(struct rv_handlers h, id cb) {
+    for (int i = 0; i < h.n; ++i) pectin_invoke_block1(h.list[i], cb);
+    rv_handlers_free(h);
+}
 @class PectinV3DCommandBuffer;
 @interface PectinV3DCommandBuffer : NSObject {
 @public
@@ -967,10 +991,7 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
     NSUInteger _status;
     double _gpuDurationSec;
     NSString *_label;
-    id _schedHandlers[32];
-    int _schedCount;
-    id _doneHandlers[32];
-    int _doneCount;
+    struct rv_handlers _scheduled, _completed;
     /* encodeSignalEvent: values become visible when the command buffer completes, not at encode */
     id _sigEv[16];
     uint64_t _sigVal[16];
@@ -979,8 +1000,7 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
     int _presentRank; /* pectin_present_rank() of _presentTex: 2 = exact FB size, 1 = same-aspect >= FB */
     BOOL _cpuWrotePresent;
     id _userDict;
-    id _commitHandlers[8];
-    int _commitCount;
+    struct rv_handlers _committed;
     struct mfrp_ticket _renderTicket;
     char _rvErr[256];          /* first GPU work failure: status Error, -error describes it */
     double _gpuStart, _gpuEnd; /* host seconds (mach_absolute_time base) */
@@ -9667,9 +9687,9 @@ PECTIN_APP_FALLBACK("command buffer")
 }
 - (void)dealloc {
     mfrp_finish(&_renderTicket);
-    for (int i = 0; i < _schedCount; ++i) if (_schedHandlers[i]) [_schedHandlers[i] release];
-    for (int i = 0; i < _doneCount; ++i) if (_doneHandlers[i]) [_doneHandlers[i] release];
-    for (int i = 0; i < _commitCount; ++i) if (_commitHandlers[i]) [_commitHandlers[i] release];
+    rv_handlers_free(_scheduled);
+    rv_handlers_free(_completed);
+    rv_handlers_free(_committed);
     for (int i = 0; i < _sigCount; ++i) if (_sigEv[i]) [_sigEv[i] release];
     if (_label) [_label release];
     if (_presentTex) { [_presentTex release]; _presentTex = nil; }
@@ -9890,21 +9910,21 @@ static int gPectinCommitLog = 0;
     PECTIN_TRACE("cb addSched blk=%p st=%lu", block, (unsigned long)_status);
     if (!block) return;
     if (_status >= 3) { pectin_invoke_block1((id)block, self); return; }
-    if (_schedCount < 32) _schedHandlers[_schedCount++] = [(id)block copy];
+    rv_handlers_add(&_scheduled, (id)block);
 }
 - (void)addCompletedHandler:(void (^)(id))block {
     PECTIN_TRACE("cb addDone blk=%p st=%lu", block, (unsigned long)_status);
     if (!block) return;
     while (__atomic_load_n(&_rvOverlap, __ATOMIC_ACQUIRE)) usleep(100u);   /* committed, its GPU job still runs */
     if (_status >= 4) { pectin_invoke_block1((id)block, self); return; }
-    if (_doneCount < 32) _doneHandlers[_doneCount++] = [(id)block copy];
+    rv_handlers_add(&_completed, (id)block);
 }
 - (void)addCommittedHandler:(void (^)(id))block {
     if (!block) return;
     if (gIsWindowServer) { [self addCompletedHandler:block]; return; }
     /* applications: runs when the command buffer is committed (status Committed) */
-    if (_status >= 2 || _commitCount >= 8) { pectin_invoke_block1((id)block, self); return; }
-    _commitHandlers[_commitCount++] = [(id)block copy];
+    if (_status >= 2) { pectin_invoke_block1((id)block, self); return; }
+    rv_handlers_add(&_committed, (id)block);
 }
 - (void)encodeSignalEvent:(id)ev value:(uint64_t)val {
     rv_render_barrier(self);
@@ -10110,7 +10130,7 @@ static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, ui
  * the picture when its job is done, and this queue then completes the command buffer (status, completed handlers), so
  * WindowServer gives a window's or video's picture back no earlier than before. Word "overlap" in pectin_off: waits. */
 extern PectinDispatchQueue dispatch_queue_create(const char *label, void *attr);
-struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; int n; id done[32]; };
+struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; struct rv_handlers done; };
 static void rv_overlap_finish(void *ctx) {
     struct rv_overlap *o = ctx;
     const int ok = mfws_wait_job(o->seq);
@@ -10125,8 +10145,7 @@ static void rv_overlap_finish(void *ctx) {
         }
         __atomic_store_n(&cb->_status, (NSUInteger)(cb->_rvErr[0] ? 5 : 4), __ATOMIC_RELEASE);
         __atomic_store_n(&cb->_rvOverlap, 0, __ATOMIC_RELEASE);
-        for (int i = 0; i < o->n; ++i)
-            if (o->done[i]) { pectin_invoke_block1(o->done[i], cb); [o->done[i] release]; }
+        rv_handlers_run(o->done, cb);
         [cb release];
     }
     free(o);
@@ -10530,25 +10549,14 @@ static int pectin_present_timing_fd(void) {
          * itself ran in encode order on the encoders (synchronous V3D jobs), so the command
          * buffer then goes Scheduled -> Completed (or Error) below. */
         if (_status < 2) _status = 2;
-        int nc = _commitCount;
-        id localCommit[8];
-        for (int i = 0; i < nc; ++i) { localCommit[i] = _commitHandlers[i]; _commitHandlers[i] = nil; }
-        _commitCount = 0;
-        for (int i = 0; i < nc; ++i) { pectin_invoke_block1(localCommit[i], self); [localCommit[i] release]; }
+        rv_handlers_run(rv_handlers_take(&_committed), self);
         if (_gpuStart == 0.0) _gpuStart = _gpuEnd = rv_host_seconds();
     }
     int logIdx = (gPectinCommitLog < 8) ? ++gPectinCommitLog : 0;
-    id localSched[32];
-    int nSched = _schedCount;
-    for (int i = 0; i < nSched; ++i) { localSched[i] = _schedHandlers[i]; _schedHandlers[i] = nil; }
-    _schedCount = 0;
-    id localDone[32];
-    int nDone = _doneCount;
-    for (int i = 0; i < nDone; ++i) { localDone[i] = _doneHandlers[i]; _doneHandlers[i] = nil; }
-    _doneCount = 0;
+    const struct rv_handlers scheduled = rv_handlers_take(&_scheduled), completed = rv_handlers_take(&_completed);
     if (logIdx) {
         char tmp[128];
-        snprintf(tmp, sizeof(tmp), "commit #%d start sched=%d done=%d", logIdx, nSched, nDone);
+        snprintf(tmp, sizeof(tmp), "commit #%d start sched=%d done=%d", logIdx, scheduled.n, completed.n);
         pectin_public_log(tmp);
     }
     static NSUInteger gLastPresentNz = (NSUInteger)-1;
@@ -10817,12 +10825,7 @@ static int pectin_present_timing_fd(void) {
             [d release];
         }
     }
-    for (int i = 0; i < nSched; ++i) {
-        if (localSched[i]) {
-            pectin_invoke_block1(localSched[i], self);
-            [localSched[i] release];
-        }
-    }
+    rv_handlers_run(scheduled, self);
     static int sDefer = -1;
     if (sDefer < 0) sDefer = getenv("PECTIN_DEFER_DONE") ? 1 : 0;
     if (overlapJob) {
@@ -10830,8 +10833,7 @@ static int pectin_present_timing_fd(void) {
         if (o) {
             o->cb = [self retain];
             o->seq = overlapJob;
-            o->n = nDone;
-            for (int i = 0; i < nDone; ++i) o->done[i] = localDone[i];
+            o->done = completed;
             __atomic_store_n(&_rvOverlap, 1, __ATOMIC_RELEASE);
             dispatch_async_f(rv_overlap_queue(), o, rv_overlap_finish);
             [self release];
@@ -10842,16 +10844,12 @@ static int pectin_present_timing_fd(void) {
     if (sDefer) {
         /* experiment: completion handlers of this command buffer run after the NEXT commit */
         pectin_flush_deferred_done();
-        for (int i = 0; i < nDone; ++i) if (localDone[i]) pectin_defer_done(self, localDone[i]);
+        for (int i = 0; i < completed.n; ++i) pectin_defer_done(self, completed.list[i]);
+        free(completed.list);
         _status = 4;
     } else {
     _status = _rvErr[0] ? 5 /* MTLCommandBufferStatusError */ : 4;
-    for (int i = 0; i < nDone; ++i) {
-        if (localDone[i]) {
-            pectin_invoke_block1(localDone[i], self);
-            [localDone[i] release];
-        }
-    }
+    rv_handlers_run(completed, self);
     }
     if (logIdx) {
         char tmp[96];
@@ -10884,11 +10882,7 @@ static int pectin_present_timing_fd(void) {
         dispatch_group_enter(_rvCompletedGroup);
     }
     __atomic_store_n(&_status, (NSUInteger)2, __ATOMIC_RELEASE);
-    int nc = _commitCount;
-    id localCommit[8];
-    for (int i = 0; i < nc; ++i) { localCommit[i] = _commitHandlers[i]; _commitHandlers[i] = nil; }
-    _commitCount = 0;
-    for (int i = 0; i < nc; ++i) { pectin_invoke_block1(localCommit[i], self); [localCommit[i] release]; }
+    rv_handlers_run(rv_handlers_take(&_committed), self);
     for (int i = 0; i < _sigCount; ++i) {
         if (_sigEv[i]) {
             rv_event_signal((PectinV3DEvent *)_sigEv[i], _sigVal[i], YES);
@@ -10929,18 +10923,11 @@ static int pectin_present_timing_fd(void) {
         rv_present_drawable(d, _rvDrawableMode[i], _rvDrawableTime[i]);
         [d release];
     }
-    const int ns = _schedCount;
-    id localSched[32];
-    for (int i = 0; i < ns; ++i) { localSched[i] = _schedHandlers[i]; _schedHandlers[i] = nil; }
-    _schedCount = 0;
-    for (int i = 0; i < ns; ++i) if (localSched[i]) { pectin_invoke_block1(localSched[i], self); [localSched[i] release]; }
-    const int nd2 = _doneCount;
-    id localDone[32];
-    for (int i = 0; i < nd2; ++i) { localDone[i] = _doneHandlers[i]; _doneHandlers[i] = nil; }
-    _doneCount = 0;
+    rv_handlers_run(rv_handlers_take(&_scheduled), self);
+    const struct rv_handlers completed = rv_handlers_take(&_completed);
     __atomic_store_n(&_status, (NSUInteger)(_rvErr[0] ? 5 : 4), __ATOMIC_RELEASE);
     if (_rvCompletedGroup) dispatch_semaphore_signal(((PectinV3DCommandQueue *)_queue)->_rvSlots);
-    for (int i = 0; i < nd2; ++i) if (localDone[i]) { pectin_invoke_block1(localDone[i], self); [localDone[i] release]; }
+    rv_handlers_run(completed, self);
     if (_rvCompletedGroup) dispatch_group_leave(_rvCompletedGroup);
 }
 - (NSUInteger)status { return __atomic_load_n(&_status, __ATOMIC_ACQUIRE); }

@@ -56,6 +56,16 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
           "render target writes reach only the requested mip");
     [enc endEncoding];
   }
+  /* QuartzCore adds a completed handler for every surface of a frame. */
+  id<MTLCommandBuffer> many = [[dev newCommandQueue] commandBuffer];
+  __block int scheduledRuns = 0, completedRuns = 0, inOrder = 1;
+  for (int i = 0; i < 100; ++i) {
+    [many addScheduledHandler:^(id<MTLCommandBuffer> b) { (void)b; ++scheduledRuns; }];
+    [many addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; inOrder &= completedRuns++ == i; }];
+  }
+  [many commit]; [many waitUntilCompleted];
+  CHECK(scheduledRuns == 100 && completedRuns == 100 && inOrder, "every command buffer handler runs once, in order (%d, %d)",
+        scheduledRuns, completedRuns);
   CHECK(![dev supportsFamily:MTLGPUFamilyApple1], "Apple1 unavailable");
   CHECK(![dev supportsFamily:MTLGPUFamilyMac2] && ![dev supportsFamily:MTLGPUFamilyCommon3] &&
         [dev supportsFamily:MTLGPUFamilyCommon1], "Common1 only");
