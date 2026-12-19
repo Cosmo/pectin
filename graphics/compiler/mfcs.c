@@ -7116,7 +7116,6 @@ mfcs_invalidate_bo(uint32_t handle)
    if (!handle)
       return;
    pthread_mutex_lock(&g_lock);
-   rp_wait_handle_locked(handle);
    shadow_cache_invalidate_locked(handle, 0);
    pthread_mutex_unlock(&g_lock);
 }

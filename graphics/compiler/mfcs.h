@@ -443,7 +443,8 @@ void mfrp_pass_abort(struct mfrp_pass *pass);
 uint32_t mfrp_debug_last_vb_stride(void);
 
 /* Evict any cached UIF shadow copies referencing 'handle' (call before freeing a BO
- * or when external writes modify a BO whose generation isn't updated). */
+ * or when external writes modify a BO whose generation isn't updated).
+ * Passes that were submitted keep the copies they use. */
 void mfcs_invalidate_bo(uint32_t handle);
 
 /* Per-frame phase timing snapshot (accumulated since the previous mfcs_perf_take). */

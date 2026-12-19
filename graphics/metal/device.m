@@ -3791,6 +3791,12 @@ static int rv_tex_from(RvTex *t, PectinV3DTexture *tex, PectinV3DSamplerState *s
  * ========================================================================= */
 /* FREE_BO drops the kernel handle but cannot remove the user's IOKit
  * mapping. Unmap with the original memory type and address first. */
+extern void mfws_flush(void);
+/* The kernel frees a buffer when the last submitted job that uses it ends. */
+static void rv_release_bo(mach_port_t conn, uint32_t handle) {
+    uint64_t h = handle;
+    IOConnectCallScalarMethod(conn, 3, &h, 1, NULL, NULL);
+}
 static void rv_unmap_owned_bo(mach_port_t conn, uint32_t handle, mach_vm_address_t addr) {
     kern_return_t kr = IOConnectUnmapMemory64(conn, handle, mach_task_self(), addr);
     if (kr != KERN_SUCCESS) {
@@ -3858,7 +3864,7 @@ PECTIN_RESOLVE_FALLBACK
                 rv_note_alloc((int64_t)_length);
                 return self;
             }
-            uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL);
+            rv_release_bo(_conn, _boHandle);
             _boHandle = 0; _gpuVa = 0;
         }
     }
@@ -3888,14 +3894,14 @@ PECTIN_RESOLVE_FALLBACK
     if (_mirHandle) {
         mfrp_wait_resource(_mirHandle);
         if (_mirMap) IOConnectUnmapMemory64(gDev.conn, _mirHandle, mach_task_self(), (mach_vm_address_t)(uintptr_t)_mirMap);
-        uint64_t fh = _mirHandle; IOConnectCallScalarMethod(gDev.conn, 3, &fh, 1, NULL, NULL);
+        rv_release_bo(gDev.conn, _mirHandle);
         _mirHandle = 0; _mirVa = 0; _mirMap = NULL;
     }
     if (_iosurface) {
         /* the surface's memory: drop the V3D import, unlock, release; nothing to free */
         if (_boHandle && _conn) {
             mfcs_invalidate_bo(_boHandle);
-            uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL);
+            rv_release_bo(_conn, _boHandle);
         }
         _boHandle = 0; _gpuVa = 0; _contents = NULL;
         IOSurfaceUnlock(_iosurface, _ioLockOpts, NULL);
@@ -3917,7 +3923,7 @@ PECTIN_RESOLVE_FALLBACK
     } else if (_boHandle && _conn) {
         mfrp_wait_resource(_boHandle);
         if (_ownedBoMap) rv_unmap_owned_bo(_conn, _boHandle, _ownedBoMap);
-        uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL);
+        rv_release_bo(_conn, _boHandle);
     } else if (_contents) {
         free(_contents); _contents = NULL;
     }
@@ -4118,7 +4124,7 @@ PECTIN_RESOLVE_FALLBACK
         retire_texture(self);
         if (_csMirH && _conn) {
             if (_csMirMap) IOConnectUnmapMemory64(_conn, _csMirH, mach_task_self(), (mach_vm_address_t)(uintptr_t)_csMirMap);
-            uint64_t fh = _csMirH; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL);
+            rv_release_bo(_conn, _csMirH);
         }
         [_viewOf release];
         if (_label) [_label release];
@@ -4132,17 +4138,17 @@ PECTIN_RESOLVE_FALLBACK
     retire_texture(self);
     if (_depthBuf) { free(_depthBuf); _depthBuf = NULL; }
     int hadBo = (_boHandle != 0);
-    if (_uifBoHandle && _conn) { uint64_t fh = _uifBoHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL); _uifBoHandle = 0; _uifGpuVa = 0; }
+    if (_uifBoHandle && _conn) { rv_release_bo(_conn, _uifBoHandle); _uifBoHandle = 0; _uifGpuVa = 0; }
     if (_csMirH && _conn) {
         mfrp_wait_resource(_csMirH);
         if (_csMirMap) IOConnectUnmapMemory64(_conn, _csMirH, mach_task_self(), (mach_vm_address_t)(uintptr_t)_csMirMap);
-        uint64_t fh = _csMirH; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL); _csMirH = 0; _csMirVa = 0; _csMirMap = NULL;
+        rv_release_bo(_conn, _csMirH); _csMirH = 0; _csMirVa = 0; _csMirMap = NULL;
     }
     if (_boHandle && _conn) {
         mfcs_invalidate_bo(_boHandle);
         /* mfws_flush above has retired draws using this texture. */
         if (_ownedBoMap) rv_unmap_owned_bo(_conn, _boHandle, _ownedBoMap);
-        uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL); _boHandle = 0; _gpuVa = 0;
+        rv_release_bo(_conn, _boHandle); _boHandle = 0; _gpuVa = 0;
     }
     /* the surface may die with its last texture and its ID be used again */
     rv_tex_damage_all(self);

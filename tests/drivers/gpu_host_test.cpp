@@ -5,6 +5,7 @@
 #include "conversion.hpp"
 #include "diagnostics.hpp"
 #include "address_index.hpp"
+#include "buffer_use.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -489,7 +490,24 @@ static void independence() {
     assert(!pectin_disjoint_jobs(a, n, b, 1));
 }
 
+static void releases() {
+    pectin::v3d::BufferUse idle{};
+    assert(!idle.released() && idle.release() && idle.released());
+
+    pectin::v3d::BufferUse busy{};
+    assert(busy.pin() && busy.pin());
+    assert(!busy.release() && busy.released());
+    assert(!busy.unpin());
+    assert(busy.unpin() && !busy.users());
+
+    pectin::v3d::BufferUse kept{};
+    assert(kept.pin() && !kept.unpin() && !kept.users());
+    for (unsigned i = 0; i < 255; ++i) assert(kept.pin());
+    assert(!kept.pin() && kept.users() == 255);
+}
+
 int main() {
+    releases();
     independence();
     converted_sources();
     completions();

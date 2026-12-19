@@ -5,6 +5,7 @@
 #include "display_mapping.hpp"
 #include "conversion.hpp"
 #include "address_index.hpp"
+#include "buffer_use.hpp"
 #include "recovery.hpp"
 #include "platform.hpp"
 #include "vc_mailbox.hpp"
@@ -154,7 +155,7 @@ struct BoEntry {
     bool used;
     uint8_t kind;
     bool prepared;
-    uint8_t pins;   /* uAPI v2: queued/running jobs that reference this BO */
+    BufferUse use;  /* uAPI v2: queued/running jobs that reference this BO */
     bool cpu_mapped;           /* Mapped through IOSurface or IOConnectMapMemory. */
     bool tile_scratch_cleaned; /* Initial cache clean completed for GPU-only tile scratch. */
     uint32_t handle;
@@ -850,6 +851,17 @@ bool destroy_bo_locked(uint32_t handle) noexcept {
     return true;
 }
 
+/* Ends one use of the buffer, which may free it. A blocked reset leaves the memory to the GPU. */
+void unpin_bo_locked(BoEntry &bo) noexcept {
+    if (bo.use.unpin() && !g.recovery.blocked()) (void)destroy_bo_locked(bo.handle);
+}
+
+/* The client's buffer, unless the client has released it. */
+BoEntry *owned_bo_locked(uint32_t handle, uintptr_t owner) noexcept {
+    BoEntry *bo = find_bo_locked(handle);
+    return bo && bo->owner == owner && !bo->use.released() ? bo : nullptr;
+}
+
 bool submit_tfu_locked(const TfuJobReq &req, uint64_t *elapsed_us) noexcept {
     if (!begin_job_locked()) return false;
     clear_irq_state(0u, kHubIntTfuC | kHubIntMmuErr);
@@ -1505,7 +1517,7 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
 
     auto &target = targets[port][buffer];
     BoEntry *dst = nullptr;
-    if (src && src->pins < 0xffu && static_cast<uint64_t>(src_pitch) * height <= src->size_bytes) {
+    if (src && static_cast<uint64_t>(src_pitch) * height <= src->size_bytes && src->use.pin()) {
         if (target.handle != 0u && (target.phys != phys || target.size < bytes)) {
             (void)destroy_bo_locked(target.handle);
             target = {};
@@ -1526,7 +1538,6 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
         return CopyResult::Mapping;
     }
     const uint32_t source_handle = src->handle;
-    ++src->pins;
     TfuJobReq req{};
     req.iia = src->gpu_va;
     req.iis = src_pitch >> 2;
@@ -1541,7 +1552,7 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
     if (src) {
         // A failed copy was stopped by a reset. Keep its source only if that reset did not finish.
         if (ok || !g.recovery.blocked()) {
-            --src->pins;
+            unpin_bo_locked(*src);
             if (temporary) (void)destroy_bo_locked(source_handle);
         }
     }
@@ -1565,9 +1576,10 @@ bool destroy_bo(uint32_t handle, uintptr_t owner) noexcept {
     if (!g.online || owner == kKernelOwner) return false;
     const bool hw_held = lock_for_release(owner);
     /* Only the creating client may free a BO; kernel BOs (OOM overflow, FB) never.
-     * A BO pinned by a queued or running v2 job cannot be freed until it retires. */
-    BoEntry *bo = find_bo_locked(handle);
-    const bool ok = bo && bo->owner == owner && bo->pins == 0u && !g.recovery.blocked() && destroy_bo_locked(handle);
+     * A BO that a queued or running v2 job uses is freed when the last one retires. */
+    BoEntry *bo = owned_bo_locked(handle, owner);
+    bool ok = bo && !g.recovery.blocked();
+    if (ok && bo->use.release()) ok = destroy_bo_locked(handle);
     kpi_IOLockUnlock(g.lock);
     if (hw_held) kpi_IOLockUnlock(g.hw_lock);
     return ok;
@@ -1580,10 +1592,10 @@ uint32_t release_owner(uintptr_t owner) noexcept {
     const bool hw_held = lock_for_release(owner);
     for (uint32_t i = 0; i < kMaxBos; ++i) {
         if (!g.bos[i].used || g.bos[i].owner != owner) continue;
-        if (g.bos[i].pins != 0u || g.recovery.blocked()) {
+        if (g.bos[i].use.users() != 0u || g.recovery.blocked()) {
             /* quiesce timed out: the GPU may still use it, so leak rather than free */
             klog("[pectin:gpu] release_owner: BO %u still pinned (%u), leaked\n",
-                 g.bos[i].handle, g.bos[i].pins);
+                 g.bos[i].handle, g.bos[i].use.users());
             continue;
         }
         if (destroy_bo_locked(g.bos[i].handle)) ++freed;
@@ -1596,8 +1608,7 @@ uint32_t release_owner(uintptr_t owner) noexcept {
 IOMemoryDescriptor *retain_bo_memory(uint32_t handle, uintptr_t owner) noexcept {
     if (!g.online) return nullptr;
     kpi_IOLockLock(g.lock);
-    BoEntry *bo = find_bo_locked(handle);
-    if (bo && bo->owner != owner) bo = nullptr;
+    BoEntry *bo = owned_bo_locked(handle, owner);
     IOMemoryDescriptor *md = nullptr;
     if (bo) {
         bo->cpu_mapped = true;
@@ -1613,12 +1624,11 @@ IOMemoryDescriptor *retain_bo_memory(uint32_t handle, uintptr_t owner) noexcept 
 bool codec_pin(uint32_t handle, uintptr_t owner, size_t need, CodecPin &out) noexcept {
     if (!g.online || owner == kKernelOwner) return false;
     kpi_IOLockLock(g.lock);
-    BoEntry *bo = find_bo_locked(handle);
-    const bool ok = bo && bo->owner == owner && bo->kind == kBoKindAlloc && bo->prepared && bo->mem &&
-                    bo->kvaddr && !bo->codec && bo->pins < 0xffu && bo->size_bytes >= need;
+    BoEntry *bo = owned_bo_locked(handle, owner);
+    const bool ok = bo && bo->kind == kBoKindAlloc && bo->prepared && bo->mem &&
+                    bo->kvaddr && !bo->codec && bo->size_bytes >= need && bo->use.pin();
     if (ok) {
         bo->codec = true;
-        ++bo->pins;
         out = {handle, reinterpret_cast<IOMemoryDescriptor *>(bo->mem), bo->kvaddr, bo->size_bytes,
                &bo->cpu_mapped};
     }
@@ -1634,7 +1644,7 @@ void codec_unpin(CodecPin &pin, bool abandon) noexcept {
             bo->owner = kKernelOwner;
         } else {
             bo->codec = false;
-            --bo->pins;
+            unpin_bo_locked(*bo);
         }
     }
     kpi_IOLockUnlock(g.lock);
@@ -1644,8 +1654,8 @@ void codec_unpin(CodecPin &pin, bool abandon) noexcept {
 bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept {
     if (!g.online) return false;
     kpi_IOLockLock(g.lock);
-    BoEntry *bo = find_bo_locked(handle);
-    const bool ok = (bo != nullptr && bo->owner == owner && bo->kvaddr != nullptr);
+    BoEntry *bo = owned_bo_locked(handle, owner);
+    const bool ok = (bo != nullptr && bo->kvaddr != nullptr);
     if (!ok) {
         kpi_IOLockUnlock(g.lock);
         return false;
@@ -1658,13 +1668,12 @@ bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept {
     }
     void *const kvaddr = bo->kvaddr;
     const size_t size_bytes = bo->size_bytes;
-    if (bo->pins < 0xffu) {
-        ++bo->pins;
+    if (bo->use.pin()) {
         kpi_IOLockUnlock(g.lock);
         cpu_cache_clean_inv(kvaddr, size_bytes);
         kpi_IOLockLock(g.lock);
         BoEntry *bo2 = find_bo_locked(handle);
-        if (bo2 && bo2->pins) --bo2->pins;
+        if (bo2) unpin_bo_locked(*bo2);
         kpi_IOLockUnlock(g.lock);
     } else {
         cpu_cache_clean_inv(kvaddr, size_bytes);
@@ -1676,7 +1685,7 @@ bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept {
 namespace {
 
 bool owner_can_reference_bo_locked(const BoEntry &bo, uintptr_t owner, bool allow_fb) noexcept {
-    if (!bo.used) return false;
+    if (!bo.used || bo.use.released()) return false;
     if (owner == kKernelOwner) return true;
     if (bo.owner == owner) return true;
     /* Only the shared scanout FB BOs (never internal OOM overflow pool BOs!) may be referenced:
@@ -1949,7 +1958,7 @@ bool ensure_queue() noexcept {
 void unpin_locked(const QueuedJob &j) noexcept {
     for (uint32_t i = 0; i < j.bo_count; ++i) {
         BoEntry *bo = find_bo_locked(j.bo_handles[i]);
-        if (bo && bo->pins) --bo->pins;
+        if (bo) unpin_bo_locked(*bo);
     }
 }
 
@@ -2380,16 +2389,15 @@ V2Result queue_job(QueuedJob &job, uint64_t *seqno) noexcept {
     uint32_t held = 0u;   /* counted one by one: a handle may be listed more than once */
     for (; valid && held < job.bo_count; ++held) {
         BoEntry *bo = find_bo_locked(job.bo_handles[held]);
-        if (!bo || !owner_can_reference_bo_locked(*bo, job.owner, true) || bo->pins == 0xffu) {
+        if (!bo || !owner_can_reference_bo_locked(*bo, job.owner, true) || !bo->use.pin()) {
             valid = false;
             break;
         }
         job.private_memory &= bo->kind == kBoKindAlloc && bo->owner == job.owner;
         pinned[held] = bo;
-        ++bo->pins;
     }
     if (!valid) {
-        while (held) --pinned[--held]->pins;
+        while (held) unpin_bo_locked(*pinned[--held]);
     }
     kpi_IOLockUnlock(g.lock);
     if (!valid) return V2Result::kRejected;
