@@ -12207,7 +12207,7 @@ typedef struct {
 static int rv_ws_air_fs(const char *fn) {
     static const char *const k[] = { "glass_background_", "glass_foreground_", "displacement_map_l",
                                      "chromatic_aberration_l", "chromatic_aberration_map_l", "simple_rim_l",
-                                     "rim_outline_l" };
+                                     "rim_outline_l", "variable_blur_frag_l" };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i) if (pectin_has_prefix(fn, k[i])) return 1;
     return 0;
 }
