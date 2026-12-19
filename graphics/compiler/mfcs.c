@@ -7248,7 +7248,9 @@ perf_frames_log(const struct mf_perf_counters *c)
    if (traced) {
       /* the events of the traced frame, in order: J<w>x<h>/h<target handle>/d<draws>/L<load>/r<rendered px>:<us>
        * (render job, waited alone), C<kernel>:<us> (compute), T<us> (shadow TFU), F<us> (a wait for mfws work),
-       * H<w>x<h>/f<pixel format>/<r: reused, n: new>/k<kept textures>/m<heap MiB> (heap texture) */
+       * H<w>x<h>/f<pixel format>/<r: reused, n: new>/k<kept textures>/m<heap MiB> (heap texture),
+       * W<textures>/<w>x<h>/<shader> (a wait because the CPU needs the memory), N<shaders>/i<QPU instructions>
+       * (a shader pass's draw), G<w>x<h>/c<copies us>:<us> (that pass, run alone) */
       static char tb[8192 + 16];
       size_t tn = mf_perf_trace_take(tb + 6, sizeof(tb) - 7);
       memcpy(tb, "trace ", 6);
@@ -7762,6 +7764,18 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
    if (rp_queues(ps) && tracked && ps->nrt == 1 &&
        !ps->zs_on && ps->samples == 1 && ps->layers == 1 && ps->njobs == 1) {
       if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
+#if PECTIN_GRAPHICS_DIAGNOSTICS
+      /* A traced pass runs alone, so that its copies and its job can be timed apart. */
+      const bool traced = mf_perf_tracing();
+      uint64_t start = mf_perf_now_ns(), copies = 0;
+      if (traced) {
+         rp_drain_locked();
+         start = mf_perf_now_ns();
+         if (!rp_copies_ok(ps)) __atomic_store_n(&ps->ticket->failed, 1, __ATOMIC_RELEASE);
+         copies = mf_perf_now_ns() - start;
+         start += copies;
+      }
+#endif
       ps->receipt = mf_iokit_submit_cl_async(g_kio_used, sub, &ps->post_sync);
       if (!ps->receipt) {
          rp_mark_store(ps, false);
@@ -7778,6 +7792,13 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
       if (g_log) logf_("mfrp: submitted with %u pending renders", (unsigned)in_flight_count);
 #endif
       ++g_kio_used->render_pending;
+#if PECTIN_GRAPHICS_DIAGNOSTICS
+      if (traced) {
+         mf_iokit_wait_seqno(g_kio_used, ps->receipt);
+         mf_perf_trace("G%ux%u/c%llu:%llu", ps->width, ps->height, (unsigned long long)(copies / 1000u),
+                       (unsigned long long)((mf_perf_now_ns() - start) / 1000u));
+      }
+#endif
       return true;
    }
    bool ok = g_dev.ops->submit_cl(g_dev.backend, sub);
@@ -8461,6 +8482,8 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
                        (unsigned)p->qc_fixed_position, b, p->attr_off[0], p->layout[b].stride, p->attr_comps[0],
                        p->name);
       }
+      else
+         mf_perf_trace("N%s/i%u", p->name, v->rp.fs.qpu_count);
       for (unsigned t = 0; t < MFCS_MAX_TEXTURES; ++t) {
          const struct mfcs_texture *bt = &st->fs.textures[t];
          if (!(p->fs.tex_mask & (1u << t)) || !bt->handle || bt->width < 1280 || bt->height < 720)
