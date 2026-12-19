@@ -78,13 +78,14 @@ iokit_probe(struct mf_iokit *k, FILE *log)
    return true;
 }
 
-/* Buffers written by queued jobs, oldest first. 'done': every job up to it has finished. 'dropped': the
- * newest job whose entry had to make room, so any buffer may depend on it. */
+/* Buffers written by queued jobs, oldest first. 'done': every job up to it has finished. 'unsure': the
+ * newest job known to have failed or timed out, so only the kernel can tell how the jobs up to it ended.
+ * 'dropped': the newest job whose entry had to make room, so any buffer may depend on it. */
 static struct {
    pthread_mutex_t lock;
    struct { uint32_t handle; uint64_t seqno; } job[64];
    uint32_t count;
-   uint64_t done, dropped;
+   uint64_t done, unsure, dropped;
 } g_writes = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 static void
@@ -94,9 +95,11 @@ writes_remove_locked(uint32_t i)
 }
 
 static void
-writes_finished(uint64_t seqno)
+writes_finished(uint64_t seqno, uint64_t failed)
 {
    pthread_mutex_lock(&g_writes.lock);
+   if (failed > g_writes.unsure)
+      g_writes.unsure = failed;
    if (seqno > g_writes.done)
       g_writes.done = seqno;
    for (uint32_t i = g_writes.count; i--;)
@@ -122,10 +125,16 @@ mf_iokit_note_write(uint32_t handle, uint64_t seqno)
    pthread_mutex_unlock(&g_writes.lock);
 }
 
-/* v2: wait for a seqno; true if it retired and did not fail on the GPU. */
+/* v2: wait for a seqno; true if it retired and did not fail on the GPU. Jobs end in order and each answer
+ * says how far the queue has come, so most waits need no call. */
 static bool
 v2_wait(struct mf_iokit *k, uint64_t seqno)
 {
+   pthread_mutex_lock(&g_writes.lock);
+   const bool succeeded = seqno > g_writes.unsure && seqno <= g_writes.done;
+   pthread_mutex_unlock(&g_writes.lock);
+   if (succeeded)
+      return true;
    uint64_t in[3] = { seqno, k->wait_timeout_us, PECTIN_WAIT_RELEASE }, out[5] = { 0 };
    uint32_t no = 5;
    const uint64_t t0 = mf_perf_now_ns();
@@ -133,9 +142,10 @@ v2_wait(struct mf_iokit *k, uint64_t seqno)
    mf_perf_record_kcall(MF_PERF_K_WAIT, mf_perf_now_ns() - t0, 0);
    if (kr != KERN_SUCCESS) {
       k->last_kr = kr;
+      writes_finished(0, seqno);
       return false;
    }
-   writes_finished(seqno);
+   writes_finished(out[0] > seqno ? out[0] : seqno, out[2]);
    if (out[2] == seqno) {   /* last_failed */
       k->last_kr = 0xe00002ca; /* kIOReturnIOError, as v1 reports a GPU failure */
       return false;

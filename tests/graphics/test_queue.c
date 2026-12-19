@@ -13,6 +13,7 @@ static kern_return_t fake_scalar(mach_port_t, uint32_t, const uint64_t *, uint32
 static char calls[256];            /* R render, T queued copy, t direct copy, S sync, W wait */
 static uint64_t submitted, waited; /* the last job, and the last one waited for */
 static kern_return_t wait_result;
+static uint64_t completed, last_failed; /* what the kernel says about the whole queue */
 static int busy;                     /* submissions the kernel still refuses */
 static PectinQueuedCl job;          /* the last render job */
 
@@ -45,6 +46,10 @@ fake_scalar(mach_port_t conn, uint32_t method, const uint64_t *in, uint32_t nin,
    if (method != PECTIN_WAIT_SEQNO)
       return KERN_SUCCESS;
    waited = in[0];
+   if (wait_result == KERN_SUCCESS) {
+      out[0] = completed;
+      out[2] = last_failed;
+   }
    return wait_result;
 }
 
@@ -128,6 +133,25 @@ int main(void)
    busy = 100;
    CHECK(!render(7, true) && waited == 1002 && io.last_kr == (uint32_t)kIOReturnBusy);
    busy = 0;
+
+   /* one answer covers all jobs that have ended, but not the failed one and those before it */
+   completed = 1100;
+   last_failed = 1050;
+   calls[0] = 0;
+   CHECK(mf_iokit_wait_seqno(&io, 1060) && !strcmp(calls, "W"));
+   CHECK(mf_iokit_wait_seqno(&io, 1051) && mf_iokit_wait_seqno(&io, 1100) && !strcmp(calls, "W"));
+   CHECK(!mf_iokit_wait_seqno(&io, 1050) && !strcmp(calls, "WW") && waited == 1050);
+   CHECK(mf_iokit_wait_seqno(&io, 1049) && !strcmp(calls, "WWW"));
+   CHECK(mf_iokit_wait_seqno(&io, 1101) && !strcmp(calls, "WWWW"));
+
+   /* after a timeout the kernel may have cancelled the job, which its queue does not report as failed */
+   wait_result = kIOReturnTimeout;
+   CHECK(!mf_iokit_wait_seqno(&io, 1110) && !strcmp(calls, "WWWWW"));
+   wait_result = KERN_SUCCESS;
+   completed = 1120;
+   CHECK(mf_iokit_wait_seqno(&io, 1115) && mf_iokit_wait_seqno(&io, 1120) && !strcmp(calls, "WWWWWW"));
+   wait_result = kIOReturnAborted;
+   CHECK(!mf_iokit_wait_seqno(&io, 1110) && waited == 1110);
    puts("PASS queued jobs run in order and only the CPU waits for them");
    return 0;
 }
