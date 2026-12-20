@@ -89,10 +89,8 @@ static void commands() {
     assert(write.word[0] == 1 && write.word[1] == 1 && write.word[12] == 0);
     const auto cq = create(Queue::completion, 64, page);
     const auto sq = create(Queue::submission, 64, list);
-    assert(cq.word[0] == 5 && cq.word[10] == 0x3f0001 && cq.word[11] == 1);
+    assert(cq.word[0] == 5 && cq.word[10] == 0x3f0001 && cq.word[11] == 3);   // IEN on vector 0
     assert(sq.word[0] == 1 && sq.word[10] == cq.word[10] && sq.word[11] == 0x10001);
-    assert(create(Queue::completion, 64, page, true).word[11] == 3);   // IEN on vector 0
-    assert(create(Queue::submission, 64, list, true).word[11] == 0x10001);
     assert(request_pair().word[10] == 7 && !request_pair().word[11]);
     assert(doorbell(0, Queue::submission, 4) == 0x1000);
     assert(doorbell(0, Queue::completion, 4) == 0x1004);
@@ -253,9 +251,9 @@ static void startup() {
     struct Registers {
         unsigned count{};
         void wr32(unsigned offset, unsigned word) {
-            const unsigned offsets[] = {12, 20, 36, 40, 44, 48, 52, 20};
-            const unsigned values[] = {~0u, 0, 0x1f001f, 0x1000, 16, 0x2000, 17, 0x460001};
-            assert(count < 8 && offset == offsets[count] && word == values[count]);
+            const unsigned offsets[] = {20, 36, 40, 44, 48, 52, 20};   // no INTMS (12) with MSI-X
+            const unsigned values[] = {0, 0x1f001f, 0x1000, 16, 0x2000, 17, 0x460001};
+            assert(count < 7 && offset == offsets[count] && word == values[count]);
             ++count;
         }
     };
@@ -265,7 +263,7 @@ static void startup() {
         bool published = false;
         auto wait = [&](bool enabled) {
             assert(enabled == (steps == 1) && enabled == published);
-            assert(regs.count == (enabled ? 8u : 2u));
+            assert(regs.count == (enabled ? 7u : 1u));   // INTMS stays untouched with MSI-X
             return ++steps != fail;
         };
         auto prepare = [&](unsigned id) -> QueueAddresses {
@@ -274,11 +272,11 @@ static void startup() {
             return {0x1000001000, 0x1100002000};
         };
         auto barrier = [&] {
-            assert(regs.count == 7 && steps == 1 && allocations == 1);
+            assert(regs.count == 6 && steps == 1 && allocations == 1);
             published = true;
         };
         auto submit = [&](const Command &cmd) {
-            assert(published && regs.count == 8);
+            assert(published && regs.count == 7);
             if (steps == 2) {
                 assert(cmd.word[0] == 9 && cmd.word[10] == 7 && !cmd.word[11]);
             } else {

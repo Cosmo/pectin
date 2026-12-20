@@ -126,7 +126,6 @@ struct HostMemory {
 
 struct NvmeDriver {
     bool online;
-    bool msix;            /* completions signal MSI-X vector 0 through MIP1 */
     IOSimpleLock *irq_lock;
     bool irq_pending;     /* an interrupt arrived since the waiter last looked (irq_lock) */
     uint64_t interrupts;
@@ -256,14 +255,13 @@ struct QueuePort {
         platform::dsb_st();
     }
 
-    // With MSI-X the caller sleeps until the completion interrupt, as IONVMeController does.
+    // The caller sleeps until the completion interrupt, as IONVMeController does.
     const volatile protocol::Completion *wait(uint16_t slot, bool phase) noexcept {
         auto *entry = pair.cq_dma.as<volatile protocol::Completion>() + slot;
         const auto ready = [&]() noexcept {
             platform::dsb_ld();
             return bool(entry->status & 1u) == phase;
         };
-        if (!driver.msix) return platform::wait_us_until(timeout, 1u, ready) ? entry : nullptr;
         uint64_t now = 0, span = 0;
         kpi_clock_get_uptime(&now);
         kpi_nanoseconds_to_absolutetime(timeout * 1000ULL, &span);
@@ -459,7 +457,7 @@ bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
     const auto submit = [&](const protocol::Command &cmd) {
         return admin_command(driver, cmd, 1000000);
     };
-    if (!protocol::start(driver.bar0, wait, prepare, platform::dsb_st, submit, driver.msix)) return false;
+    if (!protocol::start(driver.bar0, wait, prepare, platform::dsb_st, submit)) return false;
     driver.needs_reset = false;
     return true;
 }
@@ -1135,15 +1133,13 @@ bool register_nvme() noexcept {
     drv->db_stride_bytes = timing.stride;
     drv->timeout_ms = timing.timeout_ms;
 
-    drv->msix = setup_msix(*drv);
-    if (!drv->msix) klog("[pectin:nvme] MSI-X not set up, polling for completions\n");
-    const bool started = enable_controller_and_create_ioq(*drv);
-    // The admin commands of a working start each raise the vector. Without them, poll.
-    if (started && drv->msix && !__atomic_load_n(&drv->interrupts, __ATOMIC_RELAXED)) {
-        drv->msix = false;
-        klog("[pectin:nvme] no MSI-X interrupt arrived, polling for completions\n");
+    // Every Pi 5 family tree routes PCIe1's MSIs to MIP1; without them NVMe stays off.
+    if (!setup_msix(*drv)) {
+        klog("[pectin:nvme] MSI-X could not be set up, NVMe stays off\n");
+        cleanup_driver(drv);
+        return false;
     }
-    if (!started || !nvme_identify_and_smart(*drv)) {
+    if (!enable_controller_and_create_ioq(*drv) || !nvme_identify_and_smart(*drv)) {
         klog("[pectin:nvme] NVMe controller init/Identify failed\n");
         cleanup_driver(drv);
         return false;
@@ -1158,14 +1154,13 @@ bool register_nvme() noexcept {
     g_nvme = drv;
 
     klog("[pectin:nvme] Online! PCIe1 Gen%u x%u %04x:%04x '%s' fw=%s %llu blks x %uB (%llu MiB) TRIM=%u HMB=%u/%u "
-         "SMART=%u temp=%uC %s\n",
+         "SMART=%u temp=%uC MSI-X\n",
          drv->info.pcie_gen, drv->info.pcie_width, drv->info.vendor_id, drv->info.device_id, drv->info.model,
          drv->info.firmware, drv->info.total_blocks, drv->info.sector_bytes,
          (drv->info.total_blocks * drv->info.sector_bytes) >> 20, drv->info.supports_trim ? 1u : 0u,
          static_cast<uint32_t>(drv->info.hmb_bytes / protocol::page_size), drv->info.hmpre_pages,
          drv->info.smart.valid ? 1u : 0u,
-         drv->info.smart.temperature_k > 273u ? (drv->info.smart.temperature_k - 273u) : 0u,
-         drv->msix ? "MSI-X" : "polled");
+         drv->info.smart.temperature_k > 273u ? (drv->info.smart.temperature_k - 273u) : 0u);
 
     const int pci_krc = kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOPCIFamily");
     const bool has_pci = (pci_krc == 0) &&
@@ -1260,8 +1255,7 @@ bool register_nvme() noexcept {
     kpi_IORegistryEntry_setPropStr(prov, "Chipset Name", "BCM2712 PCIe1 NVMe");
     kpi_IORegistryEntry_setPropStr(prov, "Physical Interconnect", "PCI-Express");
     kpi_IORegistryEntry_setPropStr(prov, "Physical Interconnect Location", "Internal");
-    // How commands complete, and how many completion interrupts arrived so far.
-    kpi_IORegistryEntry_setPropStr(prov, "PectinCompletionMode", drv->msix ? "MSI-X" : "polled");
+    // Completion interrupts so far, refreshed with the SMART values.
     kpi_IORegistryEntry_setPropU64(prov, "PectinCompletionInterrupts",
                                    __atomic_load_n(&drv->interrupts, __ATOMIC_RELAXED), 64u);
     kpi_IORegistryEntry_setPropStr(prov, "Model", drv->info.model);

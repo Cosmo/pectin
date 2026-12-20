@@ -29,13 +29,13 @@ constexpr Command request_pair() noexcept {
     return c;
 }
 
-// A completion queue with interrupts signals MSI-X vector 0, which the admin queue shares.
-constexpr Command create(Queue kind, uint32_t depth, uint64_t address, bool interrupts = false) noexcept {
+// The completion queue signals MSI-X vector 0, which the admin queue shares.
+constexpr Command create(Queue kind, uint32_t depth, uint64_t address) noexcept {
     const bool sq = kind == Queue::submission;
     Command c{{sq ? 0x01u : 0x05u}};
     c.pair(6, address);
     c.word[10] = ((depth - 1) << 16) | 1;
-    c.word[11] = sq ? (1u << 16) | 1 : (interrupts ? 2u : 0u) | 1; // CQ 1 for SQ 1, contiguous
+    c.word[11] = sq ? (1u << 16) | 1 : 3u; // CQ 1 for SQ 1, contiguous, interrupts on
     return c;
 }
 
