@@ -113,4 +113,42 @@ struct SwapReceipts {
     }
 };
 
+// Pictures that WindowServer's driver has recorded but not drawn yet. Their
+// swap can arrive first. It is accepted, and carried out when the driver
+// closes the picture's ticket.
+struct AwaitedSwaps {
+    static constexpr uint32_t limit = 8;
+    struct { uint32_t ticket, surface; bool swapped; } pictures[limit];
+    uint32_t count, issued;
+
+    // 0: no room, the driver has to draw before WindowServer can go on.
+    uint32_t open(uint32_t surface) noexcept {
+        if (!surface || count == limit) return 0;
+        if (++issued == 0) issued = 1;
+        pictures[count++] = {issued, surface, false};
+        return issued;
+    }
+
+    // A swap shows the newest picture of its surface.
+    bool defer(uint32_t surface) noexcept {
+        for (uint32_t i = count; i-- > 0;) {
+            if (pictures[i].surface != surface) continue;
+            pictures[i].swapped = true;
+            return true;
+        }
+        return false;
+    }
+
+    // The picture is in place, or will never be. Was its swap waiting?
+    bool close(uint32_t ticket, bool &swapped) noexcept {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (pictures[i].ticket != ticket) continue;
+            swapped = pictures[i].swapped;
+            for (--count; i < count; ++i) pictures[i] = pictures[i + 1];
+            return true;
+        }
+        return false;
+    }
+};
+
 } // namespace pectin::display

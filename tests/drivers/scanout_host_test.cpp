@@ -262,6 +262,28 @@ static void receipts() {
     assert(!wrap.accepted && !wrap.history);
 }
 
+static void awaited_swaps() {
+    pectin::display::AwaitedSwaps swaps{};
+    bool swapped = true;
+    assert(!swaps.open(0) && !swaps.defer(7) && !swaps.close(1, swapped));
+    // Two parts of one update: the swap shows the second.
+    const auto first = swaps.open(7), second = swaps.open(7);
+    assert(first && second && first != second && swaps.defer(7) && !swaps.defer(6));
+    // The next update is recorded before the first one is drawn.
+    const auto next = swaps.open(6);
+    assert(swaps.close(first, swapped) && !swapped && !swaps.close(first, swapped));
+    assert(swaps.close(second, swapped) && swapped);
+    assert(!swaps.defer(7));       // drawn: an ordinary swap again
+    assert(swaps.defer(6) && swaps.defer(6));
+    assert(swaps.close(next, swapped) && swapped && !swaps.count);
+    uint32_t tickets[swaps.limit];
+    for (auto &ticket : tickets) assert((ticket = swaps.open(5)));
+    assert(!swaps.open(5) && swaps.defer(5));
+    for (auto ticket : tickets) assert(swaps.close(ticket, swapped) && swapped == (ticket == tickets[swaps.limit - 1]));
+    swaps.issued = UINT32_MAX;
+    assert(swaps.open(5) == 1);
+}
+
 static void conversion_history() {
     pectin::display::ConversionHistory history{};
     history.copy_attempt(true);
@@ -386,6 +408,7 @@ int main() {
     observations();
     conversion_history();
     receipts();
+    awaited_swaps();
     compositing();
     alignas(8) uint32_t framebuffer[16]{};
     const Canvas target{reinterpret_cast<uint8_t *>(framebuffer), 5, 2, 32};

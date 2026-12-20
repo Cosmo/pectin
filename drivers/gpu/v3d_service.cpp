@@ -319,7 +319,9 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
         case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch) -> index, gpu va, size, handle
                      *                 (1, surface, index[, seqno]): drawn, or being drawn by that job.
                      *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss.
-                     *                 (3, surface, 0): has a new picture that its next swap must copy. */
+                     *                 (3, surface, 0): has a new picture that its next swap must copy.
+                     *                 (4, surface, 0) -> ticket: its picture is drawn later, a swap has to wait.
+                     *                 (5, surface, ticket): drawn or given up. Carries out a swap that waited. */
             if (!args->scalarInput || args->scalarInputCount < 3u) return kIOReturnBadArgument;
             const auto *in = args->scalarInput;
             for (uint32_t i = 0; i < args->scalarInputCount && i < 5u; ++i) {
@@ -337,6 +339,19 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 if (!display::owns_dual_presentation(task, owner)) return kIOReturnUnsupported;
                 display::direct_forget(sid);
                 return kIOReturnSuccess;
+            }
+            if (in[0] == 4u) {
+                if (!args->scalarOutput || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+                const uint32_t ticket = display::awaited_open(task, owner, sid);
+                if (!ticket) return kIOReturnBusy;
+                args->scalarOutput[0] = ticket;
+                args->scalarOutputCount = 1u;
+                return kIOReturnSuccess;
+            }
+            if (in[0] == 5u) {
+                int32_t swap = kIOReturnSuccess;
+                return display::awaited_close(task, owner, sid, static_cast<uint32_t>(in[2]), swap) ? swap
+                                                                                                 : kIOReturnNotFound;
             }
             if (in[0] != 0u || args->scalarInputCount < 5u || !args->scalarOutput || args->scalarOutputCount < 4u) {
                 return kIOReturnBadArgument;

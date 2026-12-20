@@ -19,9 +19,9 @@ read -ra libs < "$OUT/mesa.libs"
 python3 -B "$ROOT/metal/shaders/link.py" "$OUT/bin/compile-fixed" "$OUT/generated/pectin_programs.h"
 
 OBJS=()
-for f in mfv3d_device mfv3d_offline mfv3d_shader mfv3d_job mfv3d_iokit mfws; do
+for f in mfv3d_device mfv3d_offline mfv3d_shader mfv3d_job mfv3d_iokit mfws stream; do
   dir=v3d
-  if [[ "$f" == mfws ]]; then dir=compositor; fi
+  case "$f" in mfws|stream) dir=compositor ;; esac
   "$CC" $CFLAGS -c "$ROOT/$dir/$f.c" -o "$OUT/obj/$f.o"
   OBJS+=("$OUT/obj/$f.o")
 done

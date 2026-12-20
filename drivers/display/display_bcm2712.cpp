@@ -148,6 +148,9 @@ struct DisplayState {
     uint64_t direct_flips = 0ULL;
     uint64_t direct_skips = 0ULL;
     IOLock *present_lock = nullptr;
+    /* never held while something waits: WindowServer's main thread takes it for every swap */
+    IOLock *awaited_lock = nullptr;
+    AwaitedSwaps awaited{};
 };
 
 DisplayState g_primary;
@@ -2988,6 +2991,7 @@ bool prepare_dual_scanout(DisplayState &d) noexcept {
     // A prepared secondary may have EDID but no usable firmware or native buffer.
     if (!d.fb.phys_addr || !d.fb.size) return false;
     if (!d.present_lock) d.present_lock = kpi_IOLockAlloc();
+    if (!d.awaited_lock) d.awaited_lock = kpi_IOLockAlloc();
     if (!d.fb_lock) d.fb_lock = kpi_IOLockAlloc();
     if (!d.fb_md) d.fb_md = kpi_IOMemoryDescriptor_withPhysicalAddress(d.fb.phys_addr, d.fb.size, kIODirectionInOut);
     if (!d.fb_map && d.fb_md) d.fb_map = kpi_IOMemoryDescriptor_map(d.fb_md, 0u);
@@ -3050,8 +3054,7 @@ void direct_settle_locked(DisplayState &d) noexcept {
     if (d.direct_state == 3u && d.direct_seq == seq) direct_show_locked(d, done && st.outcome == v3d::JobOutcome::Succeeded);
 }
 
-IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
-    auto &d = *st->display;
+IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid) noexcept {
     const auto owner = __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE);
     if (!owner || !d.present_lock || !__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
@@ -3070,7 +3073,7 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
     ScanoutBuffer back{};
     IOReturn ret = kIOReturnNotReady;
     if (d.present_failed || __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) != owner ||
-        __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != st->owner) {
+        __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != task) {
         kpi_IOLockUnlock(d.present_lock);
         return ret;
     }
@@ -3085,7 +3088,7 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
         const bool active = d.scan_owner == owner && !d.scan_broken && d.scan1.valid();
         kpi_IOLockUnlock(d.fb_lock);
         CopyTiming waits{};
-        if (active && v3d::missing_conversion(sid, st->owner, owner, waits)) {
+        if (active && v3d::missing_conversion(sid, task, owner, waits)) {
             d.conversions.reject_before_acquire(locked - begin, waits, now_usec() - start);
             kpi_IOLockUnlock(d.present_lock);
             return kIOReturnUnsupported;
@@ -3134,7 +3137,7 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
                             ? static_cast<uint32_t>(allocation.size_bytes) : back.size;
         const Raster output{d.fb.width, d.fb.height, d.fb.stride};
         Raster layout{};
-        const auto blit = v3d::present_iosurface_on_scanout(sid, st->owner, owner, d.port, back.index,
+        const auto blit = v3d::present_iosurface_on_scanout(sid, task, owner, d.port, back.index,
                                                           back.phys, capacity, output, layout, waits);
         const bool rejected = blit != CopyResult::Done && blit != CopyResult::Fault;
         if (rejected) d.conversions.stats.rejection.record(blit, locked - begin, acquired - acquiring,
@@ -3164,6 +3167,17 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
     }
     kpi_IOLockUnlock(d.present_lock);
     return ret;
+}
+
+IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
+    auto &d = *st->display;
+    if (d.awaited_lock) {
+        kpi_IOLockLock(d.awaited_lock);
+        const bool awaited = d.awaited.defer(sid);
+        kpi_IOLockUnlock(d.awaited_lock);
+        if (awaited) return kIOReturnSuccess;
+    }
+    return present_surface(d, st->owner, sid);
 }
 
 } // namespace
@@ -3236,6 +3250,7 @@ void register_dual_boot_display() noexcept {
     const bool pri_ready = g_primary.has_edid ? prepare_dual_scanout(g_primary)
                                               : (g_primary.fb_lock != nullptr &&
                                                  (g_primary.present_lock || (g_primary.present_lock = kpi_IOLockAlloc()) != nullptr));
+    if (!g_primary.awaited_lock) g_primary.awaited_lock = kpi_IOLockAlloc();
     const bool sec_ready = g_secondary.has_edid ? prepare_dual_scanout(g_secondary)
                                                 : (g_secondary.fb_lock != nullptr && g_secondary.present_lock != nullptr &&
                                                    g_secondary.fb_pixels != nullptr);
@@ -3317,6 +3332,29 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
     return r;
 }
 
+uint32_t awaited_open(task_t task, uintptr_t owner, uint32_t sid) noexcept {
+    auto &d = g_primary;
+    if (!owns_dual_presentation(task, owner) || !d.present_lock || !d.awaited_lock || d.present_failed ||
+        __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&g_secondary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) return 0u;
+    kpi_IOLockLock(d.awaited_lock);
+    const uint32_t ticket = d.awaited.open(sid);
+    kpi_IOLockUnlock(d.awaited_lock);
+    return ticket;
+}
+
+bool awaited_close(task_t task, uintptr_t owner, uint32_t sid, uint32_t ticket, int32_t &swap) noexcept {
+    auto &d = g_primary;
+    swap = kIOReturnSuccess;
+    if (!owns_dual_presentation(task, owner) || !d.awaited_lock) return false;
+    bool swapped = false;
+    kpi_IOLockLock(d.awaited_lock);
+    const bool open = d.awaited.close(ticket, swapped);
+    kpi_IOLockUnlock(d.awaited_lock);
+    if (swapped) swap = present_surface(d, task, sid);
+    return open;
+}
+
 /* The surface has a new picture outside the scanout buffers: its next swap has to copy that. */
 void direct_forget(uint32_t sid) noexcept {
     auto &d = g_primary;
@@ -3374,6 +3412,11 @@ void release_dual_presentation(uintptr_t owner) noexcept {
         __atomic_store_n(&g_dual_task, static_cast<task_t>(nullptr), __ATOMIC_RELEASE);
         DisplayState *displays[2] = {&g_primary, &g_secondary};
         for (auto *d : displays) {
+            if (d->awaited_lock) {
+                kpi_IOLockLock(d->awaited_lock);
+                d->awaited = {};
+                kpi_IOLockUnlock(d->awaited_lock);
+            }
             if (!d->present_lock) continue;
             kpi_IOLockLock(d->present_lock);
             d->conversions.invalid = true;

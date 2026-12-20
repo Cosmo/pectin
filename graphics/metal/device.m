@@ -1028,6 +1028,10 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     BOOL _rvReady;
     void *_rvScheduledGroup, *_rvCompletedGroup;
     int _rvOverlap;   /* 1: committed, its last GPU job still runs (rv_overlap_finish) */
+    /* WindowServer's encoders that another thread runs (PectinV3DAheadEncoder). What that thread keeps in this object
+     * is off limits to the encoding one until mf_stream_drain(). */
+    BOOL _aheadUsed, _aheadLeft;   /* it has such encoders; and work that ran at once */
+    uint32_t _aheadSurface;        /* the display surface they draw to */
     struct rv_cb_op *_rvOps;
     int _rvNops, _rvCapOps, _rvPc;
     PectinV3DCommandBuffer *_rvNext;
@@ -4132,6 +4136,7 @@ static void rv_mirror_free(struct rv_mirror_set *ms) {
     memset(ms, 0, sizeof(*ms));
 }
 
+#include "stream.h"
 @implementation PectinV3DTexture
 PECTIN_RESOLVE_FALLBACK
 - (void)dealloc {
@@ -4260,7 +4265,9 @@ PECTIN_RESOLVE_FALLBACK
         return [self retain];
     uint8_t *basePtr = NULL; NSUInteger basePitch = 0, baseW = 0, baseH = 0;
     if (!pectin_tex_level(root, absBase, &basePtr, &basePitch, &baseW, &baseH)) return nil;
+    if (gIsWindowServer) mf_stream_lock();
     (void)pectin_tex_ensure_gpu_va(root); /* an IOSurface root is imported once, by the root */
+    if (gIsWindowServer) mf_stream_unlock();
     /* the view's first slice in the root; its images follow on every level as in the root */
     const NSUInteger absSlice = _rvKind == RV_TEX_3D ? 0 : _rvBaseSlice + sl.location;
     basePtr += absSlice * basePitch * baseH;
@@ -4369,7 +4376,10 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
         return;
     }
 
-    if (gIsWindowServer) mfrp_desktop_barrier();
+    if (gIsWindowServer) {
+        mf_stream_drain();   /* recorded draws come first */
+        mfrp_desktop_barrier();
+    }
     mfws_flush();
     uint8_t *pixels = (uint8_t *)root->_contents + plan.offset;
     if (input) {
@@ -9771,6 +9781,341 @@ static void rv_q_run(PectinV3DCommandQueue *q) {
     }
 }
 
+/* ------------------------------------------------------------------------------------------
+ * WindowServer's render encoders run ahead of their work
+ *
+ * WindowServer encodes the desktop on its main thread and has to finish each update before the next refresh. Its
+ * render encoders therefore only record their calls. The stream's thread makes the real encoder and repeats them on
+ * it, in the order of all encoders and commits. Everything else that WindowServer asks of the driver and that depends
+ * on this order first waits for the stream: blits, compute, CPU access to textures.
+ *
+ * As Metal demands of every client, buffers keep their contents until the command buffer completes. setBytes data and
+ * the pass descriptor are copied. Recorded objects are retained until their call has run.
+ *
+ * A commit is recorded too. WindowServer submits the swap right after it, so the kernel gets to know the picture
+ * first (PECTIN_DIRECT_SCANOUT 4) and holds the swap until the picture is in place (5).
+ * Word "ahead" in pectin_off: everything runs at once. */
+struct rv_pass_start {
+    PectinV3DTexture *target;   /* retained */
+    NSUInteger level, load;
+    MTLClearColor clear;
+    uint32_t tileW, tileH;
+};
+static struct rv_pass_start rv_pass_start(id desc) {
+    struct rv_pass_start s = { .load = 2, .clear = {0.05, 0.08, 0.16, 1.0} };
+    s.tileW = (uint32_t)rv_msg_u(desc, @selector(tileWidth), 0);
+    s.tileH = (uint32_t)rv_msg_u(desc, @selector(tileHeight), 0);
+    if (!desc || ![desc respondsToSelector:@selector(colorAttachments)]) return s;
+    id atts = [desc colorAttachments];
+    id att0 = atts ? [atts objectAtIndexedSubscript:0] : nil;
+    if (!att0 || ![att0 respondsToSelector:@selector(texture)]) return s;
+    pectin_assign_retained((id *)&s.target, [att0 texture], "PectinV3DTexture");
+    s.level = rv_msg_u(att0, @selector(level), 0);
+    if ([att0 respondsToSelector:@selector(loadAction)]) s.load = [att0 loadAction];
+    if ([att0 respondsToSelector:@selector(clearColor)]) s.clear = [att0 clearColor];
+    return s;
+}
+@interface PectinV3DCommandBuffer (PectinAhead)
+- (PectinV3DRenderCommandEncoder *)rvEncoder:(const struct rv_pass_start *)start;
+- (void)rvCommit;
+@end
+
+enum {
+    RV_AHEAD_BEGIN = 1, RV_AHEAD_FREE, RV_AHEAD_COMMIT, RV_AHEAD_END, RV_AHEAD_PIPELINE, RV_AHEAD_DEPTH, RV_AHEAD_VIEWPORT,
+    RV_AHEAD_SCISSOR, RV_AHEAD_CULL, RV_AHEAD_VBUF, RV_AHEAD_VOFF, RV_AHEAD_VBYTES, RV_AHEAD_FBUF, RV_AHEAD_FOFF,
+    RV_AHEAD_FBYTES, RV_AHEAD_FTEX, RV_AHEAD_VTEX, RV_AHEAD_USE, RV_AHEAD_FSAMP, RV_AHEAD_DRAW, RV_AHEAD_INDEXED,
+    RV_AHEAD_INSTANCED,
+};
+/* One recorded encoder. Only the stream's thread uses 'real' while the stream has work. */
+struct rv_ahead { PectinV3DCommandBuffer *cb; PectinV3DRenderCommandEncoder *real; };
+struct rv_ahead_arg { id object; NSUInteger a, b, c, d; NSInteger e; };
+struct rv_ahead_bytes { NSUInteger length, index; uint8_t bytes[]; };
+struct rv_ahead_picture { uint32_t surface, ticket; };
+
+static void rv_ahead_put(uint32_t kind, struct rv_ahead *h, struct rv_ahead_arg arg, BOOL wake) {
+    struct rv_ahead_arg *p = mf_stream_begin(kind, h, sizeof(*p));
+    [arg.object retain];
+    *p = arg;
+    mf_stream_end(wake);
+}
+
+static kern_return_t rv_direct_call(uint64_t op, uint32_t sid, uint64_t a, uint64_t b, uint64_t c, uint64_t *out);
+static int gAheadRefuse;   /* a held swap failed: this many commits let WindowServer see the result itself */
+
+static void rv_ahead_run(const struct mf_stream_op *op) {
+    struct rv_ahead *h = op->object;
+    if (op->kind == RV_AHEAD_BEGIN) {
+        @autoreleasepool { h->real = [h->cb rvEncoder:(const struct rv_pass_start *)op->data]; }
+        return;
+    }
+    if (op->kind == RV_AHEAD_FREE) {
+        @autoreleasepool { [h->real release]; [h->cb release]; }
+        free(h);
+        return;
+    }
+    if (op->kind == RV_AHEAD_COMMIT) {
+        PectinV3DCommandBuffer *cb = op->object;
+        const struct rv_ahead_picture pic = *(const struct rv_ahead_picture *)op->data;
+        @autoreleasepool { [cb rvCommit]; [cb release]; }
+        if (pic.ticket) {
+            const kern_return_t kr = rv_direct_call(5, pic.surface, pic.ticket, 0, 0, NULL);
+            if (kr != KERN_SUCCESS) {
+                __atomic_store_n(&gAheadRefuse, 60, __ATOMIC_RELAXED);
+                PECTIN_PRESENT_LOG("held swap of surface %u failed: 0x%x", pic.surface, kr);
+            }
+        }
+        return;
+    }
+    PectinV3DRenderCommandEncoder *e = h->real;
+    const struct rv_ahead_arg *p = (const void *)op->data;
+    const struct rv_ahead_bytes *v = (const void *)op->data;
+    switch (op->kind) {
+    case RV_AHEAD_END: @autoreleasepool { [e endEncoding]; } return;
+    case RV_AHEAD_VIEWPORT: [e setViewport:*(const MTLViewport *)op->data]; return;
+    case RV_AHEAD_SCISSOR: [e setScissorRect:*(const MTLScissorRect *)op->data]; return;
+    case RV_AHEAD_VBYTES: [e setVertexBytes:v->bytes length:v->length atIndex:v->index]; return;
+    case RV_AHEAD_FBYTES: [e setFragmentBytes:v->bytes length:v->length atIndex:v->index]; return;
+    case RV_AHEAD_CULL: [e setCullMode:p->a]; return;
+    case RV_AHEAD_VOFF: [e setVertexBufferOffset:p->a atIndex:p->b]; return;
+    case RV_AHEAD_FOFF: [e setFragmentBufferOffset:p->a atIndex:p->b]; return;
+    case RV_AHEAD_DRAW:
+        @autoreleasepool { [e drawPrimitives:p->a vertexStart:p->b vertexCount:p->c]; }
+        return;
+    case RV_AHEAD_PIPELINE: [e setRenderPipelineState:p->object]; break;
+    case RV_AHEAD_DEPTH: [e setDepthStencilState:p->object]; break;
+    case RV_AHEAD_VBUF: [e setVertexBuffer:(PectinV3DBuffer *)p->object offset:p->a atIndex:p->b]; break;
+    case RV_AHEAD_FBUF: [e setFragmentBuffer:(PectinV3DBuffer *)p->object offset:p->a atIndex:p->b]; break;
+    case RV_AHEAD_FTEX: [e setFragmentTexture:p->object atIndex:p->a]; break;
+    case RV_AHEAD_VTEX: [e setVertexTexture:p->object atIndex:p->a]; break;
+    case RV_AHEAD_USE: [e useResource:p->object usage:p->a]; break;
+    case RV_AHEAD_FSAMP: [e setFragmentSamplerState:p->object atIndex:p->a]; break;
+    case RV_AHEAD_INDEXED:
+        @autoreleasepool {
+            [e drawIndexedPrimitives:p->a indexCount:p->b indexType:p->c indexBuffer:p->object indexBufferOffset:p->d];
+        }
+        break;
+    case RV_AHEAD_INSTANCED:
+        @autoreleasepool {
+            [e drawIndexedPrimitives:p->a indexCount:p->b indexType:p->c indexBuffer:p->object indexBufferOffset:p->d
+                       instanceCount:1 baseVertex:p->e baseInstance:0];
+        }
+        break;
+    }
+    [p->object release];
+}
+
+@interface PectinV3DAheadEncoder : NSObject {
+@public
+    struct rv_ahead *_h;
+    NSString *_label;
+}
+- (instancetype)initWithCommandBuffer:(PectinV3DCommandBuffer *)cb start:(const struct rv_pass_start *)start;
+@end
+@implementation PectinV3DAheadEncoder
+/* Takes over the target's reference. nil: calls cannot be recorded. */
+- (instancetype)initWithCommandBuffer:(PectinV3DCommandBuffer *)cb start:(const struct rv_pass_start *)start {
+    self = [super init];
+    if (!self || !mf_stream_start(rv_ahead_run) || !(_h = calloc(1, sizeof(*_h)))) {
+        [self release];
+        return nil;
+    }
+    _h->cb = [cb retain];
+    cb->_aheadUsed = YES;
+    PectinV3DTexture *t = start->target;
+    if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
+    *(struct rv_pass_start *)mf_stream_begin(RV_AHEAD_BEGIN, _h, sizeof(*start)) = *start;
+    mf_stream_end(YES);
+    return self;
+}
+- (void)dealloc {
+    if (_h) {
+        (void)mf_stream_begin(RV_AHEAD_FREE, _h, 0);
+        mf_stream_end(NO);
+    }
+    [_label release];
+    [super dealloc];
+}
+/* Calls without a recorded form run on the real encoder, after everything recorded so far. */
+- (id)rvReal {
+    mf_stream_drain();
+    return _h->real;
+}
+- (id)forwardingTargetForSelector:(SEL)sel {
+    static int logs;
+    if (logs < 16) { ++logs; PECTIN_PRESENT_LOG("encoder call not recorded: %s", sel_getName(sel)); }
+    return [self rvReal];
+}
+- (BOOL)respondsToSelector:(SEL)sel {
+    if ([super respondsToSelector:sel]) return YES;
+    id c = objc_getClass("PectinV3DRenderCommandEncoder");
+    return [c instancesRespondToSelector:sel];
+}
+- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
+    const char *pn = aProtocol ? protocol_getName(aProtocol) : "";
+    if (pn && (strcmp(pn, "MTLRenderCommandEncoder") == 0 || strcmp(pn, "MTLCommandEncoder") == 0)) return YES;
+    return [super conformsToProtocol:aProtocol];
+}
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (id)device { return _h->cb->_device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)l { [l retain]; [_label release]; _label = l; }
+- (void)setRenderPipelineState:(id)pso { rv_ahead_put(RV_AHEAD_PIPELINE, _h, (struct rv_ahead_arg){ .object = pso }, NO); }
+- (void)setDepthStencilState:(id)dss { rv_ahead_put(RV_AHEAD_DEPTH, _h, (struct rv_ahead_arg){ .object = dss }, NO); }
+- (void)setViewport:(MTLViewport)vp {
+    *(MTLViewport *)mf_stream_begin(RV_AHEAD_VIEWPORT, _h, sizeof(vp)) = vp;
+    mf_stream_end(NO);
+}
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)c { if (v && c) [self setViewport:v[0]]; }
+- (void)setScissorRect:(MTLScissorRect)rc {
+    *(MTLScissorRect *)mf_stream_begin(RV_AHEAD_SCISSOR, _h, sizeof(rc)) = rc;
+    mf_stream_end(NO);
+}
+- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)c { if (r && c) [self setScissorRect:r[0]]; }
+- (void)setCullMode:(NSUInteger)mode { rv_ahead_put(RV_AHEAD_CULL, _h, (struct rv_ahead_arg){ .a = mode }, NO); }
+static BOOL rv_ahead_bytes(uint32_t kind, struct rv_ahead *h, const void *bytes, NSUInteger len, NSUInteger idx) {
+    if (!bytes || !len) return YES;   /* the encoder ignores them */
+    struct rv_ahead_bytes *p = len > UINT32_MAX ? NULL : mf_stream_begin(kind, h, sizeof(*p) + len);
+    if (!p) return NO;
+    p->length = len;
+    p->index = idx;
+    memcpy(p->bytes, bytes, len);
+    mf_stream_end(NO);
+    return YES;
+}
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx {
+    if (!rv_ahead_bytes(RV_AHEAD_VBYTES, _h, bytes, len, idx)) [[self rvReal] setVertexBytes:bytes length:len atIndex:idx];
+}
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx {
+    if (!rv_ahead_bytes(RV_AHEAD_FBYTES, _h, bytes, len, idx)) [[self rvReal] setFragmentBytes:bytes length:len atIndex:idx];
+}
+- (void)setVertexBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    rv_ahead_put(RV_AHEAD_VBUF, _h, (struct rv_ahead_arg){ .object = buf, .a = off, .b = idx }, NO);
+}
+- (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    rv_ahead_put(RV_AHEAD_VOFF, _h, (struct rv_ahead_arg){ .a = off, .b = idx }, NO);
+}
+- (void)setVertexBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; ++i) [self setVertexBuffer:(b ? b[i] : nil) offset:(o ? o[i] : 0) atIndex:r.location + i];
+}
+- (void)setFragmentBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    rv_ahead_put(RV_AHEAD_FBUF, _h, (struct rv_ahead_arg){ .object = buf, .a = off, .b = idx }, NO);
+}
+- (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    rv_ahead_put(RV_AHEAD_FOFF, _h, (struct rv_ahead_arg){ .a = off, .b = idx }, NO);
+}
+- (void)setFragmentBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; ++i) [self setFragmentBuffer:(b ? b[i] : nil) offset:(o ? o[i] : 0) atIndex:r.location + i];
+}
+- (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i {
+    rv_ahead_put(RV_AHEAD_FTEX, _h, (struct rv_ahead_arg){ .object = t, .a = i }, NO);
+}
+- (void)setFragmentTextures:(const id *)t withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length && r.location + i < PECTIN_FRAGMENT_TEXTURES; ++i)
+        [self setFragmentTexture:(t ? t[i] : nil) atIndex:r.location + i];
+}
+- (void)setVertexTexture:(id)t atIndex:(NSUInteger)i {
+    rv_ahead_put(RV_AHEAD_VTEX, _h, (struct rv_ahead_arg){ .object = t, .a = i }, NO);
+}
+- (void)setVertexTextures:(const id *)t withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length && r.location + i < PECTIN_VERTEX_TEXTURES; ++i)
+        [self setVertexTexture:(t ? t[i] : nil) atIndex:r.location + i];
+}
+- (void)useResource:(id)o usage:(NSUInteger)u {
+    if (o) rv_ahead_put(RV_AHEAD_USE, _h, (struct rv_ahead_arg){ .object = o, .a = u }, NO);
+}
+- (void)useResource:(id)o usage:(NSUInteger)u stages:(NSUInteger)st { (void)st; [self useResource:o usage:u]; }
+- (void)useResources:(const id *)o count:(NSUInteger)c usage:(NSUInteger)u {
+    for (NSUInteger i = 0; o && i < c; ++i) [self useResource:o[i] usage:u];
+}
+- (void)useResources:(const id *)o count:(NSUInteger)c usage:(NSUInteger)u stages:(NSUInteger)st {
+    (void)st; [self useResources:o count:c usage:u];
+}
+- (void)setFragmentSamplerState:(id)s atIndex:(NSUInteger)i {
+    rv_ahead_put(RV_AHEAD_FSAMP, _h, (struct rv_ahead_arg){ .object = s, .a = i }, NO);
+}
+- (void)setFragmentSamplerState:(id)s lodMinClamp:(float)lmin lodMaxClamp:(float)lmax atIndex:(NSUInteger)i {
+    (void)lmin; (void)lmax; [self setFragmentSamplerState:s atIndex:i];
+}
+- (void)setFragmentSamplerStates:(const id *)s withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; ++i) [self setFragmentSamplerState:(s ? s[i] : nil) atIndex:r.location + i];
+}
+- (void)setFragmentTexture:(id)tex atTextureIndex:(NSUInteger)ti samplerState:(id)s atSamplerIndex:(NSUInteger)si {
+    [self setFragmentTexture:tex atIndex:ti];
+    [self setFragmentSamplerState:s atIndex:si];
+}
+/* Instance counts mean nothing to WindowServer's encoder. */
+- (void)drawPrimitives:(NSUInteger)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc {
+    rv_ahead_put(RV_AHEAD_DRAW, _h, (struct rv_ahead_arg){ .a = pt, .b = vs, .c = vc }, YES);
+}
+- (void)drawPrimitives:(NSUInteger)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc instanceCount:(NSUInteger)ic {
+    (void)ic; [self drawPrimitives:pt vertexStart:vs vertexCount:vc];
+}
+- (void)drawPrimitives:(NSUInteger)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc instanceCount:(NSUInteger)ic
+          baseInstance:(NSUInteger)bi {
+    (void)ic; (void)bi; [self drawPrimitives:pt vertexStart:vs vertexCount:vc];
+}
+- (void)drawIndexedPrimitives:(NSUInteger)pt indexCount:(NSUInteger)ic indexType:(NSUInteger)it indexBuffer:(id)ib
+            indexBufferOffset:(NSUInteger)ibo {
+    rv_ahead_put(RV_AHEAD_INDEXED, _h, (struct rv_ahead_arg){ .object = ib, .a = pt, .b = ic, .c = it, .d = ibo }, YES);
+}
+- (void)drawIndexedPrimitives:(NSUInteger)pt indexCount:(NSUInteger)ic indexType:(NSUInteger)it indexBuffer:(id)ib
+            indexBufferOffset:(NSUInteger)ibo instanceCount:(NSUInteger)n {
+    (void)n; [self drawIndexedPrimitives:pt indexCount:ic indexType:it indexBuffer:ib indexBufferOffset:ibo];
+}
+- (void)drawIndexedPrimitives:(NSUInteger)pt indexCount:(NSUInteger)ic indexType:(NSUInteger)it indexBuffer:(id)ib
+            indexBufferOffset:(NSUInteger)ibo instanceCount:(NSUInteger)n baseVertex:(NSInteger)bv
+                 baseInstance:(NSUInteger)bi {
+    (void)n; (void)bi;
+    rv_ahead_put(RV_AHEAD_INSTANCED, _h, (struct rv_ahead_arg){ .object = ib, .a = pt, .b = ic, .c = it, .d = ibo, .e = bv }, YES);
+}
+/* WindowServer's encoder ignores these */
+- (void)setFrontFacingWinding:(NSUInteger)w { (void)w; }
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a { (void)r; (void)g; (void)b; (void)a; }
+- (void)setDepthBias:(float)db slopeScale:(float)ss clamp:(float)cl { (void)db; (void)ss; (void)cl; }
+- (void)setTriangleFillMode:(NSUInteger)m { (void)m; }
+- (void)setDepthClipMode:(NSUInteger)m { (void)m; }
+- (void)setStencilReferenceValue:(uint32_t)v { (void)v; }
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { (void)f; (void)b; }
+- (void)setVertexSamplerState:(id)s atIndex:(NSUInteger)i { (void)s; (void)i; }
+- (void)setVertexSamplerStates:(const id *)s withRange:(NSRange)r { (void)s; (void)r; }
+- (void)useHeap:(id)h { (void)h; }
+- (void)useHeap:(id)h stages:(NSUInteger)st { (void)h; (void)st; }
+- (void)pushDebugGroup:(NSString *)s { (void)s; }
+- (void)popDebugGroup { }
+- (void)insertDebugSignpost:(NSString *)s { (void)s; }
+- (void)endEncoding {
+    (void)mf_stream_begin(RV_AHEAD_END, _h, 0);
+    mf_stream_end(YES);
+}
+@end
+
+static BOOL rv_ahead_on(void) { return gIsWindowServer && gDev.displayDirectedSwaps && !rv_off_word("ahead"); }
+/* WindowServer may be this many commits ahead. An update of the desktop has one or two. */
+#define RV_AHEAD_COMMITS 3u
+static void rv_ahead_commit(PectinV3DCommandBuffer *cb) {
+    static uint64_t sent[RV_AHEAD_COMMITS];
+    static uint32_t n;
+    static uint32_t lock;
+    struct rv_ahead_picture pic = { .surface = cb->_aheadSurface };
+    if (pic.surface && __atomic_load_n(&gAheadRefuse, __ATOMIC_RELAXED) > 0) {
+        __atomic_fetch_sub(&gAheadRefuse, 1, __ATOMIC_RELAXED);
+    } else if (pic.surface) {
+        uint64_t out[4] = {0};
+        if (rv_direct_call(4, pic.surface, 0, 0, 0, out) == KERN_SUCCESS) pic.ticket = (uint32_t)out[0];
+    }
+    __atomic_store_n(&cb->_status, (NSUInteger)2, __ATOMIC_RELEASE);
+    __atomic_store_n(&cb->_rvOverlap, 1, __ATOMIC_RELEASE);
+    *(struct rv_ahead_picture *)mf_stream_begin(RV_AHEAD_COMMIT, [cb retain], sizeof(pic)) = pic;
+    mf_stream_end(YES);
+    /* Without a ticket the swap that follows needs the picture itself. */
+    if (pic.surface && !pic.ticket) { mf_stream_drain(); return; }
+    os_unfair_lock_lock(&lock);
+    const uint64_t oldest = sent[n % RV_AHEAD_COMMITS];
+    sent[n++ % RV_AHEAD_COMMITS] = mf_stream_position();
+    os_unfair_lock_unlock(&lock);
+    mf_stream_wait(oldest);
+}
+
 @implementation PectinV3DCommandBuffer
 PECTIN_APP_FALLBACK("command buffer")
 - (void)rvUnsupported:(const char *)m {
@@ -9822,7 +10167,11 @@ PECTIN_APP_FALLBACK("command buffer")
     return cls ? ((id (*)(id, SEL))objc_msgSend)(cls, @selector(array)) : nil;
 }
 - (id)blitCommandEncoder {
-    if (gIsWindowServer) mfrp_desktop_barrier();
+    if (gIsWindowServer) {
+        mf_stream_drain();
+        _aheadLeft = YES;
+        mfrp_desktop_barrier();
+    }
     rv_render_barrier(self);
     PECTIN_TRACE("blitEnc");
     if (rv_cb_defers(self)) return rv_rec_make(self, 0, nil);
@@ -9832,6 +10181,10 @@ PECTIN_APP_FALLBACK("command buffer")
 }
 - (id)blitCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self blitCommandEncoder]; }
 - (id)computeCommandEncoder {
+    if (gIsWindowServer) {
+        mf_stream_drain();
+        _aheadLeft = YES;
+    }
     if (rv_cb_defers(self)) return rv_rec_make(self, 1, nil);
     PectinV3DComputeCommandEncoder *e = [[PectinV3DComputeCommandEncoder alloc] init];
     e->_cb = self;
@@ -9851,7 +10204,6 @@ PECTIN_APP_FALLBACK("command buffer")
     return [self computeCommandEncoderWithDispatchType:dt];
 }
 static int gPectinCommitLog = 0;
-
 - (id)parallelRenderCommandEncoderWithDescriptor:(id)desc {
     if (!gDev.isWindowServer) {
         PectinV3DParallelRenderEncoder *p = [[PectinV3DParallelRenderEncoder alloc] init];
@@ -9877,21 +10229,28 @@ static int gPectinCommitLog = 0;
         if (rv_cb_defers(self)) return rv_rec_make(self, 2, desc);
         return [[[PectinV3DAppRenderEncoder alloc] initWithCommandBuffer:self device:_device descriptor:desc] autorelease];
     }
+    struct rv_pass_start start = rv_pass_start(desc);
+    if (rv_ahead_on()) {
+        id e = [[PectinV3DAheadEncoder alloc] initWithCommandBuffer:self start:&start];
+        if (e) return [e autorelease];
+    }
+    mf_stream_drain();
+    _aheadLeft = YES;
+    return [[self rvEncoder:&start] autorelease];
+}
+/* The encoder of a pass. Takes over the target's reference. */
+- (PectinV3DRenderCommandEncoder *)rvEncoder:(const struct rv_pass_start *)start {
     PectinV3DRenderCommandEncoder *e = [[PectinV3DRenderCommandEncoder alloc] init];
     e->_cb = self;
-    e->_tileW = (uint32_t)rv_msg_u(desc, @selector(tileWidth), 0);
-    e->_tileH = (uint32_t)rv_msg_u(desc, @selector(tileHeight), 0);
-    if (desc && [desc respondsToSelector:@selector(colorAttachments)]) {
-        id atts = [desc colorAttachments];
-        id att0 = atts ? [atts objectAtIndexedSubscript:0] : nil;
-        if (att0 && [att0 respondsToSelector:@selector(texture)]) {
-            id rawTex = [att0 texture];
-            pectin_assign_retained((id *)&e->_colorTex, rawTex, "PectinV3DTexture");
-            PectinV3DTexture *tex = e->_colorTex;
+    e->_tileW = start->tileW;
+    e->_tileH = start->tileH;
+    {
+        {
+            PectinV3DTexture *tex = e->_colorTex = start->target;
             /* Metal selects a single image of the attachment. Use the same
              * level view for clears, bounds, alias checks and render output.
              * A blur pyramid reads one level while drawing the next. */
-            const NSUInteger level = rv_msg_u(att0, @selector(level), 0);
+            const NSUInteger level = start->level;
             if (tex && level && tex->_rvKind == RV_TEX_2D) {
                 PectinV3DTexture *image = [tex rvViewWithPixelFormat:tex->_pixelFormat
                     textureType:rv_kind_mtl(tex->_rvKind) levels:(NSRange){level, 1}
@@ -9906,7 +10265,7 @@ static int gPectinCommitLog = 0;
             }
             const int presentRank = pectin_present_rank(tex);
             if (pectin_frame_trace() && tex && tex->_iosurface) {
-                NSUInteger la0 = [att0 respondsToSelector:@selector(loadAction)] ? [att0 loadAction] : 2;
+                NSUInteger la0 = start->load;
                 PECTIN_FRAME_APPEND("RT %lux%lu pf=%lu sid=%u load=%lu rank=%d\n",
                                    (unsigned long)tex->_width, (unsigned long)tex->_height,
                                    (unsigned long)tex->_pixelFormat, (unsigned)IOSurfaceGetID(tex->_iosurface),
@@ -9926,8 +10285,8 @@ static int gPectinCommitLog = 0;
                         tex ? (unsigned long)tex->_bytesLen : 0UL, tex ? tex->_iosurface : NULL);
             if (tex && tex->_contents && tex->_pitch && tex->_bytesLen) {
                 tex->_srcKind |= 8;
-                NSUInteger loadAct = [att0 respondsToSelector:@selector(loadAction)] ? [att0 loadAction] : 2;
-                MTLClearColor cc = [att0 respondsToSelector:@selector(clearColor)] ? [att0 clearColor] : (MTLClearColor){0.05, 0.08, 0.16, 1.0};
+                NSUInteger loadAct = start->load;
+                MTLClearColor cc = start->clear;
                 uint32_t bgra = ((uint32_t)(clamp01((float)cc.alpha) * 255.0f) << 24) |
                                 ((uint32_t)(clamp01((float)cc.red)   * 255.0f) << 16) |
                                 ((uint32_t)(clamp01((float)cc.green) * 255.0f) << 8)  |
@@ -9983,7 +10342,7 @@ static int gPectinCommitLog = 0;
             }
         }
     }
-    return [e autorelease];
+    return e;
 }
 - (void)enqueue {
     PECTIN_TRACE("cb enqueue");
@@ -10020,6 +10379,10 @@ static int gPectinCommitLog = 0;
     rv_handlers_add(&_committed, (id)block);
 }
 - (void)encodeSignalEvent:(id)ev value:(uint64_t)val {
+    if (gIsWindowServer) {
+        mf_stream_drain();
+        _aheadLeft = YES;
+    }
     rv_render_barrier(self);
     PECTIN_TRACE("cb sigEv ev=%p val=%llu", ev, (unsigned long long)val);
     if (ev && strcmp(object_getClassName(ev), "PectinV3DEvent") == 0 && _status < 2 && rv_cb_defers(self)) {
@@ -10227,10 +10590,11 @@ static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, ui
  * the picture when its job is done, and this queue then completes the command buffer (status, completed handlers), so
  * WindowServer gives a window's or video's picture back no earlier than before. Word "overlap" in pectin_off: waits. */
 extern PectinDispatchQueue dispatch_queue_create(const char *label, void *attr);
-struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; struct rv_handlers done; };
+struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; struct rv_handlers scheduled, done; };
 static void rv_overlap_finish(void *ctx) {
     struct rv_overlap *o = ctx;
-    const int ok = mfws_wait_job(o->seq);
+    rv_handlers_run(o->scheduled, o->cb);
+    const int ok = !o->seq || mfws_wait_job(o->seq);
     @autoreleasepool {
         PectinV3DCommandBuffer *cb = o->cb;
         rv_render_barrier(cb);   /* its passes ran before that job: only collect their result */
@@ -10537,6 +10901,11 @@ static int pectin_present_timing_fd(void) {
 }
 
 - (void)commit {
+    if (_aheadUsed && !_aheadLeft) { rv_ahead_commit(self); return; }
+    if (gIsWindowServer) mf_stream_drain();
+    [self rvCommit];
+}
+- (void)rvCommit {
     /* The job that draws the display's picture is queued behind the passes it depends on. Wait for them
      * here only if the CPU touches the picture, or if no such job is expected. */
     const BOOL ordered = gIsWindowServer && gDev.displayDirectedSwaps && _presentTex && !_cpuWrotePresent;
@@ -10943,14 +11312,18 @@ static int pectin_present_timing_fd(void) {
             [d release];
         }
     }
-    rv_handlers_run(scheduled, self);
+    /* WindowServer's handlers do not run on the stream's thread: they may wait for a thread that waits for it. */
+    const BOOL ahead = mf_stream_here();
+    if (!ahead) rv_handlers_run(scheduled, self);
     static int sDefer = -1;
     if (sDefer < 0) sDefer = getenv("PECTIN_DEFER_DONE") ? 1 : 0;
-    if (overlapJob) {
+    if (overlapJob || ahead) {
         struct rv_overlap *o = calloc(1, sizeof(*o));
+        if (!o && ahead) __builtin_trap();
         if (o) {
             o->cb = [self retain];
             o->seq = overlapJob;
+            if (ahead) o->scheduled = scheduled;
             o->done = completed;
             __atomic_store_n(&_rvOverlap, 1, __ATOMIC_RELEASE);
             dispatch_async_f(rv_overlap_queue(), o, rv_overlap_finish);

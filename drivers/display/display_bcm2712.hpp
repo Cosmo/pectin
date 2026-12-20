@@ -88,6 +88,10 @@ void scanout_release(uintptr_t owner) noexcept;
 ScanoutResult direct_acquire(void *task, uintptr_t owner, uint32_t sid, uint32_t width, uint32_t height,
                              uint32_t pitch, ScanoutBuffer &out, bool &lost) noexcept;
 void direct_forget(uint32_t sid) noexcept;
+/* A picture that the driver draws later. 0: its swap cannot be held back. */
+uint32_t awaited_open(void *task, uintptr_t owner, uint32_t sid) noexcept;
+/* It is drawn or given up. Carries out a swap that came in the meantime. */
+bool awaited_close(void *task, uintptr_t owner, uint32_t sid, uint32_t ticket, int32_t &swap) noexcept;
 bool direct_finish(void *task, uintptr_t owner, uint32_t sid, uint32_t index, bool drawn, uint64_t seqno) noexcept;
 /* the GPU queue: job 'seqno' is over. A picture swapped before that is shown now. */
 void direct_job_done(uint64_t seqno, bool ok) noexcept;

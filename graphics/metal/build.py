@@ -252,7 +252,7 @@ size_t strlen(const char *s);
     # Mesa uses the SDK's libSystem and IOKit. Only emit stubs for the other dependencies.
     link_libs = [str(TBD / name) for name in TBDS]
     lib_mtime = MFWS_LIBS[0].stat().st_mtime
-    mfws_srcs = [GRAPHICS / "compositor" / "mfws.h", GRAPHICS / "compositor" / "mfws.c"]
+    mfws_srcs = [GRAPHICS / "compositor" / name for name in ("mfws.h", "mfws.c", "stream.h", "stream.c")]
     stale = [p for p in mfws_srcs if p.exists() and p.stat().st_mtime > lib_mtime]
     if stale:
         raise RuntimeError(
