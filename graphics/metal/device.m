@@ -6609,7 +6609,7 @@ static BOOL rv_tile_dispatch(PectinV3DComputeCommandEncoder *ce, PectinV3DRender
 - (NSUInteger)tileHeight { return _tileH ? _tileH : 32u; }
 static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, NSUInteger pt,
                            NSUInteger vstart, NSUInteger cnt, BOOL indexed, id ibObj, NSUInteger ibo,
-                           NSUInteger it, NSInteger bv, BOOL dynamicShader);
+                           NSUInteger it, NSInteger bv, BOOL dynamicShader, const uint8_t *config, NSUInteger configLength);
 static int rv_ws_air_allows(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, BOOL dynamicShader);
 static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e);
 @implementation PectinV3DRenderCommandEncoder
@@ -6671,7 +6671,7 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
             if (pectin_end_pass(&gDev.hwCtx, &fUs) && _cb) _cb->_gpuDurationSec += (double)fUs / 1e6;
             _wsHwPassActive = NO;
         }
-        if (rv_ws_air_draw(self, pso, pt, vstart, cnt, indexed, ibObj, ibo, it, bv, dynamicShader)) { ++gRvStatDraws; return YES; }
+        if (rv_ws_air_draw(self, pso, pt, vstart, cnt, indexed, ibObj, ibo, it, bv, dynamicShader, fc, fcl)) { ++gRvStatDraws; return YES; }
         /* declined (logged) or still compiling: the hand path draws it, after the pass's draws */
         rv_ws_air_pass_end(self);
         if (pso->_rvVs == RV_VS_UNKNOWN) {
@@ -12834,6 +12834,9 @@ static void rv_ws_air_prepare(PectinV3DRenderPipelineState *pso, id desc) {
     }
     w->d.vs_constants = (w->vc.set[0] | w->vc.set[1]) ? &w->vc : NULL;
     w->d.fs_constants = (w->fc.set[0] | w->fc.set[1]) ? &w->fc : NULL;
+    /* With fc_generic (function constant 0) QuartzCore's uber shader reads what to do from its FragmentShaderConfig.
+     * Compiled as a whole it is over 55,000 instructions. */
+    w->d.fs_config = pso->_rvFs == RV_FS_GENERIC && pectin_has_prefix(fn, "fixed_frag_") && (w->fc.set[0] & 1u) && w->fc.bytes[0][0];
     /* made now if the current level runs it, else at its first draw under a level that does
      * (state 1: rv_ws_air_draw) */
     if (level == 2 || (level == 1 && (w->glass || w->needsShader))) rv_ws_air_make(pso);
@@ -12953,7 +12956,7 @@ static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e) {
  * nothing drawn) when it cannot be bound or its variant is not compiled yet. */
 static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, NSUInteger pt,
                            NSUInteger vstart, NSUInteger cnt, BOOL indexed, id ibObj, NSUInteger ibo,
-                           NSUInteger it, NSInteger bv, BOOL dynamicShader) {
+                           NSUInteger it, NSInteger bv, BOOL dynamicShader, const uint8_t *config, NSUInteger configLength) {
     RvWsAir *w = (RvWsAir *)pso->_rvAir;
     char err[360];
     if (pso->_rvAirState == 1) rv_ws_air_make(pso);
@@ -13027,6 +13030,10 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     }
     st.cull_mode = e->_cullBack ? 2 : 0;   /* MTLCullModeBack, Metal's default (clockwise) winding */
     st.depth_compare = 7;                  /* no depth attachment */
+    if (w->d.fs_config && config) {
+        st.fs_config_size = (uint8_t)(configLength < FRAGMENT_CONFIG_SIZE ? configLength : FRAGMENT_CONFIG_SIZE);
+        memcpy(st.fs_config, config, st.fs_config_size);
+    }
     struct mfrp_draw dr;
     memset(&dr, 0, sizeof(dr));
     dr.primitive = (uint8_t)pt;

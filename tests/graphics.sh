@@ -47,14 +47,16 @@ xcrun clang $CFLAGS -I"$llvm_inc" -Wl,-dead_strip "$root/tests/graphics/test_uno
     -o unordered "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
 ./unordered
 
-# Assemble a synthetic AIR module with the same LLVM used by the driver.
-"$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/clip.ll" -o clip.bc
+# Assemble synthetic AIR modules with the same LLVM used by the driver.
 read -ra llvm_libs < "$out/llvm-static.libs"
-# This host-only executable links the local LLVM archives.
-xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip "$root/tests/graphics/test_clip.c" -o clip \
-    "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
-    "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
-./clip
+for name in clip config; do
+    "$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/$name.ll" -o "$name.bc"
+    # This host-only executable links the local LLVM archives.
+    xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip "$root/tests/graphics/test_$name.c" -o "$name" \
+        "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
+        "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
+    "./$name"
+done
 for check in thread address,undefined; do
     xcrun clang -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize="$check" -fno-sanitize-recover=all \
         -I"$ROOT/compositor" "$root/tests/graphics/test_stream.c" "$ROOT/compositor/stream.c" -o stream

@@ -4904,6 +4904,8 @@ struct rp_key {
    uint8_t fs_tex[MFCS_MAX_TEXTURES];
    uint32_t fs_swz[MFCS_MAX_TEXTURES];   /* swz_norm; 0 = none */
    struct sampler_key fs_smp[RP_NUM_SMP];
+   uint8_t fs_config_size;
+   uint8_t fs_config[MFRP_MAX_CONFIG];   /* mfrp_draw_state.fs_config */
 };
 
 /* A variant is compiled once, by whichever thread gets to it first: a
@@ -5510,6 +5512,58 @@ mfrp_pipeline_destroy(struct mfrp_pipeline *p)
    rp_unref(p);
 }
 
+/* Loads from the configuration in fragment buffer 0 become its values. */
+static bool
+rp_config_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct rp_key *key = data;
+   if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) != 0 ||
+       !nir_src_is_const(in->src[1]))
+      return false;
+   const unsigned bytes = in->def.bit_size / 8, n = in->def.num_components;
+   const uint64_t at = nir_src_as_uint(in->src[1]);
+   if (!bytes || at + (uint64_t)bytes * n > key->fs_config_size)
+      return false;
+   nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+   memset(v, 0, sizeof(v));
+   for (unsigned c = 0; c < n; c++)
+      memcpy(&v[c], key->fs_config + at + c * bytes, bytes);
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def_replace(&in->def, nir_build_imm(b, n, in->def.bit_size, v));
+   return true;
+}
+
+/* What the configuration decides is decided here, so that the other cases never reach the compiler. Deciding one
+ * branch or loop can make the address of another load constant. The passes that are slow on a large shader run
+ * once the dead cases are gone. */
+static void
+rp_apply_config(nir_shader *s, const struct rp_key *key)
+{
+   if (!key->fs_config_size)
+      return;
+   bool more;
+   do {
+      bool loads;
+      do {
+         loads = false;
+         NIR_PASS(loads, s, nir_shader_intrinsics_pass, rp_config_instr, nir_metadata_control_flow, (void *)key);
+         bool progress;
+         do {
+            progress = false;
+            NIR_PASS(progress, s, nir_opt_constant_folding);
+            NIR_PASS(progress, s, nir_opt_dead_cf);
+            NIR_PASS(progress, s, nir_opt_remove_phis);
+            NIR_PASS(progress, s, nir_opt_copy_prop);
+            /* Folding leaves what it replaced, and would fold it again. */
+            NIR_PASS(progress, s, nir_opt_dce);
+         } while (progress);
+      } while (loads);
+      more = false;
+      NIR_PASS(more, s, nir_opt_algebraic);
+      NIR_PASS(more, s, nir_opt_cse);
+   } while (more);
+}
+
 /* fragment [[buffer(n)]] -> UBO RP_UBO_FS_BUF + n */
 static void
 rp_remap_fs_buffers(nir_shader *s)
@@ -5736,6 +5790,7 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
 
    nir_shader *fs = rp_clone_template(&p->fs);
    NIR_PASS(_, fs, nir_lower_returns);
+   rp_apply_config(fs, key);
    rp_remap_fs_buffers(fs);
    if (p->nrt && p->rt_fmt[0] == MF_FORMAT_BGR10_XR) {
       struct rp_xr_lower x = { .mask = p->color[0].write_mask };
@@ -6133,7 +6188,8 @@ rp_run_translate(struct mfrp_pipeline *p)
    if (!ok)
       return;
    struct rp_key pk;
-   if (!rp_predict_key(p, &pk))
+   /* a configuration is known only at a draw */
+   if (p->ddesc->fs_config || !rp_predict_key(p, &pk))
       return;
    pthread_mutex_lock(&p->lock);
    struct rp_variant *v = p->variants;
@@ -6226,8 +6282,8 @@ rp_share_key(const struct mfrp_pipeline_desc *d, struct rp_keybuf *k)
    RP_KB(k, d->depth_format);
    RP_KB(k, d->stencil_format);
    RP_KB(k, d->sample_count);
-   const uint8_t f[5] = { d->alpha_to_coverage, d->alpha_to_one, d->rasterization_enabled, d->has_vertex_desc,
-                          d->topology_class };
+   const uint8_t f[6] = { d->alpha_to_coverage, d->alpha_to_one, d->rasterization_enabled, d->has_vertex_desc,
+                          d->topology_class, d->fs_config };
    RP_KB(k, f);
    for (unsigned i = 0; i < MFRP_MAX_ATTRS; i++) {
       RP_KB(k, d->attr[i].format);
@@ -6437,6 +6493,13 @@ mfrp_can_join(struct mfrp_pipeline *p)
    return ok;
 }
 
+static void
+rp_config_key(const struct mfrp_draw_state *st, struct rp_key *key)
+{
+   key->fs_config_size = MIN2(st->fs_config_size, MFRP_MAX_CONFIG);
+   memcpy(key->fs_config, st->fs_config, key->fs_config_size);
+}
+
 /* Whether the variant a draw with 'st' needs is compiled (1), still being or
  * waiting to be compiled (0: its compile is queued now if nobody started it),
  * or failed to compile (-1, the reason in err). A caller that must not wait
@@ -6475,6 +6538,7 @@ mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size)
        !rp_stage_key(p, &p->fs, &st->fs, key.fs_tex, key.fs_swz, key.fs_smp, "fragment", err, err_size))
       return -1;
    rp_predict_prim(p, &key);
+   rp_config_key(st, &key);
    rp_canonical_key(p, &key);
    pthread_mutex_lock(&p->lock);
    struct rp_variant *v = p->variants;
@@ -8482,6 +8546,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    /* the draw's own sampler state (TMU units take it from here) */
    struct sampler_key fs_smp_full[RP_NUM_SMP];
    memcpy(fs_smp_full, key.fs_smp, sizeof(fs_smp_full));
+   rp_config_key(st, &key);
    rp_canonical_key(p, &key);
 
    int ret = 0;

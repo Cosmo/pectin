@@ -236,6 +236,7 @@ struct mfcs_constants {
    uint8_t bytes[128][16];
 };
 
+enum { MFRP_MAX_CONFIG = 64 };
 struct mfrp_pipeline_desc {
    const void *vs_bitcode;
    size_t vs_size;
@@ -258,6 +259,10 @@ struct mfrp_pipeline_desc {
     * values resolved against the function's own declarations: air_stitch.h
     * mf_air_resolve_constants). Application functions come specialised from Apple's front end. */
    const struct mfcs_constants *vs_constants, *fs_constants;
+   /* The fragment function chooses what it does by a small configuration in buffer 0. Its draws give the contents
+    * (mfrp_draw_state.fs_config), and each configuration is compiled on its own: without the choices that it does
+    * not make, and never before a draw has shown which ones there are. */
+   uint8_t fs_config;
    /* inputPrimitiveTopology (MTLPrimitiveTopologyClass: 0 unspecified, 1 point, 2 line, 3 triangle):
     * which variant to compile before the first draw (functions writing [[point_size]] or reading
     * [[point_coord]] are drawn as triangles too - QuartzCore's are) */
@@ -365,6 +370,9 @@ struct mfrp_draw_state {
    uint8_t depth_bounds;
    float depth_bounds_min, depth_bounds_max;
    uint32_t raster_fragment_mask; /* bit t: FS samples slot t directly from linear GPU storage */
+   /* The contents of fragment buffer 0 from its start, compiled in (mfrp_pipeline_desc.fs_config). */
+   uint8_t fs_config_size;
+   uint8_t fs_config[MFRP_MAX_CONFIG];
 };
 
 struct mfrp_draw {
