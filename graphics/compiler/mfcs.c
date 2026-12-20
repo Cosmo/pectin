@@ -5254,6 +5254,18 @@ rp_disk_write(const struct mfrp_pipeline *p, const uint8_t digest[32], uint32_t 
    blob_finish(&data);
 }
 
+/* A Metal render pipeline without a fragment function still tests and writes
+ * depth and stencil and leaves the colour attachments alone. V3D always runs a
+ * fragment shader, so it gets one that writes nothing, as v3dv does. */
+static nir_shader *
+rp_null_fs(struct mf_air_info *info)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, mf_nir_options(&g_dev), "null_fragment");
+   memset(info, 0, sizeof(*info));
+   info->stage = MESA_SHADER_FRAGMENT;
+   return b.shader;
+}
+
 static bool
 rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *err, size_t err_size)
 {
@@ -5274,7 +5286,9 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
       p->vs.tmpl = mf_air_to_nir_linked(&g_dev, d->vs_bitcode, d->vs_size, d->vs_name, vs_fc,
                                         (const struct mf_air_linked_function *)d->vs_linked, d->vs_linked_count,
                                         &vary, &p->vs.info, err, err_size);
-      if (p->vs.tmpl)
+      if (p->vs.tmpl && !d->fs_bitcode)
+         p->fs.tmpl = rp_null_fs(&p->fs.info);
+      else if (p->vs.tmpl)
          p->fs.tmpl = mf_air_to_nir_linked(&g_dev, d->fs_bitcode, d->fs_size, d->fs_name, fs_fc,
                                            (const struct mf_air_linked_function *)d->fs_linked, d->fs_linked_count,
                                            &vary, &p->fs.info, err, err_size);
@@ -5414,8 +5428,8 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
       snprintf(err, err_size, "GPU back end not initialised");
       return NULL;
    }
-   if (!d->fs_bitcode || !d->rasterization_enabled) {
-      snprintf(err, err_size, "render pipelines without a fragment function are not supported yet");
+   if (!d->rasterization_enabled) {
+      snprintf(err, err_size, "render pipelines with rasterization disabled are not supported yet");
       return NULL;
    }
    if (d->sample_count > 1 && d->sample_count != 4) {
@@ -5427,7 +5441,7 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
       snprintf(err, err_size, "out of memory");
       return NULL;
    }
-   snprintf(p->name, sizeof(p->name), "%s+%s", d->vs_name, d->fs_name);
+   snprintf(p->name, sizeof(p->name), "%s+%s", d->vs_name, d->fs_bitcode ? d->fs_name : "-");
    pthread_mutex_init(&p->lock, NULL);
    pthread_cond_init(&p->cond, NULL);
    p->refs = 1;
@@ -5438,6 +5452,8 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    p->ms.alpha_to_one = d->alpha_to_one != 0;
    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
       p->color[i] = d->color[i];
+      if (!d->fs_bitcode)
+         p->color[i].blend = p->color[i].write_mask = 0;
       if (!d->color[i].pixel_format)
          continue;
       bool ok;
@@ -5467,7 +5483,7 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    }
    memcpy(p->layout, d->layout, sizeof(p->layout));
 
-   if (d->defer_translation) {
+   if (d->defer_translation && d->fs_bitcode) {
       /* translated on a compile thread (mfrp_draw_ready queues it again if it is cancelled) */
       if (d->vs_linked_count || d->fs_linked_count) {
          snprintf(err, err_size, "linked functions are not taken with deferred translation");
@@ -5484,7 +5500,7 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    return p;
 
 fail:
-   logf_("mfrp: pipeline %s+%s refused: %s", d->vs_name, d->fs_name, err);
+   logf_("mfrp: pipeline %s refused: %s", p->name, err);
    pthread_mutex_lock(&g_lock);
    rp_destroy_locked(p);
    pthread_mutex_unlock(&g_lock);

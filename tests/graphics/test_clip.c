@@ -69,5 +69,24 @@ int main(void)
    }
    mfrp_pipeline_destroy(p);
    puts("PASS a fragment function past the 64th of its stage, and a bool truncated to a bool");
+   d.fs_bitcode = NULL;
+   d.fs_size = 0;
+   d.fs_name = NULL;
+   d.vs_name = "packed_vertex";
+   d.depth_format = 252;
+   d.layout[0].stride = 4;
+   d.attr[0].format = d.attr[1].format = 1;
+   d.attr[1].offset = 2;
+   d.color[0].blend = 1;
+   p = mfrp_pipeline_create(&d, err, sizeof(err));
+   v = p ? rp_get_variant(p, &key, err, sizeof(err)) : NULL;
+   fs = v ? (const void *)v->rp.fs.prog_data : NULL;
+   if (!fs || strcmp(p->name, "packed_vertex+-") || p->color[0].write_mask || p->color[0].blend ||
+       p->fs.info.render_target_mask || !p->fs.read_only) {
+      fprintf(stderr, "depth-only pipeline failed: %s\n", err);
+      return 1;
+   }
+   mfrp_pipeline_destroy(p);
+   puts("PASS a render pipeline without a fragment function writes no colour");
    return 0;
 }
