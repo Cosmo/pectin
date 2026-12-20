@@ -12,13 +12,16 @@ inline void *operator new(size_t, void *memory) noexcept { return memory; }
 namespace pectin::wifi::native {
 namespace {
 
+// A copy of the supplicant's result while the reply waits for the radio. The
+// key fields have its sizes, the counter the six bytes CCMP uses.
 struct PendingEapolReply {
+    using Result = Wpa2Supplicant::Result;
     bool active;
-    uint8_t frame[192];
+    uint8_t frame[Wpa2Supplicant::kMaxReplyBytes];
     size_t frame_len;
     Wpa2Supplicant::Action action;
-    uint8_t tk[16];
-    uint8_t gtk[32];
+    uint8_t tk[sizeof(Result::tk)];
+    uint8_t gtk[sizeof(Result::gtk)];
     uint8_t rsc[6];
     uint8_t gtk_index;
     bool have_gtk;
