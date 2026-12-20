@@ -14,9 +14,7 @@ static struct rest
 apply(struct mfrp_pipeline *p, const struct rp_key *key)
 {
    struct rest r = { .red = -1 };
-   nir_shader *s = rp_clone_template(&p->fs);
-   NIR_PASS(_, s, nir_lower_returns);
-   rp_apply_config(s, key);
+   nir_shader *s = rp_fragment_shader(p, key);
    nir_validate_shader(s, "configuration");
    nir_foreach_function_impl(impl, s) {
       nir_foreach_block(block, impl) {
@@ -74,17 +72,30 @@ main(void)
       { 1, { 1 }, { .config = 1, .values = 1 } },
       { 0, { 0 }, { .config = 2, .values = 1 } },
    };
-   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
-      struct mfrp_draw_state st = { .pipeline = p, .fs_config_size = cases[i].size };
-      memcpy(st.fs_config, cases[i].bytes, sizeof(cases[i].bytes));
-      struct rp_key key = { 0 };
-      rp_config_key(&st, &key);
-      const struct rest r = apply(p, &key), w = cases[i].want;
-      struct rp_variant *v = rp_get_variant(p, &key, err, sizeof(err));
-      if (r.config != w.config || r.values != w.values || (!w.config && r.red != w.red) || !v ||
-          rp_get_variant(p, &key, err, sizeof(err)) != v) {
-         fprintf(stderr, "configuration %u: %u + %u loads, red %g: %s\n", i, r.config, r.values, r.red, err);
+   /* first without a cache, then filling one, then from it */
+   for (unsigned round = 0; round < 3; round++) {
+      if (round == 1 && !mfcs_set_shader_cache_dir("config-cache")) {
+         fputs("no cache directory\n", stderr);
          return 1;
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+         struct mfrp_draw_state st = { .pipeline = p, .fs_config_size = cases[i].size };
+         memcpy(st.fs_config, cases[i].bytes, sizeof(cases[i].bytes));
+         struct rp_key key = { 0 };
+         rp_config_key(&st, &key);
+         /* a stored configuration does not need the whole function */
+         const struct blob whole = p->fs.packed;
+         if (round == 2 && cases[i].size)
+            blob_init(&p->fs.packed);
+         const struct rest r = apply(p, &key), w = cases[i].want;
+         p->fs.packed = whole;
+         struct rp_variant *v = rp_get_variant(p, &key, err, sizeof(err));
+         if (r.config != w.config || r.values != w.values || (!w.config && r.red != w.red) || !v ||
+             rp_get_variant(p, &key, err, sizeof(err)) != v) {
+            fprintf(stderr, "round %u, configuration %u: %u + %u loads, red %g: %s\n", round, i, r.config, r.values,
+                    r.red, err);
+            return 1;
+         }
       }
    }
    unsigned variants = 0;
@@ -95,7 +106,7 @@ main(void)
       return 1;
    }
    mfrp_pipeline_destroy(p);
-   puts("PASS one shader for each configuration, without the cases it does not use");
+   puts("PASS one shader for each configuration, without the cases it does not use, also from disk");
 
    d.defer_translation = 1;
    p = mfrp_pipeline_create(&d, err, sizeof(err));

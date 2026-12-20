@@ -4934,6 +4934,8 @@ struct mfrp_pipeline {
    char name[160];
    bool qc_fixed_position;
    struct rp_stage vs, fs;
+   bool cacheable;
+   uint8_t digest[32];   /* names the translated pair on disk (rp_disk_key), if cacheable */
    struct mfrp_color_desc color[MFRP_MAX_RTS];
    enum mf_format rt_fmt[MFRP_MAX_RTS];
    uint32_t nrt;
@@ -5255,11 +5257,10 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
    const struct mf_air_constants *vs_fc = rp_constants(d->vs_constants, &fcs[0]);
    const struct mf_air_constants *fs_fc = rp_constants(d->fs_constants, &fcs[1]);
    const uint64_t t0 = rp_now_us();
-   uint8_t digest[32];
    /* Both application and deferred pipelines translate the same AIR.
     * Linked functions remain excluded by rp_disk_key. */
-   const bool cacheable = rp_disk_key(d, digest);
-   const bool hit = cacheable && rp_disk_read(p, digest, &vary);
+   p->cacheable = rp_disk_key(d, p->digest);
+   const bool hit = p->cacheable && rp_disk_read(p, p->digest, &vary);
    if (!hit) {
       pthread_mutex_lock(&g_front_lock);
       p->vs.tmpl = mf_air_to_nir_linked(&g_dev, d->vs_bitcode, d->vs_size, d->vs_name, vs_fc,
@@ -5389,8 +5390,8 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
       snprintf(err, err_size, "out of memory storing translated shader");
       return false;
    }
-   if (cacheable)
-      rp_disk_write(p, digest, vary.count);
+   if (p->cacheable)
+      rp_disk_write(p, p->digest, vary.count);
    return true;
 }
 
@@ -5562,6 +5563,45 @@ rp_apply_config(nir_shader *s, const struct rp_key *key)
       NIR_PASS(more, s, nir_opt_algebraic);
       NIR_PASS(more, s, nir_opt_cse);
    } while (more);
+}
+
+/* The fragment shader of p for the configuration in key. The result is kept on disk. The compiled programs are
+ * found by the shader they were made from, so without it a known program would still need the whole template. */
+static nir_shader *
+rp_fragment_shader(const struct mfrp_pipeline *p, const struct rp_key *key)
+{
+   const bool stored = key->fs_config_size && p->cacheable;
+   uint8_t digest[32];
+   if (stored) {
+      struct mesa_blake3 h;
+      _mesa_blake3_init(&h);
+      _mesa_blake3_update(&h, "configuration", 13);
+      _mesa_blake3_update(&h, p->digest, sizeof(p->digest));
+      _mesa_blake3_update(&h, key->fs_config, key->fs_config_size);
+      _mesa_blake3_final(&h, digest);
+      size_t n = 0;
+      void *data = mf_air_cache_read(&g_dev, digest, &n);
+      if (data) {
+         struct blob_reader reader;
+         blob_reader_init(&reader, data, n);
+         nir_shader *s = nir_deserialize(NULL, p->fs.options, &reader);
+         free(data);
+         return s;
+      }
+   }
+   nir_shader *s = rp_clone_template(&p->fs);
+   NIR_PASS(_, s, nir_lower_returns);
+   rp_apply_config(s, key);
+   if (stored) {
+      struct rp_stage small = { .tmpl = s };
+      if (rp_pack_template(&small)) {
+         mf_air_cache_write(&g_dev, digest, small.packed.data, small.packed.size);
+         /* the same form as when it is read back, so that both find the same program */
+         s = rp_clone_template(&small);
+      }
+      blob_finish(&small.packed);
+   }
+   return s;
 }
 
 /* fragment [[buffer(n)]] -> UBO RP_UBO_FS_BUF + n */
@@ -5788,9 +5828,7 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    const struct rp_key *key = &v->key;
    const uint64_t t0 = rp_now_us();
 
-   nir_shader *fs = rp_clone_template(&p->fs);
-   NIR_PASS(_, fs, nir_lower_returns);
-   rp_apply_config(fs, key);
+   nir_shader *fs = rp_fragment_shader(p, key);
    rp_remap_fs_buffers(fs);
    if (p->nrt && p->rt_fmt[0] == MF_FORMAT_BGR10_XR) {
       struct rp_xr_lower x = { .mask = p->color[0].write_mask };

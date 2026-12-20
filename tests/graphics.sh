@@ -49,6 +49,7 @@ xcrun clang $CFLAGS -I"$llvm_inc" -Wl,-dead_strip "$root/tests/graphics/test_uno
 
 # Assemble synthetic AIR modules with the same LLVM used by the driver.
 read -ra llvm_libs < "$out/llvm-static.libs"
+rm -rf config-cache
 for name in clip config; do
     "$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/$name.ll" -o "$name.bc"
     # This host-only executable links the local LLVM archives.
