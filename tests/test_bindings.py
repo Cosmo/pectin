@@ -71,7 +71,7 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(values["kSlotUpdateReport"], 138)
         self.assertEqual(values["kSlotMdGetLength"], 62)
         self.assertEqual(values["kSlotMdGetPhysicalSegment"], 43)
-        self.assertEqual(len(values), 140)
+        self.assertEqual(len(values), 147)
         stubs = abi.link_addresses(None)
         self.assertEqual(len(set(stubs.values())), len(stubs))
         for name, (_, real) in abi.PROFILE["private"].items():

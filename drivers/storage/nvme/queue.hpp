@@ -132,6 +132,33 @@ struct Cursor {
 
     void reset() noexcept { *this = {0, 0, 1, true}; }
 
+    // The polled path posts a command and returns; reap collects completions in order.
+    template<class Port>
+    uint16_t issue(Port &port, uint32_t depth, Command command) noexcept {
+        const auto id = next;
+        next = id == 0xffff ? 1 : uint16_t(id + 1);
+        command.tag(id);
+        port.store(tail, command);
+        tail = tail + 1u == depth ? 0 : uint16_t(tail + 1);
+        port.ring(Queue::submission, tail);
+        return id;
+    }
+
+    // Consume the next completion if the controller posted one.
+    template<class Port>
+    bool reap(Port &port, uint32_t depth, uint16_t &id, Outcome &result) noexcept {
+        const volatile Completion *entry = port.peek(head, phase);
+        if (!entry) return false;
+        id = entry->id;
+        result = decode_status(entry->status);
+        if (++head == depth) {
+            head = 0;
+            phase = !phase;
+        }
+        port.ring(Queue::completion, head);
+        return true;
+    }
+
     // Only one command can be outstanding under the driver's I/O lock.
     // A timeout leaves the completion pointer alone until controller reset.
     template<class Port>

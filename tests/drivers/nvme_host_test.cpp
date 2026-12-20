@@ -132,7 +132,36 @@ struct Device {
         assert(phase == bool(entry.status & 1));
         return late ? nullptr : &entry;
     }
+    // The polled path looks without waiting; a late completion is simply not there yet.
+    const Completion *peek(unsigned slot, bool phase) {
+        if (late) return nullptr;
+        assert(step++ == 2 && slot == acknowledged % depth);
+        assert(phase == bool(entry.status & 1));
+        return &entry;
+    }
 };
+
+// IOPolledInterface's startIO posts a command, checkForWork reaps it, across the ring's wrap.
+static void polled(unsigned depth) {
+    Cursor cursor;
+    cursor.reset();
+    Device device{depth};
+    const auto c = transfer(true, 5, 1, 0x1000, 0);
+    for (unsigned i = 0; i < 4 * depth + 3; ++i) {
+        device.late = true;
+        const auto id = cursor.issue(device, depth, c);
+        uint16_t seen = 0;
+        Outcome result{};
+        assert(!cursor.reap(device, depth, seen, result));   // still running
+        device.late = false;
+        assert(cursor.reap(device, depth, seen, result) && seen == id && result == Outcome::success);
+    }
+    device.failed = true;
+    const auto id = cursor.issue(device, depth, c);
+    uint16_t seen = 0;
+    Outcome result{};
+    assert(cursor.reap(device, depth, seen, result) && seen == id && result == Outcome::device_error);
+}
 
 static void wrap(unsigned depth) {
     Cursor cursor;
@@ -375,6 +404,8 @@ int main() {
     mapping();
     commands();
     wrap(32);
+    polled(16);
+    polled(2);
     wrap(64);
     puts("PASS NVMe initialization, SMART requests and refresh, reports, physical pages, queue wrap, command IDs, DMA words, errors, late and mismatched completions");
 }

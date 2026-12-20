@@ -204,6 +204,18 @@
         "kSlotSerDequeueData": [283, "__ZN18IOSerialStreamSync11dequeueDataEPhjPjj"]
       }
     },
+    "__ZTV17IOPolledInterface": {
+      "count": 61,
+      "constant": "kVtableSlotsIOPolledInterface",
+      "methods": {
+        "kSlotPolledProbe": [39, "___cxa_pure_virtual"],
+        "kSlotPolledOpen": [40, "___cxa_pure_virtual"],
+        "kSlotPolledClose": [41, "___cxa_pure_virtual"],
+        "kSlotPolledStartIO": [42, "___cxa_pure_virtual"],
+        "kSlotPolledCheckForWork": [43, "___cxa_pure_virtual"],
+        "kSlotPolledSetEncryptionKey": [44, "__ZN17IOPolledInterface16setEncryptionKeyEPKhm"]
+      }
+    },
     "__ZTV5IORTC": {
       "count": 288,
       "constant": "kVtableSlotsIORTC",

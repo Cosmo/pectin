@@ -255,6 +255,13 @@ struct QueuePort {
         platform::dsb_st();
     }
 
+    // The polled path looks without waiting.
+    const volatile protocol::Completion *peek(uint16_t slot, bool phase) noexcept {
+        auto *entry = pair.cq_dma.as<volatile protocol::Completion>() + slot;
+        platform::dsb_ld();
+        return bool(entry->status & 1u) == phase ? entry : nullptr;
+    }
+
     // The caller sleeps until the completion interrupt, as IONVMeController does.
     const volatile protocol::Completion *wait(uint16_t slot, bool phase) noexcept {
         auto *entry = pair.cq_dma.as<volatile protocol::Completion>() + slot;
@@ -548,15 +555,10 @@ struct BufferMapping {
     }
 };
 
-bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, const BufferMapping &mapping,
-                          uint64_t md_offset, uint64_t lba, uint32_t nblocks, bool is_write) noexcept {
-    if (nblocks == 0u || lba >= d.info.total_blocks || nblocks > (d.info.total_blocks - lba)) return false;
+// Read or write command for bytes of md from md_offset, through the driver's one PRP list page.
+bool transfer_command(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_offset, uint64_t lba,
+                      uint32_t nblocks, bool is_write, protocol::Command &io) noexcept {
     const uint64_t total_bytes = static_cast<uint64_t>(nblocks) * d.info.sector_bytes;
-    if (total_bytes > d.info.max_transfer_bytes) return false;
-
-    /* Flush dirty CPU lines before DMA WRITE (or evict stale lines before DMA READ) */
-    mapping.sync(md_offset, total_bytes);
-
     protocol::Pages pages{d.prp_list_dma.as<volatile uint64_t>()};
     for (uint64_t offset = 0; offset < total_bytes;) {
         uint64_t length = 0;
@@ -571,7 +573,21 @@ bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, const BufferMap
     }
     if (pages.uses_list()) platform::dsb_st();
     const auto list = platform::phys_to_bcm2712_dma(d.prp_list_dma.phys);
-    const auto io = protocol::transfer(is_write, lba, nblocks, pages.first, pages.second(list));
+    io = protocol::transfer(is_write, lba, nblocks, pages.first, pages.second(list));
+    return true;
+}
+
+bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, const BufferMapping &mapping,
+                          uint64_t md_offset, uint64_t lba, uint32_t nblocks, bool is_write) noexcept {
+    if (nblocks == 0u || lba >= d.info.total_blocks || nblocks > (d.info.total_blocks - lba)) return false;
+    const uint64_t total_bytes = static_cast<uint64_t>(nblocks) * d.info.sector_bytes;
+    if (total_bytes > d.info.max_transfer_bytes) return false;
+
+    /* Flush dirty CPU lines before DMA WRITE (or evict stale lines before DMA READ) */
+    mapping.sync(md_offset, total_bytes);
+
+    protocol::Command io;
+    if (!transfer_command(d, md, md_offset, lba, nblocks, is_write, io)) return false;
 
     const bool ok = submit_io_cmd_locked(d, io);
     if (!is_write) mapping.sync(md_offset, total_bytes);
@@ -584,6 +600,177 @@ bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, const BufferMap
     }
     return ok;
 }
+
+
+/* =========================================================================
+ * IONVMeControllerPolledAdapter: the IOPolledInterface XNU writes the kernel core file through,
+ * with interrupts off at panic time. IOPolledFileWrite calls startIO, then checkForWork until
+ * the completion runs, as with Apple's adapter around IONVMeController::PolledIO and PollEntry.
+ * ========================================================================= */
+namespace polled {
+constexpr uint32_t kWrite = 1, kRead = 2, kFlush = 3;   // startIO operations
+constexpr uint32_t kPostflight = 4, kPostflightCoreDump = 6;   // close states
+constexpr uint32_t kInstanceBytes = 64;
+
+struct Completion {
+    void *target;
+    void (*action)(void *target, void *parameter, IOReturn status, uint64_t bytes);
+    void *parameter;
+};
+
+struct Request {
+    IOMemoryDescriptor *buffer;   // the poller buffer open() hands over
+    IOMemoryMap *map;
+    uintptr_t va;
+    uint64_t length;
+    bool busy, locked;
+    uint32_t op;
+    uint64_t offset, lba, remaining, done;
+    uint32_t chunk;
+    uint16_t id;
+    Completion completion;
+};
+
+Request g{};
+CustomMetaClass meta{};
+
+void unmap() noexcept {
+    if (g.map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(g.map));
+    g.map = nullptr;
+    g.buffer = nullptr;
+    g.va = 0;
+    g.length = 0;
+}
+
+bool post(NvmeDriver &d) noexcept {
+    protocol::Command cmd = protocol::flush();
+    if (g.op != kFlush) {
+        const uint64_t most = d.info.max_transfer_bytes / d.info.sector_bytes;
+        g.chunk = uint32_t(g.remaining < most ? g.remaining : most);
+        // Clean before a write, evict before a read: the CPU and the drive see the same bytes.
+        cpu_cache_clean_inv(reinterpret_cast<void *>(g.va + g.offset), size_t(g.chunk) * d.info.sector_bytes);
+        if (!transfer_command(d, g.buffer, g.offset, g.lba, g.chunk, g.op == kWrite, cmd)) return false;
+    }
+    QueuePort port{d, d.io_q, 0};
+    g.id = d.io_q.cursor.issue(port, d.io_q.depth, cmd);
+    return true;
+}
+
+IOReturn finish(NvmeDriver &d, IOReturn status) noexcept {
+    const Completion done = g.completion;
+    const uint64_t bytes = g.done;
+    g.busy = false;
+    if (g.locked) kpi_IOLockUnlock(d.lock);
+    if (done.action) done.action(done.target, done.parameter, status, bytes);
+    return kIOReturnSuccess;
+}
+
+IOReturn probe(void *, IOService *) noexcept {
+    return g_nvme && g_nvme->online ? kIOReturnSuccess : kIOReturnOffline;
+}
+
+IOReturn open(void *, uint32_t, IOMemoryDescriptor *buffer) noexcept {
+    if (!g_nvme || !g_nvme->online) return kIOReturnOffline;
+    if (!buffer || buffer == g.buffer) return kIOReturnSuccess;
+    if (g.busy) return kIOReturnBusy;
+    unmap();
+    g.map = kpi_IOMemoryDescriptor_map(buffer, 0u);
+    if (!g.map) return kIOReturnNoMemory;
+    g.va = kpi_IOMemoryMap_getVirtualAddress(g.map);
+    g.length = g.va ? kpi_IOMemoryDescriptor_getLength(buffer) : 0;
+    g.buffer = buffer;
+    return g.va ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+IOReturn close(void *, uint32_t state) noexcept {
+    if ((state == kPostflight || state == kPostflightCoreDump) && !g.busy) unmap();
+    return kIOReturnSuccess;
+}
+
+IOReturn start(void *, uint32_t op, uint32_t buffer_offset, uint64_t device_offset, uint64_t length,
+               Completion completion) noexcept {
+    auto *d = g_nvme;
+    if (!d || !d->online) return kIOReturnOffline;
+    if (g.busy) return kIOReturnBusy;
+    const uint64_t sector = d->info.sector_bytes;
+    if (op == kWrite || op == kRead) {
+        if (!g.va || !length || length % sector || device_offset % sector || buffer_offset > g.length ||
+            length > g.length - buffer_offset || device_offset / sector + length / sector > d->info.total_blocks)
+            return kIOReturnBadArgument;
+    } else if (op != kFlush) {
+        return kIOReturnUnsupported;
+    }
+    // A thread holds the I/O lock until the request completes. At panic interrupts are off and
+    // the lock may belong to a stopped CPU, so the queue is taken as it stands.
+    const bool interrupts = kpi_ml_set_interrupts_enabled(false);
+    kpi_ml_set_interrupts_enabled(interrupts);
+    g.locked = interrupts;
+    if (g.locked) kpi_IOLockLock(d->lock);
+    g.op = op;
+    g.offset = buffer_offset;
+    g.lba = device_offset / sector;
+    g.remaining = length / sector;
+    g.done = 0;
+    g.completion = completion;
+    g.busy = true;
+    if (!post(*d)) {
+        g.busy = false;
+        if (g.locked) kpi_IOLockUnlock(d->lock);
+        return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn check(void *) noexcept {
+    auto *d = g_nvme;
+    if (!g.busy || !d) return kIOReturnSuccess;
+    QueuePort port{*d, d->io_q, 0};
+    uint16_t id = 0;
+    protocol::Outcome result{};
+    while (d->io_q.cursor.reap(port, d->io_q.depth, id, result)) {
+        if (id != g.id) continue;   // a command a stopped thread had in flight
+        if (result != protocol::Outcome::success) return finish(*d, kIOReturnIOError);
+        if (g.op == kFlush) return finish(*d, kIOReturnSuccess);
+        const uint64_t bytes = uint64_t(g.chunk) * d->info.sector_bytes;
+        if (g.op == kRead) cpu_cache_clean_inv(reinterpret_cast<void *>(g.va + g.offset), size_t(bytes));
+        g.offset += bytes;
+        g.lba += g.chunk;
+        g.remaining -= g.chunk;
+        g.done += bytes;
+        if (!g.remaining) return finish(*d, kIOReturnSuccess);
+        if (!post(*d)) return finish(*d, kIOReturnIOError);
+    }
+    return kIOReturnSuccess;
+}
+
+// XNU finds pollers through this property on the media's providers.
+bool publish(IOService *block) noexcept {
+    auto *methods = clone_vtable(kpi_vtable_IOPolledInterface, kpi::kVtableSlotsIOPolledInterface);
+    if (!methods) return false;
+    auto keep = +[](void *) noexcept {};
+    set_vslot(methods, kpi::kSlotDtorD0, keep);
+    set_vslot(methods, kpi::kSlotDtorD1, keep);
+    set_vslot(methods, kpi::kSlotGetMetaClass, +[](const void *) noexcept -> const OSMetaClass * {
+        return meta.as_meta();
+    });
+    set_vslot(methods, kpi::kSlotPolledProbe, probe);
+    set_vslot(methods, kpi::kSlotPolledOpen, open);
+    set_vslot(methods, kpi::kSlotPolledClose, close);
+    set_vslot(methods, kpi::kSlotPolledStartIO, start);
+    set_vslot(methods, kpi::kSlotPolledCheckForWork, check);
+    auto *poller = kpi_IOMallocData(kInstanceBytes);
+    if (!poller) return false;
+    mem_zero(poller, kInstanceBytes);
+    kpi_IOPolledInterface_ctor(poller, meta.as_meta());
+    install_vptr(poller, methods);
+    kpi_OSMetaClass_instanceConstructed(meta.as_meta());
+    if (!kpi_OSObject_init(poller)) return false;
+    auto *object = reinterpret_cast<OSObject *>(poller);
+    const bool ok = kpi_IORegistryEntry_setPropObj(block, "IOPolledInterface", object);
+    kpi_OSObject_release(object);
+    return ok;
+}
+} // namespace polled
 
 /* =========================================================================
  * IOBlockStorageDevice virtual methods (`IONVMeBlockStorageDevice`)
@@ -1176,6 +1363,9 @@ bool register_nvme() noexcept {
                                           meta_alloc_null) &&
                          g_blk_meta.init("IONVMeBlockStorageDevice", &kpi_gMetaClass_IOBlockStorageDevice,
                                          kBlkInstanceSize, meta_alloc_null);
+    const bool polled_meta = meta_ok && polled::meta.init("IONVMeControllerPolledAdapter",
+                                                          &kpi_gMetaClass_IOPolledInterface,
+                                                          polled::kInstanceBytes, meta_alloc_null);
     if (meta_ok && drv->info.smart.valid) {
         drv->client_size = kpi_OSMetaClass_getClassSize(&kpi_gMetaClass_IOUserClient);
         if (drv->client_size)
@@ -1313,6 +1503,8 @@ bool register_nvme() noexcept {
     /* NVMe Identify Controller MN/SN/FR; NVMe is flash, behind BCM2712's internal PCIe1. */
     storage_props::publish(blk, {nullptr, drv->info.model, drv->info.firmware, drv->info.serial,
                                  "Solid State", "PCI-Express", "Internal"});
+    if (!polled_meta || !polled::publish(blk))
+        klog("[pectin:nvme] no polled interface: the kernel core file stays off\n");
 
     if (!kpi_IOService_attach(prov, ctrl_parent)) return false;
     kpi_IOService_start(prov, ctrl_parent);
