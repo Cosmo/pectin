@@ -41,6 +41,7 @@ struct PerfStats {
     uint64_t failed_resets;
     uint64_t address_bytes, address_holes, address_lost_bytes; // GPU address space
     uint64_t deadline_extensions; // control-list jobs given more time while still advancing
+    uint64_t timeouts, page_faults, out_of_memory; // queued jobs that failed, by reason
 };
 
 void query_info(DeviceInfo &out) noexcept;
@@ -113,6 +114,7 @@ struct QueueStatus {
     uint32_t queued;
     uint64_t paired;
     JobOutcome outcome;    // For the requested sequence only. Separate from queue statistics.
+    JobFault fault;        // Why job last_failed failed, while the history still holds it.
 };
 
 enum class V2Result : uint32_t { kOk = 0, kBadArgs, kRejected, kQueueFull, kOffline };

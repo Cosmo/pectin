@@ -204,6 +204,8 @@ struct IrqState {
 
 struct State {
     bool online;
+    JobFault fault;                 /* first failure of the running job (worker, hw_lock) */
+    uint64_t faults[5];             /* failed jobs by JobFault */
     Recovery recovery;
     TileReserve tiles;
     uintptr_t direct_owner;   /* client whose direct (v1) job is running, 0 if none (lock) */
@@ -405,8 +407,8 @@ void clear_irq_state(uint32_t core_mask, uint32_t hub_mask) noexcept {
  * sub-microsecond latency. If the job exceeds fast_spin_us, unmasks only the waited bits
  * under g.irq.lock and sleeps cleanly until v3d_core_isr / v3d_hub_isr wakes us or
  * deadline_abs expires, then re-masks before returning. */
-bool wait_v3d_events(uint32_t core_mask, uint32_t hub_mask, uint64_t deadline_abs,
-                     uint32_t poll_timeout_us, uint32_t &out_core, uint32_t &out_hub) noexcept {
+bool wait_v3d_events_raw(uint32_t core_mask, uint32_t hub_mask, uint64_t deadline_abs,
+                         uint32_t poll_timeout_us, uint32_t &out_core, uint32_t &out_hub) noexcept {
     out_core = 0u;
     out_hub = 0u;
 
@@ -516,6 +518,20 @@ bool wait_v3d_events(uint32_t core_mask, uint32_t hub_mask, uint64_t deadline_ab
             (void)kpi_thread_block(nullptr);
         }
     }
+}
+
+/* The first reason the running job failed: a wait that ran out is a timeout and an MMU
+ * error is a page fault. The worker clears it before each job. */
+void note_fault(JobFault fault) noexcept {
+    if (g.fault == JobFault::None) g.fault = fault;
+}
+
+bool wait_v3d_events(uint32_t core_mask, uint32_t hub_mask, uint64_t deadline_abs,
+                     uint32_t poll_timeout_us, uint32_t &out_core, uint32_t &out_hub) noexcept {
+    const bool got = wait_v3d_events_raw(core_mask, hub_mask, deadline_abs, poll_timeout_us, out_core, out_hub);
+    if (!got) note_fault(JobFault::Timeout);
+    else if (out_hub & kHubIntMmuErr) note_fault(JobFault::PageFault);
+    return got;
 }
 
 void setup_irqs() noexcept {
@@ -1020,8 +1036,14 @@ bool cl_advanced(ClProgress &p, unsigned threads) noexcept {
 bool wait_cl_events(unsigned threads, uint32_t core_mask, uint32_t hub_mask, uint64_t &deadline_abs,
                     uint32_t poll_timeout_us, ClProgress &progress, uint32_t &out_core, uint32_t &out_hub) noexcept {
     for (;;) {
-        if (wait_v3d_events(core_mask, hub_mask, deadline_abs, poll_timeout_us, out_core, out_hub)) return true;
-        if (!cl_advanced(progress, threads)) return false;
+        if (wait_v3d_events_raw(core_mask, hub_mask, deadline_abs, poll_timeout_us, out_core, out_hub)) {
+            if (out_hub & kHubIntMmuErr) note_fault(JobFault::PageFault);
+            return true;
+        }
+        if (!cl_advanced(progress, threads)) {
+            note_fault(JobFault::Timeout);
+            return false;
+        }
         g.irq.extensions++;
         deadline_abs = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
         poll_timeout_us = 500000u;
@@ -1045,6 +1067,7 @@ bool finish_bcl_hw(const ClJobReq &req, BclExecState &st) noexcept {
         }
         if ((csts & kIntOutOMem) != 0u) {
             if (!use_tile_reserve(st) && !alloc_dyn_oom_for_bcl(st)) {
+                note_fault(JobFault::OutOfMemory);
                 st.ok = false;
                 st.active = false;
                 return false;
@@ -2171,8 +2194,10 @@ void worker_thread(void *) noexcept {
 
         bool paired = false;
         bool ok = !job.cancelled && g.online;
+        g.fault = JobFault::None;
         if (ok) {
             kpi_IOLockLock(g.hw_lock);
+            g.fault = JobFault::None;   /* a direct job may have run in between */
             if (job.type == kJobTfu || job.type == kJobCsd) {
                 uint64_t dt = 0;
                 ok = job.type == kJobTfu ? submit_tfu_locked(job.tfu, &dt) : submit_csd_locked(job.csd, &dt);
@@ -2253,6 +2278,7 @@ void worker_thread(void *) noexcept {
                             if (rdone && pref_bcl.deferred_dyn_oom) {
                                 pref_bcl.deferred_dyn_oom = false;
                                 if (!alloc_dyn_oom_for_bcl(pref_bcl)) {
+                                    note_fault(JobFault::OutOfMemory);
                                     pref_bcl.ok = false;
                                     break;
                                 }
@@ -2391,10 +2417,12 @@ void worker_thread(void *) noexcept {
         if (paired) unpin_locked(pref);
         kpi_IOLockUnlock(g.lock);
 
+        const JobFault fault = ok ? JobFault::None : g.fault != JobFault::None ? g.fault : JobFault::Other;
+        if (!ok && !job.cancelled) __atomic_add_fetch(&g.faults[unsigned(fault)], paired ? 2 : 1, __ATOMIC_RELAXED);
         kpi_IOLockLock(q.lock);
-        q.storage->history.retire(job.seqno, ok, job.cancelled);
+        q.storage->history.retire(job.seqno, ok, job.cancelled, fault);
         if (paired) {
-            q.storage->history.retire(pref.seqno, ok, false);
+            q.storage->history.retire(pref.seqno, ok, false, fault);
             if (ok) ++q.storage->paired;
             q.prefetched_owner = 0;
         }
@@ -2411,8 +2439,10 @@ void worker_thread(void *) noexcept {
         display::direct_job_done(job.seqno, ok);
         if (paired) display::direct_job_done(pref.seqno, ok);
         if (!ok && !job.cancelled) {
-            klog("[pectin:gpu] v2 job seqno=%llu (%s) failed on the GPU\n", job.seqno,
-                 job.type == kJobCl ? "CL" : job.type == kJobCsd ? "CSD" : "TFU");
+            klog("[pectin:gpu] v2 job seqno=%llu (%s) failed on the GPU: %s\n", job.seqno,
+                 job.type == kJobCl ? "CL" : job.type == kJobCsd ? "CSD" : "TFU",
+                 fault == JobFault::Timeout ? "timed out" : fault == JobFault::PageFault ? "page fault"
+                 : fault == JobFault::OutOfMemory ? "out of memory" : "error");
         }
     }
 }
@@ -2506,6 +2536,7 @@ void snapshot_locked(QueueStatus &st, uint64_t seq) noexcept {
     st.submitted = q.submitted;
     st.completed = q.storage->history.completed;
     st.outcome = q.storage->history.result(seq);
+    st.fault = q.storage->history.fault(q.last_failed);
     st.last_failed = q.last_failed;
     st.failed_jobs = q.failed_jobs;
     st.queued = q.count;
@@ -2669,6 +2700,9 @@ void query_perf_stats(PerfStats &out) noexcept {
     out.address_holes = __atomic_load_n(&g.pages.used, __ATOMIC_RELAXED);
     out.address_lost_bytes = uint64_t(__atomic_load_n(&g.pages.lost, __ATOMIC_RELAXED)) << 12;
     out.deadline_extensions = __atomic_load_n(&g.irq.extensions, __ATOMIC_RELAXED);
+    out.timeouts = __atomic_load_n(&g.faults[unsigned(JobFault::Timeout)], __ATOMIC_RELAXED);
+    out.page_faults = __atomic_load_n(&g.faults[unsigned(JobFault::PageFault)], __ATOMIC_RELAXED);
+    out.out_of_memory = __atomic_load_n(&g.faults[unsigned(JobFault::OutOfMemory)], __ATOMIC_RELAXED);
 }
 
 }  // namespace pectin::v3d

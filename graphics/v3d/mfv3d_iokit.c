@@ -71,7 +71,7 @@ iokit_probe(struct mf_iokit *k, FILE *log)
    const char *force = getenv("MFV3D_UAPI");
    k->has_v2 = (!force || force[0] != '1') &&
                IOConnectCallScalarMethod(conn, PECTIN_QUERY_QUEUE, NULL, 0, qs, &nq) == KERN_SUCCESS;
-   k->queued_compute = k->has_v2 && nq == PECTIN_QUEUE_WORDS;
+   k->queued_compute = k->has_v2 && nq > PECTIN_QUEUE_PAIRED;
    k->wait_timeout_us = 2000000;
    if (log)
       fprintf(log, "iokit: kernel uAPI %s\n", k->has_v2 ? "v2 (async queue, seqnos, kernel cache sync)" : "v1 (synchronous)");
@@ -125,6 +125,19 @@ mf_iokit_note_write(uint32_t handle, uint64_t seqno)
    pthread_mutex_unlock(&g_writes.lock);
 }
 
+/* Why seqno failed on the GPU. The kernel keeps the reason of the latest failure; an error reply
+ * carries no outputs, so ask the queue. */
+static uint32_t
+job_fault(struct mf_iokit *k, uint64_t seqno)
+{
+   uint64_t state[PECTIN_QUEUE_WORDS] = { 0 };
+   uint32_t n = PECTIN_QUEUE_WORDS;
+   if (IOConnectCallScalarMethod(k->conn, PECTIN_QUERY_QUEUE, NULL, 0, state, &n) != KERN_SUCCESS ||
+       n <= PECTIN_QUEUE_FAULT || state[2] != seqno || !state[PECTIN_QUEUE_FAULT])
+      return PECTIN_FAULT_OTHER;
+   return (uint32_t)state[PECTIN_QUEUE_FAULT];
+}
+
 /* v2: wait for a seqno; true if it retired and did not fail on the GPU. Jobs end in order and each answer
  * says how far the queue has come, so most waits need no call. */
 static bool
@@ -142,12 +155,14 @@ v2_wait(struct mf_iokit *k, uint64_t seqno)
    mf_perf_record_kcall(MF_PERF_K_WAIT, mf_perf_now_ns() - t0, 0);
    if (kr != KERN_SUCCESS) {
       k->last_kr = kr;
+      k->last_fault = kr == kIOReturnIOError ? job_fault(k, seqno) : PECTIN_FAULT_OTHER;
       writes_finished(0, seqno);
       return false;
    }
    writes_finished(out[0] > seqno ? out[0] : seqno, out[2]);
    if (out[2] == seqno) {   /* last_failed */
       k->last_kr = 0xe00002ca; /* kIOReturnIOError, as v1 reports a GPU failure */
+      k->last_fault = job_fault(k, seqno);
       return false;
    }
    return true;

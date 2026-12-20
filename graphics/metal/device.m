@@ -1023,6 +1023,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     struct rv_handlers _committed;
     struct mfrp_ticket _renderTicket;
     char _rvErr[256];          /* first GPU work failure: status Error, -error describes it */
+    long _rvErrCode;           /* its MTLCommandBufferError code; 0 means Internal */
     double _gpuStart, _gpuEnd; /* host seconds (mach_absolute_time base) */
     /* presentDrawable: (applications): presented when the command buffer is scheduled */
 #define RV_CB_MAX_DRAWABLES 8
@@ -4112,7 +4113,7 @@ extern void mfws_flush_for(const uint32_t *handles, unsigned n);
 extern int mfws_submit_async(void);
 extern uint64_t mfws_submit_nowait(void);
 extern void mf_perf_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-extern int mfws_wait_job(uint64_t seq);
+extern int mfws_wait_job(uint64_t seq, uint32_t *fault);
 static BOOL rv_gpu_clear(PectinV3DTexture *dstTex, float r, float g, float b, float a);
 static BOOL rv_gpu_take_clear(PectinV3DTexture *t);
 static BOOL rv_gpu_blit_tex(PectinV3DTexture *src, NSUInteger sx, NSUInteger sy, NSUInteger w, NSUInteger h,
@@ -9838,8 +9839,11 @@ static void rv_q_wake(void *ctx, uint64_t v) {
 /* Runs cb's ops from where it stopped; NO when a wait is not satisfied yet (the queue runs again
  * when the event gets there). */
 static void rv_render_barrier(PectinV3DCommandBuffer *cb) {
-    if (!mfrp_finish(&cb->_renderTicket) && !cb->_rvErr[0])
-        snprintf(cb->_rvErr, sizeof(cb->_rvErr), "V3D render submission failed");
+    if (!mfrp_finish(&cb->_renderTicket) && !cb->_rvErr[0]) {
+        const char *why = "";
+        cb->_rvErrCode = mfrp_metal_error(cb->_renderTicket.fault, &why);
+        snprintf(cb->_rvErr, sizeof(cb->_rvErr), "V3D render pass failed: %s", why);
+    }
 }
 
 static BOOL rv_cb_step(PectinV3DCommandBuffer *cb, PectinV3DCommandQueue *q) {
@@ -10762,15 +10766,19 @@ struct rv_overlap { PectinV3DCommandBuffer *cb; uint64_t seq; struct rv_handlers
 static void rv_overlap_finish(void *ctx) {
     struct rv_overlap *o = ctx;
     rv_handlers_run(o->scheduled, o->cb);
-    const int ok = !o->seq || mfws_wait_job(o->seq);
+    uint32_t fault = 0;
+    const int ok = !o->seq || mfws_wait_job(o->seq, &fault);
     @autoreleasepool {
         PectinV3DCommandBuffer *cb = o->cb;
         rv_render_barrier(cb);   /* its passes ran before that job: only collect their result */
         static int sBad = 0;
         if (!ok) {
-            if (!cb->_rvErr[0])
-                snprintf(cb->_rvErr, sizeof(cb->_rvErr), "Display job %llu did not complete successfully",
-                         (unsigned long long)o->seq);
+            if (!cb->_rvErr[0]) {
+                const char *why = "";
+                cb->_rvErrCode = mfrp_metal_error(fault, &why);
+                snprintf(cb->_rvErr, sizeof(cb->_rvErr), "Display job %llu failed: %s",
+                         (unsigned long long)o->seq, why);
+            }
             if (sBad < 8) { ++sBad; PECTIN_PRESENT_LOG("overlap: GPU job %llu failed", (unsigned long long)o->seq); }
         }
         __atomic_store_n(&cb->_status, (NSUInteger)(cb->_rvErr[0] ? 5 : 4), __ATOMIC_RELEASE);
@@ -11618,12 +11626,13 @@ static int pectin_present_timing_fd(void) {
 - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
 - (NSError *)error {
     if (!_rvErr[0]) return nil;
-    /* MTLCommandBufferErrorDomain, MTLCommandBufferErrorInternal (1) */
+    /* MTLCommandBufferErrorDomain, with the GPU's reason or MTLCommandBufferErrorInternal (1) */
     id strCls = objc_getClass("NSString"), dictCls = objc_getClass("NSDictionary"), errCls = objc_getClass("NSError");
     if (!strCls || !dictCls || !errCls) return nil;
     id dict = [dictCls dictionaryWithObject:[strCls stringWithUTF8String:_rvErr]
                                      forKey:[strCls stringWithUTF8String:"NSLocalizedDescription"]];
-    return [errCls errorWithDomain:[strCls stringWithUTF8String:"MTLCommandBufferErrorDomain"] code:1 userInfo:dict];
+    return [errCls errorWithDomain:[strCls stringWithUTF8String:"MTLCommandBufferErrorDomain"]
+                              code:_rvErrCode ? _rvErrCode : 1 userInfo:dict];
 }
 @end
 

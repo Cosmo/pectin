@@ -110,7 +110,12 @@ typedef struct {
 } PectinQueuedCsd;
 
 // The optional sixth queue statistic counts completed render/compute pairs.
-enum { PECTIN_QUEUE_PAIRED = 5, PECTIN_QUEUE_WORDS = 6 };
+/* PECTIN_QUEUE_FAULT: why the job named by last_failed (word 2) failed on the GPU. */
+enum PectinJobFault {
+    PECTIN_FAULT_NONE = 0, PECTIN_FAULT_TIMEOUT = 1, PECTIN_FAULT_PAGE = 2, PECTIN_FAULT_MEMORY = 3,
+    PECTIN_FAULT_OTHER = 4,
+};
+enum { PECTIN_QUEUE_PAIRED = 5, PECTIN_QUEUE_FAULT = 6, PECTIN_QUEUE_WORDS = 7 };
 
 #ifdef __cplusplus
 #define PECTIN_JOB_CHECK static_assert

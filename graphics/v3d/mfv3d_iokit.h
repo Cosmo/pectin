@@ -21,6 +21,7 @@ struct mf_iokit {
    PectinGpuInfo info;
    uint64_t last_job_us;  /* kernel-measured duration of the last submit */
    uint32_t last_kr;      /* kern_return_t of the last failing call */
+   uint32_t last_fault;   /* PectinJobFault of the last job that failed on the GPU */
    uint32_t live_bos;
    /* uAPI v2: async submit + seqnos, found by
     * probing QUERY_QUEUE at open. Set MFV3D_UAPI=1 in the environment to force v1. */

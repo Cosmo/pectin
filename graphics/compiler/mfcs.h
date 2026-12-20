@@ -434,9 +434,11 @@ int mfrp_pass_barrier(struct mfrp_pass *pass, char *err, size_t err_size);
 uint32_t mfrp_debug_pass_barriers(const struct mfrp_pass *pass);
 /* A command buffer owns this ticket until completion or destruction.
  * A pass with CPU-visible side effects may still require an immediate wait. */
-struct mfrp_ticket { uint32_t outstanding, failed; };
+struct mfrp_ticket { uint32_t outstanding, failed, fault; };   /* fault: PectinJobFault of the first GPU failure */
 void mfrp_enqueue(struct mfrp_pass *pass, struct mfrp_ticket *ticket);
 int mfrp_finish(struct mfrp_ticket *ticket);
+/* The MTLCommandBufferError code for a PectinJobFault, and a description of it. */
+long mfrp_metal_error(uint32_t fault, const char **why);
 void mfrp_wait_resource(uint32_t handle);
 /* The same for an IOSurface, which can be in use under several handles. */
 void mfrp_wait_surface(uint32_t handle, uint32_t sid);

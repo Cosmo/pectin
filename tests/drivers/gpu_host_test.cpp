@@ -366,6 +366,17 @@ static void completions() {
     assert(history.result(3) == JobOutcome::Cancelled);
     assert(history.result(999) == JobOutcome::Succeeded);
     assert(history.result(1000) == JobOutcome::Failed);
+
+    // A failure keeps its reason; cancelled, successful and expired jobs report none.
+    history.retire(1001, false, false, JobFault::Timeout);
+    history.retire(1002, false, false, JobFault::PageFault);
+    history.retire(1003, false, true, JobFault::Timeout);
+    assert(history.fault(1001) == JobFault::Timeout && history.fault(1002) == JobFault::PageFault);
+    assert(history.fault(1003) == JobFault::None && history.result(1003) == JobOutcome::Cancelled);
+    assert(history.fault(1000) == JobFault::None && history.fault(999) == JobFault::None);
+    assert(history.fault(1004) == JobFault::None && history.fault(0) == JobFault::None);
+    history.retire(1004, false, false);
+    assert(history.fault(1004) == JobFault::Other);
 }
 
 static void coherency() {

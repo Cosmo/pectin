@@ -7608,12 +7608,16 @@ static void
 rp_retire_locked(void)
 {
    struct mfrp_pass *ps = in_flight[0];
+   g_kio_used->last_fault = PECTIN_FAULT_NONE;
    bool ok = rp_copies_ok(ps);
    ok &= mf_iokit_finish_cl(g_kio_used, &ps->submitted, ps->receipt, ps->post_sync);
    rp_mark_store(ps, ok);
    if (!ok) {
       for (uint32_t i = 0; i < ps->nrt; i++)
          if (ps->rts[i].surf.bo) shadow_cache_invalidate_locked(ps->rts[i].surf.bo->handle, ps->output.sid);
+      uint32_t none = PECTIN_FAULT_NONE;
+      const uint32_t fault = g_kio_used->last_fault ? g_kio_used->last_fault : PECTIN_FAULT_OTHER;
+      __atomic_compare_exchange_n(&ps->ticket->fault, &none, fault, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
       __atomic_store_n(&ps->ticket->failed, 1, __ATOMIC_RELEASE);
    }
    --in_flight_count;
@@ -7707,6 +7711,18 @@ void
 mfrp_enqueue(struct mfrp_pass *pass, struct mfrp_ticket *ticket)
 {
    pass->ticket = ticket;
+}
+
+/* MTLCommandBufferError: Internal 1, Timeout 2, PageFault 3, OutOfMemory 8. */
+long
+mfrp_metal_error(uint32_t fault, const char **why)
+{
+   switch (fault) {
+   case PECTIN_FAULT_TIMEOUT: *why = "the GPU did not finish the work in time"; return 2;
+   case PECTIN_FAULT_PAGE: *why = "the GPU accessed memory that is not mapped"; return 3;
+   case PECTIN_FAULT_MEMORY: *why = "the GPU ran out of memory for binning"; return 8;
+   default: *why = "the GPU reported an error"; return 1;
+   }
 }
 
 int

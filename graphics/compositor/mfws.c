@@ -4076,11 +4076,16 @@ mfws_submit_nowait(void)
    return seq;
 }
 
-/* Waits for a job without holding up other threads that draw. */
+/* Waits for a job without holding up other threads that draw. On failure *fault (optional)
+ * says why, as a PectinJobFault. */
 int
-mfws_wait_job(uint64_t seq)
+mfws_wait_job(uint64_t seq, uint32_t *fault)
 {
-   return mf_iokit_wait_seqno((struct mf_iokit *)g_dev.backend, seq);
+   struct mf_iokit *k = (struct mf_iokit *)g_dev.backend;
+   const int ok = mf_iokit_wait_seqno(k, seq);
+   if (fault)
+      *fault = ok ? PECTIN_FAULT_NONE : k->last_fault;
+   return ok;
 }
 
 void

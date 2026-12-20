@@ -14,6 +14,7 @@ static char calls[256];            /* R render, T queued copy, t direct copy, S 
 static uint64_t submitted, waited; /* the last job, and the last one waited for */
 static kern_return_t wait_result;
 static uint64_t completed, last_failed; /* what the kernel says about the whole queue */
+static uint64_t fault_word;   /* PECTIN_QUEUE_FAULT */
 static int busy;                     /* submissions the kernel still refuses */
 static PectinQueuedCl job;          /* the last render job */
 
@@ -46,6 +47,9 @@ fake_scalar(mach_port_t conn, uint32_t method, const uint64_t *in, uint32_t nin,
    if (method == PECTIN_QUERY_QUEUE) {
       out[0] = completed;
       out[1] = submitted;
+      out[2] = last_failed;
+      if (*nout > PECTIN_QUEUE_FAULT)
+         out[PECTIN_QUEUE_FAULT] = fault_word;
       return KERN_SUCCESS;
    }
    if (method != PECTIN_WAIT_SEQNO)
@@ -155,16 +159,23 @@ int main(void)
    calls[0] = 0;
    CHECK(mf_iokit_wait_seqno(&io, 1060) && !strcmp(calls, "W"));
    CHECK(mf_iokit_wait_seqno(&io, 1051) && mf_iokit_wait_seqno(&io, 1100) && !strcmp(calls, "W"));
-   CHECK(!mf_iokit_wait_seqno(&io, 1050) && !strcmp(calls, "WW") && waited == 1050);
-   CHECK(mf_iokit_wait_seqno(&io, 1049) && !strcmp(calls, "WWW"));
-   CHECK(mf_iokit_wait_seqno(&io, 1101) && !strcmp(calls, "WWWW"));
+   /* a failed job also asks the queue why it failed */
+   CHECK(!mf_iokit_wait_seqno(&io, 1050) && !strcmp(calls, "WWQ") && waited == 1050);
+   CHECK(io.last_fault == PECTIN_FAULT_OTHER);   /* the queue gave no reason */
+   fault_word = PECTIN_FAULT_PAGE;
+   calls[0] = 0;
+   CHECK(!mf_iokit_wait_seqno(&io, 1050) && !strcmp(calls, "WQ") && io.last_fault == PECTIN_FAULT_PAGE);
+   fault_word = 0;
+   strcpy(calls, "WWQ");
+   CHECK(mf_iokit_wait_seqno(&io, 1049) && !strcmp(calls, "WWQW"));
+   CHECK(mf_iokit_wait_seqno(&io, 1101) && !strcmp(calls, "WWQWW"));
 
    /* after a timeout the kernel may have cancelled the job, which its queue does not report as failed */
    wait_result = kIOReturnTimeout;
-   CHECK(!mf_iokit_wait_seqno(&io, 1110) && !strcmp(calls, "WWWWW"));
+   CHECK(!mf_iokit_wait_seqno(&io, 1110) && !strcmp(calls, "WWQWWW"));
    wait_result = KERN_SUCCESS;
    completed = 1120;
-   CHECK(mf_iokit_wait_seqno(&io, 1115) && mf_iokit_wait_seqno(&io, 1120) && !strcmp(calls, "WWWWWW"));
+   CHECK(mf_iokit_wait_seqno(&io, 1115) && mf_iokit_wait_seqno(&io, 1120) && !strcmp(calls, "WWQWWWW"));
    wait_result = kIOReturnAborted;
    CHECK(!mf_iokit_wait_seqno(&io, 1110) && waited == 1110);
    puts("PASS queued jobs run in order and only the CPU waits for them");

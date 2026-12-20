@@ -215,10 +215,12 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             } else {
                 v3d::query_queue(st);
             }
-            /* scalarOut: [0] completed, [1] submitted, [2] last_failed, [3] failed_jobs, [4] queued */
+            /* scalarOut: [0] completed, [1] submitted, [2] last_failed, [3] failed_jobs, [4] queued,
+             * [5] paired, [6] PectinJobFault of last_failed */
             if (args->scalarOutput) {
                 const uint64_t v[PECTIN_QUEUE_WORDS] = {
-                    st.completed, st.submitted, st.last_failed, st.failed_jobs, st.queued, st.paired
+                    st.completed, st.submitted, st.last_failed, st.failed_jobs, st.queued, st.paired,
+                    static_cast<uint64_t>(st.fault)
                 };
                 const uint32_t n = args->scalarOutputCount < PECTIN_QUEUE_WORDS
                     ? args->scalarOutputCount : PECTIN_QUEUE_WORDS;
@@ -661,6 +663,9 @@ void update_perf_stats() noexcept {
     put_u64("V3DAddressHoles", cur.address_holes);
     put_u64("V3DAddressLostBytes", cur.address_lost_bytes);
     put_u64("V3DDeadlineExtensions", cur.deadline_extensions);
+    put_u64("V3DJobTimeouts", cur.timeouts);
+    put_u64("V3DJobPageFaults", cur.page_faults);
+    put_u64("V3DJobOutOfMemory", cur.out_of_memory);
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));
