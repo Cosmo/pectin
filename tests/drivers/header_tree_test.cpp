@@ -61,6 +61,7 @@ int main(int argc,char **argv) {
         fclose(f);
         firmware::Tree t(bytes.data(),len);
         assert(rp1::usbInterrupts(t)==3);
+        assert(rp1::ethInterrupt(t));
         for (auto *node : rp1::usbNodes) {
             const auto u=xhci::tuning(t,node);
             assert(u.pipe_limit==8 && u.tx_burst==8 && u.tx_packets==2);
@@ -77,7 +78,7 @@ int main(int argc,char **argv) {
             assert(map.size==20);
             auto &vectors=bytes[map.bytes-bytes.data()+19];
             vectors=32;
-            assert(!rp1::usbInterrupts(t));
+            assert(!rp1::usbInterrupts(t) && !rp1::ethInterrupt(t));
             vectors=64;
         }
         const auto route=console::select(t);

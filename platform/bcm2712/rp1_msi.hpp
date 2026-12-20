@@ -3,6 +3,8 @@
 
 namespace pectin::rp1::msi {
 constexpr unsigned usb0 = 31, usb1 = 36, usbLines = 4;
+// RP1 source of the Ethernet controller, and its vector on /arm-io/rp1-msi.
+constexpr unsigned eth = 6, ethVector = 6;
 constexpr unsigned intid(unsigned vector) { return 160 + vector; }
 enum class Trigger { edge, level };
 

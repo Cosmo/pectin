@@ -23,6 +23,16 @@ inline bool supportsMsi(firmware::Tree t) {
     return false;
 }
 
+// The Ethernet controller's level-high source, as the firmware tree wires it.
+inline bool ethInterrupt(firmware::Tree t) {
+    using namespace firmware;
+    constexpr auto rp = "/axi/pcie@1000120000/rp1";
+    constexpr auto node = "/axi/pcie@1000120000/rp1/ethernet@100000";
+    return supportsMsi(t) && t.enabled(rp) && t.ph(rp) && cells(t.get(rp, "interrupt-parent"), {t.ph(rp)}) &&
+           t.enabled(node) && text(t.get(node, "compatible"), "raspberrypi,rp1-gem\0cdns,macb") &&
+           cells(t.get(node, "interrupts"), {msi::eth, 4u});
+}
+
 inline constexpr const char *usbNodes[2] = {"/axi/pcie@1000120000/rp1/usb@200000",
                                              "/axi/pcie@1000120000/rp1/usb@300000"};
 

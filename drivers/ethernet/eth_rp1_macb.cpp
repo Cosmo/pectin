@@ -19,6 +19,7 @@
 #include "queue_memory.hpp"
 #include "boot_device.hpp"
 #include "rp1.hpp"
+#include "rp1_msi.hpp"
 #include "platform.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -45,7 +46,17 @@ inline constexpr uint32_t kRegDmacfg     = 0x0010u; /* DMA Config */
 inline constexpr uint32_t kRegTsr        = 0x0014u; /* Transmit Status */
 inline constexpr uint32_t kRegRsr        = 0x0020u; /* Receive Status */
 inline constexpr uint32_t kRegIsr        = 0x0024u; /* Interrupt Status */
+inline constexpr uint32_t kRegIer        = 0x0028u; /* Interrupt Enable */
 inline constexpr uint32_t kRegIdr        = 0x002Cu; /* Interrupt Disable */
+inline constexpr uint32_t kRegImr        = 0x0030u; /* Interrupt Mask (1 = disabled) */
+/* Queue 0 ISR bits: receive complete, RX/TX used bit read, transmit complete, RX overrun. */
+inline constexpr uint32_t kIsrRcomp      = 1u << 1;
+inline constexpr uint32_t kIsrRxubr      = 1u << 2;
+inline constexpr uint32_t kIsrTxubr      = 1u << 3;
+inline constexpr uint32_t kIsrTcomp      = 1u << 7;
+inline constexpr uint32_t kIsrRovr       = 1u << 10;
+inline constexpr uint32_t kRxIrqs        = kIsrRcomp | kIsrRxubr | kIsrRovr;
+inline constexpr uint32_t kTxIrqs        = kIsrTcomp | kIsrTxubr;
 
 inline constexpr uint32_t kRegAmp        = 0x0054u; /* AXI Max Pipeline */
 inline constexpr uint32_t kRegHrb        = 0x0080u; /* Multicast Hash Bottom */
@@ -204,6 +215,9 @@ struct DriverState {
     mbuf_t tx_held;        /* dequeued frame the ring had no room for; the start thread owns it */
     bool tx_stalled;       /* the start callback stopped on a full ring (tx_lock) */
     bool tx_kick_pending;  /* TSTART was written while TGO was set and may be lost (tx_lock) */
+    IOSimpleLock *irq_lock;
+    bool irq_pending;      /* the GEM interrupted since the worker last armed it (irq_lock) */
+    uint64_t irqs;
     uint64_t dma_hi_mask;  /* 0x10_0000_0000ULL (64 GiB hole-free RC_BAR4) */
     uint64_t rp1_bar1_pa;  /* Live RP1 BAR1 CPU physical base (0x1c_0000_0000 or 0x1f_0000_0000) */
 
@@ -935,6 +949,106 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
 }
 
 /* =========================================================================
+ * Interrupt-driven RX/TX, as Apple's Ethernet drivers run
+ *   The handler masks the GEM and wakes the worker. The worker drains both rings with the
+ *   GEM masked, then unmasks it and sleeps until the next interrupt or link check.
+ * ========================================================================= */
+void eth_interrupt(OSObject *, void *, IOService *, int) noexcept {
+    auto &d = *g_drv;
+    d.mmio.wr32(kRegIdr, kRxIrqs | kTxIrqs);
+    (void)d.mmio.rd32(kRegImr);   // the GEM drops its level request before RP1 re-arms the line
+    rp1::msi::acknowledge(rp1::msi::eth);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = true;
+    ++d.irqs;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
+}
+
+bool route_interrupt(DriverState &d) noexcept {
+    if (!bootdev::ethernet_interrupt() || !rp1::msi::prepare(rp1::base())) return false;
+    if (!d.irq_lock) d.irq_lock = kpi_IOSimpleLockAlloc();
+    auto *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/rp1-msi");
+    auto *nub = entry ? static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService")) : nullptr;
+    if (!d.irq_lock || !nub) {
+        if (entry) kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    constexpr int vector = rp1::msi::ethVector;
+    d.mmio.wr32(kRegIdr, 0xFFFFFFFFu);
+    if (kpi_IOService_registerInterrupt(nub, vector, reinterpret_cast<OSObject *>(nub), eth_interrupt, nullptr)) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    if (kpi_IOService_enableInterrupt(nub, vector) ||
+        !rp1::msi::route(rp1::msi::eth, vector, rp1::msi::Trigger::level)) {
+        kpi_IOService_disableInterrupt(nub, vector);
+        kpi_IOService_unregisterInterrupt(nub, vector);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    return true;   // the interrupt keeps its reference to the nub
+}
+
+bool rings_have_work(const DriverState &d) noexcept {
+    platform::dsb_ld();
+    return (d.rx_ring[d.rx_tail].low & gem::rx_owned) ||
+           (d.tx_tail != d.tx_head && (d.tx_ring[d.tx_tail].status & gem::tx_owned));
+}
+
+// Unmask the GEM and sleep until it interrupts or until_us passes. Returns masked again.
+void wait_for_interrupt(DriverState &d, uint64_t until_us) noexcept {
+    constexpr uint32_t irqs = kRxIrqs | kTxIrqs;
+    bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = false;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    d.mmio.wr32(kRegIer, irqs);
+    if (!rings_have_work(d)) {
+        const uint64_t now = now_usec();
+        uint64_t deadline = 0;
+        kpi_nanoseconds_to_absolutetime((until_us > now ? until_us - now : 1) * 1000ULL, &deadline);
+        uint64_t start = 0;
+        kpi_clock_get_uptime(&start);
+        int wait = kThreadAwakened;
+        prev = kpi_ml_set_interrupts_enabled(false);
+        kpi_IOSimpleLockLock(d.irq_lock);
+        if (!d.irq_pending) wait = kpi_assert_wait_deadline(&d.irq_pending, kThreadUnint, start + deadline);
+        kpi_IOSimpleLockUnlock(d.irq_lock);
+        kpi_ml_set_interrupts_enabled(prev);
+        if (wait == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    }
+    d.mmio.wr32(kRegIdr, irqs);
+}
+
+void interrupt_worker_thread(void *) {
+    auto &d = *g_drv;
+    uint64_t last_phy_us = now_usec();
+    for (;;) {
+        const uint32_t status = d.mmio.rd32(kRegIsr);
+        if (status) d.mmio.wr32(kRegIsr, status);
+        const uint32_t rx_n = poll_rx_batch();
+        uint32_t tx_n = 0u;
+        if (d.tx_tail != d.tx_head) {
+            kpi_IOLockLock(d.tx_lock);
+            tx_n = reclaim_tx_locked();
+            kpi_IOLockUnlock(d.tx_lock);
+        }
+        const uint64_t now = now_usec();
+        if (rx_n || tx_n) d.last_activity_us = now;
+        const uint64_t phy_period = d.link_up ? 2000000ULL : 500000ULL;
+        if (now - last_phy_us >= phy_period) {
+            last_phy_us = now;
+            poll_phy_link(true);
+        }
+        log_stats_if_due(now);
+        if (rx_n || tx_n) continue;   // keep draining with the GEM masked
+        wait_for_interrupt(d, last_phy_us + phy_period);
+    }
+}
+
+/* =========================================================================
  * Adaptive Ultra-Low-Latency NAPI RX/TX Engine Thread
  *   - Active traffic window (5 ms): sub-10 us hot poll -> <0.25 ms RTT & 900+ Mbps
  *   - Idle window: 1 ms sleep -> <0.1% CPU utilization
@@ -1219,7 +1333,12 @@ bool register_ethernet() noexcept {
     g_drv->last_stats_us = g_drv->last_activity_us;
     update_timesync_link(g_drv->link_up, g_drv->speed_mbps);
     if (g_drv->link_up) post_link_event(true);
-    kpi_IOCreateThread(napi_worker_thread, nullptr);
+    if (route_interrupt(*g_drv)) {
+        kpi_IOCreateThread(interrupt_worker_thread, nullptr);
+    } else {
+        klog("[pectin:ethernet] interrupt not routed, polling the rings\n");
+        kpi_IOCreateThread(napi_worker_thread, nullptr);
+    }
 
     klog("[pectin:ethernet] ONLINE! en0 (RP1 Cadence GEM 64-bit DMA, %u/%u uncached rings, HW CSUM, AMP=0x10808) "
          "link=%s %uMbps %s phy=%s\n",

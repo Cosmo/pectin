@@ -440,14 +440,15 @@ def main():
     dt.children[v3d_path] = []
 
     # BCM2712 MIP0 translates MSI-X writes to edge-triggered GIC SPIs.
-    # Reserve its first six vectors for bank 0 and the five header UARTs.
+    # Reserve its first six vectors for bank 0 and the five header UARTs,
+    # and the seventh for Ethernet.
     mip_path = "/device-tree/arm-io/rp1-msi"
     dt.nodes[mip_path] = {
         "name": Property("name", b"rp1-msi\x00"),
         "compatible": Property("compatible", b"brcm,bcm2712-mip\x00"),
         "reg": Property("reg", struct.pack("<QQ", 0x130000, 0xc0)),
         "interrupt-parent": Property("interrupt-parent", gic_phandle),
-        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(6))),
+        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(7))),
     }
     dt.children["/device-tree/arm-io"].append(mip_path)
     dt.children[mip_path] = []
