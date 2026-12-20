@@ -18,6 +18,7 @@
 #include "block_io.hpp"
 #include "power_plane.hpp"
 #include "media.hpp"
+#include "rp1_msi.hpp"
 
 namespace pectin::nvme {
 
@@ -125,6 +126,10 @@ struct HostMemory {
 
 struct NvmeDriver {
     bool online;
+    bool msix;            /* completions signal MSI-X vector 0 through MIP1 */
+    IOSimpleLock *irq_lock;
+    bool irq_pending;     /* an interrupt arrived since the waiter last looked (irq_lock) */
+    uint64_t interrupts;
     bool needs_reset; /* a command timed out or completed out of order: queues are out of sync */
     IOLock *lock;
     MmioRegion rc;
@@ -154,6 +159,7 @@ struct NvmeDriver {
 };
 
 NvmeDriver *g_nvme = nullptr;
+NvmeDriver *g_nvme_irq = nullptr;   /* the driver whose completions the interrupt signals */
 CustomMetaClass g_pci_meta{};
 CustomMetaClass g_prov_meta{};
 CustomMetaClass g_blk_meta{};
@@ -250,18 +256,39 @@ struct QueuePort {
         platform::dsb_st();
     }
 
+    // With MSI-X the caller sleeps until the completion interrupt, as IONVMeController does.
     const volatile protocol::Completion *wait(uint16_t slot, bool phase) noexcept {
         auto *entry = pair.cq_dma.as<volatile protocol::Completion>() + slot;
-        const bool ready = platform::wait_us_until(timeout, 1u, [&]() noexcept {
+        const auto ready = [&]() noexcept {
             platform::dsb_ld();
             return bool(entry->status & 1u) == phase;
-        });
-        return ready ? entry : nullptr;
+        };
+        if (!driver.msix) return platform::wait_us_until(timeout, 1u, ready) ? entry : nullptr;
+        uint64_t now = 0, span = 0;
+        kpi_clock_get_uptime(&now);
+        kpi_nanoseconds_to_absolutetime(timeout * 1000ULL, &span);
+        const uint64_t deadline = now + span;
+        for (;;) {
+            if (ready()) return entry;
+            int wait = kThreadAwakened;
+            const bool prev = kpi_ml_set_interrupts_enabled(false);
+            kpi_IOSimpleLockLock(driver.irq_lock);
+            if (!driver.irq_pending && !ready())
+                wait = kpi_assert_wait_deadline(&driver.irq_pending, kThreadUnint, deadline);
+            driver.irq_pending = false;
+            kpi_IOSimpleLockUnlock(driver.irq_lock);
+            kpi_ml_set_interrupts_enabled(prev);
+            if (wait == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            if (ready()) return entry;
+            kpi_clock_get_uptime(&now);
+            if (now >= deadline) return nullptr;
+        }
     }
 };
 
 void cleanup_driver(NvmeDriver *drv) noexcept {
     if (!drv) return;
+    if (g_nvme_irq == drv) __atomic_store_n(&g_nvme_irq, nullptr, __ATOMIC_RELEASE);
     drv->io_q.release();
     drv->admin_q.release();
     drv->prp_list_dma.release();
@@ -347,6 +374,79 @@ void setup_host_memory(NvmeDriver &d) noexcept {
          hmb.count, (uint64_t(info.hmpre_pages) * protocol::page_size) >> 20);
 }
 
+void nvme_interrupt(OSObject *, void *, IOService *, int) noexcept {
+    auto *d = __atomic_load_n(&g_nvme_irq, __ATOMIC_ACQUIRE);
+    if (!d) return;
+    kpi_IOSimpleLockLock(d->irq_lock);
+    d->irq_pending = true;
+    ++d->interrupts;
+    kpi_IOSimpleLockUnlock(d->irq_lock);
+    (void)kpi_thread_wakeup_prim(&d->irq_pending, true, kThreadAwakened);
+}
+
+int64_t el2_spi_relay(uint32_t intid) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = intid;
+    register uint64_t x2 __asm__("x2") = 1;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+// Give the drive one MSI-X vector through MIP1, as Raspberry Pi OS does and as Apple's
+// NVMe driver uses MSI-X. The admin and I/O queues share it, one command at a time.
+bool setup_msix(NvmeDriver &d) noexcept {
+    namespace msi = rp1::msi;
+    if (!bootdev::pcie1_msi()) return false;
+    // MSI-X capability (ID 0x11) of the drive at 1:0.0.
+    if (!(pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, 0x04u) & (1u << 20))) return false;
+    uint32_t cap = pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, 0x34u) & 0xFCu, header = 0;
+    for (unsigned hops = 0; cap && hops < 48; ++hops) {
+        header = pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, uint16_t(cap));
+        if ((header & 0xFFu) == 0x11u) break;
+        cap = (header >> 8) & 0xFCu;
+    }
+    if (!cap || (header & 0xFFu) != 0x11u) return false;
+    const uint32_t table = pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, uint16_t(cap + 4));
+    const uint32_t entry = table & ~7u;
+    if ((table & 7u) != 0 || entry > 0x10000u - 16u) return false;   // in BAR0, inside the mapping
+
+    // MIP1 vector: edge-triggered for the host, kept from the VPU.
+    MmioRegion mip;
+    if (!mip.map(msi::mip1Base, msi::mipSize)) return false;
+    const uint32_t bit = 1u << msi::nvmeVector;
+    mip.wr32(msi::mip0::vpuMask, mip.rd32(msi::mip0::vpuMask) | bit);
+    mip.wr32(msi::mip0::hostConfig, mip.rd32(msi::mip0::hostConfig) | bit);
+    mip.wr32(msi::mip0::hostMask, mip.rd32(msi::mip0::hostMask) & ~bit);
+    if (!msi::map_message_window(d.rc, msi::mip1Base)) {
+        constexpr platform::pcie::Window page{7, msi::messageAddress, msi::mip1Base, 12};
+        if ((d.rc.rd32(page.remap()) & ~0xFFFu) != uint32_t(msi::mip1Base) || !(d.rc.rd32(page.remap()) & 1u))
+            return false;   // the firmware left a different window there
+    }
+
+    d.irq_lock = kpi_IOSimpleLockAlloc();
+    auto *node = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/nvme-msi");
+    auto *nub = node ? static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(node, "IOService")) : nullptr;
+    g_nvme_irq = &d;
+    if (!d.irq_lock || !nub || kpi_IOService_registerInterrupt(nub, 0, reinterpret_cast<OSObject *>(nub), nvme_interrupt, nullptr)) {
+        if (node) kpi_OSObject_release(reinterpret_cast<const OSObject *>(node));
+        return false;
+    }
+    if (kpi_IOService_enableInterrupt(nub, 0) || el2_spi_relay(msi::nvmeIntid) != 0) {
+        kpi_IOService_disableInterrupt(nub, 0);
+        kpi_IOService_unregisterInterrupt(nub, 0);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(node));
+        return false;
+    }
+
+    d.bar0.wr32(entry + 0, uint32_t(msi::messageAddress));
+    d.bar0.wr32(entry + 4, uint32_t(msi::messageAddress >> 32));
+    d.bar0.wr32(entry + 8, msi::nvmeVector);
+    d.bar0.wr32(entry + 12, 0);   // unmasked
+    constexpr uint32_t enable = 1u << 31, function_mask = 1u << 30;
+    pcie1_cfg_wr32(d.rc, 1u, 0u, 0u, uint16_t(cap), (header | enable) & ~function_mask);
+    return (pcie1_cfg_rd32(d.rc, 1u, 0u, 0u, uint16_t(cap)) & (enable | function_mask)) == enable;
+}
+
 bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
     const auto wait = [&](bool enabled) {
         return platform::wait_us_until(uint64_t(driver.timeout_ms) * 1000, 100, [&] {
@@ -359,7 +459,7 @@ bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
     const auto submit = [&](const protocol::Command &cmd) {
         return admin_command(driver, cmd, 1000000);
     };
-    if (!protocol::start(driver.bar0, wait, prepare, platform::dsb_st, submit)) return false;
+    if (!protocol::start(driver.bar0, wait, prepare, platform::dsb_st, submit, driver.msix)) return false;
     driver.needs_reset = false;
     return true;
 }
@@ -1033,7 +1133,15 @@ bool register_nvme() noexcept {
     drv->db_stride_bytes = timing.stride;
     drv->timeout_ms = timing.timeout_ms;
 
-    if (!enable_controller_and_create_ioq(*drv) || !nvme_identify_and_smart(*drv)) {
+    drv->msix = setup_msix(*drv);
+    if (!drv->msix) klog("[pectin:nvme] MSI-X not set up, polling for completions\n");
+    const bool started = enable_controller_and_create_ioq(*drv);
+    // The admin commands of a working start each raise the vector. Without them, poll.
+    if (started && drv->msix && !__atomic_load_n(&drv->interrupts, __ATOMIC_RELAXED)) {
+        drv->msix = false;
+        klog("[pectin:nvme] no MSI-X interrupt arrived, polling for completions\n");
+    }
+    if (!started || !nvme_identify_and_smart(*drv)) {
         klog("[pectin:nvme] NVMe controller init/Identify failed\n");
         cleanup_driver(drv);
         return false;
@@ -1048,13 +1156,14 @@ bool register_nvme() noexcept {
     g_nvme = drv;
 
     klog("[pectin:nvme] Online! PCIe1 Gen%u x%u %04x:%04x '%s' fw=%s %llu blks x %uB (%llu MiB) TRIM=%u HMB=%u/%u "
-         "SMART=%u temp=%uC\n",
+         "SMART=%u temp=%uC %s\n",
          drv->info.pcie_gen, drv->info.pcie_width, drv->info.vendor_id, drv->info.device_id, drv->info.model,
          drv->info.firmware, drv->info.total_blocks, drv->info.sector_bytes,
          (drv->info.total_blocks * drv->info.sector_bytes) >> 20, drv->info.supports_trim ? 1u : 0u,
          static_cast<uint32_t>(drv->info.hmb_bytes / protocol::page_size), drv->info.hmpre_pages,
          drv->info.smart.valid ? 1u : 0u,
-         drv->info.smart.temperature_k > 273u ? (drv->info.smart.temperature_k - 273u) : 0u);
+         drv->info.smart.temperature_k > 273u ? (drv->info.smart.temperature_k - 273u) : 0u,
+         drv->msix ? "MSI-X" : "polled");
 
     const int pci_krc = kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOPCIFamily");
     const bool has_pci = (pci_krc == 0) &&

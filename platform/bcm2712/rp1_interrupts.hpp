@@ -23,6 +23,22 @@ inline bool supportsMsi(firmware::Tree t) {
     return false;
 }
 
+// PCIe1 signals MSIs through MIP1, as the firmware tree describes it.
+inline bool pcie1Msi(firmware::Tree t) {
+    using namespace firmware;
+    constexpr auto pcie = "/axi/pcie@1000110000", mip = "/axi/msi-controller@1000131000";
+    constexpr uint32_t addrHi = msi::messageAddress >> 32, addrLo = uint32_t(msi::messageAddress);
+    constexpr uint32_t baseHi = msi::mip1Base >> 32, baseLo = uint32_t(msi::mip1Base);
+    const auto ranges = t.get(mip, "msi-ranges");
+    // PCIe1's own status does not matter: the NVMe driver brings the link up itself.
+    return text(t.get(pcie, "compatible"), "brcm,bcm2712-pcie") && t.ph(mip) &&
+           cells(t.get(pcie, "msi-parent"), {t.ph(mip)}) && t.enabled(mip) &&
+           text(t.get(mip, "compatible"), "brcm,bcm2712-mip") &&
+           cells(t.get(mip, "reg"), {baseHi, baseLo, 0u, msi::mipSize, addrHi, addrLo, 0u, 0x1000u}) &&
+           cells(t.get(mip, "brcm,msi-offset"), {msi::nvmeVector}) && ranges.size == 20 &&
+           cells({ranges.bytes + 4, 16}, {0u, msi::nvmeIntid - 32 - msi::nvmeVector, 1u, 8u});
+}
+
 // The Ethernet controller's level-high source, as the firmware tree wires it.
 inline bool ethInterrupt(firmware::Tree t) {
     using namespace firmware;

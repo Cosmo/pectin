@@ -43,9 +43,10 @@ struct QueueAddresses {
 
 // Prepare resets a queue and returns its bus addresses. The I/O pair
 // must remain untouched until the controller accepts Set Features.
+// With MSI-X the host must not use INTMS and INTMC (NVMe base specification 3.1.4).
 template<class IO, class Wait, class Prepare, class Publish, class Submit>
-bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit) {
-    io.wr32(mask, ~0u);
+bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit, bool msix = false) {
+    if (!msix) io.wr32(mask, ~0u);
     io.wr32(config, 0);
     if (!wait(false)) return false;
 
@@ -62,7 +63,7 @@ bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit) {
     if (!wait(true) || !submit(request_pair())) return false;
 
     const auto data = prepare(1);
-    return submit(create(Queue::completion, io_depth, data.completion)) &&
+    return submit(create(Queue::completion, io_depth, data.completion, msix)) &&
            submit(create(Queue::submission, io_depth, data.submission));
 }
 

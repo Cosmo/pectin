@@ -38,6 +38,9 @@ void init() noexcept;
 // tuning[i] receives that host's DWC3 core settings.
 unsigned usb_interrupts(xhci::host::Tuning (&tuning)[2]) noexcept;
 
+// True when the firmware tree routes PCIe1's MSIs to MIP1.
+bool pcie1_msi() noexcept;
+
 // True when the firmware tree wires the RP1 Ethernet controller's interrupt.
 bool ethernet_interrupt() noexcept;
 

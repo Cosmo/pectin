@@ -453,6 +453,18 @@ def main():
     dt.children["/device-tree/arm-io"].append(mip_path)
     dt.children[mip_path] = []
 
+    # MIP1 turns PCIe1's first MSI vector into GIC SPI 255 for the NVMe driver.
+    nvme_msi_path = "/device-tree/arm-io/nvme-msi"
+    dt.nodes[nvme_msi_path] = {
+        "name": Property("name", b"nvme-msi\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2712-mip\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x131000, 0xc0)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 287, 0)),
+    }
+    dt.children["/device-tree/arm-io"].append(nvme_msi_path)
+    dt.children[nvme_msi_path] = []
+
     # Opt-in provider only. No interrupt is enabled by publishing this node.
     if "pi5_hevc_irq=1" in radio_args:
         hevc_path = "/device-tree/arm-io/hevc"

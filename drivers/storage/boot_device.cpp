@@ -501,6 +501,15 @@ unsigned usb_interrupts(xhci::host::Tuning (&tuning)[2]) noexcept {
     return mask;
 }
 
+bool pcie1_msi() noexcept {
+    uint8_t *copy;
+    uint32_t size;
+    if (copy_firmware_fdt(copy, size)) return false;
+    const bool wired = rp1::pcie1Msi({copy, size});
+    release_firmware_fdt(copy, size);
+    return wired;
+}
+
 bool ethernet_interrupt() noexcept {
     uint8_t *copy;
     uint32_t size;

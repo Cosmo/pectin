@@ -91,6 +91,8 @@ static void commands() {
     const auto sq = create(Queue::submission, 64, list);
     assert(cq.word[0] == 5 && cq.word[10] == 0x3f0001 && cq.word[11] == 1);
     assert(sq.word[0] == 1 && sq.word[10] == cq.word[10] && sq.word[11] == 0x10001);
+    assert(create(Queue::completion, 64, page, true).word[11] == 3);   // IEN on vector 0
+    assert(create(Queue::submission, 64, list, true).word[11] == 0x10001);
     assert(request_pair().word[10] == 7 && !request_pair().word[11]);
     assert(doorbell(0, Queue::submission, 4) == 0x1000);
     assert(doorbell(0, Queue::completion, 4) == 0x1004);

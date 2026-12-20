@@ -5,6 +5,9 @@ namespace pectin::rp1::msi {
 constexpr unsigned usb0 = 31, usb1 = 36, usbLines = 4;
 // RP1 source of the Ethernet controller, and its vector on /arm-io/rp1-msi.
 constexpr unsigned eth = 6, ethVector = 6;
+// PCIe1's first MIP1 vector. MIP1 hands vectors 8 to 15 to GIC SPIs 255 to 262
+// (msi-ranges base 247 plus brcm,msi-offset 8), and the MSI data is the vector.
+constexpr unsigned nvmeVector = 8, nvmeIntid = 32 + 247 + nvmeVector;
 constexpr unsigned intid(unsigned vector) { return 160 + vector; }
 enum class Trigger { edge, level };
 
@@ -13,20 +16,21 @@ bool route(unsigned line, unsigned vector, Trigger trigger, unsigned lines = 1);
 void acknowledge(unsigned line);
 
 // The PCIe inbound window and every MSI-X entry use the same MIP0 address.
+// PCIe1 sends the same address to MIP1 through its own window.
 constexpr uint64_t messageAddress = 0xff'ffff'f000;
-constexpr uint64_t mipBase = 0x10'0013'0000;
+constexpr uint64_t mipBase = 0x10'0013'0000, mip1Base = 0x10'0013'1000;
 constexpr uint32_t mipSize = 0xc0;
 constexpr unsigned vectorCount = 64;
 
 // BAR7 maps the 4 KiB MSI page. BCM2712 uses a special size code
 // for this aperture. Set the enable bit last, after both high words.
-template <class IO> bool map_message_window(IO &host) {
-    constexpr platform::pcie::Window page{7, messageAddress, mipBase, 12};
-    constexpr unsigned configLo = page.config(), configHi = configLo + 4;
-    constexpr unsigned remapLo = page.remap(), remapHi = remapLo + 4;
+template <class IO> bool map_message_window(IO &host, uint64_t mip = mipBase) {
+    const platform::pcie::Window page{7, messageAddress, mip, 12};
+    const unsigned configLo = page.config(), configHi = configLo + 4;
+    const unsigned remapLo = page.remap(), remapHi = remapLo + 4;
     constexpr uint32_t size4K = 0x1c, remapEnable = 1;
-    constexpr uint32_t config = uint32_t(page.bus) | size4K;
-    constexpr uint32_t remap = uint32_t(page.host) | remapEnable;
+    const uint32_t config = uint32_t(page.bus) | size4K;
+    const uint32_t remap = uint32_t(page.host) | remapEnable;
     if (host.rd32(configLo) || host.rd32(configHi) || host.rd32(remapLo) || host.rd32(remapHi)) return false;
     host.wr32(configHi, page.bus >> 32);
     host.wr32(configLo, config);

@@ -61,7 +61,7 @@ int main(int argc,char **argv) {
         fclose(f);
         firmware::Tree t(bytes.data(),len);
         assert(rp1::usbInterrupts(t)==3);
-        assert(rp1::ethInterrupt(t));
+        assert(rp1::ethInterrupt(t) && rp1::pcie1Msi(t));
         for (auto *node : rp1::usbNodes) {
             const auto u=xhci::tuning(t,node);
             assert(u.pipe_limit==8 && u.tx_burst==8 && u.tx_packets==2);
