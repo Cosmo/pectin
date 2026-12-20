@@ -203,6 +203,7 @@ struct DriverState {
     bool tx_lin_busy;      /* tx_lin holds a frame the GEM has not finished sending */
     mbuf_t tx_held;        /* dequeued frame the ring had no room for; the start thread owns it */
     bool tx_stalled;       /* the start callback stopped on a full ring (tx_lock) */
+    bool tx_kick_pending;  /* TSTART was written while TGO was set and may be lost (tx_lock) */
     uint64_t dma_hi_mask;  /* 0x10_0000_0000ULL (64 GiB hole-free RC_BAR4) */
     uint64_t rp1_bar1_pa;  /* Live RP1 BAR1 CPU physical base (0x1c_0000_0000 or 0x1f_0000_0000) */
 
@@ -685,6 +686,18 @@ bool init_rings() noexcept {
     return true;
 }
 
+/* Once the transmitter stops after a TSTART it may have missed, start it again if frames are
+ * still queued past where it stopped (TBQP holds the descriptor it will read next). */
+void restart_tx_locked() noexcept {
+    auto &d = *g_drv;
+    if (!d.tx_kick_pending || (d.mmio.rd32(kRegTsr) & kTsrTgo)) return;
+    d.tx_kick_pending = false;
+    if (d.tx_head == d.tx_tail) return;
+    const uint32_t ring = uint32_t(to_rp1_dma(d.physical[gem::transmit]));
+    const uint32_t next = (d.mmio.rd32(gem::tx_base) - ring) / sizeof(gem::Descriptor);
+    if ((next & TxRing::mask) != d.tx_head) d.mmio.wr32(kRegNcr, d.mmio.rd32(kRegNcr) | kNcrTstart);
+}
+
 /* Reclaim all hardware-completed TX descriptors (caller MUST hold tx_lock). Room in the ring
  * restarts a start callback that stopped on a full ring. */
 uint32_t reclaim_tx_locked() noexcept {
@@ -697,6 +710,7 @@ uint32_t reclaim_tx_locked() noexcept {
         g_drv->tx_stalled = false;
         kpi_ifnet_start(g_drv->ifp);
     }
+    restart_tx_locked();
     return total;
 }
 
@@ -807,6 +821,8 @@ Queued queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     d.tx_meta[head] = {packet, uint16_t(frame.count), uint16_t(length), frame.linear};
     if (frame.linear) d.tx_lin_busy = true;
     d.tx_head = next;
+    // The GEM can ignore TSTART while it is still sending, as Linux's macb notes.
+    if (d.mmio.rd32(kRegTsr) & kTsrTgo) d.tx_kick_pending = true;
     d.mmio.wr32(kRegNcr, d.mmio.rd32(kRegNcr) | kNcrTstart);
     ++d.tx_packets;
     d.last_activity_us = now_usec();
