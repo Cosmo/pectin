@@ -197,6 +197,23 @@ static int rv_gpu_surface(struct mfws_surface *s, PectinV3DTexture *t, int isDst
     return ok;
 }
 
+/* Point a described texture at the mip levels that rv_tex_filter chose. */
+static void rv_gpu_levels(struct mfws_surface *s, PectinV3DTexture *t, const RvTex *rt) {
+    uint8_t *p = NULL, *q = NULL;
+    NSUInteger pitch = 0, w = 0, h = 0;
+    if (!pectin_tex_level(t, (NSUInteger)rt->level, &p, &pitch, &w, &h)) return;
+    s->bo_offset += (uint32_t)(p - (uint8_t *)t->_contents);
+    s->width = (uint32_t)w;
+    s->height = (uint32_t)h;
+    s->pitch = (uint32_t)pitch;
+    if (!(rt->nextLevel > 0.0f) || !pectin_tex_level(t, (NSUInteger)rt->level + 1, &q, &pitch, &w, &h)) return;
+    s->next_offset = (uint32_t)(q - p);
+    s->next_width = (uint32_t)w;
+    s->next_height = (uint32_t)h;
+    s->next_pitch = (uint32_t)pitch;
+    s->next_mix = rt->nextLevel;
+}
+
 /* QuartzCore stage input (RV_IN_*) -> MFWS_IN_*; -1 = CPU only */
 static int rv_gpu_input(int in, int hasT) {
     int m;
@@ -557,6 +574,7 @@ static BOOL rv_gpu_try(PectinV3DTexture *dstTex, const RvRaster *R, const RvVert
             d.tex[s].fmt = MFWS_FMT_RGBA16F_RAW;
         d.tex[s].normalized = rt->normalized > 0;
         d.tex[s].linear = rt->linear != 0;
+        if ((rt->level || rt->nextLevel > 0.0f) && d.tex[s].handle) rv_gpu_levels(&d.tex[s], t, rt);
         if (t->_rvYccOrder) {
             d.tex[s].cprog = R->cprog[s];
             d.tex[s].cparams = R->cparams[s];

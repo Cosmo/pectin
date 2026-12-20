@@ -181,6 +181,9 @@ struct mfws_surface {
    int fmt;                   /* MFWS_FMT_* */
    int normalized;            /* textures: texcoords 0..1 (else texels) */
    int linear;                /* textures: bilinear */
+   /* textures: the next smaller mip level, next_offset bytes after this image, and how much of it to take (0 .. 1) */
+   uint32_t next_width, next_height, next_pitch, next_offset;
+   float next_mix;
    const void *cpu;           /* textures: CPU pointer for staging upload when handle == 0 */
    uint32_t alpha_off;        /* MFWS_FMT_XR10_2P / YCC_2P: plane-1 byte offset from plane 0 (in same BO) */
    uint32_t alpha_pitch;      /* MFWS_FMT_XR10_2P / YCC_2P: plane-1 row pitch in bytes */

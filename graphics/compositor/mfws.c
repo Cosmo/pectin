@@ -365,6 +365,10 @@ struct tex_params {
    int32_t w, h, pitch;
    int32_t last2;             /* 2-plane Y'CbCr: the row offset of the last two words that hold luma */
 };
+/* The next smaller mip level of a texture. */
+struct level_params {
+   int32_t w, h, pitch, offset; /* offset: bytes after the level that tex_params describes */
+};
 struct draw_params {
    struct tex_params tex[2];
    int32_t blend[8];          /* Metal src rgb, dst rgb, op rgb, src a, dst a, op a, write mask (R8 G4 B2 A1) */
@@ -390,13 +394,15 @@ struct draw_params {
    float pad_vb;
    float hk[28];              /* MFWS_OP_SDF_DKF / SDF_RIM parameters */
    float sdf_k;               /* MFWS_BLEND_SDFU smoothing width */
-   float pad_sdf[3];
+   float next_mix[2];         /* how much of the next mip level to take */
+   float pad_sdf;
    float copy_rc[4];          /* MFWS_OP_COPY_CLAMP: inclusive clamp rect (x0, y0, x1, y1) */
    float glass_cm[12];        /* MFWS_OP_GLASS_TEX: face_cm0..2 (3x4 rows) */
    float glass_op, glass_mlc; /* MFWS_OP_GLASS_TEX: face_opacity, max_luma_complement */
    int32_t glass_cm_ok, pad_gcm;
    float ycc[2][12];          /* MFWS_FMT_YCC422* / YCC_2P: per texture 3x4 map (Y', Cb, Cr, 1) -> RGB, rows R, G, B */
    float ycc2p[2][4];         /* MFWS_FMT_YCC_2P: c_width / width, c_height / height, c_width - 1, c_height - 1 */
+   struct level_params next[2];
 };
 #define POFF(f) ((int)offsetof(struct draw_params, f))
 /* The colour program of texture t: one more block of PARAM_STRIDE bytes per textured stage that has one */
@@ -435,6 +441,8 @@ enum { SB_HW = 0, SB_REPLACE, SB_SOVER, SB_STATE, SB_PLUSD, SB_VCM, SB_CDG, SB_S
 #define KEY_CCLAMP(k, s) ((unsigned)(((k) >> ((s) ? 58 : 57)) & 1u))
 /* bit 59: "videofilter" off, or a picture too small for it: every texel of a 2-plane film fetches its own chroma */
 #define KEY_YCC_TEXELS(k) ((unsigned)(((k) >> 59) & 1u))
+/* bits 61, 62: texture 0, 1 also reads its next mip level */
+#define KEY_NEXT(k, s) ((unsigned)(((k) >> ((s) ? 62 : 61)) & 1u))
 static uint32_t g_cprogs[31], g_ncprogs; /* opcode lists seen, under g_lock */
 static unsigned
 cprog_id(uint32_t prog)
@@ -699,13 +707,16 @@ sample_ycc2p(nir_builder *b, unsigned t, bool ten, nir_def *s, nir_def *tt, nir_
    return nir_vec4(b, nir_channel(b, o, 0), nir_channel(b, o, 1), nir_channel(b, o, 2), nir_imm_float(b, 1.0f));
 }
 
-/* One texel of texture t at integer (x, y), clamped to the edge, as RGBA. */
+/* One texel of texture t at integer (x, y), clamped to the edge, as RGBA. base: byte offset of the image, or NULL. */
 static nir_def *
-fetch(nir_builder *b, unsigned t, unsigned fmt, nir_def *x, nir_def *y, nir_def *w, nir_def *h, nir_def *pitch)
+fetch_at(nir_builder *b, unsigned t, unsigned fmt, nir_def *base, nir_def *x, nir_def *y, nir_def *w, nir_def *h,
+         nir_def *pitch)
 {
    x = nir_imin(b, nir_imax(b, x, nir_imm_int(b, 0)), nir_iadd_imm(b, w, -1));
    y = nir_imin(b, nir_imax(b, y, nir_imm_int(b, 0)), nir_iadd_imm(b, h, -1));
    nir_def *row = nir_imul(b, y, pitch);
+   if (base)
+      row = nir_iadd(b, row, base);
    if (mfws_fmt_ycc_planes(fmt))
       return fetch_ycc2p(b, t, fmt == MFWS_FMT_X420, x, y, row);
    if (mfws_fmt_is_ycc((int)fmt))
@@ -779,8 +790,33 @@ fetch(nir_builder *b, unsigned t, unsigned fmt, nir_def *x, nir_def *y, nir_def 
    return nir_vec4(b, v, v, v, a);
 }
 
+static nir_def *
+fetch(nir_builder *b, unsigned t, unsigned fmt, nir_def *x, nir_def *y, nir_def *w, nir_def *h, nir_def *pitch)
+{
+   return fetch_at(b, t, fmt, NULL, x, y, w, h, pitch);
+}
+
+/* The bilinear sample around texel position (s, tt) */
+static nir_def *
+bilinear(nir_builder *b, unsigned t, unsigned fmt, nir_def *base, nir_def *s, nir_def *tt, nir_def *w, nir_def *h,
+         nir_def *pitch)
+{
+   nir_def *fs0 = nir_ffloor(b, s), *ft0 = nir_ffloor(b, tt);
+   nir_def *fx = nir_fsub(b, s, fs0), *fy = nir_fsub(b, tt, ft0);
+   nir_def *x0 = nir_f2i32(b, fs0), *y0 = nir_f2i32(b, ft0);
+   nir_def *x1 = nir_iadd_imm(b, x0, 1), *y1 = nir_iadd_imm(b, y0, 1);
+   nir_def *c00 = fetch_at(b, t, fmt, base, x0, y0, w, h, pitch);
+   nir_def *c10 = fetch_at(b, t, fmt, base, x1, y0, w, h, pitch);
+   nir_def *c01 = fetch_at(b, t, fmt, base, x0, y1, w, h, pitch);
+   nir_def *c11 = fetch_at(b, t, fmt, base, x1, y1, w, h, pitch);
+   nir_def *top = nir_flrp(b, c00, c10, fx);
+   nir_def *bot = nir_flrp(b, c01, c11, fx);
+   return nir_flrp(b, top, bot, fy);
+}
+
 #define KEY_ONEPASS (1ull << 60) /* the whole key of the pipeline that copies RT0 to RT1 */
 static bool g_ycc_texels; /* KEY_YCC_TEXELS of the shader being built (build_fs, under g_lock) */
+static bool g_next[2];    /* KEY_NEXT of it */
 static nir_def *
 sample(nir_builder *b, unsigned t, unsigned fmt, bool linear, nir_def *uv)
 {
@@ -795,17 +831,16 @@ sample(nir_builder *b, unsigned t, unsigned fmt, bool linear, nir_def *uv)
    tt = nir_fadd_imm(b, tt, -0.5);
    if (mfws_fmt_ycc_planes(fmt) && !g_ycc_texels)
       return sample_ycc2p(b, t, fmt == MFWS_FMT_X420, s, tt, pf, pi);
-   nir_def *fs0 = nir_ffloor(b, s), *ft0 = nir_ffloor(b, tt);
-   nir_def *fx = nir_fsub(b, s, fs0), *fy = nir_fsub(b, tt, ft0);
-   nir_def *x0 = nir_f2i32(b, fs0), *y0 = nir_f2i32(b, ft0);
-   nir_def *x1 = nir_iadd_imm(b, x0, 1), *y1 = nir_iadd_imm(b, y0, 1);
-   nir_def *c00 = fetch(b, t, fmt, x0, y0, w, h, pitch);
-   nir_def *c10 = fetch(b, t, fmt, x1, y0, w, h, pitch);
-   nir_def *c01 = fetch(b, t, fmt, x0, y1, w, h, pitch);
-   nir_def *c11 = fetch(b, t, fmt, x1, y1, w, h, pitch);
-   nir_def *top = nir_flrp(b, c00, c10, fx);
-   nir_def *bot = nir_flrp(b, c01, c11, fx);
-   return nir_flrp(b, top, bot, fy);
+   nir_def *c = bilinear(b, t, fmt, NULL, s, tt, w, h, pitch);
+   if (!g_next[t])
+      return c;
+   /* trilinear: its texture coordinates are normalized, so they fit every level */
+   nir_def *next = ubo_load(b, 4, 1, nir_imm_int(b, POFF(next) + (int)t * 16));
+   nir_def *mix = ubo_load(b, 1, 1, nir_imm_int(b, POFF(next_mix) + (int)t * 4));
+   nir_def *nw = nir_channel(b, next, 0), *nh = nir_channel(b, next, 1);
+   nir_def *ns = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, uv, 0), nir_i2f32(b, nw)), -0.5);
+   nir_def *nt = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, uv, 1), nir_i2f32(b, nh)), -0.5);
+   return nir_flrp(b, c, bilinear(b, t, fmt, nir_channel(b, next, 3), ns, nt, nw, nh, nir_channel(b, next, 2)), mix);
 }
 
 /* V3D samples tiled 2D textures. Convert coordinates to the copied
@@ -1555,6 +1590,8 @@ build_fs(uint64_t key)
       return b.shader;
    }
    g_ycc_texels = KEY_YCC_TEXELS(key);
+   g_next[0] = KEY_NEXT(key, 0);
+   g_next[1] = KEY_NEXT(key, 1);
    const bool xr = KEY_XR10(key);
    const bool xr2p = KEY_XR2P(key);
    const bool xr1p = KEY_XR1P(key);
@@ -3264,8 +3301,13 @@ draw_locked(const struct mfws_draw *d)
             return decline("ycc-2p-bo-bounds", d);
          if (ts->handle == d->dst.handle)
             return decline("tex-alias-dst", d); /* sampling the target being drawn */
+         if (ts->next_mix > 0.0f &&
+             (!ts->normalized || !ts->linear || mfws_fmt_has_plane1(n.fmt[t]) || !ts->next_width || !ts->next_height ||
+              ts->next_pitch < ts->next_width * fmt_bpp(n.fmt[t]) || (ts->next_offset & 3u) != 0 ||
+              (uint64_t)ts->bo_offset + ts->next_offset + (uint64_t)ts->next_pitch * ts->next_height > ts->len))
+            return decline("tex-level-bounds", d);
       } else {
-         if (!ts->cpu || (uint64_t)ts->pitch * ts->height > ts->len)
+         if (!ts->cpu || (uint64_t)ts->pitch * ts->height > ts->len || ts->next_mix > 0.0f)
             return decline("tex-cpu-bounds", d);
          if (n.fmt[t] == MFWS_FMT_XR10_2P && (!ts->alpha_cpu || ts->alpha_pitch < ts->width))
             return decline("xr10-2p-cpu", d);
@@ -3411,6 +3453,8 @@ draw_locked(const struct mfws_draw *d)
       if (n.used[t] && s->linear && mfws_fmt_ycc_planes(n.fmt[t]) &&
           (s->width < 8 || s->height < 2 || s->c_width < 3 || s->c_height < 3 || !ycc2p_plain(s->ycc) || (s->pitch & 3u) || mfws_off("videofilter")))
          cp_key |= 1ull << 59;
+      if (n.used[t] && s->next_mix > 0.0f)
+         cp_key |= 1ull << (61 + t);
    }
    const uint32_t param_need = PARAM_STRIDE * (1 + cp_blocks);
    const struct mf_render_pipeline *p = get_pipe(key | cp_key |
@@ -3542,6 +3586,11 @@ draw_locked(const struct mfws_draw *d)
       tp->w = (int32_t)tw;
       tp->h = (int32_t)th;
       tp->pitch = (int32_t)tex_pitch[t];
+      if (s->next_mix > 0.0f) {
+         dp->next[t] = (struct level_params){ (int32_t)s->next_width, (int32_t)s->next_height, (int32_t)s->next_pitch,
+                                              (int32_t)s->next_offset };
+         dp->next_mix[t] = s->next_mix;
+      }
       dp->alpha_off[t] = (int32_t)tex_aoff[t];
       dp->alpha_pitch[t] = (int32_t)tex_apitch[t];
       if (mfws_fmt_is_ycc(n.fmt[t]))

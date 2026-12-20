@@ -1044,6 +1044,49 @@ test_clearfold_synctrack(uint32_t conn, struct mf_offline *off)
    g_fail += fails;
 }
 
+/* A picture drawn between two of its mip levels reads both of them, and nothing outside its buffer. */
+static void
+test_mip_levels(uint32_t conn, struct mf_offline *off)
+{
+   /* 64 x 64, then 32 x 32, then 16 x 16 */
+   struct mf_bo *target = mf_bo_create(&g_dev, 64 * 4 * 64, "mip_target");
+   struct mf_bo *chain = mf_bo_create(&g_dev, 256 * 64 + 128 * 32 + 64 * 16, "mip_chain");
+   if (!target || !chain) {
+      printf("FAIL mip level BOs\n");
+      g_fail++;
+      return;
+   }
+   const float c[4] = { 1, 1, 1, 1 };
+   struct mfws_vertex v[4];
+   rect(v, 0, 0, 24, 24, 0, 0, 1, 1, c);
+   struct mfws_draw d;
+   memset(&d, 0, sizeof(d));
+   d.dst = surf(target, 64, 64, 256, 4);
+   d.fs = MFWS_FS_TEX; d.blend = 1; d.clip_x1 = 64; d.clip_y1 = 64; d.verts = v; d.count = 4; d.strip = 1;
+   d.tex[0] = surf(chain, 32, 32, 128, 4);
+   d.tex[0].len = 256 * 64 + 128 * 32 + 64 * 16;
+   d.tex[0].bo_offset = 256 * 64;
+   d.tex[0].normalized = 1; d.tex[0].linear = 1;
+   d.tex[0].next_width = 16; d.tex[0].next_height = 16; d.tex[0].next_pitch = 64; d.tex[0].next_offset = 128 * 32;
+   d.tex[0].next_mix = 0.4f;
+   int fails = 0;
+   const uint32_t jobs = off->cl_count;
+   if (mfws_draw(conn, &d) != 1) fails++;
+   mfws_flush();
+   if (off->cl_count != jobs + 1) fails++;
+   d.tex[0].next_offset += 4;      /* the last row ends after the buffer */
+   if (mfws_draw(conn, &d)) fails++;
+   d.tex[0].next_offset -= 4;
+   d.tex[0].next_pitch = 60;       /* rows overlap */
+   if (mfws_draw(conn, &d)) fails++;
+   d.tex[0].next_pitch = 64;
+   d.tex[0].normalized = 0;        /* texel coordinates belong to one level */
+   if (mfws_draw(conn, &d)) fails++;
+   mfws_flush();
+   printf("%s pictures between two mip levels\n", fails ? "FAIL" : "PASS");
+   g_fail += fails;
+}
+
 /* A BGRA8 display surface and its scanout buffer are written by the same job: one load at most, two stores. */
 static void
 test_scanout_copy(uint32_t conn, struct mf_offline *off)
@@ -3231,6 +3274,7 @@ main(int argc, char **argv)
          g_fail++;
       }
       test_clearfold_synctrack(conn, &off);
+      test_mip_levels(conn, &off);
       test_scanout_copy(conn, &off);
       if (argc == 3) {
          struct mf_perf_counters c;

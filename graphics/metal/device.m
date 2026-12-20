@@ -1899,6 +1899,8 @@ typedef struct {
     size_t alphaPitch, alphaLen;
     int normalized;        /* texcoords are 0..1 (else texels) */
     int linear;            /* bilinear filtering */
+    int level;             /* mip level that base, pitch, w and h describe */
+    float nextLevel;       /* how much of the level after it to take */
     int alphaOnly;         /* use only .a, broadcast */
 } RvTex;
 
@@ -3814,6 +3816,56 @@ static int rv_tex_from(RvTex *t, PectinV3DTexture *tex, PectinV3DSamplerState *s
     t->normalized = (samp && samp->_rvValid) ? samp->_rvNormalized : -1; /* -1: decide from texcoord range */
     t->linear = samp ? samp->_rvLinear : 1;
     return 1;
+}
+
+/* log2 of the texels per pixel along the denser axis of the screen, from the largest triangle: QuartzCore's and
+ * SkyLight's images have one scale. */
+static float rv_draw_lod(const RvTex *t, const RvVert *verts, const uint8_t *vok, NSUInteger cnt, NSUInteger pt, int second) {
+    const float tw = t->normalized ? (float)t->w : 1.0f, th = t->normalized ? (float)t->h : 1.0f;
+    float most = 0.0f, rho2 = 1.0f;
+    for (NSUInteger k = 0; k + 2 < cnt; k += pt == 3u ? 3 : 1) {
+        if (!vok[k] || !vok[k + 1] || !vok[k + 2]) continue;
+        const RvVert *a = &verts[k], *b = a + 1, *c = a + 2;
+        const float x1 = b->x - a->x, y1 = b->y - a->y, x2 = c->x - a->x, y2 = c->y - a->y;
+        const float area = x1 * y2 - x2 * y1, size = area < 0.0f ? -area : area;
+        if (!(size > most)) continue;
+        const float u1 = tw * (second ? b->u1 - a->u1 : b->u0 - a->u0), v1 = th * (second ? b->v1 - a->v1 : b->v0 - a->v0);
+        const float u2 = tw * (second ? c->u1 - a->u1 : c->u0 - a->u0), v2 = th * (second ? c->v1 - a->v1 : c->v0 - a->v0);
+        const float ux = (u1 * y2 - u2 * y1) / area, vx = (v1 * y2 - v2 * y1) / area;
+        const float uy = (u2 * x1 - u1 * x2) / area, vy = (v2 * x1 - v1 * x2) / area;
+        const float dx = ux * ux + vx * vx, dy = uy * uy + vy * vy;
+        most = size;
+        rho2 = dx > dy ? dx : dy;
+    }
+    return rho2 > 0.0f && rv_isfinite(rho2) ? 0.5f * __builtin_log2f(rho2) : 0.0f;
+}
+
+/* The sampler's filter for the scale of this draw: minification or magnification, and the mip levels. */
+static void rv_tex_filter(RvTex *t, PectinV3DTexture *tex, PectinV3DSamplerState *samp, const RvVert *verts,
+                          const uint8_t *vok, NSUInteger cnt, NSUInteger pt, int second) {
+    if (!samp || !samp->_rvValid) return;
+    const BOOL mips = samp->_rvMip && tex->_rvLevels > 1 && t->normalized && !tex->_alphaContents;
+    if (!mips && samp->_rvMinLinear == samp->_rvMagLinear) return;
+    float lod = rv_draw_lod(t, verts, vok, cnt, pt, second);
+    if (lod < samp->_rvLodMin) lod = samp->_rvLodMin;
+    if (lod > samp->_rvLodMax) lod = samp->_rvLodMax;
+    t->linear = lod > 0.0f ? samp->_rvMinLinear : samp->_rvMagLinear;
+    if (!mips || !(lod > 0.0f)) return;
+    const float last = (float)(tex->_rvLevels - 1);
+    if (lod > last) lod = last;
+    int level = samp->_rvMip == 1 ? (int)(lod + 0.5f) : (int)lod;
+    float next = samp->_rvMip == 1 ? 0.0f : lod - (float)level;
+    if (next < 1.0f / 256.0f || !t->linear) next = 0.0f;
+    uint8_t *p = NULL;
+    NSUInteger pitch = 0, w = 0, h = 0;
+    if (!pectin_tex_level(tex, (NSUInteger)level, &p, &pitch, &w, &h)) return;
+    t->base = p;
+    t->pitch = pitch;
+    t->len = pitch * h;
+    t->w = (int)w;
+    t->h = (int)h;
+    t->level = level;
+    t->nextLevel = next;
 }
 
 /* =========================================================================
@@ -7644,6 +7696,11 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
         RV_LOG("blur sample=%llu ff=%.32s dst=%dx%d clip=[%d,%d..%d,%d)",
                (unsigned long long)lastBlurTarget, pso->_fragName ? [pso->_fragName UTF8String] : "-",
                R.dstW, R.dstH, R.clipX0, R.clipY0, R.clipX1, R.clipY1);
+    }
+
+    if (R.fs == RV_FS_QC || R.fs == RV_FS_TEX || R.fs == RV_FS_TEX_ALPHA || R.fs == RV_FS_TEX_MASK || R.fs == RV_FS_SHADOW_ALPHA) {
+        if (R.hasT0) rv_tex_filter(&R.t0, tex0, _fragSamp[s0Slot], verts, vok, cnt, pt, 0);
+        if (R.hasT1) rv_tex_filter(&R.t1, tex1, _fragSamp[s1Slot], verts, vok, cnt, pt, 1);
     }
 
     /* ---- GPU (mfws), else rasterise on the CPU ---- */
