@@ -151,6 +151,9 @@ void mf_device_finish(struct mf_device *dev);
  * Programs are only reused for the same input, compiler build and GPU. */
 bool mf_device_use_user_cache(struct mf_device *dev);
 bool mf_device_set_shader_cache_dir(struct mf_device *dev, const char *dir);
+/* From now on this process writes cache entries on a background queue, so that no caller waits for the disk. Entries
+ * still queued when the process ends are lost. */
+void mf_shader_cache_write_behind(void);
 void *mf_air_cache_read(struct mf_device *dev, const uint8_t digest[32], size_t *n);
 void mf_air_cache_write(struct mf_device *dev, const uint8_t digest[32], const void *data, size_t n);
 void mf_shader_cache_free(struct mf_device *dev);

@@ -125,6 +125,8 @@ int mfcs_init_backend(const struct mf_backend_ops *ops, void *backend);
 /* Keep compiled shaders in 'dir' (mfcs_init() uses the process's Darwin user
  * cache directory). Returns 0 if the directory cannot be used. */
 int mfcs_set_shader_cache_dir(const char *dir);
+/* mf_shader_cache_write_behind, for every device of this process */
+void mfcs_write_cache_behind(void);
 
 /* Translate kernel 'name' of an AIR module. NULL + message on failure. */
 struct mfcs_pipeline *mfcs_pipeline_create(const void *bitcode, size_t size, const char *name,

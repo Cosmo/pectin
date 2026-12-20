@@ -1,8 +1,65 @@
 /* A fragment function that chooses by a configuration is compiled for the configuration of each draw. */
 #include "mfcs.c"
+#include <mach/mach.h>
 #include "mfv3d_offline.h"
 
 static struct mf_offline gpu;
+
+/* Entries are written in order, so once this one can be read all earlier ones can. */
+static bool
+written(void)
+{
+   static const uint8_t last[32] = { 1 };
+   mf_air_cache_write(&g_dev, last, last, sizeof(last));
+   for (unsigned i = 0; i < 1000; i++) {
+      size_t n = 0;
+      void *data = mf_air_cache_read(&g_dev, last, &n);
+      free(data);
+      if (data)
+         return true;
+      usleep(10000);
+   }
+   return false;
+}
+
+static int
+priority(void)
+{
+   thread_extended_info_data_t info;
+   mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT;
+   const thread_t self = pthread_mach_thread_np(pthread_self());
+   return thread_info(self, THREAD_EXTENDED_INFO, (thread_info_t)&info, &n) ? -1 : info.pth_curpri;
+}
+
+/* A compile thread that is at work on p until its priority rises. */
+struct slow {
+   struct mfrp_pipeline *p;
+   int before, raised, after;
+   bool done;
+};
+
+static void *
+slow_translation(void *arg)
+{
+   struct slow *s = arg;
+   s->before = priority();
+   pthread_mutex_lock(&s->p->lock);
+   rp_translating_locked(s->p);
+   pthread_cond_broadcast(&s->p->cond);
+   pthread_mutex_unlock(&s->p->lock);
+   const uint64_t end = rp_now_us() + 5000000;
+   do
+      s->raised = priority();
+   while (s->raised <= s->before && rp_now_us() < end);
+   pthread_mutex_lock(&s->p->lock);
+   s->p->xlate = RP_X_DONE;
+   pthread_cond_broadcast(&s->p->cond);
+   pthread_mutex_unlock(&s->p->lock);
+   usleep(200000);
+   s->after = priority();
+   __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+   return NULL;
+}
 
 /* What is left of the function: loads from buffers 0 and 1, and the red it writes if that is constant. */
 struct rest {
@@ -73,9 +130,14 @@ main(void)
       { 0, { 0 }, { .config = 2, .values = 1 } },
    };
    /* first without a cache, then filling one, then from it */
+   mfcs_write_cache_behind();
    for (unsigned round = 0; round < 3; round++) {
       if (round == 1 && !mfcs_set_shader_cache_dir("config-cache")) {
          fputs("no cache directory\n", stderr);
+         return 1;
+      }
+      if (round == 2 && !written()) {
+         fputs("the cache is not written\n", stderr);
          return 1;
       }
       for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -114,7 +176,24 @@ main(void)
       fprintf(stderr, "deferred configured pipeline failed: %s\n", err);
       return 1;
    }
-   mfrp_pipeline_destroy(p);
    puts("PASS nothing is compiled before a draw gives its configuration");
+
+   struct slow slow = { .p = p };
+   pthread_t thread;
+   if (!rp_thread_start(&thread, slow_translation, &slow, true))
+      return 1;
+   pthread_mutex_lock(&p->lock);
+   while (p->xlate != RP_X_RUNNING)
+      pthread_cond_wait(&p->cond, &p->lock);
+   pthread_mutex_unlock(&p->lock);
+   const bool translated = rp_ensure_translated(p, err, sizeof(err));
+   while (!__atomic_load_n(&slow.done, __ATOMIC_ACQUIRE))
+      usleep(1000);
+   if (!translated || slow.raised <= slow.before || slow.after >= slow.raised) {
+      fprintf(stderr, "priority %d, %d while a draw waited, %d afterwards\n", slow.before, slow.raised, slow.after);
+      return 1;
+   }
+   mfrp_pipeline_destroy(p);
+   puts("PASS a compile thread gets a waiting draw's priority, and only for that long");
    return 0;
 }

@@ -105,6 +105,12 @@ mfcs_set_shader_cache_dir(const char *dir)
    return ok;
 }
 
+void
+mfcs_write_cache_behind(void)
+{
+   mf_shader_cache_write_behind();
+}
+
 int
 mfcs_init(uint32_t conn)
 {
@@ -4925,6 +4931,7 @@ struct rp_variant {
    uint32_t mip_used;   /* mip table slots the stages read (RP_MIP_TABLE): fragment t, vertex 16 + t */
    uint32_t serial;
    enum rp_variant_state state;
+   pthread_t runner;   /* who compiles it (RP_V_COMPILING) */
    bool ok;
    char err[256];    /* why it failed */
    struct rp_variant *next;
@@ -4961,6 +4968,7 @@ struct mfrp_pipeline {
     * description kept for it, with its own copies of the names and constants. Such pipelines
     * with the same description are shared (share_key, app_refs: the creators still holding it). */
    int xlate;                    /* enum rp_xlate */
+   pthread_t runner;             /* who translates it (RP_X_RUNNING) */
    struct mfrp_pipeline_desc *ddesc;
    struct mfcs_constants dconst[2];
    char dname[2][128];
@@ -5976,6 +5984,27 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    return true;
 }
 
+static void
+rp_translating_locked(struct mfrp_pipeline *p)
+{
+   p->xlate = RP_X_RUNNING;
+   p->runner = pthread_self();
+}
+
+/* Waits until something about p changes. The runner may be a compile thread, which gives way to all other work,
+ * so it gets the caller's priority for that long. A thread without a QoS class has a fixed one that no class
+ * reaches: WindowServer's drawing threads. */
+static void
+rp_wait_locked(struct mfrp_pipeline *p, pthread_t runner)
+{
+   const qos_class_t own = qos_class_self();
+   pthread_override_t raised = pthread_override_qos_class_start_np(
+      runner, own == QOS_CLASS_UNSPECIFIED ? QOS_CLASS_USER_INTERACTIVE : own, 0);
+   pthread_cond_wait(&p->cond, &p->lock);
+   if (raised)
+      pthread_override_qos_class_end_np(raised);
+}
+
 /* Compile v, which the caller has just moved to RP_V_COMPILING, and publish
  * the result. */
 static void
@@ -5997,6 +6026,7 @@ rp_new_variant_locked(struct mfrp_pipeline *p, const struct rp_key *key, enum rp
       return NULL;
    v->key = *key;
    v->state = state;
+   v->runner = pthread_self();
    v->next = p->variants;
    p->variants = v;
    v->serial = ++p->nvariants;
@@ -6025,13 +6055,14 @@ rp_get_variant(struct mfrp_pipeline *p, const struct rp_key *key, char *err, siz
       pthread_mutex_lock(&p->lock);
    } else if (v->state == RP_V_QUEUED) {
       v->state = RP_V_COMPILING;
+      v->runner = pthread_self();
       pthread_mutex_unlock(&p->lock);
       rp_run_variant(p, v);
       pthread_mutex_lock(&p->lock);
    } else if (v->state == RP_V_COMPILING) {
       const uint64_t t0 = rp_now_us();
       while (v->state != RP_V_DONE)
-         pthread_cond_wait(&p->cond, &p->lock);
+         rp_wait_locked(p, v->runner);
       logf_("mfrp: %s: waited %llu ms for its compile", p->name, (unsigned long long)((rp_now_us() - t0) / 1000));
    }
    const bool ok = v->ok;
@@ -6099,7 +6130,7 @@ rp_compile_worker(void *arg)
          pthread_mutex_lock(&p->lock);
          const bool tmine = p->xlate == RP_X_QUEUED && !p->destroyed;
          if (tmine)
-            p->xlate = RP_X_RUNNING;
+            rp_translating_locked(p);
          else if (p->xlate == RP_X_QUEUED)
             p->xlate = RP_X_PENDING;
          pthread_mutex_unlock(&p->lock);
@@ -6113,6 +6144,7 @@ rp_compile_worker(void *arg)
       const bool mine = v->state == RP_V_QUEUED && !p->destroyed;
       if (mine) {
          v->state = RP_V_COMPILING;
+      v->runner = pthread_self();
       } else if (v->state == RP_V_QUEUED) {
          /* the pipeline was released before its compile started */
          v->state = RP_V_DONE;
@@ -6238,6 +6270,7 @@ rp_run_translate(struct mfrp_pipeline *p)
       mine = rp_new_variant_locked(p, &pk, RP_V_COMPILING);
    else if (v->state == RP_V_QUEUED) {
       v->state = RP_V_COMPILING;
+      v->runner = pthread_self();
       mine = v;
    }
    pthread_mutex_unlock(&p->lock);
@@ -6260,13 +6293,13 @@ rp_ensure_translated(struct mfrp_pipeline *p, char *err, size_t err_size)
          return false;
       }
       if (p->xlate == RP_X_PENDING || p->xlate == RP_X_QUEUED) {
-         p->xlate = RP_X_RUNNING;
+         rp_translating_locked(p);
          pthread_mutex_unlock(&p->lock);
          rp_run_translate(p);
          pthread_mutex_lock(&p->lock);
          continue;
       }
-      pthread_cond_wait(&p->cond, &p->lock);
+      rp_wait_locked(p, p->runner);
    }
    pthread_mutex_unlock(&p->lock);
    return true;

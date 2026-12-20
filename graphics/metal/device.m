@@ -11652,6 +11652,8 @@ PECTIN_RESOLVE_FALLBACK
         gIsWindowServer = 1;
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */
         mfrp_set_compile_threads(1);
+        /* These threads draw. They must not wait for the disk to keep a shader. */
+        mfcs_write_cache_behind();
     } else {
         /* Apps can opt out with PECTIN_NO_METAL_APP.
          * Do NOT call [self release] before [super init], as -[_MTLDevice dealloc] calls dispatch_release() on NULL ivars. */
