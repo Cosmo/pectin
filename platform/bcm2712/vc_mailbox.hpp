@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "overscan.hpp"
+
 namespace pectin::mbox {
 
 /* Clock IDs defined by Raspberry Pi firmware Property Mailbox protocol */
@@ -79,6 +81,7 @@ struct EdidMode {
     uint16_t max_tmds_mhz;
     bool is_hdmi;
     bool scdc_supported;
+    display::overscan::Sink scan;
     /* 16.16 fixed-point CIE 1931 chromaticity coordinates (0..65535) */
     uint32_t red_x, red_y;
     uint32_t green_x, green_y;

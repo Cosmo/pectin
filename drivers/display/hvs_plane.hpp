@@ -1,6 +1,7 @@
 #pragma once
 
 #include "transfer.hpp"
+#include "scanout.hpp"
 #include "sampling_grid.hpp"
 #include "inverse_grid.hpp"
 
@@ -120,9 +121,30 @@ private:
     }
 };
 
+// QuartzCore leaves room around the desktop for underscan and for modes of
+// another shape, the same on opposite sides. Empty for the whole output.
+constexpr scanout::Rect inset(scanout::Rect area, uint32_t width, uint32_t height) noexcept {
+    const int64_t w = width, h = height;
+    if (area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0 || (!area.x && !area.y) ||
+        2 * int64_t(area.x) + area.width != w || 2 * int64_t(area.y) + area.height != h) return {};
+    return area;
+}
+
 struct Desktop : Plane {
+    // The area comes from inset(). It is ignored if the picture would have to
+    // shrink below half its size, the limit that the driver reports to macOS.
     Desktop(const uint32_t (&base)[8], Raster source, uint32_t width, uint32_t height,
-            unsigned port, uint32_t filter_address) noexcept {
+            unsigned port, uint32_t filter_address, scanout::Rect area = {}) noexcept {
+        if (area.width) {
+            const Raster image = source.width ? source : Raster{width, height, base[7] & 0x1ffff};
+            const auto w = uint32_t(area.width), h = uint32_t(area.height);
+            if (image.width <= 2 * w && image.height <= 2 * h) {
+                compose(base[0], uint32_t(area.y) << 16 | uint32_t(area.x), base[2],
+                        Axis::desktop(image.width, w), Axis::desktop(image.height, h), base[5], base[6],
+                        (base[7] & ~0x1ffffu) | image.pitch, port * port_lines, filter_address);
+                return;
+            }
+        }
         if (!source.width || (source.width == width && source.height == height)) {
             for (unsigned i = 0; i < 8; ++i) words[size++] = base[i];
             words[4] = context;

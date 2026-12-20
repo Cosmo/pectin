@@ -1163,6 +1163,7 @@ bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
 
 [[gnu::cold, clang::minsize]] void edid_parse_cea_block(const uint8_t blk[128], EdidMode &out) noexcept {
     if (blk[0] != 0x02u || !edid_block_checksum_ok(blk)) return;
+    out.scan = display::overscan::read(blk);
     const uint32_t dtd_off = blk[2];
     /* 1. CEA-861 Data Block Collection (bytes 4 .. dtd_off-1) */
     if (dtd_off > 4u && dtd_off <= 127u) {
@@ -1431,6 +1432,7 @@ bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out) noex
     out.year_of_manufacture = static_cast<uint16_t>(1990u + edid[17]);
     out.width_cm  = edid[21];
     out.height_cm = edid[22];
+    out.scan = display::overscan::plain;
 
     /* 10-bit CIE 1931 chromaticity (edid[25..34]) -> 16.16 fixed point (<< 6) */
     const uint32_t rg_lo = edid[25];

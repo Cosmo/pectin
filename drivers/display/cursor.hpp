@@ -41,12 +41,10 @@ struct Update {
     // Called only for a complete 26B131 swap record. A missing update bit
     // preserves the last cursor, including during desktop-only flips.
     static Update read(const uint32_t *record) noexcept {
-        const auto rect = [record](unsigned offset) {
-            const auto *v = record + offset / 4 + layer * 4;
-            return scanout::Rect{int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), int32_t(v[3])};
-        };
         if (record[0x150 / 4] & mask) return {};
-        return {record[0x9c / 4 + layer], rect(0xac), rect(0x10c)};
+        const auto *v = record + 0xac / 4 + layer * 4;
+        return {record[0x9c / 4 + layer], {int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), int32_t(v[3])},
+                scanout::destination(record, layer)};
     }
 
     bool accepts(const scanout::Image &image, uint32_t format) const noexcept {

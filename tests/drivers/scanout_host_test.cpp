@@ -2,6 +2,7 @@
 #include "cursor.hpp"
 #include "hvs_plane.hpp"
 #include "swap.hpp"
+#include "overscan.hpp"
 #include "display_bcm2712.hpp"
 #include "text_console.hpp"
 #include <cassert>
@@ -63,6 +64,55 @@ static void display_scaling() {
         const hvs::Desktop mixed(base, {1921, 1080, 7744}, 1280, 720, 1, 0x6c0);
         assert(mixed.size == hvs::Desktop::limit && mixed.words[mixed.size - 1] == hvs::end);
     }
+}
+
+static void underscan() {
+    using namespace pectin::display;
+    using overscan::Scan;
+    // The slider at 90%, a 4:3 mode, and rectangles that are not an inset.
+    constexpr Rect small{96, 54, 1728, 972};
+    static_assert(hvs::inset(small, 1920, 1080).width == 1728);
+    static_assert(hvs::inset({240, 0, 1440, 1080}, 1920, 1080).x == 240);
+    for (Rect r : {Rect{0, 0, 1920, 1080}, Rect{0, 0, 1728, 972}, Rect{96, 54, 1728, 970}, Rect{-96, 0, 2112, 1080},
+                   Rect{960, 0, 0, 1080}, Rect{}}) assert(!hvs::inset(r, 1920, 1080).width);
+
+    const uint32_t base[] = {0x490cc007u, 0, 0xfff0u, (1079u << 16) | 1919u, 0, 0x1000801, 0xabc00000, 7680};
+    const hvs::Desktop native(base, {}, 1920, 1080, 0, 0x6c0, small);
+    assert(native.size == 18 && native.words[1] == (54u << 16 | 96));
+    assert(native.words[3] == (971u << 16 | 1727) && native.words[4] == base[3] && native.words[8] == 7680);
+    // A picture with exactly the size of the area is not scaled, but has its own size and pitch.
+    const hvs::Desktop exact(base, {1728, 972, 6912}, 1920, 1080, 0, 0x6c0, small);
+    assert(exact.size == 9 && exact.words[1] == native.words[1]);
+    assert(exact.words[3] == (971u << 16 | 1727) && exact.words[7] == 6912);
+    // More than 2:1 falls back to the whole output.
+    const hvs::Desktop dense(base, {3840, 2160, 15360}, 1920, 1080, 0, 0x6c0, small);
+    assert(dense.words[1] == 0 && dense.words[3] == base[3]);
+    // A 4:3 mode gets the same list with and without its area.
+    const hvs::Desktop bars(base, {1024, 768, 4096}, 1920, 1080, 0, 0x6c0);
+    const hvs::Desktop same(base, {1024, 768, 4096}, 1920, 1080, 0, 0x6c0, {240, 0, 1440, 1080});
+    assert(bars.size == same.size);
+    for (unsigned i = 0; i < bars.size; ++i) assert(bars.words[i] == same.words[i]);
+
+    static_assert(overscan::plain.timing(true, 16) == Scan::underscan);
+    uint8_t cta[128] = {2, 3, 4, 0};
+    assert(overscan::read(cta).timing(true, 16) == Scan::overscan);
+    assert(overscan::read(cta).timing(false, 0) == Scan::overscan);
+    cta[3] = 0x80;   // computer formats are underscanned
+    assert(overscan::read(cta).timing(false, 16) == Scan::overscan);
+    assert(overscan::read(cta).timing(false, 0) == Scan::underscan && overscan::read(cta).timing(false, 1) == Scan::underscan);
+    // A video block, then capabilities: preferred none, computer selectable, television underscanned.
+    const uint8_t blocks[] = {0x41, 16, 0xe2, 0, 0x0e};
+    for (unsigned i = 0; i < sizeof blocks; ++i) cta[4 + i] = blocks[i];
+    cta[2] = 4 + sizeof blocks;
+    cta[3] = 0;
+    assert(overscan::read(cta).timing(true, 16) == Scan::underscan);
+    assert(overscan::read(cta).timing(true, 0) == Scan::selectable);
+    cta[8] |= 0x10;   // the preferred timing has a rule of its own
+    assert(overscan::read(cta).timing(true, 16) == Scan::overscan && overscan::read(cta).timing(false, 16) == Scan::underscan);
+    cta[2] = 8;       // the block no longer fits
+    assert(overscan::read(cta).timing(false, 16) == Scan::overscan);
+    cta[2] = 255;
+    assert(overscan::read(cta).timing(false, 16) == Scan::overscan);
 }
 
 static void cursor_scaling() {
@@ -439,6 +489,7 @@ static void text_console() {
 int main() {
     text_console();
     display_scaling();
+    underscan();
     cursor_scaling();
     cursor_plane();
     swap_timing();

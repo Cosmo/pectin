@@ -8,7 +8,7 @@ OBJ=${1:?usage: run_nvstore_tests.sh <kext build dir, e.g. build/output/work/obj
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
     -I "$SRC/../drivers/storage/sdhci" -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" \
-    -I "$SRC/../drivers/ethernet" -I "$OBJ" \
+    -I "$SRC/../drivers/ethernet" -I "$SRC/../drivers/display" -I "$OBJ" \
     "$H/nvstore_host_test.cpp" "$SRC/../kernel/runtime/nvstore_ean.cpp" -o "$W/nvtest" || exit 1
 python3 -B - "$H" "$W" <<'PYEOF' || exit 1
 from pathlib import Path

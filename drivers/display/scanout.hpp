@@ -14,6 +14,12 @@ struct Rect {
 };
 static_assert(sizeof(Rect) == 16);
 
+// Where a 26B131 swap record places a layer on the output.
+inline Rect destination(const uint32_t *record, unsigned layer) noexcept {
+    const auto *v = record + 0x10c / 4 + layer * 4;
+    return {int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), int32_t(v[3])};
+}
+
 struct Image {
     const uint8_t *pixels;
     uint32_t width, height, pitch;

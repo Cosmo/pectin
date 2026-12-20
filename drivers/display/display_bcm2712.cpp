@@ -115,6 +115,7 @@ struct DisplayState {
     uint32_t hvs_active_slot = 0u;
     uint32_t hvs_primary[8]{};
     Raster scan_layout{}; // shared by the desktop flip and later cursor-only lists
+    scanout::Rect desktop_area{}; // underscan or borders, empty for the whole output
     platform::UncachedDmaRegion cursor_memory{};
     cursor::Storage cursor_storage{};
     cursor::Snapshot pointer{};
@@ -238,7 +239,8 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
     const uint32_t base = kHvs6DlistOff + slot * 4u;
 
     const unsigned filter = filter_address(d.secondary);
-    const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter);
+    const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter,
+                               d.desktop_area);
     for (unsigned i = 0; i < desktop.size; ++i) g_hvs.wr32(base + 4 * i, desktop.words[i]);
 
     auto &storage = d.cursor_storage;
@@ -310,6 +312,7 @@ void hvs_cursor_init(DisplayState &d) noexcept {
                     d.hvs_ch = ch;
                     d.hvs_orig_dl = dl;
                     d.scan_layout = {};
+                    d.desktop_area = {};
                     for (uint32_t i = 0; i < 8u; ++i) d.hvs_primary[i] = w[i];
                     if (match_s1 && !match_fb) {
                         /* HVS6 was still scanning our two-buffer scan1 after a no-op hotplug alloc:
@@ -917,6 +920,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
     d.hvs_ch = d.port;
     d.hvs_orig_dl = dlist_slot;
     d.scan_layout = {};
+    d.desktop_area = {};
     d.hvs_active_slot = dlist_slot;
     for (uint32_t i = 0u; i < 8u; ++i) d.hvs_primary[i] = res.hvs_primary[i];
 
@@ -1245,6 +1249,8 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
             tw[15] = (has_dtd && (m.flags & mbox::kEdidFlagVPos)) ? 1u : 0u;
             tw[16] = 0u;      /* v_pixel_rep */
             tw[17] = pclk_hz;
+            if (d.has_edid)
+                tw[19] = uint32_t(d.edid_mode.scan.timing((m.flags & mbox::kEdidFlagPreferred) != 0u, m.vic));
             IOAVVideoTimingElement *te = kpi_IOAVVideoTimingElement_withData(&td, 2u, 4u);
             if (!te) continue;
             auto *raw = reinterpret_cast<uint8_t *>(te);
@@ -1435,6 +1441,21 @@ static void submit_cursor(MfbUcState &client, const cursor::Update &update) noex
     if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
 }
 
+// macOS keeps the desktop's size for underscan and leaves the scaling to the display.
+static void place_desktop(DisplayState &d, scanout::Rect area) noexcept {
+    if (!d.fb_lock) return;
+    kpi_IOLockLock(d.fb_lock);
+    // The rectangle is in pixels of the mode, which firmware modes do not scan out 1:1.
+    const bool native = d.logical_w == d.fb.width && d.logical_h == d.fb.height;
+    area = native ? hvs::inset(area, d.fb.width, d.fb.height) : scanout::Rect{};
+    const auto &old = d.desktop_area;
+    if (area.x != old.x || area.y != old.y || area.width != old.width || area.height != old.height) {
+        d.desktop_area = area;
+        commit_planes_locked(d);
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+}
+
 IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size) noexcept {
     auto &d = *st->display;
     if (!in || in_size < 0x108u) return kIOReturnBadArgument;
@@ -1456,6 +1477,7 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
         const uint32_t updates    = in[0x14cu / 4u];
         const uint32_t disabled   = in[0x150u / 4u];
         const uint32_t sids[4]    = {in[0x9cu / 4u], in[0xa0u / 4u], in[0xa4u / 4u], in[0xa8u / 4u]};
+        if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) place_desktop(d, scanout::destination(in, 0u));
         if (routed) {
             // Only the desktop and the cursor have a hardware plane.
             for (uint32_t layer = 1u; layer < cursor::layer; ++layer) {
@@ -2956,6 +2978,8 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
     if (!d.fb_lock || owner == 0u) return;
     kpi_IOLockLock(d.fb_lock);
     if (d.scan_owner == owner) {
+        const bool placed = d.desktop_area.width != 0;
+        d.desktop_area = {};
         /* the flipping client is gone: put its last frame into buffer 0 and scan that out again,
          * so every other writer of the firmware framebuffer is visible */
         if (d.scan_layout.width && !d.scan_broken) {
@@ -2968,6 +2992,8 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
                      static_cast<size_t>(d.fb.stride) * d.fb.height);
             cpu_cache_clean_inv(d.fb_pixels, static_cast<size_t>(d.fb.stride) * d.fb.height);
             scanout_arm_locked(d, 0u);
+        } else if (placed) {
+            commit_planes_locked(d);
         }
         d.scan_owner = 0u;
     }
