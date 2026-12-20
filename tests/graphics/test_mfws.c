@@ -294,19 +294,20 @@ ref_input(int in, const struct rtex *t, float u, float v, float pu, float pv, fl
    float s[4] = { 1, 1, 1, 1 };
    if (mfws_in_textured(in) && t)
       ref_sample(t, u, v, s);
+   const float green = t && t->fmt == MFWS_FMT_RG8 ? s[3] : s[1];
    float k;
    switch (in) {
    case MFWS_IN_TEX: memcpy(c, s, 16); return;
-   case MFWS_IN_SXR: c[0] = s[1]; c[1] = s[0]; c[2] = s[3]; c[3] = 1; return;
+   case MFWS_IN_SXR: c[0] = green; c[1] = s[0]; c[2] = s[3]; c[3] = 1; return;
    case MFWS_IN_XRG: c[0] = s[0]; c[1] = s[1]; c[2] = s[2]; c[3] = 1; return;
    case MFWS_IN_AAAA: c[0] = c[1] = c[2] = c[3] = s[3]; return;
    case MFWS_IN_RRRR: c[0] = c[1] = c[2] = c[3] = s[0]; return;
-   case MFWS_IN_GGGG: c[0] = c[1] = c[2] = c[3] = s[1]; return;
+   case MFWS_IN_GGGG: c[0] = c[1] = c[2] = c[3] = green; return;
    case MFWS_IN_BBBB: c[0] = c[1] = c[2] = c[3] = s[2]; return;
    case MFWS_IN_INV: for (int i = 0; i < 4; i++) c[i] = 1.0f - s[i]; return;
    case MFWS_IN_AAA1: c[0] = c[1] = c[2] = s[3]; c[3] = 1.0f; return;
    case MFWS_IN_RRR1: c[0] = c[1] = c[2] = s[0]; c[3] = 1.0f; return;
-   case MFWS_IN_RRRG: c[0] = c[1] = c[2] = s[0]; c[3] = s[1]; return;
+   case MFWS_IN_RRRG: c[0] = c[1] = c[2] = s[0]; c[3] = green; return;
    case MFWS_IN_BLK: c[0] = c[1] = c[2] = 0; c[3] = 1; return;
    case MFWS_IN_ZERO: c[0] = c[1] = c[2] = c[3] = 0; return;
    case MFWS_IN_CIR: k = ref_edge(1.0f - sqrtf(u * u + v * v), 0.5f * (pu + pv)); break;
@@ -1678,6 +1679,8 @@ main(int argc, char **argv)
                        { MFWS_IN_SXR, 0 }, { &rt_rgba, NULL }, 0 }, { s_rgba } },
       { "RRRG rg8 linear", { 100, 300, 164, 364, { { 0, 0, 1, 1 }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
                              { MFWS_IN_RRRG, 0 }, { &rt_rg, NULL }, 1 }, { s_rg } },
+      { "GGGG rg8 linear", { 420, 300, 484, 364, { { 0, 0, 1, 1 }, { 0 } }, { 1, .5f, .25f, 1 }, MFWS_OP_IMG,
+                             { MFWS_IN_GGGG, 0 }, { &rt_rg, NULL }, 1 }, { s_rg } },
       { "RRRR r8 replace", { 180, 300, 244, 364, { { 0, 0, TW, TH }, { 0 } }, { 1, .5f, .25f, 1 }, MFWS_OP_IMG,
                              { MFWS_IN_RRRR, 0 }, { &rt_r8, NULL }, 0 }, { s_r8 } },
       { "CIR", { 260, 300, 324, 364, { { -1, -1, 1, 1 }, { 0 } }, { 0, 0, 1, 1 }, MFWS_OP_IMG,

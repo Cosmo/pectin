@@ -2697,6 +2697,10 @@ static float rv_rr_gaussian(float x, float y, const float *K) {
     return c < 0.0f ? 0.0f : (c > 1.0f ? 1.0f : c);
 }
 
+/* The second channel of a sample. Two-channel pixels are read as gray and alpha, with this channel in the alpha. */
+static inline uint32_t rv_green(const RvTex *t, int hasT, uint32_t c) {
+    return hasT && (t->pf == 30u || t->pf == 31u) ? c >> 24 : (c >> 8) & 0xffu;
+}
 static inline uint32_t rv_qc_input(const RvRaster *R, int in, const RvTex *t, int hasT, float u, float v, float pu, float pv,
                                    int stage, uint32_t dpx) {
     switch (in) {
@@ -2714,7 +2718,7 @@ static inline uint32_t rv_qc_input(const RvRaster *R, int in, const RvTex *t, in
         case RV_IN_RRRG: {
             /* two-channel (luminance, alpha) texture: .rrrg */
             uint32_t c = hasT ? rv_sample(t, u, v) : 0xffffffffu;
-            uint32_t r = (c >> 16) & 0xffu, g = (c >> 8) & 0xffu;
+            uint32_t r = (c >> 16) & 0xffu, g = rv_green(t, hasT, c);
             return (g << 24) | (r << 16) | (r << 8) | r;
         }
         case RV_IN_SRC:
@@ -2725,7 +2729,7 @@ static inline uint32_t rv_qc_input(const RvRaster *R, int in, const RvTex *t, in
         }
         case RV_IN_SXR: {
             uint32_t c = hasT ? rv_sample(t, u, v) : 0xffffffffu;
-            return 0xff000000u | ((c & 0xff00u) << 8) | ((c >> 8) & 0xff00u) | (c >> 24);
+            return 0xff000000u | (rv_green(t, hasT, c) << 16) | ((c >> 8) & 0xff00u) | (c >> 24);
         }
         case RV_IN_ALP: {
             uint32_t a = hasT ? (rv_sample(t, u, v) >> 24) : 255u;
@@ -2736,7 +2740,7 @@ static inline uint32_t rv_qc_input(const RvRaster *R, int in, const RvTex *t, in
             return (r << 24) | (r << 16) | (r << 8) | r;
         }
         case RV_IN_GRN: {
-            uint32_t g = hasT ? ((rv_sample(t, u, v) >> 8) & 0xffu) : 255u;
+            uint32_t g = hasT ? rv_green(t, hasT, rv_sample(t, u, v)) : 255u;
             return (g << 24) | (g << 16) | (g << 8) | g;
         }
         case RV_IN_BLU: {

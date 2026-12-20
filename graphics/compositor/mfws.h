@@ -90,7 +90,7 @@ enum {
    MFWS_FMT_BGRA8 = 0,        /* MTLPixelFormatBGRA8Unorm(_sRGB) 80/81 */
    MFWS_FMT_RGBA8 = 1,        /* RGBA8Unorm(_sRGB) 70/71 */
    MFWS_FMT_R8 = 2,           /* A8 (1), R8 (10/11): (v, v, v, v); textures only */
-   MFWS_FMT_RG8 = 3,          /* RG8 (30/31): (r, r, r, g); textures only */
+   MFWS_FMT_RG8 = 3,          /* RG8 (30/31): gray and alpha, read as (r, r, r, g); textures only */
    MFWS_FMT_XR10 = 4,         /* BGR10_XR(_sRGB) 554/555: 10:10:10 extended range, no alpha */
    MFWS_FMT_RGBA16F = 5,      /* RGBA16Float 115, linear -> sRGB 8-bit; textures only */
    MFWS_FMT_RGBA16F_RAW = 6,  /* RGBA16Float 115, raw linear fp16 (rv_sample_h4 / blur); textures only */

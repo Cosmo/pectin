@@ -1149,12 +1149,13 @@ stage_input(nir_builder *b, uint64_t key, unsigned s, nir_def *uv, nir_def *dst)
    nir_def *one = nir_imm_float(b, 1.0f), *zero = nir_imm_float(b, 0.0f);
    if (mfws_in_textured((int)in)) {
       nir_def *t = color_program(b, key, s, sample(b, s, KEY_FMT(key, s), KEY_LIN(key, s), uv));
+      nir_def *green = nir_channel(b, t, KEY_FMT(key, s) == MFWS_FMT_RG8 ? 3 : 1);
       switch (in) {
       case MFWS_IN_XRG: return nir_vec4(b, nir_channel(b, t, 0), nir_channel(b, t, 1), nir_channel(b, t, 2), one);
-      case MFWS_IN_SXR: return nir_vec4(b, nir_channel(b, t, 1), nir_channel(b, t, 0), nir_channel(b, t, 3), one);
+      case MFWS_IN_SXR: return nir_vec4(b, green, nir_channel(b, t, 0), nir_channel(b, t, 3), one);
       case MFWS_IN_AAAA: return splat(b, nir_channel(b, t, 3));
       case MFWS_IN_RRRR: return splat(b, nir_channel(b, t, 0));
-      case MFWS_IN_GGGG: return splat(b, nir_channel(b, t, 1));
+      case MFWS_IN_GGGG: return splat(b, green);
       case MFWS_IN_BBBB: return splat(b, nir_channel(b, t, 2));
       case MFWS_IN_INV: return nir_fsub(b, splat(b, one), t);
       case MFWS_IN_AAA1: {
@@ -1167,7 +1168,7 @@ stage_input(nir_builder *b, uint64_t key, unsigned s, nir_def *uv, nir_def *dst)
       }
       case MFWS_IN_RRRG: {
          nir_def *r = nir_channel(b, t, 0);
-         return nir_vec4(b, r, r, r, nir_channel(b, t, 1));
+         return nir_vec4(b, r, r, r, green);
       }
       default: return t;
       }
