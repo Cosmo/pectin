@@ -141,7 +141,8 @@ inline constexpr uint32_t kCsdQueuedCfg0 = 0x00930u;
 inline constexpr uint32_t kCsdQueuedCfg7 = 0x0094cu;
 
 inline constexpr uint32_t kMaxBos = 8192u;
-inline constexpr uint32_t kMaxFreeSpans = 512u;
+// Every hole ends where a live buffer starts, so there are never more holes than buffers.
+inline constexpr uint32_t kMaxFreeSpans = kMaxBos;
 inline constexpr size_t kMaxBoBytes = 1024u * 1024u * 1024u;
 
 enum BoKind : uint8_t {
@@ -2625,6 +2626,9 @@ void query_perf_stats(PerfStats &out) noexcept {
     out.csd_us = __atomic_load_n(&g.busy_csd_us, __ATOMIC_RELAXED);
     out.tfu_us = __atomic_load_n(&g.busy_tfu_us, __ATOMIC_RELAXED);
     out.alloc_bytes = __atomic_load_n(&g.bo_alloc_bytes, __ATOMIC_RELAXED);
+    out.address_bytes = uint64_t(__atomic_load_n(&g.pages.frontier, __ATOMIC_RELAXED) - BufferPages::base) << 12;
+    out.address_holes = __atomic_load_n(&g.pages.used, __ATOMIC_RELAXED);
+    out.address_lost_bytes = uint64_t(__atomic_load_n(&g.pages.lost, __ATOMIC_RELAXED)) << 12;
 }
 
 }  // namespace pectin::v3d

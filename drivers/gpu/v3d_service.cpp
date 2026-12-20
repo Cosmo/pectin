@@ -618,7 +618,7 @@ void update_perf_stats() noexcept {
     const uint64_t til_pct = pct(d_cl + d_tfu);
 
     const auto display_stats = display::primary_scanout_stats();
-    OSDictionary *dict = kpi_OSDictionary_withCapacity(30u);
+    OSDictionary *dict = kpi_OSDictionary_withCapacity(33u);
     if (!dict) return;
     auto put_u64 = [dict](const char *key, uint64_t val) noexcept {
         if (OSObject *n = kpi_OSNumber_withNumber(val, 64u)) {
@@ -657,6 +657,9 @@ void update_perf_stats() noexcept {
     put_u64("PectinPrimaryRejectResolveUs", p.rejection.resolve_us);
     put_u64("recoveryCount", cur.recoveries);
     put_u64("V3DFailedResetCount", cur.failed_resets);
+    put_u64("V3DAddressBytes", cur.address_bytes);
+    put_u64("V3DAddressHoles", cur.address_holes);
+    put_u64("V3DAddressLostBytes", cur.address_lost_bytes);
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));

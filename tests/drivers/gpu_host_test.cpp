@@ -224,6 +224,20 @@ static void pages() {
     assert(full.first && !arena.take(1).first);
     arena.give(full);
     assert(arena.frontier == arena.base);
+
+    // Release every other buffer of a busy desktop. Each one leaves a hole.
+    static PageRange many[8192];
+    const auto churn = [](auto &table) {
+        table.reset(many);
+        PageRange live[1200];
+        for (auto &r : live) r = table.take(16 + 16 * (&r - live) % 48);
+        for (unsigned i = 0; i < 1200; i += 2) table.give(live[i]);
+        return table.used;
+    };
+    PageArena<1u << 20, 512> small;
+    assert(churn(small) == 512 && small.lost);
+    PageArena<1u << 20, 8192> enough;
+    assert(churn(enough) == 600 && !enough.lost);
 }
 
 static void jobs() {
