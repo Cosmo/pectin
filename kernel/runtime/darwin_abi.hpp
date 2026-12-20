@@ -208,6 +208,7 @@ extern "C" {
 void kpi_IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void kpi_IODelay(unsigned int microseconds);
 void kpi_IOSleep(unsigned int milliseconds);
+int kpi_kernel_sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp, size_t newlen);
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);

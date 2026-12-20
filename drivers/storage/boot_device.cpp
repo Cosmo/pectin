@@ -5,6 +5,7 @@
 #include "partition_map.hpp"
 #include "identity_guard.hpp"
 #include "cooling.hpp"
+#include "led_tree.hpp"
 #include "header_config.hpp"
 #include "rp1_interrupts.hpp"
 #include "dwc3_tree.hpp"
@@ -52,6 +53,7 @@ struct HdmiAudioNode {
 struct State {
     bool fdt_ok;
     fan::Config fan_config;
+    led::Config act_led;
     header::Config ports;
     bool have_boot_mode;
     bool have_partition;
@@ -403,6 +405,7 @@ const char *read_firmware_fdt() noexcept {
     if (!why) {
         const firmware::Tree tree{copy, static_cast<uint32_t>(size)};
         g.fan_config=fan::discover(tree);
+        g.act_led = led::discover(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
         g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
         constexpr auto rtc = "/soc@107c000000/rpi_rtc";
@@ -505,6 +508,8 @@ uint32_t pcie1_link_speed() noexcept {
 }
 
 const fan::Config &cooling() noexcept { return g.fan_config; }
+
+const led::Config &activity_led() noexcept { return g.act_led; }
 
 bool rtc_charge_microvolts(uint32_t &microvolts) noexcept {
     if (!g.have_rtc_charge) return false;

@@ -52,6 +52,7 @@ bool aes::register_service() noexcept { return record("aes"); }
 bool mbox::init() noexcept { return record("mailbox"); }
 void sysinfo::publish() noexcept { record("board"); }
 void nvstore::init() noexcept { record("store"); }
+bool led::start() noexcept { return record("led"); }
 bool rtc::register_rtc() noexcept { return record("rtc"); }
 bool sdhci::register_service() noexcept { return record("sd"); }
 bool nvme::register_nvme() noexcept { return record("nvme"); }
@@ -90,7 +91,7 @@ int main(int argc, char **argv) {
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
         vector<string_view> once{"check", "tree", "console", "rp1", "mac", "sync", "aes", "mailbox", "board",
-                                 "store", "rtc", "sd", "nvme", "gpu"};
+                                 "store", "led", "rtc", "sd", "nvme", "gpu"};
         if (scenario == "normal") once.push_back("accelerator");
         once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt", "probe"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));

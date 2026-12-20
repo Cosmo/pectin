@@ -23,6 +23,7 @@
 namespace pectin {
 struct OSDictionary;
 namespace fan { struct Config; }
+namespace led { struct Config; }
 namespace header { struct Config; }
 namespace xhci::host { struct Tuning; }
 }
@@ -40,6 +41,8 @@ unsigned usb_interrupts(xhci::host::Tuning (&tuning)[2]) noexcept;
 // Resolved cooling configuration. No pointers into the temporary FDT copy.
 const header::Config &ports() noexcept;
 const fan::Config &cooling() noexcept;
+// ACT LED wiring and trigger; not valid when the tree describes another layout.
+const led::Config &activity_led() noexcept;
 
 /* Read an HDMI controller's compatible string and DMA40 request from the firmware FDT. */
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept;

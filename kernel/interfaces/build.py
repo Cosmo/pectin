@@ -48,6 +48,8 @@ SOURCES = [
     "hevc_regs.c",
     "hevc_layout.c",
     "rtc_bcm2712.cpp",
+    "aon_gpio.cpp",
+    "act_led.cpp",
     "sdhci_bcm2712.cpp",
     "nvme_bcm2712.cpp",
     "v3d71_hw.cpp",

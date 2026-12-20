@@ -17,6 +17,8 @@
 #include "command.hpp"
 #include "card_layout.hpp"
 #include "boot_device.hpp"
+#include "act_led.hpp"
+#include "aon_gpio.hpp"
 #include "nvstore_ean.hpp"
 #include "platform.hpp"
 #include "storage_props.hpp"
@@ -29,7 +31,7 @@ namespace pectin::sdhci {
 namespace {
 
 inline constexpr uint64_t kSdhciPhys       = 0x1000fff000ULL;
-inline constexpr uint64_t kGioAonPhys      = 0x107d517c00ULL;
+inline constexpr uint64_t kGioAonPhys      = aon_gpio::kPhys;
 inline constexpr uint64_t kBlockSize = card::sector;
 inline constexpr size_t   kDmaBufBytes = card::dmaBytes;
 inline constexpr uint32_t kMaxAdmaDescs    = 128u;
@@ -58,8 +60,8 @@ inline constexpr uint32_t kCfgMax50MhzMode   = kCfgBase + 0x1ACu;
  * bcm2712-rpi-5-b.dts:
  *   pin 3: sd_io_1v8_reg (0 = 3.3V, 1 = 1.8V)
  *   pin 4: sd_vcc_reg    (0 = OFF,  1 = 3.3V ON) */
-inline constexpr uint32_t kGioData  = 0x04u;
-inline constexpr uint32_t kGioIoDir = 0x08u;
+inline constexpr uint32_t kGioData  = aon_gpio::kData;
+inline constexpr uint32_t kGioIoDir = aon_gpio::kIoDir;
 inline constexpr uint32_t kPinIo1v8 = (1u << 3);
 inline constexpr uint32_t kPinVccEn = (1u << 4);
 /*   pin 5: SD_CDET_N (cd-gpios = <&gio_aon 5 GPIO_ACTIVE_LOW>): 0 = card inserted */
@@ -237,14 +239,9 @@ inline bool card_physically_absent_fast() noexcept {
 void gio_set_sd_rails(bool vcc_on, bool io_1v8) noexcept {
     if (!g_ctl.gio_aon.valid()) return;
     /* Configure pins 3 and 4 as outputs (IODIR bit = 0 means output on brcmstb-gpio) */
-    uint32_t dir = g_ctl.gio_aon.rd32(kGioIoDir);
-    dir &= ~(kPinIo1v8 | kPinVccEn);
-    g_ctl.gio_aon.wr32(kGioIoDir, dir);
-
-    uint32_t data = g_ctl.gio_aon.rd32(kGioData);
-    if (io_1v8) data |= kPinIo1v8; else data &= ~kPinIo1v8;
-    if (vcc_on) data |= kPinVccEn; else data &= ~kPinVccEn;
-    g_ctl.gio_aon.wr32(kGioData, data);
+    constexpr uint32_t rails = kPinIo1v8 | kPinVccEn;
+    aon_gpio::modify(g_ctl.gio_aon, kGioIoDir, rails, 0u);
+    aon_gpio::modify(g_ctl.gio_aon, kGioData, rails, (io_1v8 ? kPinIo1v8 : 0u) | (vcc_on ? kPinVccEn : 0u));
 }
 
 void cfg_init_2712(uint32_t base_mhz) noexcept {
@@ -624,8 +621,7 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
     return is_read || wait_inhibit(0x02u, 1000u);
 }
 
-bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
-    if (buf == g_ctl.bounce && count > g_ctl.capacity.blocks()) return false;
+bool transfer_attempts(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
     const bool can_adma = g_ctl.use_adma2 && (buf == g_ctl.bounce);
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (can_adma && attempt < 2) {
@@ -648,6 +644,14 @@ bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept
     klog("[pectin:sd] transfer failed after 3 attempts (lba=%llu cnt=%u rd=%d adma=%d)\n",
          static_cast<unsigned long long>(lba), count, is_read ? 1 : 0, can_adma ? 1 : 0);
     return false;
+}
+
+bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
+    if (buf == g_ctl.bounce && count > g_ctl.capacity.blocks()) return false;
+    led::sd_request(true);
+    const bool ok = transfer_attempts(lba, count, is_read, buf);
+    led::sd_request(false);
+    return ok;
 }
 
 /* =========================================================================

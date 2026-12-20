@@ -13,6 +13,7 @@
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
 #include "pwrbtn_bcm2712.hpp"
+#include "act_led.hpp"
 #include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
 #include "smc_pi5.hpp"
@@ -42,6 +43,8 @@ void discover_board() {
     mbox::init();
     sysinfo::publish();
     nvstore::init();
+    // Before the SD driver, which shares the LED's GPIO bank.
+    if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
     sdhci::register_service();
     nvme::register_nvme();
