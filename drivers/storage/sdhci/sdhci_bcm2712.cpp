@@ -162,6 +162,9 @@ struct Controller {
     uint64_t capacity_bytes;
     uint32_t base_clock_hz;
     uint32_t active_mhz;
+    uint32_t speed_limit; /* MHz after a step down, 0 for the fastest the card offers */
+    bus::Health health;
+    bool recovering;      /* setting the card up again; its own reads are not counted */
     uint32_t rca;
     uint32_t cid[4];   /* CMD2 R2 response words (CID[127:8] as SDHCI RESP[119:0]) */
     uint8_t scr[8];    /* ACMD51 64-bit SCR register */
@@ -639,6 +642,12 @@ bool transfer_attempts(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
             uint32_t r[4];
             send_cmd(12u, 0u, kResp48Busy, r);
         }
+        /* SDR50 and SDR104 sample with a tuned clock. Linux tunes again after a CRC error;
+         * this retries any failed attempt with a fresh tuning. */
+        if (g_ctl.uhs_1v8 && g_ctl.active_mhz >= 100u && attempt < 2) {
+            uint32_t loops = 0;
+            if (!execute_tuning(&loops)) klog("[pectin:sd] retuning failed (loops=%u)\n", loops);
+        }
         udelay(1000u);
     }
     klog("[pectin:sd] transfer failed after 3 attempts (lba=%llu cnt=%u rd=%d adma=%d)\n",
@@ -646,10 +655,47 @@ bool transfer_attempts(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
     return false;
 }
 
+bool init_card_locked(bool skip_cd_detect) noexcept;
+
+/* AppleSDXC's StepDownClockSpeed: set the same card up again one speed lower, with up to five
+ * tries. A different card answering is left to card detection. */
+bool step_down_locked() noexcept {
+    const unsigned next = bus::slower(g_ctl.active_mhz);
+    if (!next) return false;
+    uint32_t cid[4];
+    for (uint32_t i = 0; i < 4u; ++i) cid[i] = g_ctl.cid[i];
+    const uint64_t blocks = g_ctl.block_count;
+    const bool read_only = g_ctl.read_only;
+    klog("[pectin:sd] %llu of %llu commands failed at %u MHz -> stepping down to %u MHz\n",
+         static_cast<unsigned long long>(g_ctl.health.failures),
+         static_cast<unsigned long long>(g_ctl.health.commands), g_ctl.active_mhz, next);
+    g_ctl.recovering = true;
+    g_ctl.speed_limit = next;
+    bool ok = false;
+    for (uint32_t attempt = 0; attempt < 5u && !ok; ++attempt) {
+        if (g_ctl.cd_enabled && card_physically_absent_fast()) break;
+        ok = init_card_locked(true);
+    }
+    g_ctl.recovering = false;
+    for (uint32_t i = 0; ok && i < 4u; ++i) ok = cid[i] == g_ctl.cid[i];
+    ok = ok && blocks == g_ctl.block_count;
+    g_ctl.read_only = read_only;
+    if (!ok) {
+        __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
+        klog("[pectin:sd] card did not come back at %u MHz -> offline\n", next);
+    }
+    return ok;
+}
+
 bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
     if (buf == g_ctl.bounce && count > g_ctl.capacity.blocks()) return false;
     led::sd_request(true);
-    const bool ok = transfer_attempts(lba, count, is_read, buf);
+    bool ok = transfer_attempts(lba, count, is_read, buf);
+    if (!g_ctl.recovering) {
+        g_ctl.health.record(ok);
+        if (!ok && g_ctl.health.too_fast() && step_down_locked())
+            ok = transfer_attempts(lba, count, is_read, buf);
+    }
     led::sd_request(false);
     return ok;
 }
@@ -993,6 +1039,7 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     if (!pass_budget_ok("bus speed switch")) return false;
     int max_mhz = 200;
     kpi_PE_parse_boot_argn("pectin_sdhci_mhz", &max_mhz, sizeof(max_mhz));
+    if (g_ctl.speed_limit && (max_mhz <= 0 || unsigned(max_mhz) > g_ctl.speed_limit)) max_mhz = int(g_ctl.speed_limit);
     CardBus port;
     const auto selected = bus::negotiate(port, g_ctl.uhs_1v8, max_mhz);
     if (selected.name) g_ctl.mode_name = selected.name;
@@ -1033,6 +1080,11 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
 }
 
 bool init_card_locked(bool skip_cd_detect) noexcept {
+    /* New media starts at full speed with a clean record, as AppleSDXC's ResetState does. */
+    if (!g_ctl.recovering) {
+        g_ctl.speed_limit = 0;
+        g_ctl.health = {};
+    }
     /* Card detect before the rail power cycle: an empty slot is never powered or probed. */
     if (!skip_cd_detect && detect_card() == CardDetect::Absent) return false;
 

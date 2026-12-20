@@ -23,6 +23,22 @@ constexpr uint16_t host_control(uint16_t old, Mode mode) {
     return (old & ~clear) | mode;
 }
 
+// AppleSDXC's test for a card the bus is too fast for: more than 3 of its
+// first 100 commands failed, or more than one in 16 after that. The count
+// covers the card's whole time in the slot.
+struct Health {
+    uint64_t commands, failures;
+
+    constexpr void record(bool ok) {
+        ++commands;
+        if (!ok) ++failures;
+    }
+    constexpr bool too_fast() const { return commands <= 100 ? failures > 3 : failures > commands / 16; }
+};
+
+// AppleSDXC steps down one speed at a time: 200, 100, 50, then 25 MHz.
+constexpr unsigned slower(unsigned mhz) { return mhz > 100 ? 100 : mhz > 50 ? 50 : mhz > 25 ? 25 : 0; }
+
 struct Candidate {
     Mode code;
     unsigned mhz;

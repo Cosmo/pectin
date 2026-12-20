@@ -54,6 +54,36 @@ static void speeds() {
     assert(bus::negotiate(c, false, 42).mhz == 42 && c.switched == 1);
 }
 
+// AppleSDXC's failure budget and speed steps, and the modes each step lands on.
+static void step_down() {
+    bus::Health h{};
+    for (int i = 0; i < 3; ++i) h.record(false);
+    assert(!h.too_fast());
+    h.record(false);
+    assert(h.too_fast());
+    h = {};
+    for (int i = 0; i < 96; ++i) h.record(true);
+    for (int i = 0; i < 4; ++i) h.record(false);
+    assert(h.commands == 100 && h.too_fast());
+    for (int i = 0; i < 60; ++i) h.record(true);
+    assert(h.commands == 160 && h.failures == 4 && !h.too_fast());
+    h.record(false);
+    h.record(false);
+    assert(h.failures == 6 && !h.too_fast());
+    for (int i = 0; i < 6; ++i) h.record(false);
+    assert(h.failures > h.commands / 16 && h.too_fast());
+
+    static_assert(bus::slower(200) == 100 && bus::slower(100) == 50 && bus::slower(50) == 25);
+    static_assert(!bus::slower(25) && !bus::slower(0));
+    Card c;
+    assert(!strcmp(bus::negotiate(c, true, int(bus::slower(200))).name, "UHS-SDR50"));
+    c = {};
+    assert(!strcmp(bus::negotiate(c, true, int(bus::slower(100))).name, "UHS-DDR50"));
+    c = {};
+    const auto slowest = bus::negotiate(c, true, int(bus::slower(50)));
+    assert(slowest.mhz == 25 && !c.switched);
+}
+
 static void clock_control() {
     static_assert(internal_clock(200000000, 0) == 0);
     static_assert(internal_clock(200000000, 200000000) == 1);
@@ -196,6 +226,7 @@ int main() {
     assert(transfer(3, 2, false, false, Transport::adma).command == 0x193a0027);
     assert(transfer(3, 2, true, false, Transport::pio).command == 0x123a0036);
     card_commands();
+    step_down();
     descriptors();
     capacities();
     speeds();
