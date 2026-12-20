@@ -500,6 +500,8 @@ bool sample_health_locked(NvmeDriver &d, uint64_t timeout_us) noexcept {
         if (h.temperature_k > 273 && h.temperature_k < 400)
             kpi_IORegistryEntry_setPropU64(g_prov_inst, "SMARTTemperatureC", h.temperature_k - 273u, 32u);
         kpi_IORegistryEntry_setPropU64(g_prov_inst, "SMARTPercentUsed", h.pct_used, 32u);
+        kpi_IORegistryEntry_setPropU64(g_prov_inst, "PectinCompletionInterrupts",
+                                       __atomic_load_n(&d.interrupts, __ATOMIC_RELAXED), 64u);
     }
     return true;
 }
@@ -1258,6 +1260,10 @@ bool register_nvme() noexcept {
     kpi_IORegistryEntry_setPropStr(prov, "Chipset Name", "BCM2712 PCIe1 NVMe");
     kpi_IORegistryEntry_setPropStr(prov, "Physical Interconnect", "PCI-Express");
     kpi_IORegistryEntry_setPropStr(prov, "Physical Interconnect Location", "Internal");
+    // How commands complete, and how many completion interrupts arrived so far.
+    kpi_IORegistryEntry_setPropStr(prov, "PectinCompletionMode", drv->msix ? "MSI-X" : "polled");
+    kpi_IORegistryEntry_setPropU64(prov, "PectinCompletionInterrupts",
+                                   __atomic_load_n(&drv->interrupts, __ATOMIC_RELAXED), 64u);
     kpi_IORegistryEntry_setPropStr(prov, "Model", drv->info.model);
     kpi_IORegistryEntry_setPropStr(prov, "Model Number", drv->info.model);
     kpi_IORegistryEntry_setPropStr(prov, "Serial Number", drv->info.serial);
