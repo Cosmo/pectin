@@ -6690,6 +6690,7 @@ struct rp_chunk {
 #define RP_BOUND_DRAWS 64
 struct mfrp_pass {
    struct mfrp_output output;
+   bool writes_memory;             /* a draw used a pipeline that stores to buffers or textures */
    struct mfrp_ticket *ticket;
    struct mf_submit_cl submitted;
    uint64_t receipt;
@@ -8182,6 +8183,12 @@ fail:
    return NULL;
 }
 
+int
+mfrp_pass_writes_memory(const struct mfrp_pass *ps)
+{
+   return ps->writes_memory;
+}
+
 void
 mfrp_pass_abort(struct mfrp_pass *ps)
 {
@@ -8924,6 +8931,8 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       snprintf(err, err_size, "%s: draw encoding failed", p->name);
       goto out_free;
    }
+   if (!p->vs.read_only || !p->fs.read_only)
+      ps->writes_memory = true;
    if (p->qc_fixed_position && ps->job.draw_count <= ARRAY_SIZE(ps->qc) && ps->njobs == 1 &&
        (dr->primitive == 3 || dr->primitive == 4) && !dr->vertex_start && !dr->base_vertex &&
        !dr->base_instance && dr->instance_count == 1 && dr->vertex_count >= 3 && dr->vertex_count <= 192 &&

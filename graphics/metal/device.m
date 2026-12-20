@@ -4226,6 +4226,11 @@ static void rv_mirror_prepare_render(void *ctx) {
 static void rv_mirror_writeback(struct rv_mirror_set *ms) {
     for (NSUInteger i = 0; i < ms->n; ++i) rv_buf_writeback(ms->b[i]);
 }
+/* An attachment made from a buffer lives in that buffer's mirror. */
+static void rv_attachment_writeback(PectinV3DTexture *t) {
+    PectinV3DTexture *root = rv_tex_root(t);
+    if (root && root->_parentBuf) rv_buf_writeback(root->_parentBuf);
+}
 static void rv_mirror_free(struct rv_mirror_set *ms) {
     for (NSUInteger i = 0; i < ms->n; ++i) [ms->b[i] release];
     free(ms->b);
@@ -9299,10 +9304,22 @@ RV_TILE_SETTERS
         !_resolveTexs[0] && _pd.color[0].store)
         mfrp_enqueue(p, &_cb->_renderTicket);
     uint64_t stored;
+    const BOOL writes = mfrp_pass_writes_memory(p) != 0;
     const int ok = rv_end_color_pass(p, root, &stored, &us, err, sizeof(err));
     const double t1 = rv_host_seconds();
     if (ok) {
-        rv_mirror_writeback(&_mir);
+        // The copy back cannot tell a GPU store from a newer CPU write. Without
+        // stores only the attachments changed, so leave the other mirrors alone.
+        if (writes) {
+            rv_mirror_writeback(&_mir);
+        } else {
+            for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) {
+                if (_pd.color[i].store) rv_attachment_writeback(_colorTexs[i]);
+                if (_pd.color[i].resolve) rv_attachment_writeback(_resolveTexs[i]);
+            }
+            if (_pd.depth.store) rv_attachment_writeback(_zsTexs[0]);
+            if (_pd.stencil.store && _zsTexs[1] != _zsTexs[0]) rv_attachment_writeback(_zsTexs[1]);
+        }
         if (_pd.depth.store)
             rv_tex_mark_gpu_wrote(_zsTexs[0], gIsWindowServer ? 1 : 0);
         if (_pd.stencil.store && (!_pd.depth.store || _zsTexs[1] != _zsTexs[0]))
