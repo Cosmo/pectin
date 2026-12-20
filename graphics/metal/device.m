@@ -9869,7 +9869,7 @@ static int rv_ahead_shown(const struct mf_stream_op *op, const struct rv_ahead_p
     return 1;
 }
 
-static bool rv_ahead_run(const struct mf_stream_op *op) {
+static bool rv_ahead_do(const struct mf_stream_op *op) {
     struct rv_ahead *h = op->object;
     if (op->kind == RV_AHEAD_BEGIN) {
         @autoreleasepool { h->real = [h->cb rvEncoder:(const struct rv_pass_start *)op->data]; }
@@ -9935,6 +9935,17 @@ static bool rv_ahead_run(const struct mf_stream_op *op) {
     }
     [p->object release];
     return true;
+}
+
+static bool rv_ahead_run(const struct mf_stream_op *op) {
+    const double start = PECTIN_GRAPHICS_DIAGNOSTICS ? rv_host_seconds() : 0;
+    const uint32_t kind = op->kind;
+    const bool done = rv_ahead_do(op);
+    if (PECTIN_GRAPHICS_DIAGNOSTICS && rv_host_seconds() - start > 0.1) {
+        static int logs;
+        if (logs < 60) { ++logs; PECTIN_PRESENT_LOG("recorded call %u took %.0f ms", kind, (rv_host_seconds() - start) * 1e3); }
+    }
+    return done;
 }
 
 @interface PectinV3DAheadEncoder : NSObject {

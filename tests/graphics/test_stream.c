@@ -1,6 +1,7 @@
 /* The command stream: order, data, full ring, sleeping, waiting and several recording threads. */
 #include "stream.h"
 
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,12 +79,79 @@ record(void *who)
    return NULL;
 }
 
+static void *
+look(void *arg)
+{
+   mf_stream_lock();
+   mf_stream_unlock();
+   return NULL;
+}
+
+static integer_t
+priority(thread_t t, policy_t *policy)
+{
+   thread_basic_info_data_t basic;
+   policy_rr_info_data_t rr = {0};
+   mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT, m = POLICY_RR_INFO_COUNT;
+   CHECK(!thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&basic, &n));
+   *policy = basic.policy;
+   thread_info(t, THREAD_SCHED_RR_INFO, (thread_info_t)&rr, &m);
+   return rr.base_priority;
+}
+
+/* the stream's thread, by its name */
+static thread_t
+stream_thread(void)
+{
+   thread_act_array_t list;
+   mach_msg_type_number_t n = 0;
+   CHECK(!task_threads(mach_task_self(), &list, &n));
+   for (mach_msg_type_number_t i = 0; i < n; i++) {
+      char name[64] = "";
+      pthread_t p = pthread_from_mach_thread_np(list[i]);
+      if (p && !pthread_getname_np(p, name, sizeof(name)) && !strcmp(name, "pectin.graphics.stream"))
+         return list[i];
+   }
+   return MACH_PORT_NULL;
+}
+
 int
 main(void)
 {
+   /* the stream runs at the fixed priority of the thread that starts it */
+   thread_extended_policy_data_t fixed = { .timeshare = 0 };
+   thread_precedence_policy_data_t by = { .importance = 12 };
+   CHECK(!thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed,
+                            THREAD_EXTENDED_POLICY_COUNT));
+   CHECK(!thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_PRECEDENCE_POLICY, (thread_policy_t)&by,
+                            THREAD_PRECEDENCE_POLICY_COUNT));
    CHECK(mf_stream_start(run) && mf_stream_start(run));
    CHECK(!mf_stream_here());
    mf_stream_drain();
+   number(0, 1);
+   mf_stream_drain();
+   last[0] = 0;
+   ran = 0;
+   policy_t mine, its;
+   const integer_t p = priority(pthread_mach_thread_np(pthread_self()), &mine), q = priority(stream_thread(), &its);
+   if (mine == POLICY_RR)
+      CHECK(its == POLICY_RR && p == q);
+
+   /* a thread that wants the state lock but does not get to run must not stop the stream */
+   CHECK(mf_stream_begin(SLOW, NULL, 0));
+   mf_stream_end(true);
+   usleep(5000);
+   pthread_t looker;
+   CHECK(!pthread_create(&looker, NULL, look, NULL));
+   usleep(5000);
+   CHECK(!thread_suspend(pthread_mach_thread_np(looker)));
+   usleep(30000);
+   number(0, 1);
+   mf_stream_drain();
+   CHECK(!thread_resume(pthread_mach_thread_np(looker)));
+   pthread_join(looker, NULL);
+   last[0] = 0;
+   ran = 0;
 
    /* an operation that nobody is woken for runs when someone waits */
    usleep(5000);

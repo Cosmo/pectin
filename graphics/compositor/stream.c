@@ -1,9 +1,9 @@
 #include "stream.h"
 
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
 #include <os/lock.h>
 #include <pthread.h>
-#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +17,7 @@ enum {
    IDLE_NS = 300 * 1000,
    WAIT_NS = 30 * 1000,
    AGAIN = 256,               /* pauses before an operation that is not done runs again, about 10 us */
+   GIVE_WAY = 256,            /* pauses for a thread that wants the state lock. It may not be running. */
 };
 _Static_assert(sizeof(struct mf_stream_op) == 16, "operation header");
 
@@ -85,14 +86,42 @@ idle(uint64_t t)
    dispatch_semaphore_wait(g.wake, DISPATCH_TIME_FOREVER);
 }
 
+/* The fixed priority of the calling thread, 0 if it has none. */
+static integer_t
+fixed_priority(void)
+{
+   const mach_port_t self = pthread_mach_thread_np(pthread_self());
+   thread_basic_info_data_t basic;
+   policy_rr_info_data_t rr;
+   mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+   if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&basic, &n) || basic.policy != POLICY_RR)
+      return 0;
+   n = POLICY_RR_INFO_COUNT;
+   return thread_info(self, THREAD_SCHED_RR_INFO, (thread_info_t)&rr, &n) ? 0 : rr.base_priority;
+}
+
+/* WindowServer's main thread runs at a fixed priority above all applications. What it waits for must not run below. */
+static void
+set_priority(integer_t wanted)
+{
+   if (!wanted)
+      return;
+   const mach_port_t self = pthread_mach_thread_np(pthread_self());
+   thread_extended_policy_data_t fixed = { .timeshare = 0 };
+   thread_precedence_policy_data_t by = { .importance = 0 };
+   thread_policy_set(self, THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed, THREAD_EXTENDED_POLICY_COUNT);
+   const integer_t now = fixed_priority();
+   if (now && now != wanted) {
+      by.importance = wanted - now;
+      thread_policy_set(self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&by, THREAD_PRECEDENCE_POLICY_COUNT);
+   }
+}
+
 static void *
 stream_main(void *arg)
 {
    pthread_setname_np("pectin.graphics.stream");
-   const struct sched_param *like = arg;
-   if (like)
-      pthread_setschedparam(pthread_self(), SCHED_RR, like);
-   free(arg);
+   set_priority((integer_t)(intptr_t)arg);
    uint64_t t = 0;
    for (;;) {
       const uint64_t head = atomic_load_explicit(&g.head, memory_order_acquire);
@@ -103,7 +132,7 @@ stream_main(void *arg)
       const struct mf_stream_op *op = (const void *)(g.ring + t % RING);
       const uint32_t bytes = op->bytes;
       if (op->kind) {
-         while (atomic_load_explicit(&g.looking, memory_order_relaxed))
+         for (int i = 0; i < GIVE_WAY && atomic_load_explicit(&g.looking, memory_order_relaxed); i++)
             pause_cpu();
          os_unfair_lock_lock(&g.state);
          const bool done = g.run(op);
@@ -137,15 +166,7 @@ start_once(void *run)
    pthread_attr_init(&attr);
    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
    pthread_attr_setstacksize(&attr, 8u << 20);   /* shaders compile on it */
-   pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
-   /* WindowServer's main thread runs at a fixed priority above all applications. Its drawing must not wait for them. */
-   struct sched_param param, *like = NULL;
-   int policy = 0;
-   if (!pthread_getschedparam(pthread_self(), &policy, &param) && policy == SCHED_RR && (like = malloc(sizeof(*like))))
-      *like = param;
-   if (pthread_create(&g.thread, &attr, stream_main, like))
-      free(like);
-   else
+   if (!pthread_create(&g.thread, &attr, stream_main, (void *)(intptr_t)fixed_priority()))
       atomic_store(&g.running, true);
    pthread_attr_destroy(&attr);
 }
@@ -178,16 +199,6 @@ mf_stream_awaited(void)
    return atomic_load(&g.awaited) > atomic_load_explicit(&g.tail, memory_order_relaxed);
 }
 
-/* Until the ring has room up to a position. */
-static void
-make_room(uint64_t end)
-{
-   while (end - atomic_load_explicit(&g.tail, memory_order_acquire) > RING) {
-      wake_thread();
-      pause_cpu();
-   }
-}
-
 void *
 mf_stream_begin(uint32_t kind, void *object, size_t bytes)
 {
@@ -198,13 +209,15 @@ mf_stream_begin(uint32_t kind, void *object, size_t bytes)
    uint64_t at = atomic_load_explicit(&g.head, memory_order_relaxed);
    const uint32_t left = RING - (uint32_t)(at % RING);
    if (left < size) {
-      make_room(at + left);
+      if (at + left > RING)
+         mf_stream_wait(at + left - RING);
       struct mf_stream_op *skip = (void *)(g.ring + at % RING);
       *skip = (struct mf_stream_op){ .bytes = left };
       at += left;
       atomic_store(&g.head, at);
    }
-   make_room(at + size);
+   if (at + size > RING)
+      mf_stream_wait(at + size - RING);
    struct mf_stream_op *op = (void *)(g.ring + at % RING);
    *op = (struct mf_stream_op){ .bytes = size, .kind = kind, .object = object };
    g.next = at;
