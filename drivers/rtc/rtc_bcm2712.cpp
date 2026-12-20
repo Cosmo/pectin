@@ -2,6 +2,7 @@
 #include "pmic_clock.hpp"
 #include "platform.hpp"
 #include "vc_mailbox.hpp"
+#include "boot_device.hpp"
 
 namespace pectin::rtc {
 namespace {
@@ -150,6 +151,9 @@ bool register_rtc() noexcept {
     int enabled = 1;
     if (kpi_PE_parse_boot_argn("pectin_rtc", &enabled, sizeof enabled) && !enabled) return false;
     if (!mbox::is_ready()) return false;
+    uint32_t charge = 0;
+    if (bootdev::rtc_charge_microvolts(charge) && !clock.charge(charge))
+        klog("[pectin:rtc] firmware did not set battery charging to %u uV\n", charge);
     const auto initial = clock.inspect();
     if (!initial.time.readable) return false;
 

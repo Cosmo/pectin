@@ -51,6 +51,10 @@ bool ethernet_mac(uint8_t out_mac[6]) noexcept;
  * which config.txt sets with dtparam=pciex1_gen. Gen 2 when the tree does not say. */
 uint32_t pcie1_link_speed() noexcept;
 
+/* Backup battery charging voltage from trickle-charge-microvolt on the firmware's rpi_rtc node,
+ * which config.txt sets with dtparam=rtc_bbat_vchg. False when the tree does not say. */
+bool rtc_charge_microvolts(uint32_t &microvolts) noexcept;
+
 /* True if cmdline.txt on the boot partition named the startup partition (root=PARTUUID=...). */
 bool has_recorded_root() noexcept;
 bool booted_from_sd() noexcept;

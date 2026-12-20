@@ -51,6 +51,14 @@ public:
         return state;
     }
 
+    // config.txt sets this with dtparam=rtc_bbat_vchg, in microvolts.
+    // Zero turns the backup battery charger off.
+    static bool charge(uint32_t microvolts) noexcept {
+        uint32_t current = 0;
+        if (Firmware::get(kRegBbatChgVolts, current) && current == microvolts) return true;
+        return Firmware::set(kRegBbatChgVolts, microvolts);
+    }
+
     static void enable_alarm(bool on) noexcept {
         Firmware::set(kRegAlarmEnable, on ? 1 : 0);
     }

@@ -39,6 +39,8 @@ Every build uses all five device trees. For a manual build, place them in `firmw
 
 The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Add `dtparam=pciex1_gen=3` to `config.txt` to allow Gen 3. Raspberry Pi does not certify Gen 3, and some adapters and cables fail to train at that speed. When pectin brings up the link itself, it uses the `max-link-speed` that this setting writes into the firmware device tree. When the firmware leaves the link up at startup, pectin keeps the speed the firmware trained.
 
+To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.
+
 ## Build and verify
 
 Run these commands from the repository root.

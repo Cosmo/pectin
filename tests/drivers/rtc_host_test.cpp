@@ -311,7 +311,7 @@ struct TestFirmware {
         return true;
     }
     static bool set(unsigned reg, uint32_t value) {
-        assert(reg == kRegTime || reg == kRegAlarmEnable);
+        assert(reg == kRegTime || reg == kRegAlarmEnable || reg == kRegBbatChgVolts);
         ++writes;
         if (fail) return false;
         registers[reg] = value;
@@ -347,6 +347,16 @@ void test_clock() {
     assert(state.time.valid() && state.alarm_known && state.alarm == 1 && state.battery.chg_range_ok);
     clock.enable_alarm(false);
     assert(clock.inspect().alarm == 0);
+
+    // Charging follows config.txt, and an unchanged value is not rewritten.
+    const auto before = F::writes;
+    assert(clock.charge(3000000) && F::writes == before + 1);
+    assert(clock.inspect().battery.chg_uv == 3000000);
+    assert(clock.charge(3000000) && F::writes == before + 1);
+    assert(clock.charge(0) && F::registers[kRegBbatChgVolts] == 0 && F::writes == before + 2);
+    F::fail = true;
+    assert(!clock.charge(3000000));
+    F::fail = false;
 }
 
 }  // namespace

@@ -76,6 +76,8 @@ struct State {
     bool have_eth_mac;
     uint8_t eth_mac[6];
     uint32_t pcie1_speed;   /* max-link-speed on pcie@1000110000, 0 until the FDT is read */
+    bool have_rtc_charge;
+    uint32_t rtc_charge_uv;
 };
 State g{};
 
@@ -403,6 +405,10 @@ const char *read_firmware_fdt() noexcept {
         g.fan_config=fan::discover(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
         g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
+        constexpr auto rtc = "/soc@107c000000/rpi_rtc";
+        const auto charge = tree.get(rtc, "trickle-charge-microvolt");
+        g.have_rtc_charge = charge.size == 4 && firmware::text(tree.get(rtc, "compatible"), "raspberrypi,rpi-rtc");
+        if (g.have_rtc_charge) g.rtc_charge_uv = firmware::load_be32(charge.bytes);
         g.ports=header::discover(tree,console::select(tree)==console::Route::header,targets);
     }
     if (!g.ports.valid) while (targets) {
@@ -499,6 +505,12 @@ uint32_t pcie1_link_speed() noexcept {
 }
 
 const fan::Config &cooling() noexcept { return g.fan_config; }
+
+bool rtc_charge_microvolts(uint32_t &microvolts) noexcept {
+    if (!g.have_rtc_charge) return false;
+    microvolts = g.rtc_charge_uv;
+    return true;
+}
 
 bool ethernet_mac(uint8_t out_mac[6]) noexcept {
     if (!out_mac || !g.fdt_ok || !g.have_eth_mac) return false;
