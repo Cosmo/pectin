@@ -3343,6 +3343,15 @@ uint32_t awaited_open(task_t task, uintptr_t owner, uint32_t sid) noexcept {
     return ticket;
 }
 
+bool awaited_swapped(task_t task, uintptr_t owner, uint32_t ticket) noexcept {
+    auto &d = g_primary;
+    if (!owns_dual_presentation(task, owner) || !d.awaited_lock) return false;
+    kpi_IOLockLock(d.awaited_lock);
+    const bool swapped = d.awaited.waiting(ticket);
+    kpi_IOLockUnlock(d.awaited_lock);
+    return swapped;
+}
+
 bool awaited_close(task_t task, uintptr_t owner, uint32_t sid, uint32_t ticket, int32_t &swap) noexcept {
     auto &d = g_primary;
     swap = kIOReturnSuccess;

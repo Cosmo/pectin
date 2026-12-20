@@ -1032,6 +1032,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
      * is off limits to the encoding one until mf_stream_drain(). */
     BOOL _aheadUsed, _aheadLeft;   /* it has such encoders; and work that ran at once */
     uint32_t _aheadSurface;        /* the display surface they draw to */
+    BOOL _aheadGoesOn;             /* its picture is not shown: WindowServer draws on before it swaps */
     struct rv_cb_op *_rvOps;
     int _rvNops, _rvCapOps, _rvPc;
     PectinV3DCommandBuffer *_rvNext;
@@ -9794,6 +9795,10 @@ static void rv_q_run(PectinV3DCommandQueue *q) {
  *
  * A commit is recorded too. WindowServer submits the swap right after it, so the kernel gets to know the picture
  * first (PECTIN_DIRECT_SCANOUT 4) and holds the swap until the picture is in place (5).
+ *
+ * WindowServer often draws one update in two command buffers. Only the picture after the second one is swapped, so
+ * only that one is copied to the display's buffer. The commit waits until it is clear which one it is: either the swap
+ * comes, or the same thread begins another encoder.
  * Word "ahead" in pectin_off: everything runs at once. */
 struct rv_pass_start {
     PectinV3DTexture *target;   /* retained */
@@ -9827,10 +9832,11 @@ enum {
     RV_AHEAD_INSTANCED,
 };
 /* One recorded encoder. Only the stream's thread uses 'real' while the stream has work. */
-struct rv_ahead { PectinV3DCommandBuffer *cb; PectinV3DRenderCommandEncoder *real; };
+struct rv_ahead { PectinV3DCommandBuffer *cb; PectinV3DRenderCommandEncoder *real; void *thread; };
 struct rv_ahead_arg { id object; NSUInteger a, b, c, d; NSInteger e; };
 struct rv_ahead_bytes { NSUInteger length, index; uint8_t bytes[]; };
-struct rv_ahead_picture { uint32_t surface, ticket; };
+struct rv_ahead_picture { uint32_t surface, ticket; void *thread; };   /* thread: that recorded it */
+extern void *pthread_self(void);
 
 static void rv_ahead_put(uint32_t kind, struct rv_ahead *h, struct rv_ahead_arg arg, BOOL wake) {
     struct rv_ahead_arg *p = mf_stream_begin(kind, h, sizeof(*p));
@@ -9842,20 +9848,46 @@ static void rv_ahead_put(uint32_t kind, struct rv_ahead *h, struct rv_ahead_arg 
 static kern_return_t rv_direct_call(uint64_t op, uint32_t sid, uint64_t a, uint64_t b, uint64_t c, uint64_t *out);
 static int gAheadRefuse;   /* a held swap failed: this many commits let WindowServer see the result itself */
 
-static void rv_ahead_run(const struct mf_stream_op *op) {
+/* Will the picture of this commit be shown? 1 yes, 0 no, -1 not known yet. */
+static int rv_ahead_shown(const struct mf_stream_op *op, const struct rv_ahead_picture *pic) {
+    static const struct mf_stream_op *asked;
+    static double since;
+    /* Looked up first: WindowServer swaps before it begins the next update. */
+    const struct mf_stream_op *next = op;
+    while ((next = mf_stream_next(next))) {
+        if (next->kind == RV_AHEAD_BEGIN && ((const struct rv_ahead *)next->object)->thread == pic->thread) break;
+        if (next->kind == RV_AHEAD_COMMIT && ((const struct rv_ahead_picture *)next->data)->thread == pic->thread) break;
+    }
+    uint64_t out[4] = {0};
+    if (rv_direct_call(6, pic->surface, pic->ticket, 0, 0, out) != KERN_SUCCESS || out[0]) { asked = NULL; return 1; }
+    if (next) { asked = NULL; return 0; }
+    const double now = rv_host_seconds();
+    if (asked != op) { asked = op; since = now; }
+    /* No swap, no further drawing: show it if the swap still comes. */
+    if (!mf_stream_awaited() && now - since < 0.004) return -1;
+    asked = NULL;
+    return 1;
+}
+
+static bool rv_ahead_run(const struct mf_stream_op *op) {
     struct rv_ahead *h = op->object;
     if (op->kind == RV_AHEAD_BEGIN) {
         @autoreleasepool { h->real = [h->cb rvEncoder:(const struct rv_pass_start *)op->data]; }
-        return;
+        return true;
     }
     if (op->kind == RV_AHEAD_FREE) {
         @autoreleasepool { [h->real release]; [h->cb release]; }
         free(h);
-        return;
+        return true;
     }
     if (op->kind == RV_AHEAD_COMMIT) {
         PectinV3DCommandBuffer *cb = op->object;
         const struct rv_ahead_picture pic = *(const struct rv_ahead_picture *)op->data;
+        if (pic.ticket && !rv_off_word("firstcopy")) {
+            const int shown = rv_ahead_shown(op, &pic);
+            if (shown < 0) return false;
+            cb->_aheadGoesOn = !shown;
+        }
         @autoreleasepool { [cb rvCommit]; [cb release]; }
         if (pic.ticket) {
             const kern_return_t kr = rv_direct_call(5, pic.surface, pic.ticket, 0, 0, NULL);
@@ -9864,23 +9896,23 @@ static void rv_ahead_run(const struct mf_stream_op *op) {
                 PECTIN_PRESENT_LOG("held swap of surface %u failed: 0x%x", pic.surface, kr);
             }
         }
-        return;
+        return true;
     }
     PectinV3DRenderCommandEncoder *e = h->real;
     const struct rv_ahead_arg *p = (const void *)op->data;
     const struct rv_ahead_bytes *v = (const void *)op->data;
     switch (op->kind) {
-    case RV_AHEAD_END: @autoreleasepool { [e endEncoding]; } return;
-    case RV_AHEAD_VIEWPORT: [e setViewport:*(const MTLViewport *)op->data]; return;
-    case RV_AHEAD_SCISSOR: [e setScissorRect:*(const MTLScissorRect *)op->data]; return;
-    case RV_AHEAD_VBYTES: [e setVertexBytes:v->bytes length:v->length atIndex:v->index]; return;
-    case RV_AHEAD_FBYTES: [e setFragmentBytes:v->bytes length:v->length atIndex:v->index]; return;
-    case RV_AHEAD_CULL: [e setCullMode:p->a]; return;
-    case RV_AHEAD_VOFF: [e setVertexBufferOffset:p->a atIndex:p->b]; return;
-    case RV_AHEAD_FOFF: [e setFragmentBufferOffset:p->a atIndex:p->b]; return;
+    case RV_AHEAD_END: @autoreleasepool { [e endEncoding]; } return true;
+    case RV_AHEAD_VIEWPORT: [e setViewport:*(const MTLViewport *)op->data]; return true;
+    case RV_AHEAD_SCISSOR: [e setScissorRect:*(const MTLScissorRect *)op->data]; return true;
+    case RV_AHEAD_VBYTES: [e setVertexBytes:v->bytes length:v->length atIndex:v->index]; return true;
+    case RV_AHEAD_FBYTES: [e setFragmentBytes:v->bytes length:v->length atIndex:v->index]; return true;
+    case RV_AHEAD_CULL: [e setCullMode:p->a]; return true;
+    case RV_AHEAD_VOFF: [e setVertexBufferOffset:p->a atIndex:p->b]; return true;
+    case RV_AHEAD_FOFF: [e setFragmentBufferOffset:p->a atIndex:p->b]; return true;
     case RV_AHEAD_DRAW:
         @autoreleasepool { [e drawPrimitives:p->a vertexStart:p->b vertexCount:p->c]; }
-        return;
+        return true;
     case RV_AHEAD_PIPELINE: [e setRenderPipelineState:p->object]; break;
     case RV_AHEAD_DEPTH: [e setDepthStencilState:p->object]; break;
     case RV_AHEAD_VBUF: [e setVertexBuffer:(PectinV3DBuffer *)p->object offset:p->a atIndex:p->b]; break;
@@ -9902,6 +9934,7 @@ static void rv_ahead_run(const struct mf_stream_op *op) {
         break;
     }
     [p->object release];
+    return true;
 }
 
 @interface PectinV3DAheadEncoder : NSObject {
@@ -9920,6 +9953,7 @@ static void rv_ahead_run(const struct mf_stream_op *op) {
         return nil;
     }
     _h->cb = [cb retain];
+    _h->thread = pthread_self();
     cb->_aheadUsed = YES;
     PectinV3DTexture *t = start->target;
     if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
@@ -10096,7 +10130,7 @@ static void rv_ahead_commit(PectinV3DCommandBuffer *cb) {
     static uint64_t sent[RV_AHEAD_COMMITS];
     static uint32_t n;
     static uint32_t lock;
-    struct rv_ahead_picture pic = { .surface = cb->_aheadSurface };
+    struct rv_ahead_picture pic = { .surface = cb->_aheadSurface, .thread = pthread_self() };
     if (pic.surface && __atomic_load_n(&gAheadRefuse, __ATOMIC_RELAXED) > 0) {
         __atomic_fetch_sub(&gAheadRefuse, 1, __ATOMIC_RELAXED);
     } else if (pic.surface) {
@@ -10618,7 +10652,8 @@ static PectinDispatchQueue rv_overlap_queue(void) {
     return q;
 }
 
-static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture *source, BOOL mayOverlap, uint64_t *job) {
+/* shown: no, the surface gets another picture before its swap. What changed stays on record for the next copy. */
+static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture *source, BOOL shown, BOOL mayOverlap, uint64_t *job) {
     const BOOL bgra = source && (source->_pixelFormat == 80u || source->_pixelFormat == 81u);
     if (!source || !source->_iosurface ||
         (source->_pixelFormat != 115u && !bgra) ||
@@ -10626,6 +10661,11 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     const uint32_t sid = IOSurfaceGetID(source->_iosurface);
     const uint32_t width = (uint32_t)source->_width, height = (uint32_t)source->_height;
     if (!sid || !width || !height) return;
+    if (!shown) {
+        if (mayOverlap) *job = mfws_submit_nowait();
+        rv_direct_call(3, sid, 0, 0, 0, NULL);
+        return;
+    }
     // Write the display's back buffer directly when there is one. Otherwise
     // convert RGhA at surface size. The framebuffer that receives the swap
     // owns the output timing and scaling, and copies BGRA surfaces itself.
@@ -11015,7 +11055,7 @@ static int pectin_present_timing_fd(void) {
     /* the conversion may join the open job (onepass), so it comes before the flush */
     uint64_t overlapJob = 0;
     if (gDev.displayDirectedSwaps)
-        pectin_stage_dual_scanout(_device, _presentTex, gIsWindowServer && !_sigCount && !_rvDrawableCount && timingFd < 0, &overlapJob);
+        pectin_stage_dual_scanout(_device, _presentTex, !_aheadGoesOn, gIsWindowServer && !_sigCount && !_rvDrawableCount && timingFd < 0, &overlapJob);
     if (!overlapJob) {
         mfws_flush();
         if (ordered) {

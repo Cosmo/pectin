@@ -20,8 +20,14 @@ struct mf_stream_op {
    uint8_t data[];      /* aligned to 16 bytes */
 };
 
-/* Starts the thread once. false: it cannot run, nothing may be recorded. */
-bool mf_stream_start(void (*run)(const struct mf_stream_op *op));
+/* Starts the thread once. false: it cannot run, nothing may be recorded.
+ * run() returns whether the operation is done. If not, it is called again soon, and what follows waits. */
+bool mf_stream_start(bool (*run)(const struct mf_stream_op *op));
+
+/* For run(): the next recorded operation after this one, NULL if there is none yet. */
+const struct mf_stream_op *mf_stream_next(const struct mf_stream_op *op);
+/* For run(): some thread waits for this operation or a later one. */
+bool mf_stream_awaited(void);
 
 /* NULL: too large to record. Nothing is locked then. */
 void *mf_stream_begin(uint32_t kind, void *object, size_t bytes);

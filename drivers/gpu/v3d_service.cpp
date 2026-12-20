@@ -321,7 +321,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                      *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss.
                      *                 (3, surface, 0): has a new picture that its next swap must copy.
                      *                 (4, surface, 0) -> ticket: its picture is drawn later, a swap has to wait.
-                     *                 (5, surface, ticket): drawn or given up. Carries out a swap that waited. */
+                     *                 (5, surface, ticket): drawn or given up. Carries out a swap that waited.
+                     *                 (6, surface, ticket) -> whether its swap waits. */
             if (!args->scalarInput || args->scalarInputCount < 3u) return kIOReturnBadArgument;
             const auto *in = args->scalarInput;
             for (uint32_t i = 0; i < args->scalarInputCount && i < 5u; ++i) {
@@ -345,6 +346,12 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 const uint32_t ticket = display::awaited_open(task, owner, sid);
                 if (!ticket) return kIOReturnBusy;
                 args->scalarOutput[0] = ticket;
+                args->scalarOutputCount = 1u;
+                return kIOReturnSuccess;
+            }
+            if (in[0] == 6u) {
+                if (!args->scalarOutput || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+                args->scalarOutput[0] = display::awaited_swapped(task, owner, static_cast<uint32_t>(in[2]));
                 args->scalarOutputCount = 1u;
                 return kIOReturnSuccess;
             }

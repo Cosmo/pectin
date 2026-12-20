@@ -16,12 +16,13 @@ enum {
     * WindowServer's calls in one update are shorter than this. */
    IDLE_NS = 300 * 1000,
    WAIT_NS = 30 * 1000,
+   AGAIN = 256,               /* pauses before an operation that is not done runs again, about 10 us */
 };
 _Static_assert(sizeof(struct mf_stream_op) == 16, "operation header");
 
 static struct {
    uint8_t *ring;
-   void (*run)(const struct mf_stream_op *op);
+   bool (*run)(const struct mf_stream_op *op);
    pthread_t thread;
    atomic_bool running;
    os_unfair_lock record;     /* from begin to end */
@@ -31,6 +32,7 @@ static struct {
    _Alignas(128) _Atomic uint64_t tail;      /* run */
    _Alignas(128) atomic_bool asleep;
    atomic_uint waiting;       /* threads in mf_stream_wait() */
+   _Atomic uint64_t awaited;  /* the last position one of them has waited for */
    atomic_uint looking;       /* threads that want the state lock */
    os_unfair_lock state;
    dispatch_semaphore_t wake;
@@ -104,8 +106,13 @@ stream_main(void *arg)
          while (atomic_load_explicit(&g.looking, memory_order_relaxed))
             pause_cpu();
          os_unfair_lock_lock(&g.state);
-         g.run(op);
+         const bool done = g.run(op);
          os_unfair_lock_unlock(&g.state);
+         if (!done) {
+            for (int i = 0; i < AGAIN; i++)
+               pause_cpu();
+            continue;
+         }
       }
       t += bytes;
       atomic_store(&g.tail, t);
@@ -125,7 +132,7 @@ start_once(void *run)
    g.wake = dispatch_semaphore_create(0);
    if (!g.ring || !g.wake)
       return;
-   g.run = (void (*)(const struct mf_stream_op *))run;
+   g.run = (bool (*)(const struct mf_stream_op *))run;
    pthread_attr_t attr;
    pthread_attr_init(&attr);
    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -144,11 +151,31 @@ start_once(void *run)
 }
 
 bool
-mf_stream_start(void (*run)(const struct mf_stream_op *op))
+mf_stream_start(bool (*run)(const struct mf_stream_op *op))
 {
    static dispatch_once_t once;
    dispatch_once_f(&once, (void *)run, start_once);
    return atomic_load_explicit(&g.running, memory_order_acquire);
+}
+
+const struct mf_stream_op *
+mf_stream_next(const struct mf_stream_op *op)
+{
+   const uint64_t tail = atomic_load_explicit(&g.tail, memory_order_relaxed);
+   uint64_t at = tail + ((uint32_t)((const uint8_t *)op - g.ring) - (uint32_t)(tail % RING) + RING) % RING + op->bytes;
+   while (at < atomic_load_explicit(&g.head, memory_order_acquire)) {
+      const struct mf_stream_op *next = (const void *)(g.ring + at % RING);
+      if (next->kind)
+         return next;
+      at += next->bytes;
+   }
+   return NULL;
+}
+
+bool
+mf_stream_awaited(void)
+{
+   return atomic_load(&g.awaited) > atomic_load_explicit(&g.tail, memory_order_relaxed);
 }
 
 /* Until the ring has room up to a position. */
@@ -205,6 +232,9 @@ mf_stream_wait(uint64_t position)
 {
    if (atomic_load_explicit(&g.tail, memory_order_acquire) >= position || mf_stream_here())
       return;
+   for (uint64_t last = atomic_load(&g.awaited); last < position;)
+      if (atomic_compare_exchange_weak(&g.awaited, &last, position))
+         break;
    wake_thread();
    for (const uint64_t start = now_ns(); now_ns() - start < WAIT_NS; pause_cpu())
       if (atomic_load_explicit(&g.tail, memory_order_acquire) >= position)

@@ -139,6 +139,12 @@ struct AwaitedSwaps {
         return false;
     }
 
+    bool waiting(uint32_t ticket) const noexcept {
+        for (uint32_t i = 0; i < count; ++i)
+            if (pictures[i].ticket == ticket) return pictures[i].swapped;
+        return false;
+    }
+
     // The picture is in place, or will never be. Was its swap waiting?
     bool close(uint32_t ticket, bool &swapped) noexcept {
         for (uint32_t i = 0; i < count; ++i) {

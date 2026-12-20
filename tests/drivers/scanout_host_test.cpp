@@ -271,9 +271,10 @@ static void awaited_swaps() {
     assert(first && second && first != second && swaps.defer(7) && !swaps.defer(6));
     // The next update is recorded before the first one is drawn.
     const auto next = swaps.open(6);
+    assert(!swaps.waiting(first) && swaps.waiting(second) && !swaps.waiting(next) && !swaps.waiting(0));
     assert(swaps.close(first, swapped) && !swapped && !swaps.close(first, swapped));
     assert(swaps.close(second, swapped) && swapped);
-    assert(!swaps.defer(7));       // drawn: an ordinary swap again
+    assert(!swaps.defer(7) && !swaps.waiting(second));   // drawn: an ordinary swap again
     assert(swaps.defer(6) && swaps.defer(6));
     assert(swaps.close(next, swapped) && swapped && !swaps.count);
     uint32_t tickets[swaps.limit];
