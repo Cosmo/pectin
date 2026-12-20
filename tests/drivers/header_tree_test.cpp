@@ -1,5 +1,7 @@
 #include "console.hpp"
 #include "header_config.hpp"
+#include "dwc3_tree.hpp"
+#include "rp1_interrupts.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -59,6 +61,11 @@ int main(int argc,char **argv) {
         fclose(f);
         firmware::Tree t(bytes.data(),len);
         assert(rp1::usbInterrupts(t)==3);
+        for (auto *node : rp1::usbNodes) {
+            const auto u=xhci::tuning(t,node);
+            assert(u.pipe_limit==8 && u.tx_burst==8 && u.tx_packets==2);
+            assert(u.rx_detect_p3_off && u.nak_fs && u.park_ss && !u.park_hs && u.park_fsls);
+        }
         if (i==1) {
             const auto irq=t.get("/axi/pcie@1000120000/rp1/usb@200000","interrupts");
             assert(irq.size==8);

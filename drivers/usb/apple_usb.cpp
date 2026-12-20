@@ -31,7 +31,8 @@ unsigned init_state;
 bool online[kFunctions];
 
 bool bring_up() {
-    const auto mask = bootdev::usb_interrupts();
+    xhci::host::Tuning tuning[kFunctions]{};
+    const auto mask = bootdev::usb_interrupts(tuning);
     if (!mask) return false;
     const auto base = rp1::acquire().base;
     if (base + 0x200000 != kControllers[0].phys || !rp1::msi::prepare(base)) return false;
@@ -40,7 +41,7 @@ bool bring_up() {
         const auto &host = kControllers[i];
         MmioRegion mmio;
         if (!mmio.map(host.phys, 0x10000)) continue;
-        const auto caps = xhci::host::probe(mmio);
+        const auto caps = xhci::host::probe(mmio, tuning[i]);
         if (!caps.valid() || !caps.dwc3() || caps.runtime > 0xffdc || !(mmio.rd32(0x10) & 1) ||
             !caps.interrupters || caps.interrupters > rp1::msi::usbLines)
             continue;

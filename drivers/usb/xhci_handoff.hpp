@@ -13,23 +13,50 @@ struct Capabilities {
     }
 };
 
-template <class IO> Capabilities probe(IO &io) {
+// Core settings the board's device tree gives each DWC3 host (the
+// snps,* binding). Zero or false leaves that field as the core reset it.
+struct Tuning {
+    uint8_t pipe_limit, tx_burst, tx_packets;
+    bool rx_detect_p3_off, nak_fs, park_ss, park_hs, park_fsls;
+};
+
+template <class IO> Capabilities probe(IO &io, const Tuning &tuning = {}) {
     const auto first = io.rd32(0);
     Capabilities caps{};
     caps.operational = first & 255;
     caps.version = first >> 16;
     if (!caps.valid()) return caps;
 
-    // DWC3 global block. Silicon IDs for USB 3.0 and 3.1 share the
-    // host direction, burst enables and RP1 AXI pipeline limit.
+    // DWC3 global block, written before the xHCI reset as the core
+    // keeps it across HCRST. USB 3.0 cores (0x5533) and USB 3.1 cores
+    // (0x3331) share the registers but not every field.
     caps.synopsys = io.rd32(0xc120);
     if (caps.dwc3()) {
         const auto set = [&](uint32_t reg, uint32_t mask, uint32_t bits) {
             io.wr32(reg, (io.rd32(reg) & ~mask) | bits);
         };
-        set(0xc110, 3 << 12, 1 << 12);
-        set(0xc100, 255, 0x0e);
-        set(0xc104, 15 << 8, 8 << 8);
+        const bool usb31 = caps.synopsys >> 16 == 0x3331;
+        set(0xc110, 3 << 12, 1 << 12);          // GCTL: host port
+        set(0xc100, 255, 0x0e);                 // GSBUSCFG0: INCR4/8/16 bursts
+        // GSBUSCFG1 holds the number of AXI transfers in flight, minus one.
+        if (tuning.pipe_limit && tuning.pipe_limit <= 16)
+            set(0xc104, 15 << 8, uint32_t(tuning.pipe_limit - 1) << 8);
+        // GUSB3PIPECTL0: no receiver detection while the PHY is in P3.
+        if (tuning.rx_detect_p3_off) set(0xc2c0, 1u << 28, 1u << 28);
+        // GUCTL1 park mode and FS/LS periodic NAK fields arrived in 2.50a.
+        if (usb31 || (caps.synopsys & 0xffff) >= 0x250a) {
+            const uint32_t guctl1 = (tuning.nak_fs ? 1u << 19 : 0) | (tuning.park_ss ? 1u << 17 : 0) |
+                                    (tuning.park_hs ? 1u << 16 : 0) | (tuning.park_fsls ? 1u << 15 : 0);
+            if (guctl1) set(0xc11c, guctl1, guctl1);
+        }
+        // GTXTHRCFG: start a transmit burst once this many packets are ready.
+        if (tuning.tx_burst && tuning.tx_packets) {
+            const uint32_t count = usb31 ? 31 : 15, burst = usb31 ? 31 : 255;
+            const unsigned select = usb31 ? 26 : 29, packets = usb31 ? 21 : 24;
+            if (tuning.tx_packets <= count && tuning.tx_burst <= burst)
+                set(0xc108, 1u << select | count << packets | burst << 16,
+                    1u << select | uint32_t(tuning.tx_packets) << packets | uint32_t(tuning.tx_burst) << 16);
+        }
     }
 
     caps.runtime = io.rd32(0x18) & ~31u;

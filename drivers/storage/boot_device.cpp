@@ -7,6 +7,7 @@
 #include "cooling.hpp"
 #include "header_config.hpp"
 #include "rp1_interrupts.hpp"
+#include "dwc3_tree.hpp"
 #include "console.hpp"
 #include "pcie.hpp"
 namespace pectin::hevc { uint32_t identity_valid=0u; }
@@ -480,11 +481,13 @@ const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept {
 
 // PCI matching can precede bootdev::init. Read the bounded firmware copy
 // without touching the root selection state or waiting for BSD discovery.
-unsigned usb_interrupts() noexcept {
+unsigned usb_interrupts(xhci::host::Tuning (&tuning)[2]) noexcept {
     uint8_t *copy;
     uint32_t size;
     if (copy_firmware_fdt(copy, size)) return 0;
-    const auto mask = rp1::usbInterrupts({copy, size});
+    const firmware::Tree tree{copy, size};
+    const auto mask = rp1::usbInterrupts(tree);
+    for (unsigned i = 0; i < 2; ++i) tuning[i] = xhci::tuning(tree, rp1::usbNodes[i]);
     release_firmware_fdt(copy, size);
     return mask;
 }

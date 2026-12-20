@@ -23,6 +23,9 @@ inline bool supportsMsi(firmware::Tree t) {
     return false;
 }
 
+inline constexpr const char *usbNodes[2] = {"/axi/pcie@1000120000/rp1/usb@200000",
+                                             "/axi/pcie@1000120000/rp1/usb@300000"};
+
 inline unsigned usbInterrupts(firmware::Tree t) {
     using namespace firmware;
     constexpr auto rp = "/axi/pcie@1000120000/rp1";
@@ -35,7 +38,7 @@ inline unsigned usbInterrupts(firmware::Tree t) {
                cells(t.get(node, "reg"), {0xc0u, address, 0u, 0x100000u}) &&
                cells(t.get(node, "interrupts"), {line, 1u});
     };
-    return (host("/axi/pcie@1000120000/rp1/usb@200000", 0x40200000, msi::usb0) ? 1u : 0u) |
-           (host("/axi/pcie@1000120000/rp1/usb@300000", 0x40300000, msi::usb1) ? 2u : 0u);
+    return (host(usbNodes[0], 0x40200000, msi::usb0) ? 1u : 0u) |
+           (host(usbNodes[1], 0x40300000, msi::usb1) ? 2u : 0u);
 }
 } // namespace pectin::rp1

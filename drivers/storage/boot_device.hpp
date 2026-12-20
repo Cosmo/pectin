@@ -24,6 +24,7 @@ namespace pectin {
 struct OSDictionary;
 namespace fan { struct Config; }
 namespace header { struct Config; }
+namespace xhci::host { struct Tuning; }
 }
 
 namespace pectin::bootdev {
@@ -33,7 +34,8 @@ namespace pectin::bootdev {
 void init() noexcept;
 
 // Bit i identifies an enabled RP1 host with verified MSI-X wiring.
-unsigned usb_interrupts() noexcept;
+// tuning[i] receives that host's DWC3 core settings.
+unsigned usb_interrupts(xhci::host::Tuning (&tuning)[2]) noexcept;
 
 // Resolved cooling configuration. No pointers into the temporary FDT copy.
 const header::Config &ports() noexcept;

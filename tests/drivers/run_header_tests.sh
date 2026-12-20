@@ -8,7 +8,7 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefin
   tests/drivers/header_test.cpp -o "$work/header"
 "$work/header"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
-  -Idrivers/wifi -Iplatform/bcm2712 tests/drivers/header_tree_test.cpp kernel/shim/console.cpp -o "$work/tree"
+  -Idrivers/wifi -Idrivers/usb -Iplatform/bcm2712 tests/drivers/header_tree_test.cpp kernel/shim/console.cpp -o "$work/tree"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
   -Idrivers/gpio -Iplatform/bcm2712 tests/drivers/rp1_test.cpp -o "$work/rp1"
 "$work/rp1"

@@ -91,10 +91,36 @@ void configure(uint32_t family) {
     const auto caps = host::probe(io);
     assert(caps.dwc3() == (family != 0));
     if (family) {
-        assert(io.writes == 3 && io.at(0xc110) == 0xffffdfff);
-        assert(io.at(0xc100) == 0xffffff0e && io.at(0xc104) == 0xfffff8ff);
+        assert(io.writes == 2 && io.at(0xc110) == 0xffffdfff);
+        assert(io.at(0xc100) == 0xffffff0e && io.at(0xc104) == ~0u);
     } else
         assert(!io.writes);
+}
+
+// The RP1 node's settings, applied in both register layouts.
+void tune(uint32_t id) {
+    Registers io;
+    io.data[0] = 0x1100040;
+    io.data[1] = 0x14000020;
+    io.data[6] = 0x81f;
+    io.at(0xc120) = id;
+    io.at(0xc104) = io.at(0xc108) = ~0u;
+    const host::Tuning rp1{8, 8, 2, true, true, true, false, true};
+    host::probe(io, rp1);
+    assert((io.at(0xc104) >> 8 & 15) == 7 && io.at(0xc2c0) == 1u << 28);
+    const bool usb31 = id >> 16 == 0x3331, parked = usb31 || (id & 0xffff) >= 0x250a;
+    assert(io.at(0xc11c) == (parked ? (1u << 19 | 1u << 17 | 1u << 15) : 0u));
+    if (usb31)
+        assert(io.at(0xc108) == ((~0u & ~(31u << 21) & ~(31u << 16)) | 2u << 21 | 8u << 16));
+    else
+        assert(io.at(0xc108) == ((~0u & ~(15u << 24) & ~(255u << 16)) | 2u << 24 | 8u << 16));
+
+    host::Tuning wide = rp1;
+    wide.pipe_limit = 17;
+    wide.tx_packets = usb31 ? 32 : 16;
+    io.at(0xc104) = io.at(0xc108) = 0;
+    host::probe(io, wide);
+    assert(!io.at(0xc104) && !io.at(0xc108));
 }
 } // namespace
 
@@ -104,5 +130,8 @@ int main() {
     configure(0);
     configure(0x5533);
     configure(0x3331);
-    puts("PASS DWC3 configuration, xHCI capabilities and bounded controller handoff");
+    tune(0x5533240a);
+    tune(0x5533330a);
+    tune(0x33310000);
+    puts("PASS DWC3 configuration and device-tree settings, xHCI capabilities and bounded controller handoff");
 }
