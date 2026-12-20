@@ -208,6 +208,19 @@ struct Monitor {
         return Event::kNone;
     }
 
+    // A confirmed presence probe does not supply a complete EDID. Keep the
+    // running firmware display and the normal removal debounce. Require a
+    // new pair of presence probes before trying the full read again.
+    void first_edid_failed() noexcept {
+        id = EdidId{};
+        pending = EdidId{};
+        ok_streak = 0u;
+    }
+
+    bool awaiting_first_edid() const noexcept {
+        return state == State::kConnected && !id.valid;
+    }
+
     /* Scanout is up for the monitor `now_id` and macOS was told so. */
     void connected(const EdidId &now_id) noexcept {
         state = State::kConnected;

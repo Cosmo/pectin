@@ -1,4 +1,4 @@
-// Host test of 2y (render pass barriers): which of the app render encoder's barriers end the pass's
+// Host test of render pass barriers: which of the app render encoder's barriers end the pass's
 // job (-rvBarrier:, which calls mfrp_pass_barrier) - textureBarrier; memoryBarrierWithScope: over
 // textures or render targets after the fragment or tile stage; memoryBarrierWithResources: naming a
 // texture after the fragment or tile stage - and which order nothing this back end can write

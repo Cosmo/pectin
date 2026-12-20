@@ -1,7 +1,13 @@
 /* BCM2712 VideoCore Property Mailbox implementation. */
 
 #include "vc_mailbox.hpp"
-#include "properties.hpp"
+#include "sink_caps.hpp"
+#include "detailed_timing.hpp"
+#include "bus_contract.hpp"
+#include "monitor_controller.hpp"
+#include "record_pair.hpp"
+#include "display_properties.hpp"
+#include "property_frame.hpp"
 #include "clock_policy.hpp"
 #include "platform.hpp"
 #include "identity_guard.hpp"
@@ -796,6 +802,8 @@ void isp_clock_publish(const IspClockReport &r) noexcept {
 
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
     if (clk_id == 7) __atomic_fetch_or(&isp_history, 4u, __ATOMIC_RELEASE);
+    if (display_properties::clock(clk_id))
+        return display_properties::set_state(call_property, clk_id, state);
     property::Tag<2> request(kTagSetClockState, clk_id, state);
     return property::single(call_property, request);
 }
@@ -803,6 +811,8 @@ bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
 bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
                     uint32_t *actual_hz) noexcept {
     if (clk_id == 7) __atomic_fetch_or(&isp_history, 4u, __ATOMIC_RELEASE);
+    if (display_properties::clock(clk_id))
+        return display_properties::set_rate(call_property, clk_id, rate_hz, skip_turbo, actual_hz);
     property::Tag<3> request(kTagSetClockRate, clk_id, rate_hz, skip_turbo);
     if (!property::single(call_property, request)) return false;
     if (actual_hz) *actual_hz = request.data[1];
@@ -810,10 +820,14 @@ bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
 }
 
 bool get_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept {
+    if (display_properties::clock(clk_id))
+        return display_properties::configured(call_property, clk_id, out_hz);
     return query_u32(kTagGetClockRate, clk_id, out_hz);
 }
 
 bool get_max_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept {
+    if (display_properties::clock(clk_id))
+        return display_properties::maximum(call_property, clk_id, out_hz);
     return query_u32(kTagGetMaxClockRate, clk_id, out_hz);
 }
 
@@ -872,18 +886,24 @@ uint32_t get_num_displays() noexcept {
     return query_display_count(count) && count != 0u ? count : 1u;
 }
 
-bool query_display_count(uint32_t &count) noexcept {
-    property::Tag<1> display(0x40013);
-    if (!property::single(call_property, display) || !display.replied()) return false;
-    count = display.data[0];
+// Restrict this check to fixed single-tag display reads. The shared
+// decoder also serves requests that intentionally retain partial data.
+static bool display_word(property::Tag<1> tag, uint32_t &out) noexcept {
+    const auto checked = [&](uint32_t *words, uint32_t count) noexcept {
+        return call_property(words, count) &&
+               display_guard::frame(words, count, tag.id, sizeof(tag.data), sizeof(tag.data));
+    };
+    if (!property::single(checked, tag) || !tag.replied()) return false;
+    out = tag.data[0];
     return true;
 }
 
+bool query_display_count(uint32_t &count) noexcept {
+    return display_word(property::Tag<1>(0x40013), count);
+}
+
 bool get_display_id(uint32_t index, uint32_t &id) noexcept {
-    property::Tag<1> display(0x40016, index);
-    if (!property::single(call_property, display) || !display.replied()) return false;
-    id = display.data[0];
-    return true;
+    return display_word(property::Tag<1>(0x40016, index), id);
 }
 
 bool get_display_settings(uint32_t index, DisplaySettings &settings) noexcept {
@@ -893,10 +913,10 @@ bool get_display_settings(uint32_t index, DisplaySettings &settings) noexcept {
     uint32_t req[6u + kPayloadBytes / sizeof(uint32_t)] = {
         sizeof(req), 0u, 0x00040014u, kPayloadBytes, 0u, index,
     };
-    if (!call_property(req, sizeof(req) / sizeof(req[0]))) return false;
-    const uint32_t bytes = req[4] & 0x7fffffffu;
-    if ((req[4] & 0x80000000u) == 0u || bytes < 7u * sizeof(uint32_t) ||
-        bytes > kPayloadBytes || req[5] != index) return false;
+    constexpr uint32_t words = sizeof(req) / sizeof(req[0]);
+    if (!call_property(req, words) ||
+        !display_guard::frame(req, words, 0x40014u, kPayloadBytes, 7u * sizeof(uint32_t)) ||
+        (req[4] & 0x7fffffffu) > kPayloadBytes || req[5] != index) return false;
     settings = {req[6], req[7], req[8], req[9], req[10], req[11]};
     return true;
 }
@@ -907,32 +927,31 @@ bool set_display_num(uint32_t display_id) noexcept {
 }
 
 bool get_edid_block(uint32_t block_num, uint8_t out_block[128]) noexcept {
-    property::Tag<34> block(0x30020, block_num);
-    if (!out_block || !property::single(call_property, block) || block.data[1]) return false;
-    mem_copy(out_block, block.data + 2, 128);
-    return true;
+    return display_properties::edid(call_property, block_num, out_block);
 }
 
 namespace {
 
 /* BCM2712 HDMI DDC Broadcom STB I2C controllers (bcm2712.dtsi: brcm,brcmstb-i2c). */
-inline constexpr uint64_t kBcm2712DdcPhys[2] = {0x107d508200ULL, 0x107d508280ULL};
-inline constexpr uint32_t kBscRegChipAddr = 0x00u;
-inline constexpr uint32_t kBscRegDataIn0  = 0x04u;
-inline constexpr uint32_t kBscRegCnt      = 0x24u;
-inline constexpr uint32_t kBscRegCtl      = 0x28u;
-inline constexpr uint32_t kBscRegIicEn    = 0x2cu;
-inline constexpr uint32_t kBscRegDataOut0 = 0x30u;
-inline constexpr uint32_t kBscRegCtlHi    = 0x50u;
+constexpr uint32_t kBscRegCtl = monitor_controller::control;
+constexpr uint32_t kBscRegIicEn = monitor_controller::command;
+constexpr uint32_t kBscRegCtlHi = monitor_controller::format;
+using MonitorBus = bus_contract::Policy<0x80, 0x30, monitor_controller::done, monitor_controller::rejected>;
 
-inline constexpr uint32_t kBscCtlDtfWr    = 0x00u; /* write transfer */
-inline constexpr uint32_t kBscCtlDtfRd    = 0x01u; /* read transfer */
-inline constexpr uint32_t kBscCtl93k      = 0x80u; /* DIV_CLK=1, SCL_SEL=0 -> 93.75 kHz (standard DDC) */
-inline constexpr uint32_t kBscCtlHiData4B = 0x40u; /* BSC_CTLHI_REG_DATAREG_SIZE_MASK: 4B/reg (32B FIFO) */
-inline constexpr uint32_t kBscIicEnable   = 0x01u;
-inline constexpr uint32_t kBscIicIntrp    = 0x02u;
-inline constexpr uint32_t kBscIicNoAck    = 0x04u;
-inline constexpr uint32_t kBscIicRestart  = 0x40u; /* BSC_IIC_EN_RESTART_MASK */
+static_assert(MonitorBus::complete(0x43) && MonitorBus::complete(0x03) &&
+              !MonitorBus::complete(0x47));
+static_assert([] {
+    for (unsigned port = 0; port < 2; ++port) {
+        bus_contract::Resource r{};
+        if (!bus_contract::lookup(port, r) || r.size < kBscRegCtlHi + sizeof(uint32_t))
+            return false;
+    }
+    return true;
+}());
+
+constexpr uint32_t ddc_clock_bits(uint32_t control) noexcept {
+    return MonitorBus::transfer_clock(control);
+}
 
 bool edid_block_checksum_ok(const uint8_t block[128]) noexcept {
     uint8_t sum = 0u;
@@ -948,67 +967,15 @@ bool edid_block0_header_ok(const uint8_t block[128]) noexcept {
     return edid_block_checksum_ok(block);
 }
 
-bool bsc_wait_intrp(const MmioRegion &bsc, uint32_t *out_st) noexcept {
-    const uint64_t t0 = now_usec();
-    uint32_t st = 0u;
-    while (now_usec() - t0 < 30000ULL) {
-        st = bsc.rd32(kBscRegIicEn);
-        if ((st & kBscIicIntrp) != 0u) break;
-        udelay(20u);
-    }
-    if (out_st) *out_st = st;
-    return (st & kBscIicIntrp) != 0u && (st & kBscIicNoAck) == 0u;
-}
-
-/* Matches Linux drivers/i2c/busses/i2c-brcmstb.c (4-byte/reg = 32B FIFO mode):
- *   Phase 1: CMD_WR 1-byte EDID offset with BSC_IIC_EN_RESTART_MASK (repeated start).
- *   Phase 2: CMD_RD 32 bytes from slave 0x50 with STOP, unpacking 4 LE bytes per data_out[0..7]. */
-bool bsc_ddc_read_32(const MmioRegion &bsc, uint8_t reg_off, uint8_t out[32],
-                     uint32_t clk_bits, uint32_t *out_st) noexcept {
-    bsc.wr32(kBscRegIicEn, 0u);
-    bsc.wr32(kBscRegCtlHi, kBscCtlHiData4B);
-
-    /* Phase 1: Write 1-byte EDID offset, ending with Repeated START */
-    bsc.wr32(kBscRegChipAddr, 0x50u << 1);
-    bsc.wr32(kBscRegDataIn0, static_cast<uint32_t>(reg_off));
-    bsc.wr32(kBscRegCnt, 1u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfWr);
-    bsc.wr32(kBscRegIicEn, kBscIicRestart | kBscIicEnable);
-    if (!bsc_wait_intrp(bsc, out_st)) {
-        bsc.wr32(kBscRegIicEn, 0u);
-        return false;
-    }
-    /* De-assert ENABLE while keeping RESTART latched (matches brcmstb_send_i2c_cmd). */
-    bsc.wr32(kBscRegIicEn, kBscIicRestart);
-
-    /* Phase 2: Read 32 bytes via Repeated START and finish with STOP */
-    bsc.wr32(kBscRegChipAddr, (0x50u << 1) | 1u);
-    bsc.wr32(kBscRegCnt, 32u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfRd);
-    bsc.wr32(kBscRegIicEn, kBscIicEnable);
-    if (!bsc_wait_intrp(bsc, out_st)) {
-        bsc.wr32(kBscRegIicEn, 0u);
-        return false;
-    }
-    for (uint32_t i = 0; i < 8u; ++i) {
-        const uint32_t w = bsc.rd32(kBscRegDataOut0 + i * 4u);
-        out[i * 4u + 0u] = static_cast<uint8_t>(w & 0xFFu);
-        out[i * 4u + 1u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
-        out[i * 4u + 2u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
-        out[i * 4u + 3u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
-    }
-    bsc.wr32(kBscRegIicEn, 0u);
-    return true;
-}
-
 /* One ml_io_map per DDC controller for the life of the kernel (read_ddc_edid used to map on
  * every call; the hot-plug monitor reads EDID and probes repeatedly). Only the display driver
  * touches these controllers: register_display() at boot, then its monitor thread. */
 MmioRegion g_ddc[2]{};
 
 bool ddc_region(uint32_t port, MmioRegion &out) noexcept {
-    if (port >= 2u) return false;
-    if (!g_ddc[port].valid() && !g_ddc[port].map(kBcm2712DdcPhys[port], 0x58u)) return false;
+    bus_contract::Resource range{};
+    if (!bus_contract::lookup(port, range)) return false;
+    if (!g_ddc[port].valid() && !g_ddc[port].map(range.base, range.size)) return false;
     out = g_ddc[port];
     return true;
 }
@@ -1016,7 +983,8 @@ bool ddc_region(uint32_t port, MmioRegion &out) noexcept {
 bool bsc_ddc_read_block(const MmioRegion &bsc, uint32_t base_off, uint8_t block[128],
                         uint32_t clk_bits, uint32_t *out_st) noexcept {
     for (uint32_t off = 0; off < 128u; off += 32u) {
-        if (!bsc_ddc_read_32(bsc, static_cast<uint8_t>(base_off + off), block + off, clk_bits, out_st)) {
+        if (!monitor_controller::read(bsc, base_off + off, block + off, clk_bits, out_st,
+                                      now_usec, udelay)) {
             return false;
         }
     }
@@ -1104,42 +1072,30 @@ void edid_add_timing(EdidMode &out, uint32_t w, uint32_t h, uint32_t refresh_mhz
 
 bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
                     uint32_t *out_h_mm = nullptr, uint32_t *out_v_mm = nullptr) noexcept {
-    const uint32_t pclk_10khz = static_cast<uint32_t>(dtd[0]) | (static_cast<uint32_t>(dtd[1]) << 8);
-    if (pclk_10khz == 0u) return false;
-    const uint32_t h_active = static_cast<uint32_t>(dtd[2]) | ((static_cast<uint32_t>(dtd[4]) & 0xF0u) << 4);
-    const uint32_t h_blank  = static_cast<uint32_t>(dtd[3]) | ((static_cast<uint32_t>(dtd[4]) & 0x0Fu) << 8);
-    const uint32_t v_active = static_cast<uint32_t>(dtd[5]) | ((static_cast<uint32_t>(dtd[7]) & 0xF0u) << 4);
-    const uint32_t v_blank  = static_cast<uint32_t>(dtd[6]) | ((static_cast<uint32_t>(dtd[7]) & 0x0Fu) << 8);
-    if (h_active == 0u || v_active == 0u) return false;
-    const uint32_t h_fp = static_cast<uint32_t>(dtd[8]) | ((static_cast<uint32_t>(dtd[11]) & 0xC0u) << 2);
-    const uint32_t h_sw = static_cast<uint32_t>(dtd[9]) | ((static_cast<uint32_t>(dtd[11]) & 0x30u) << 4);
-    const uint32_t v_fp = ((static_cast<uint32_t>(dtd[10]) >> 4) & 0x0Fu) | ((static_cast<uint32_t>(dtd[11]) & 0x0Cu) << 2);
-    const uint32_t v_sw = (static_cast<uint32_t>(dtd[10]) & 0x0Fu) | ((static_cast<uint32_t>(dtd[11]) & 0x03u) << 4);
-    if (out_h_mm) *out_h_mm = static_cast<uint32_t>(dtd[12]) | ((static_cast<uint32_t>(dtd[14]) & 0xF0u) << 4);
-    if (out_v_mm) *out_v_mm = static_cast<uint32_t>(dtd[13]) | ((static_cast<uint32_t>(dtd[14]) & 0x0Fu) << 8);
-    const uint64_t total_px =
-        static_cast<uint64_t>(h_active + h_blank) * static_cast<uint64_t>(v_active + v_blank);
-    interlaced = (dtd[17] & 0x80u) != 0u;
+    ::edid::DetailedTiming descriptor{};
+    if (!::edid::decode_detailed_timing(dtd, ::edid::detailed_timing_size, descriptor)) return false;
+    const auto &h = descriptor.horizontal;
+    const auto &v = descriptor.vertical;
+    if (!h.active || !v.active) return false;
+
+    const uint32_t periods = uint32_t(h.active + h.blanking) * (v.active + v.blanking);
     out = {};
-    out.width = static_cast<uint16_t>(h_active);
-    out.height = static_cast<uint16_t>(v_active);
-    out.refresh_mhz = (total_px > 0ULL)
-                          ? static_cast<uint32_t>((static_cast<uint64_t>(pclk_10khz) * 10000000ULL) / total_px)
-                          : 60000u;
-    out.h_blank = static_cast<uint16_t>(h_blank);
-    out.h_fp = static_cast<uint16_t>(h_fp);
-    out.h_sw = static_cast<uint16_t>(h_sw);
-    out.v_blank = static_cast<uint16_t>(v_blank);
-    out.v_fp = static_cast<uint16_t>(v_fp);
-    out.v_sw = static_cast<uint16_t>(v_sw);
-    out.pclk_hz = pclk_10khz * 10000u;
+    out.width = h.active;
+    out.height = v.active;
+    out.pclk_hz = descriptor.clock_hz();
+    out.refresh_mhz = static_cast<uint32_t>(uint64_t{out.pclk_hz} * 1000u / periods);
+    out.h_blank = h.blanking;
+    out.h_fp = h.front_porch;
+    out.h_sw = h.sync_width;
+    out.v_blank = v.blanking;
+    out.v_fp = v.front_porch;
+    out.v_sw = v.sync_width;
     out.flags = kEdidFlagHasDtd;
-    if ((dtd[17] & 0x18u) == 0x18u) {
-        if (dtd[17] & 0x02u) out.flags |= kEdidFlagHPos;
-        if (dtd[17] & 0x04u) out.flags |= kEdidFlagVPos;
-    } else {
-        out.flags |= kEdidFlagHPos;
-    }
+    if (descriptor.horizontal_polarity() != ::edid::Polarity::negative) out.flags |= kEdidFlagHPos;
+    if (descriptor.vertical_polarity() == ::edid::Polarity::positive) out.flags |= kEdidFlagVPos;
+    interlaced = descriptor.interlaced();
+    if (out_h_mm) *out_h_mm = descriptor.image_width;
+    if (out_v_mm) *out_v_mm = descriptor.image_height;
     return true;
 }
 
@@ -1210,6 +1166,7 @@ bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
     const uint32_t dtd_off = blk[2];
     /* 1. CEA-861 Data Block Collection (bytes 4 .. dtd_off-1) */
     if (dtd_off > 4u && dtd_off <= 127u) {
+        uint16_t forum_limit = 0;
         uint32_t pos = 4u;
         while (pos < dtd_off) {
             const uint8_t hdr = blk[pos++];
@@ -1222,42 +1179,49 @@ bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
                     const uint8_t vic = (svd <= 64u || svd >= 193u) ? (svd & 0x7Fu) : svd;
                     edid_add_cea_vic(out, vic);
                 }
-            } else if (tag == 3u && len >= 3u &&
-                       blk[pos] == 0x03u && blk[pos + 1u] == 0x0Cu && blk[pos + 2u] == 0x00u) {
-                /* HDMI 1.4b VSDB */
-                out.is_hdmi = true;
-                if (len >= 7u && blk[pos + 6u] > 0u) {
-                    const uint16_t mhz = static_cast<uint16_t>(blk[pos + 6u]) * 5u;
-                    if (mhz > out.max_tmds_mhz) out.max_tmds_mhz = mhz;
-                }
-                if (len >= 8u && (blk[pos + 7u] & 0x20u) != 0u) {
-                    uint32_t voff = 8u;
-                    if (blk[pos + 7u] & 0x80u) voff += 2u; /* Latency fields */
-                    if (blk[pos + 7u] & 0x40u) voff += 2u; /* Interlaced latency fields */
-                    if (voff + 2u <= len) {
-                        const uint32_t vic_len = (blk[pos + voff + 1u] >> 5) & 7u;
-                        voff += 2u;
-                        for (uint32_t i = 0; i < vic_len && (voff + i) < len; ++i) {
-                            const uint8_t hvic = blk[pos + voff + i];
-                            if (hvic == 1u)      edid_add_cea_vic(out, 95u);
-                            else if (hvic == 2u) edid_add_cea_vic(out, 94u);
-                            else if (hvic == 3u) edid_add_cea_vic(out, 93u);
-                            else if (hvic == 4u) edid_add_cea_vic(out, 98u);
+            } else if (tag == 3u) {
+                // Keep the legacy limit separate until the entire collection is known.
+                const auto block = sink_caps::inspect_vendor(blk + pos, len);
+                if (block.kind == sink_caps::vendor_kind::legacy) {
+                    out.is_hdmi = true;
+                    if (block.legacy_max_clock.present) {
+                        const uint16_t mhz = static_cast<uint16_t>(block.legacy_max_clock.value) * 5u;
+                        if (mhz > out.max_tmds_mhz) out.max_tmds_mhz = mhz;
+                    }
+                    if (len >= 8u && (blk[pos + 7u] & 0x20u) != 0u) {
+                        uint32_t voff = 8u;
+                        if (blk[pos + 7u] & 0x80u) voff += 2u; /* Latency fields */
+                        if (blk[pos + 7u] & 0x40u) voff += 2u; /* Interlaced latency fields */
+                        if (voff + 2u <= len) {
+                            const uint32_t vic_len = (blk[pos + voff + 1u] >> 5) & 7u;
+                            voff += 2u;
+                            for (uint32_t i = 0; i < vic_len && (voff + i) < len; ++i) {
+                                const uint8_t hvic = blk[pos + voff + i];
+                                if (hvic == 1u)      edid_add_cea_vic(out, 95u);
+                                else if (hvic == 2u) edid_add_cea_vic(out, 94u);
+                                else if (hvic == 3u) edid_add_cea_vic(out, 93u);
+                                else if (hvic == 4u) edid_add_cea_vic(out, 98u);
+                            }
                         }
                     }
+                } else if (block.kind == sink_caps::vendor_kind::forum &&
+                           block.status == sink_caps::diagnostic::ok) {
+                    out.is_hdmi = true;
+                    const uint16_t rate = static_cast<uint16_t>(block.forum_max_rate.value) * 5u;
+                    // A zero rate caps TMDS at 340 million characters per second.
+                    // Use the lowest limit across duplicate blocks.
+                    const uint16_t limit = rate ? rate : 340u;
+                    const bool scdc = (block.forum_flags.value & 0x80u) != 0;
+                    out.scdc_supported = scdc && (!forum_limit || out.scdc_supported);
+                    if (!forum_limit || limit < forum_limit) forum_limit = limit;
                 }
-            } else if (tag == 3u && len >= 7u &&
-                       blk[pos] == 0xD8u && blk[pos + 1u] == 0x5Du && blk[pos + 2u] == 0xC4u) {
-                /* HDMI Forum VSDB (HDMI 2.0 / 2.1): Max TMDS Char Rate + SCDC_Present */
-                out.is_hdmi = true;
-                if (blk[pos + 4u] > 0u) {
-                    const uint16_t mhz = static_cast<uint16_t>(blk[pos + 4u]) * 5u;
-                    if (mhz > out.max_tmds_mhz) out.max_tmds_mhz = mhz;
-                }
-                if (blk[pos + 5u] & 0x80u) out.scdc_supported = true;
             }
             pos += len;
         }
+        // A Forum high-rate extension can exceed the classic clock limit.
+        // Otherwise retain the smaller explicit ceiling, in either order.
+        if (forum_limit && (forum_limit > 340u || !out.max_tmds_mhz || forum_limit < out.max_tmds_mhz))
+            out.max_tmds_mhz = forum_limit;
     }
     /* 2. CEA-861 Detailed Timing Descriptors */
     if (dtd_off >= 4u && dtd_off <= 109u) {
@@ -1293,6 +1257,7 @@ bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out
 
     struct DdcFailInfo {
         bool mapped;
+        bool changed;
         bool rd_ok;
         uint32_t init_ctl;
         uint32_t init_ctlhi;
@@ -1322,40 +1287,57 @@ bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out
 
         for (uint32_t port = 0; port < 2u; ++port) {
             if (!bsc[port].valid()) continue;
-            /* Preserve firmware DDC clock bits (DIV_CLK + SCL_SEL, e.g. 0x90 = 97.5 kHz on DDC0)
-             * or default to 93.75 kHz (kBscCtl93k = 0x80) for standard <=100 kHz HDMI DDC. */
             const uint32_t init_ctl   = bsc[port].rd32(kBscRegCtl);
             const uint32_t init_ctlhi = bsc[port].rd32(kBscRegCtlHi);
             const uint32_t init_en    = bsc[port].rd32(kBscRegIicEn);
-            const uint32_t clk_bits   = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-            uint32_t last_st = 0u;
-            const bool rd_ok = bsc_ddc_read_block(bsc[port], 0u, out_edid, clk_bits, &last_st);
-            if (!rd_ok || !edid_block0_header_ok(out_edid)) {
-                fail[port].rd_ok      = rd_ok;
-                fail[port].init_ctl   = init_ctl;
-                fail[port].init_ctlhi = init_ctlhi;
-                fail[port].init_en    = init_en;
-                fail[port].last_st    = last_st;
-                mem_copy(fail[port].hdr, out_edid, 8u);
-                bsc[port].wr32(kBscRegIicEn, 0u);
-                mem_zero(out_edid, 128u);
+            const uint32_t clk_bits   = ddc_clock_bits(init_ctl);
+            // Each block has its own checksum. A swap between blocks can leave
+            // both valid. Require a second matching read on this same port.
+            fail[port].changed = false;
+            unsigned pass = 0u;
+            const auto acquire = [&](uint32_t selected, uint8_t *destination) noexcept -> record_pair::acquisition {
+                ++pass;
+                mem_zero(destination, 256u);
+                uint32_t last_st = 0u;
+                const bool rd_ok = bsc_ddc_read_block(bsc[selected], 0u, destination, clk_bits, &last_st);
+                if (!rd_ok || !edid_block0_header_ok(destination)) {
+                    fail[selected].rd_ok      = rd_ok;
+                    fail[selected].init_ctl   = init_ctl;
+                    fail[selected].init_ctlhi = init_ctlhi;
+                    fail[selected].init_en    = init_en;
+                    fail[selected].last_st    = last_st;
+                    mem_copy(fail[selected].hdr, destination, 8u);
+                    bsc[selected].wr32(kBscRegIicEn, 0u);
+                    return {false, 0u};
+                }
+
+                uint32_t len = 128u;
+                if (destination[126] >= 1u) {
+                    for (uint32_t ext_try = 0u; ext_try < 2u; ++ext_try) {
+                        uint32_t st1 = 0u;
+                        if (bsc_ddc_read_block(bsc[selected], 128u, destination + 128u, clk_bits, &st1) &&
+                            edid_block_checksum_ok(destination + 128u)) {
+                            len = 256u;
+                            break;
+                        }
+                        bsc[selected].wr32(kBscRegIicEn, 0u);
+                        mem_zero(destination + 128u, 128u);
+                        if (ext_try == 0u) kpi_IOSleep(10u);
+                    }
+                }
+                return {true, len};
+            };
+            const auto pair = record_pair::compare(port, out_edid, acquire);
+            if (pair.state != record_pair::status::agreement) {
+                if (pair.state == record_pair::status::different_data) {
+                    fail[port].changed = true;
+                    klog("[pectin:disp] DDC%u EDID changed during attempt %u\n", port, attempt);
+                } else if (pass == 2u) {
+                    klog("[pectin:disp] DDC%u EDID confirmation failed on attempt %u\n", port, attempt);
+                }
                 continue;
             }
-
-            uint32_t len = 128u;
-            if (out_edid[126] >= 1u) {
-                for (uint32_t ext_try = 0u; ext_try < 2u; ++ext_try) {
-                    uint32_t st1 = 0u;
-                    if (bsc_ddc_read_block(bsc[port], 128u, out_edid + 128u, clk_bits, &st1) &&
-                        edid_block_checksum_ok(out_edid + 128u)) {
-                        len = 256u;
-                        break;
-                    }
-                    bsc[port].wr32(kBscRegIicEn, 0u);
-                    mem_zero(out_edid + 128u, 128u);
-                    if (ext_try == 0u) kpi_IOSleep(10u);
-                }
-            }
+            const auto len = static_cast<uint32_t>(pair.length);
             *out_len = len;
             if (out_port) *out_port = port;
             if (attempt > 1u) {
@@ -1377,7 +1359,7 @@ bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out
 
     const uint64_t elapsed_ms = (now_usec() - start_us) / 1000ULL;
     for (uint32_t port = 0; port < 2u; ++port) {
-        if (!fail[port].mapped) continue;
+        if (!fail[port].mapped || fail[port].changed) continue;
         klog("[pectin:disp] DDC%u probe failed after %u/%u attempts (%llu ms): init_ctl=0x%x ctlhi=0x%x en=0x%x "
              "rd_ok=%u st=0x%x hdr=%02x%02x%02x%02x %02x%02x%02x%02x\n",
              port, attempts_done, kDdcMaxAttempts, static_cast<unsigned long long>(elapsed_ms),
@@ -1406,18 +1388,8 @@ bool scdc_write(uint32_t port, uint8_t reg, uint8_t val) noexcept {
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return false;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
-    const uint32_t clk_bits = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-    bsc.wr32(kBscRegIicEn, 0u);
-    bsc.wr32(kBscRegCtlHi, kBscCtlHiData4B);
-    bsc.wr32(kBscRegChipAddr, 0x54u << 1);
-    bsc.wr32(kBscRegDataIn0, static_cast<uint32_t>(reg) | (static_cast<uint32_t>(val) << 8));
-    bsc.wr32(kBscRegCnt, 2u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfWr);
-    bsc.wr32(kBscRegIicEn, kBscIicEnable);
-    uint32_t st = 0u;
-    const bool ok = bsc_wait_intrp(bsc, &st);
-    bsc.wr32(kBscRegIicEn, 0u);
-    return ok;
+    const uint32_t clk_bits = ddc_clock_bits(init_ctl);
+    return monitor_controller::write(bsc, reg, val, clk_bits, now_usec, udelay);
 }
 
 void compute_cvt_rb_timing(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &out) noexcept {
@@ -1431,8 +1403,8 @@ DdcProbe probe_ddc(uint32_t port, uint8_t out_head[32], uint32_t *out_st) noexce
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return DdcProbe::kUnavailable;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
-    const uint32_t clk_bits = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-    if (!bsc_ddc_read_32(bsc, 0u, out_head, clk_bits, out_st)) {
+    const uint32_t clk_bits = ddc_clock_bits(init_ctl);
+    if (!monitor_controller::read(bsc, 0u, out_head, clk_bits, out_st, now_usec, udelay)) {
         bsc.wr32(kBscRegIicEn, 0u);
         return DdcProbe::kNoAnswer;
     }
@@ -1526,7 +1498,7 @@ bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out) noex
      * advertising 48-120 Hz via Range Limits 0xFD + HDMI Forum VSDB within BCM2712's 600 MHz cap). */
     if (out.max_vrefresh >= 75u) {
         uint32_t link_max_mhz = out.scdc_supported ? 600u : 340u;
-        if (out.max_tmds_mhz >= 150u && out.max_tmds_mhz < link_max_mhz) link_max_mhz = out.max_tmds_mhz;
+        if (out.max_tmds_mhz && out.max_tmds_mhz < link_max_mhz) link_max_mhz = out.max_tmds_mhz;
         if (out.max_pclk_mhz >= 150u && out.max_pclk_mhz < link_max_mhz) link_max_mhz = out.max_pclk_mhz;
         const uint32_t max_pclk_hz = link_max_mhz * 1000000u;
         const uint32_t max_hfreq_hz = (out.max_hfreq_khz >= 60u) ? (static_cast<uint32_t>(out.max_hfreq_khz) * 1000u) : 255000u;

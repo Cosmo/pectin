@@ -204,10 +204,7 @@ f32_to_f16(float f)
    return (uint16_t)(sign | h);
 }
 
-/* A clear colour channel (0..1) as UNorm8, as Apple's GPUs store it: the exact product rounded half
- * up (measured, q/subtexel/clr.m: 0.5 -> 128, 2.5/255 -> 3, 0.3f -> 77, 0.7f -> 178). lrintf(v *
- * 255.0f) rounded the float product, which is a tie for 0.3f (76.500003 -> 76.5) and 0.1f, and
- * then to even: a cleared 0.3 became 76 where Apple has 77 (2z2 hardware run, ms_fs_read). */
+/* Round the scaled value once. A float32 intermediate can turn 0.3f × 255 into a tie. */
 static uint32_t
 unorm8_clear(float v)
 {
@@ -1106,7 +1103,7 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
          sampler.wrap_s = tb->wrap_s;
          sampler.wrap_t = tb->wrap_t;
          sampler.mip_filter_nearest = tb->mip_filter != 2;
-         /* lodMinClamp / lodMaxClamp and maxAnisotropy (2v; v3dvx_device.c pack_sampler_state) */
+         /* lodMinClamp / lodMaxClamp and maxAnisotropy (v3dvx_device.c pack_sampler_state) */
          sampler.min_level_of_detail = tb->min_lod / 256.0f;
          sampler.max_level_of_detail = tb->max_lod / 256.0f;
          if (tb->max_aniso > 1) {
@@ -1136,7 +1133,7 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       rec.insert_primitive_id_as_first_varying_to_fragment_shader = _fs->uses_pid && !(p)->has_gs; \
       rec.do_scoreboard_wait_on_first_thread_switch = _fs->lock_scoreboard_on_first_thrsw;\
       rec.disable_implicit_point_line_varyings = !_fs->uses_implicit_point_line_varyings; \
-      /* [[point_size]] (2t): from the last geometry stage's VPM output, else POINT_SIZE */ \
+      /* [[point_size]]: from the last geometry stage's VPM output, else POINT_SIZE */ \
       rec.point_size_in_shaded_vertex_data = (p)->has_gs                                  \
          ? ((const struct v3d_gs_prog_data *)(p)->gs.prog_data)->writes_psiz : _vs->writes_psiz; \
       rec.enable_sample_rate_shading = (p)->sample_rate;                                  \
@@ -1303,7 +1300,7 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
    if (p->has_gs && (!write_uniforms(&dc, &p->gs, &gsu) || !write_uniforms(&dc, &p->gs_bin, &gsbu)))
       return false;
 
-   /* Shader state record + attribute records, 32-byte aligned; a layered pipeline's (2r2)
+   /* Shader state record + attribute records, 32-byte aligned; a layered pipeline's
     * starts with the geometry shader's record and parameters (v3dvx_cmd_buffer.c
     * cmd_buffer_emit_gl_shader_state: GL_SHADER_STATE_INCLUDING_GS points at them) */
    struct mf_cl *ind = &job->indirect;
@@ -1829,7 +1826,7 @@ zs_needs_tile_clear(const struct mf_job *job)
 }
 
 /* Generic tile list of a general pass: per target load / store; of layer 'layer' of a layered
- * pass (2r2: each target's memory layer_stride bytes per layer further on) */
+ * pass (each target's memory layer_stride bytes per layer further on) */
 static void
 emit_general_tile_list(struct mf_job *job, uint32_t layer)
 {
@@ -2306,7 +2303,7 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
          sy1 = sy0 + 1;
       }
    }
-   /* layer 0's tile list was set up above; a layered pass (2r2) renders each further layer from
+   /* layer 0's tile list was set up above; a layered pass renders each further layer from
     * its own tile lists (64 bytes per tile and layer: v3dvx_cmd_buffer.c
     * cmd_buffer_emit_render_pass_layer_rcl) with its own generic tile list */
    const uint32_t nlayers = job->general && job->layers > 1 ? job->layers : 1;
@@ -2415,9 +2412,7 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
          submit->bo_nosync_mask |= 1ull << i;
          if (mapped)
             cl_skip_bytes += bsz;
-         /* Only bypass kernel v2 K_V2_FLAG_CACHE_SYNC when a large CPU-mapped
-          * pre-synced / GPU-clean BO (e.g. mfws_big_cache or GPU-clean target/tex)
-          * is present; unmapped BOs are already skipped in-kernel by D4 (!cpu_mapped). */
+         /* Only large CPU-mapped buffers benefit from userspace sync. The kernel skips unmapped buffers. */
          if (mapped && b->size >= 65536u && b->size != ~0u)
             submit->prefer_userspace_sync = true;
       } else if (mapped) {
@@ -2655,7 +2650,7 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
             sampler.wrap_s = tb->wrap_s;
             sampler.wrap_t = tb->wrap_t;
             sampler.mip_filter_nearest = tb->mip_filter != 2;
-            /* lodMinClamp / lodMaxClamp and maxAnisotropy (2v; v3dvx_device.c pack_sampler_state) */
+            /* lodMinClamp / lodMaxClamp and maxAnisotropy (v3dvx_device.c pack_sampler_state) */
             sampler.min_level_of_detail = tb->min_lod / 256.0f;
             sampler.max_level_of_detail = tb->max_lod / 256.0f;
             if (tb->max_aniso > 1) {

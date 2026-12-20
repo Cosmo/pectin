@@ -157,8 +157,7 @@ io_bo_alloc_ex(void *ctx, uint32_t size, const char *name, bool need_map, struct
       out->no_sync = false;
       memset(out->map, 0, size);
    } else {
-      /* GPU-only BO: never CPU-mapped, so the kext leaves cpu_mapped=false (D4
-       * skips it automatically) and already zeroed+cleaned its pages on creation. */
+      /* GPU-only buffers are zeroed and cleaned at allocation and never mapped by the CPU. */
       out->map = NULL;
       out->no_sync = true;
    }

@@ -4,7 +4,7 @@
 struct tt_sampler {
    unsigned char min, mag, mip, s, t, r, border, compare;   /* compare: MTLCompareFunction, 0 = none */
    const char *name;
-   /* 2v: lod 1 = lodMinClamp / lodMaxClamp are lmin / lmax (else 0 / FLT_MAX); maxAnisotropy */
+   /* lod 1 = lodMinClamp / lodMaxClamp are lmin / lmax (else 0 / FLT_MAX); maxAnisotropy */
    unsigned char lod;
    float lmin, lmax;
    unsigned char aniso;
@@ -22,7 +22,7 @@ static const struct tt_sampler kTtSmp[] = {
    { 0, 0, 0, 0, 0, 0, 0, 6, "nearest_gequal" },
    { 1, 1, 0, 4, 4, 4, 0, 3, "linear_zero_lequal" },
    { 1, 1, 0, 0, 0, 2, 0, 0, "linear_edge_rrepeat" },
-   /* 12.. (2v): LOD clamps and anisotropy, repeat addressing */
+   /* 12..: LOD clamps and anisotropy, repeat addressing */
    { 1, 1, 2, 2, 2, 2, 0, 0, "miplinear_min1_5", 1, 1.5f, 3.40282347e38f, 0 },
    { 1, 1, 2, 2, 2, 2, 0, 0, "miplinear_max2_5", 1, 0.0f, 2.5f, 0 },
    { 1, 1, 1, 2, 2, 2, 0, 0, "mipnearest_1_5to2_5", 1, 1.5f, 2.5f, 0 },

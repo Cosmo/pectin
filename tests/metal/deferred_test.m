@@ -1,6 +1,6 @@
 // Host test of deferred command buffer execution: loads the bundle's arm64 slice and
 // drives PectinV3DCommandQueue / CommandBuffer / RecEncoder without V3D. The plug-in's blit commands
-// run on V3D only (fillBuffer since 2i, the copies since 2k), so the order of the work is made visible
+// run on V3D only, so the order of the work is made visible
 // by a blit command of the test's own, -rvTestCopy:from:to:at:size: (a CPU memcpy added to the
 // encoder class: recorded and replayed like any of its methods).
 #import <Foundation/Foundation.h>

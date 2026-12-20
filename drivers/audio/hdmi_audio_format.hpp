@@ -1,37 +1,84 @@
 #pragma once
 
+#include "audio_transport.hpp"
+#include "iec_tags.hpp"
+#include "bcm2712_resources.hpp"
+#include "cta_rates.hpp"
+#include "sample_clock.hpp"
+#include "stereo_format.hpp"
+#include "stereo_image.hpp"
+#include "hdmi_packets.hpp"
+#include "hdmi_sink.hpp"
+#include "hdmi_clock_bcm2712.hpp"
+
 #include <stddef.h>
 #include <stdint.h>
 
 namespace pectin::hdmi_audio {
 
 inline constexpr uint32_t kChannels = 2;
-inline constexpr uint32_t kBlockFrames = 192;
+inline constexpr uint32_t kBlockFrames = audio_transport::frames_per_block;
 inline constexpr uint32_t kRingFrames = 64 * kBlockFrames;
 inline constexpr uint32_t kDmaBytes = kRingFrames * kChannels * sizeof(uint32_t);
 
-inline bool edid_checksum_ok(const uint8_t *block) noexcept {
-    uint8_t sum = 0;
-    for (size_t i = 0; i < 128; ++i) sum += block[i];
-    return sum == 0;
+template<uint32_t Hz>
+consteval uint32_t stereo_fields() noexcept {
+    uint32_t word{};
+    return stereo_format::encode(Hz, word) ? word : 0;
 }
 
+inline constexpr uint32_t kStereoChannels = stereo_fields<48000>() & 0x00ff0000u;
+static_assert(kStereoChannels != 0);
+
 struct PcmRate {
-    uint32_t hz, n, mai_divider;
-    uint8_t cta_bit, mai_code, iec_code;
+    uint32_t hz, mai_divider;
+    uint8_t cta_bit, mai_code;
+    uint8_t iec_code = status_rate(hz);
+
+    constexpr uint32_t mai_format() const noexcept {
+        return kStereoChannels | (uint32_t{mai_code} << 8);
+    }
+
+    static constexpr uint8_t status_rate(uint32_t hz) noexcept {
+        audio_transport::FrequencyNibbles rate{};
+        return audio_transport::frequency_nibbles(hz, rate) ? rate.actual : 0xff;
+    }
+    uint32_t n = hdmi_packets::base_n(hz);
 };
 
-// CTA LPCM flags, HDMI ACR N, MAI 108 MHz divider and IEC 60958 consumer sampling frequency.
-// Prefer 48 kHz when the sink offers it.
+template<uint32_t Hz>
+consteval PcmRate pcm_rate() noexcept {
+    constexpr uint32_t fields = stereo_fields<Hz>();
+    static_assert(fields != 0, "Unsupported stereo rate");
+    constexpr auto cta_bit = cta_rates::flag(Hz);
+    static_assert(cta_bit != 0);
+    // MAI encodes the reduced DVP/sample rate ratio as N : (M - 1).
+    constexpr auto ratio = sample_clock::divide(bcm2712_resources::dvp_input_hz, Hz,
+                                                UINT32_MAX >> 8, 256);
+    static_assert(ratio.status == sample_clock::Status::exact);
+    constexpr uint32_t divider = (ratio.numerator << 8) | (ratio.denominator - 1);
+    constexpr PcmRate rate{Hz, divider,
+                           cta_bit, static_cast<uint8_t>(fields >> 8)};
+    static_assert(rate.mai_format() == fields);
+    return rate;
+}
+
+// With no requested rate, the first supported entry wins.
 inline constexpr PcmRate kPcmRates[] = {
-    {48000, 6144, 2250u << 8, 4, 9, 2},
-    {44100, 6272, (120000u << 8) | 48u, 2, 8, 0},
-    {32000, 4096, 3375u << 8, 1, 7, 3},
-    {96000, 12288, 1125u << 8, 16, 12, 10},
-    {88200, 12544, (60000u << 8) | 48u, 8, 11, 8},
-    {192000, 24576, (1125u << 8) | 1u, 64, 15, 14},
-    {176400, 25088, (30000u << 8) | 48u, 32, 14, 12},
+    pcm_rate<48000>(),
+    pcm_rate<44100>(),
+    pcm_rate<32000>(),
+    pcm_rate<96000>(),
+    pcm_rate<88200>(),
+    pcm_rate<192000>(),
+    pcm_rate<176400>(),
 };
+
+static_assert([] {
+    for (const auto &rate : kPcmRates)
+        if (!rate.n || rate.iec_code > 15) return false;
+    return true;
+}());
 
 constexpr const PcmRate *supported_rate(uint8_t mask, uint32_t hz) noexcept {
     for (const auto &rate : kPcmRates) {
@@ -41,111 +88,57 @@ constexpr const PcmRate *supported_rate(uint8_t mask, uint32_t hz) noexcept {
 }
 
 constexpr uint32_t tmds_clock(uint32_t rm, uint32_t vco, uint32_t ref, uint32_t post) noexcept {
-    // VC6 offset = VCO / (2 * 54 MHz) in 9.22 fixed point, VCO = TMDS * 10 * divider.
-    constexpr uint64_t kRefHz = 54000000;
-    if ((ref & 0x23ffu) != 0x2036u || (post & 31u) != 9u ||
-        (vco & 0x400u) == 0 || (vco & 0x3ffu) == 0 || (rm & 0x80000000u) == 0) return 0;
-    const uint64_t scaled = (rm & 0x7fffffffu) * (2 * kRefHz);
-    if (scaled < (7999999900ULL << 22) || scaled > (12000000100ULL << 22)) return 0;
-    const uint64_t divisor = (static_cast<uint64_t>(vco & 0x3ffu) * 10) << 22;
-    const uint64_t hz = (scaled + divisor / 2) / divisor;
-    return hz >= 25000000 && hz <= 600000000 ? static_cast<uint32_t>(hz) : 0;
-}
-
-constexpr uint32_t audio_cts(uint32_t tmds_hz, const PcmRate &rate) noexcept {
-    const uint64_t divisor = 128ULL * rate.hz;
-    return static_cast<uint32_t>((static_cast<uint64_t>(tmds_hz) * rate.n + divisor / 2) / divisor);
+    constexpr auto p = hdmi_clock::policy;
+    if ((ref & 0x23ffu) != hdmi_phy::reference ||
+        (post & 31u) != hdmi_phy::post ||
+        !(vco & p.divider_bias) || !(vco & hdmi_clock::divider_mask) || !(rm & p.count_tag)) return 0;
+    return hdmi_clock::decode(rm & p.count_mask, vco & hdmi_clock::divider_mask);
 }
 
 inline uint8_t edid_lpcm_rates(const uint8_t *edid, size_t length) noexcept {
-    constexpr uint8_t header[] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
-    if (!edid || length < 256 || !edid_checksum_ok(edid)) return false;
-    for (size_t i = 0; i < sizeof(header); ++i) {
-        if (edid[i] != header[i]) return false;
-    }
-    uint8_t rates = 0;
-    for (size_t i = 1; i <= edid[126] && i < length / 128; ++i) {
-        const uint8_t *cta = edid + i * 128;
-        if (cta[0] != 2 || !edid_checksum_ok(cta)) continue;
-        const unsigned end = cta[2];
-        if (end != 0 && (end < 4 || end > 127)) continue;
-        if (cta[3] & 0x40) rates |= 7;
-        for (unsigned pos = 4; pos < end;) {
-            const uint8_t tag = cta[pos++];
-            const unsigned size = tag & 31;
-            if (size > end - pos) break;
-            if ((tag >> 5) == 1 && size % 3 == 0) {
-                for (unsigned j = pos; j < pos + size; j += 3) {
-                    if ((cta[j] >> 3) == 1 && (cta[j] & 7) >= 1 && (cta[j + 2] & 1)) {
-                        rates |= cta[j + 1] & 0x7f;
-                    }
-                }
-            }
-            pos += size;
-        }
-    }
-    return rates;
+    return hdmi_packets::compatible_stereo_rates(edid, length);
 }
 
-/* XNU calls this code with SIMD unavailable. Scale the IEEE-754 sample using integer fields. */
-constexpr int16_t pcm16(uint32_t bits) noexcept {
-    const uint32_t exponent = (bits >> 23) & 255;
-    const uint32_t fraction = bits & 0x7fffff;
-    if (exponent < 112 || (exponent == 255 && fraction != 0)) return 0;
-    const bool negative = (bits >> 31) != 0;
-    if (exponent >= 127) return negative ? -32768 : 32767;
-    const int32_t magnitude = static_cast<int32_t>((0x800000 | fraction) >> (135 - exponent));
-    return static_cast<int16_t>(negative ? -magnitude : magnitude);
+// Store the software preamble tag in the low nibble of each MAI word.
+constexpr uint32_t mai_tag(audio_transport::Preamble preamble) noexcept {
+    using audio_transport::Preamble;
+    using iec_tags::Role;
+    constexpr auto w = iec_tags::tag(Role::W);
+    constexpr auto b = iec_tags::tag(Role::B);
+    constexpr auto m = iec_tags::tag(Role::M);
+    return preamble == Preamble::W ? w : preamble == Preamble::B ? b : m;
 }
 
 constexpr uint32_t subframe(int16_t sample, uint32_t frame, unsigned channel, uint8_t iec_rate) noexcept {
-    const unsigned block_frame = frame % kBlockFrames;
-    const uint8_t status[] = {0x04, 0, 0, iec_rate, 0x02}; // Consumer PCM, 16 bits
-    const bool status_bit = block_frame < sizeof(status) * 8 &&
-                            ((status[block_frame / 8] >> (block_frame % 8)) & 1);
-    uint32_t word = (static_cast<uint32_t>(static_cast<uint16_t>(sample)) << 12) |
-                    (static_cast<uint32_t>(status_bit) << 30);
-    // Fold bits 4 through 30 to an even parity bit. The preamble is outside parity.
-    uint32_t parity = word;
-    parity ^= parity >> 16;
-    parity ^= parity >> 8;
-    parity ^= parity >> 4;
-    parity ^= parity >> 2;
-    parity ^= parity >> 1;
-    return word | ((parity & 1) << 31) | (channel ? 4u : (block_frame == 0 ? 8u : 2u));
+    const audio_transport::ChannelStatus status{{0x04, 0, 0, iec_rate, 0x02}};
+    using audio_transport::Channel;
+    const auto part = audio_transport::encode_subframe(sample, status, frame,
+                                                      channel ? Channel::right : Channel::left);
+    return part.bits | mai_tag(part.preamble);
 }
 
-struct AudioInfoFrame {
-    uint32_t words[9]{};
-};
+using AudioInfoFrame = stereo_image::Image;
 
-constexpr AudioInfoFrame stereo_info_frame() noexcept {
-    // Type, version, length, checksum, PB1 (two channels), and stream-defined format.
-    return {{0x000a0184u, 0x00000170u}};
+consteval AudioInfoFrame stereo_info_frame() noexcept {
+    struct Result { AudioInfoFrame image; bool valid; };
+    constexpr auto encoded = [] {
+        AudioInfoFrame words{};
+        const bool ok = stereo_image::encode(hdmi_packets::stereo_frame().bytes, words);
+        return Result{words, ok};
+    }();
+    static_assert(encoded.valid, "Unsupported stereo packet");
+    return encoded.image;
 }
 
-struct DmaControlBlock {
-    uint32_t transfer_info, source, source_info, dest, dest_info, length, next, reserved;
-};
-static_assert(sizeof(DmaControlBlock) == 32);
+using DmaControlBlock = audio_transport::Dma4Block;
 
 constexpr bool dma_block(uint64_t samples, uint64_t block, uint64_t fifo, uint32_t dreq,
                          DmaControlBlock &out) noexcept {
-    constexpr uint64_t kRamLimit = 0x1000000000ULL;
-    if (samples == 0 || block == 0 || fifo == 0 || (fifo & 3) || fifo >= (1ULL << 40) ||
-        dreq == 0 || dreq > 31 || (samples & 15) || (block & 31) ||
-        samples > kRamLimit - kDmaBytes || block > kRamLimit - sizeof(out) ||
-        ((samples + kDmaBytes) >> 32) != (samples >> 32) ||
-        (block < samples + kDmaBytes && block + sizeof(out) > samples)) return false;
-    constexpr uint32_t kWaitResponse = 1u << 2;
-    constexpr uint32_t kDestDreq = 1u << 15;
-    constexpr uint32_t kSourceIncrement = 1u << 12;
-    constexpr uint32_t kSource128Bit = 2u << 13;
-    out = {kWaitResponse | (dreq << 9) | kDestDreq,
-           static_cast<uint32_t>(samples), static_cast<uint32_t>(samples >> 32) | kSourceIncrement | kSource128Bit,
-           static_cast<uint32_t>(fifo), static_cast<uint32_t>(fifo >> 32),
-           kDmaBytes, static_cast<uint32_t>(block >> 5), 0};
-    return true;
+    // Pi 5 allocation and DMA cursor limits are narrower than the descriptor fields.
+    constexpr uint64_t limit = 1ULL << 36;
+    if (samples > limit - kDmaBytes || block > limit - sizeof(out) ||
+        (samples >> 32) != ((samples + kDmaBytes) >> 32)) return false;
+    return audio_transport::build_dma4_ring(samples, block, fifo, kDmaBytes, dreq, out);
 }
 
 } // namespace pectin::hdmi_audio

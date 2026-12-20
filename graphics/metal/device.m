@@ -283,14 +283,9 @@ static id pectin_stub_signature(SEL sel) {
     } \
 }
 
-/* Applications' command buffers and encoders (2z; before, PECTIN_RESOLVE_FALLBACK answered every
- * selector the plug-in does not have with zeros, so work - mesh and tessellation draws, indirect
- * command buffers, counter samples, ray tracing bindings - vanished without a trace). In an
- * application a selector these classes do not implement fails the command buffer with its name
- * (status Error, -error says which); what it returns is zeros (nil for an encoder). WindowServer
- * keeps PECTIN_RESOLVE_FALLBACK's answers. The invocation's signature comes from the Metal protocol
- * that declares the selector (struct arguments and results laid out as the caller passes them),
- * else PECTIN_RESOLVE_FALLBACK's. */
+/* Unsupported application selectors fail the command buffer. Use the Metal protocol
+ * signature to preserve the calling convention for structure arguments and results.
+ * WindowServer retains the default selector handling. */
 extern void *dlsym(void *handle, const char *sym);
 static id rv_app_signature(SEL sel) {
     /* libobjc's protocol lookups, found at run time (the plug-in links against a fixed export list) */
@@ -542,17 +537,12 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     uint8_t _rvYccOrder, _rvYccRaw, _rvYccFull;
     float _rvYccKr, _rvYccKb;
     NSUInteger _rvCw, _rvCh;
-    /* channel swizzle (METAL-GAPS C5): the descriptor's or the view's MTLTextureSwizzleChannels,
-     * packed red | green << 8 | blue << 16 | alpha << 24; 0 = none (the identity). What shader reads
-     * and samples return (mfcs_texture.swizzle); writes, blits, attachments and CPU access see the
-     * stored channels, as in Metal. */
+    /* Pack descriptor or view swizzles in RGBA byte order, with zero for identity.
+     * Only shader reads and samples use the swizzle. */
     uint32_t _rvSwizzle;
-    /* texture type (METAL-GAPS 2o): RV_TEX_* (the MFCS_TEX_* values; 0 = 2D); its images per mip
-     * level - _rvImgs (array length, 6 per cube) or, 3D, _rvDepth at level 0 halved per level -
-     * stored one after the other, each _rvLvlPitch[l] x (level height) bytes (rv_tex_image); a
-     * view's first array slice in its root texture. A 4x texture (RV_TEX_2D_MS, 2q) keeps its
-     * samples as V3D's tile buffer stores them: rows of 2 x width pixels, 2 x height of them,
-     * sample s of pixel (x, y) at (2x + (s & 1), 2y + (s >> 1)); _pitch is such a row's */
+    /* Mip levels store array slices consecutively. Cube textures use six slices per cube.
+     * 3D depth halves at each level. Four-sample textures store each pixel as a 2×2 block
+     * with sample offset (s & 1, s >> 1). */
     uint8_t _rvKind;
     NSUInteger _rvImgs, _rvDepth, _rvBaseSlice;
     NSUInteger _ioPlane;   /* retained IOSurface root owns the selected plane */
@@ -809,8 +799,8 @@ struct RvFcVal { char name[64]; int index; unsigned dt; unsigned size; uint8_t b
     PectinV3DDevice *_device;
     NSString *_fnName;
     void *_mfcs;              /* struct mfcs_pipeline: kernel translated from the function's AIR */
-    NSString *_rvLabel;       /* the descriptor's label (2z2) */
-    NSUInteger _rvMaxThreads; /* the descriptor's maxTotalThreadsPerThreadgroup, 0 = none (2z2) */
+    NSString *_rvLabel;
+    NSUInteger _rvMaxThreads; /* the descriptor's maxTotalThreadsPerThreadgroup, 0 = none */
 }
 - (id)device;
 - (NSUInteger)maxTotalThreadsPerThreadgroup;
@@ -884,7 +874,7 @@ struct RvFcVal { char name[64]; int index; unsigned dt; unsigned size; uint8_t b
     uint8_t _rvMinLinear, _rvMagLinear, _rvAddrS, _rvAddrT, _rvBorder, _rvMip;
     /* MTLSamplerAddressMode of r (3D textures), MTLCompareFunction (sample_compare) */
     uint8_t _rvAddrR, _rvCompare;
-    /* lodMinClamp, lodMaxClamp, maxAnisotropy (2v: were not read) */
+
     float _rvLodMin, _rvLodMax;
     uint8_t _rvAniso;
 }
@@ -1010,7 +1000,7 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
     struct rv_cb_op *_rvOps;
     int _rvNops, _rvCapOps, _rvPc;
     PectinV3DCommandBuffer *_rvNext;
-    NSUInteger _rvProtection, _rvErrorOptions;   /* what the application set (2z) */
+    NSUInteger _rvProtection, _rvErrorOptions;   /* what the application set */
 }
 - (id)blitCommandEncoder;
 - (id)computeCommandEncoder;
@@ -1053,7 +1043,7 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
     NSUInteger _inlineLens[12];
     NSUInteger _boundOffs[31];
     id _boundSamps[16];
-    /* setSamplerState:lodMinClamp:lodMaxClamp:atIndex: (2v): the clamps that replace the sampler's */
+    /* Per-binding LOD clamps override the sampler defaults. */
     uint8_t _sampLodSet[16];
     float _sampLodMin[16], _sampLodMax[16];
     /* setBytes data of any size and slot (compute kernels from AIR) */
@@ -1064,7 +1054,7 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
     /* [[threadgroup(n)]] buffer lengths (setThreadgroupMemoryLength:atIndex:) */
     NSUInteger _tgLen[31];
     NSString *_label;
-    NSUInteger _dispatchType;   /* MTLDispatchType the encoder was made with (2z) */
+    NSUInteger _dispatchType;   /* MTLDispatchType the encoder was made with */
     BOOL _usesIndirect;         /* useResource / useHeap: kernels may reach more than the bound resources */
 }
 - (void)setComputePipelineState:(PectinV3DComputePipelineState *)pso;
@@ -1109,7 +1099,7 @@ struct rv_mirror_set;
     PectinV3DRenderPipelineState *_tilePso;
     PectinV3DComputeCommandEncoder *_tileCE;
     uint32_t _tileW, _tileH;
-    /* WindowServer draws from AIR (2m): the open mfrp pass (struct mfrp_pass *), its target, the
+    /* WindowServer draws from AIR: the open mfrp pass (struct mfrp_pass *), its target, the
      * buffers it reads and its draws so far (rv_ws_air_pass_end) */
     void *_airPass;
     PectinV3DTexture *_airDst;
@@ -1454,9 +1444,9 @@ static BOOL pectin_tex_level(PectinV3DTexture *t, NSUInteger level, uint8_t **p,
     *h = t->_height >> level ? t->_height >> level : 1;
     return YES;
 }
-/* texture types (METAL-GAPS 2o), the values of mfcs.h MFCS_TEX_* */
+/* Keep texture type values in sync with MFCS_TEX_*. */
 enum { RV_TEX_2D = 0, RV_TEX_1D = 1, RV_TEX_1D_ARRAY = 2, RV_TEX_2D_ARRAY = 3, RV_TEX_3D = 4, RV_TEX_CUBE = 5,
-       RV_TEX_2D_MS = 6 /* 4x (2q) */, RV_TEX_CUBE_ARRAY = 7 /* 6 images per cube (2r) */ };
+       RV_TEX_2D_MS = 6 /* 4x */, RV_TEX_CUBE_ARRAY = 7 /* 6 images per cube */ };
 static const char *rv_kind_name(uint8_t k) {
     static const char *n[8] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array" };
     return k < 8 ? n[k] : "unknown";
@@ -1563,8 +1553,7 @@ static inline uint32_t pectin_tex_ensure_uif_va(PectinV3DTexture *tex) {
 
 @implementation PectinV3DArchitecture
 PECTIN_RESOLVE_FALLBACK
-/* G3: not an Apple GPU. "applegpu_*" names are what Metal's binary-archive loader matches slices
- * against (_MTLBinaryArchive); this device's archives are its own (PectinV3DBinaryArchive) */
+/* Metal uses architecture names to select binary archive slices. V3D has its own archive format. */
 - (NSString *)name {
     return [NSString stringWithUTF8String:"broadcom_v3d71"];
 }
@@ -3243,8 +3232,7 @@ static int gRvLogLines = 0;
  * Each named feature falls back to its old behaviour (skip the draw / do not run the kernel). */
 extern long read(int, void *, unsigned long);
 static int rv_contains(const char *s, const char *sub);
-/* the file's words, read again at most every half second (2z5: it used to be every 4096 calls,
- * which on a quiet system could take minutes to notice a change) */
+/* Refresh at most twice a second, independent of draw frequency. */
 static const char *rv_off_buf(void) {
     if (!PECTIN_GRAPHICS_DIAGNOSTICS) return "";
     static char sBuf[256]; static uint64_t sNext = 0;
@@ -3263,9 +3251,7 @@ static int rv_off(const char *word) {
     const char *b = rv_off_buf();
     return b[0] && rv_contains(b, word);
 }
-/* 'word' as a whole word (separated by blanks, commas or line ends) in pectin_off: for switches
- * whose names prefix one another (2z5: "wsair" matched inside "wsairall", so writing "wsairall"
- * turned the whole AIR path off instead of 2m only) */
+/* Match whole words so wsairall does not also enable wsair. */
 static int rv_off_word(const char *word) {
     const char *b = rv_off_buf();
     const size_t n = strlen(word);
@@ -4180,7 +4166,7 @@ PECTIN_RESOLVE_FALLBACK
  * made with replaces the texture's (the forms without one keep the texture's - as on Apple's
  * GPUs, tests/graphics/mfcs/swz_capture.m). A range of its levels and of its array slices / cube faces, as
  * a texture of a type Metal allows for the texture's (2D <-> 2D array, cube / cube array / 2D
- * array -> 2D / 2D array / cube of 6 slices / cube array of 6k slices (2r), 1D <-> 1D array,
+ * array -> 2D / 2D array / cube of 6 slices / cube array of 6k slices, 1D <-> 1D array,
  * 3D -> 3D); anything else is refused with a
  * log line and nil instead of handing back the texture itself. */
 - (id)rvViewWithPixelFormat:(NSUInteger)pf textureType:(NSUInteger)tt levels:(NSRange)lv slices:(NSRange)sl swizzle:(uint32_t)sw {
@@ -4629,7 +4615,7 @@ PECTIN_RESOLVE_FALLBACK
 /* AIR kernels: V3D runs 16-wide QPUs and workgroups of <= 256 invocations; a kernel that
  * only uses thread_position_in_grid takes any threadgroup up to 1024 (re-tiled by mfcs). */
 /* a descriptor's maxTotalThreadsPerThreadgroup lowers it (Apple reports that value, e.g. 64 or 1000;
- * requiredThreadsPerThreadgroup leaves it alone - measured, 2z2) */
+ * requiredThreadsPerThreadgroup leaves it alone - measured) */
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
     /* an app that names its limit gets it whenever such a group can run at all (MPSGraph: 512) */
     const NSUInteger own = _mfcs ? mfcs_pipeline_max_threads((struct mfcs_pipeline *)_mfcs) : 1024;
@@ -5107,12 +5093,12 @@ PECTIN_APP_FALLBACK("blit command encoder")
 /* Fences and queue barriers order this encoder's work after earlier encoders'; every encoder here
  * runs to completion, in order, before the next one starts (copies and fills are synchronous, a
  * render pass runs at its -endEncoding, each compute dispatch is one CSD job waited for): nothing
- * to wait for (2z). */
+ * to wait for. */
 - (void)updateFence:(id)f { (void)f; }
 - (void)waitForFence:(id)f { (void)f; }
 - (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b { (void)a; (void)b; }
 /* Layout hints: a texture here has one layout (raster rows in shared memory) for the CPU and the
- * GPU alike, so there is nothing to convert (2z). */
+ * GPU alike, so there is nothing to convert. */
 - (void)optimizeContentsForGPUAccess:(id)t { (void)t; }
 - (void)optimizeContentsForGPUAccess:(id)t slice:(NSUInteger)s level:(NSUInteger)l { (void)t; (void)s; (void)l; }
 - (void)optimizeContentsForCPUAccess:(id)t { (void)t; }
@@ -5414,11 +5400,8 @@ PECTIN_APP_FALLBACK("blit command encoder")
     [self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:sz
                  toBuffer:dst destinationOffset:dstOff destinationBytesPerRow:dbpr destinationBytesPerImage:dbpi];
 }
-/* Whole textures, and runs of slices and levels (2u; before, both fell to PECTIN_RESOLVE_FALLBACK and
- * copied nothing). Measured on Apple's GPU (tests/graphics/mfcs/blit_capture.m): every level of a run is
- * copied whole, image by image (3D: all its depth planes); -copyFromTexture:toTexture: copies the
- * slices and levels both textures have, pairing levels by size - when the destination is smaller,
- * its level 0 takes the source level of its size. */
+/* Copy all images of each level, including every depth plane for 3D textures.
+ * Match levels by dimensions when the source and destination sizes differ. */
 static NSUInteger rv_lvl_w(PectinV3DTexture *t, NSUInteger level) {
     return t->_width >> level ? t->_width >> level : 1;
 }
@@ -5566,14 +5549,14 @@ PECTIN_APP_FALLBACK("compute command encoder")
 /* Dispatches run one after the other whatever the type (each is one CSD job, finished before the
  * next starts), which MTLDispatchTypeConcurrent allows; the type is what the encoder was made with */
 - (NSUInteger)dispatchType { return _dispatchType; }
-/* see the blit encoder's: nothing to wait for (2z) */
+/* see the blit encoder's: nothing to wait for */
 - (void)updateFence:(id)f { (void)f; }
 - (void)waitForFence:(id)f { (void)f; }
 - (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b { (void)a; (void)b; }
 /* residency: every buffer, texture and heap of this device is in GPU memory while it exists */
 - (void)useHeaps:(const id *)h count:(NSUInteger)c { (void)h; (void)c; _usesIndirect = YES; }
 /* the stage-in region feeds a pipeline's stage_in inputs; pipelines with a stageInputDescriptor are
- * refused when they are made (2w), and for any other pipeline Metal ignores the region (2z) */
+ * refused when they are made, and for any other pipeline Metal ignores the region */
 - (void)setStageInRegion:(MTLRegion)r { (void)r; }
 - (void)setStageInRegionWithIndirectBuffer:(id)b indirectBufferOffset:(NSUInteger)o { (void)b; (void)o; }
 - (void)dealloc {
@@ -5602,7 +5585,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
     for (NSUInteger i = 0; i < r.length; ++i)
         [self setBuffer:(b ? b[i] : nil) offset:(o ? o[i] : 0) atIndex:r.location + i];
 }
-/* attributeStride: forms (2w). The stride only matters to a kernel's [[stage_in]] read through a
+/* attributeStride: forms. The stride only matters to a kernel's [[stage_in]] read through a
  * stageInputDescriptor with a MTLBufferLayoutStrideDynamic layout; compute pipelines with stage
  * input attributes are refused when they are made, so the binding is the buffer's. */
 - (void)setBuffer:(id)buf offset:(NSUInteger)off attributeStride:(NSUInteger)st atIndex:(NSUInteger)idx {
@@ -6069,7 +6052,7 @@ fail:
  * dispatch through the compute encoder (views of the two levels, a linear clamp-to-edge
  * sampler), in order, synchronously, like the other blit commands. What cannot run - a texture
  * that is not ours, a level view or format mfcs refuses - fails the command buffer with the
- * reason (status Error), as Metal reports GPU work that did not execute. 3D textures (2r): kernel
+ * reason (status Error), as Metal reports GPU work that did not execute. 3D textures: kernel
  * pectin_generate_mip3d, the trilinear sample at each texel's centre (a 2x2x2 box), one dispatch
  * per level from 3D views - bit-exact with Apple's on Apple's GPU (mip_capture's 3d_* cases). */
 #include "mfcs_mip_air.h"
@@ -6100,7 +6083,7 @@ static PectinV3DComputePipelineState *rv_builtin_pipeline(int k, PectinV3DDevice
         else
             mp = mfcs_pipeline_create(kRvBuiltin[k].air, kRvBuiltin[k].size, kRvBuiltin[k].name, NULL, emsg, sizeof(emsg));
         if (mp && k == RV_BUILTIN_MIP)
-            /* 2z8: each level is made from the one above, so the source is read at full precision
+            /* each level is made from the one above, so the source is read at full precision
              * (RGB10A2 / 16-bit float: in the shader, not through the TMU's fp16 result) */
             mfcs_pipeline_set_exact_sampling(mp, 1u << 0);
         if (mp) {
@@ -6282,7 +6265,7 @@ static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, 
         PectinV3DTexture *tex = (PectinV3DTexture *)texture;
         const NSUInteger levels = tex->_rvLevels > 1 ? tex->_rvLevels : 1;
         if (levels < 2) return;   /* one level: nothing to generate */
-        const BOOL is3d = tex->_rvKind == RV_TEX_3D;   /* 2r: one 3D view per level, kernel pectin_generate_mip3d */
+        const BOOL is3d = tex->_rvKind == RV_TEX_3D;   /* one 3D view per level, kernel pectin_generate_mip3d */
         const NSUInteger slices = is3d ? 1u : rv_tex_imgs(tex, 0);
         const NSUInteger vtype = is3d ? 7u : tex->_rvKind == RV_TEX_1D || tex->_rvKind == RV_TEX_1D_ARRAY ? 0u : 2u;
         PectinV3DComputePipelineState *pso = rv_builtin_pipeline(is3d ? RV_BUILTIN_MIP3D : RV_BUILTIN_MIP, tex->_device, why, sizeof(why));
@@ -6390,7 +6373,7 @@ static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, 
 
 #include "mfws_glue.inc"   /* V3D back end: rv_gpu_try(), mfws_flush() (PECTIN_WS_GPU=0: off) */
 static void rv_ws_air_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* 2l: the tile functions' bindings (-setTile*:) live on an internal compute encoder of the
+/* the tile functions' bindings (-setTile*:) live on an internal compute encoder of the
  * command buffer; -dispatchThreadsPerTile: runs the tile render pipeline's kernel there. */
 static PectinV3DComputeCommandEncoder *rv_tile_ce(PectinV3DComputeCommandEncoder **slot, PectinV3DCommandBuffer *cb) {
     if (!*slot) {
@@ -7625,7 +7608,7 @@ RV_TILE_SETTERS
     } else if (!_colorTex) {
         snprintf(why, sizeof(why), "dispatchThreadsPerTile: the pass has no colour attachment");
     } else {
-        rv_ws_air_pass_end(self);   /* the AIR draws so far (2m) */
+        rv_ws_air_pass_end(self);   /* the AIR draws so far */
         mfrp_desktop_barrier();
         mfws_flush();               /* and the hand paths' queued draws */
         if ((_hwPassActive || _wsHwPassActive) && gDev.hwCtx.pass.active) {
@@ -8164,7 +8147,7 @@ static int gPectinPresentSeq = 0;
 - (void)popDebugGroup { }
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
 - (void)endEncoding {
-    rv_ws_air_pass_end(self);   /* WindowServer's AIR draws (2m) */
+    rv_ws_air_pass_end(self);   /* WindowServer's AIR draws */
     /* Only kick async early for offscreen passes; leave display-surface passes open so consecutive
      * load=1 encoders targeting the 1920x1080 display surface merge into ONE V3D tile pass! */
     int isDisplay = (_colorTex && pectin_present_rank_size(_colorTex) > 0);
@@ -8352,7 +8335,7 @@ static const char *rv_app_att_image(struct mfcs_texture *mt, PectinV3DTexture *t
     return NULL;
 }
 /* colour / depth / stencil attachment of a render pass descriptor; *samples: its texture's
- * sample count (0: no texture). layers > 1: a layered pass (renderTargetArrayLength, 2r2) - the
+ * sample count (0: no texture). layers > 1: a layered pass (renderTargetArrayLength) - the
  * attachment's slices (cube faces, 3D depth planes) from its slice on, one per layer */
 static const char *rv_app_attachment(struct mfrp_attachment *ma, id att, BOOL color, struct rv_mirror_set *mir,
                                      uint32_t *samples, NSUInteger layers) {
@@ -8469,9 +8452,9 @@ PECTIN_APP_FALLBACK("render command encoder")
     const char *bad = NULL;
     id atts = rv_msg_o(desc, @selector(colorAttachments));
     uint32_t w = 0, h = 0;
-    /* the attachments' sample count (Metal: all the same): 4 - V3D's 4x tile buffer (2q) */
+    /* the attachments' sample count (Metal: all the same): 4 - V3D's 4x tile buffer */
     uint32_t samples = 0, asamples = 0;
-    /* layered rendering (2r2): the vertex function's [[render_target_array_index]] picks one of
+    /* layered rendering: the vertex function's [[render_target_array_index]] picks one of
      * 'layers' slices of every attachment (a geometry shader hands the layer to V3D's binner,
      * which keeps tile lists per layer) */
     const NSUInteger layers = rv_msg_u(desc, @selector(renderTargetArrayLength), 0);
@@ -8527,7 +8510,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     if (rv_msg_o(desc, @selector(visibilityResultBuffer)) && !bad) {
         /* only an error when a draw turns occlusion counting on (setVisibilityResultMode) */
     }
-    /* 2z2: what the pass descriptor asks for that V3D cannot do - a rasterization rate map (variable
+    /* what the pass descriptor asks for that V3D cannot do - a rasterization rate map (variable
      * rasterization rate), custom sample positions (areProgrammableSamplePositionsSupported NO: V3D's
      * 4x positions are fixed), counter sample buffers (the device has no counter sets) */
     if (!bad && rv_msg_o(desc, @selector(rasterizationRateMap)))
@@ -8572,9 +8555,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     _st.viewport[2] = w; _st.viewport[3] = h; _st.viewport[5] = 1.0;
     return self;
 }
-/* The draw state of a new encoder of this pass (2x: the next sub-encoder of a parallel render
- * encoder starts with Metal's defaults - no pipeline, bindings or depth/stencil state, the full
- * viewport - while the pass and its attachments carry on) */
+/* Each parallel sub-encoder starts with fresh draw state but shares the attachments. */
 - (void)rvResetDrawState {
     memset(&_st, 0, sizeof(_st));
     _st.depth_compare = 7;
@@ -8688,7 +8669,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
     mb->offset = (uint32_t)off;
     mb->size = off < b->_length ? (uint32_t)(b->_length - off) : 0;
 }
-/* attributeStride: (2w) of a binding; MTLAttributeStrideStatic (RV_NSU_MAX) is none: 0, as the
+/* attributeStride: of a binding; MTLAttributeStrideStatic (RV_NSU_MAX) is none: 0, as the
  * plain setters leave it (Apple's GPU, scratchpad r2w/dyn4.m) */
 - (void)rvSetStride:(NSUInteger)st index:(NSUInteger)idx stage:(int)s {
     if (idx >= MFCS_MAX_BUFFERS) return;
@@ -8740,7 +8721,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
 - (void)setVertexBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; ++k) [self rvSetBuffer:b ? b[k] : nil offset:o ? o[k] : 0 index:r.location + k stage:0];
 }
-/* attributeStride: forms (2w): the stride of a MTLBufferLayoutStrideDynamic layout */
+/* attributeStride: forms: the stride of a MTLBufferLayoutStrideDynamic layout */
 - (void)setVertexBuffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
     [self rvSetBuffer:b offset:o index:i stage:0];
     [self rvSetStride:st index:i stage:0];
@@ -8812,7 +8793,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
 - (void)useHeaps:(const id *)h count:(NSUInteger)c stages:(NSUInteger)st {
     (void)st; for (NSUInteger i = 0; h && i < c; ++i) [self rvKeep:h[i]];
 }
-/* Render pass barriers (2y; before, no-ops). What a pass's functions write here is its attachments
+/* Render pass barriers. What a pass's functions write here is its attachments
  * (fragment and tile stages): vertex and fragment functions' buffer stores and texture writes are
  * refused when the pipeline is made. A barrier after the fragment or tile stage over textures or
  * render targets - a later draw reads an attachment as a texture; the deprecated -textureBarrier -
@@ -8820,7 +8801,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
  * ends: the pass's job ends there and the pass goes on in a new job that loads them
  * (mfrp_pass_barrier). Barriers after the vertex, object or mesh stage, or over buffers only, order
  * writes these stages cannot make here: nothing to do. (Apple's GPUs have no fragment-stage barriers
- * at all; Metal's validation layer refuses them on this Mac.) */
+ * at all; Metal's validation layer refuses them on the host Mac.) */
 enum { RV_SCOPE_BUFFERS = 1, RV_SCOPE_TEXTURES = 2, RV_SCOPE_RTS = 4 };
 enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
 - (void)rvBarrier:(const char *)what {
@@ -8853,8 +8834,8 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup { }
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
-/* The depth bounds test (2z): fragments are kept where the depth already in the depth attachment is
- * in [min, max] (V3D 7.1's depth bounds test, as this Mac's GPU: dbt_capture). Metal turns it off
+/* The depth bounds test: fragments are kept where the depth already in the depth attachment is
+ * in [min, max] (V3D 7.1's depth bounds test, as the host Mac's GPU: dbt_capture). Metal turns it off
  * for [0, 1] (its default) and requires 0 <= min <= max <= 1. */
 - (void)setDepthTestMinBound:(float)mn maxBound:(float)mx {
     if (_failed || _ended) return;
@@ -8869,7 +8850,7 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     _st.depth_bounds_max = mx;
 }
 /* Logical to physical colour attachment remapping: the identity (no map, or each logical index i
- * to physical i) is what draws do; another mapping is refused (2z) - the pipeline's colour
+ * to physical i) is what draws do; another mapping is refused - the pipeline's colour
  * outputs are bound to the attachment of the same index. */
 - (void)setColorAttachmentMap:(id)map {
     if (_failed || _ended || !map || ![map respondsToSelector:@selector(getPhysicalIndexForLogicalIndex:)]) return;
@@ -8884,7 +8865,7 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
         }
     }
 }
-/* Vertex amplification: one view (count 1, no offsets) is a plain draw; more views are refused (2z) -
+/* Vertex amplification: one view (count 1, no offsets) is a plain draw; more views are refused -
  * V3D has no multiview, and pipelines with maxVertexAmplificationCount > 1 are refused as well. */
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)vm {
     if (_failed || _ended) return;
@@ -9158,11 +9139,11 @@ RV_TILE_SETTERS
     NSString *_label;
     char _err[240];
     BOOL _ended;
-    /* a parallel render encoder's sub-encoders one after the other (2x): the invocation indices
+    /* a parallel render encoder's sub-encoders one after the other: the invocation indices
      * where the next sub-encoder starts - the draw state goes back to a new encoder's there */
     NSUInteger *_segs;
     NSUInteger _nsegs;
-    NSUInteger _dispType;          /* compute: the MTLDispatchType it was made with (2z) */
+    NSUInteger _dispType;          /* compute: the MTLDispatchType it was made with */
 }
 @end
 static void rv_rec_set_dispatch_type(id r, NSUInteger dt) {
@@ -9280,7 +9261,7 @@ static BOOL rv_rec_ptr_arg(id inv, SEL sel, NSUInteger idx, NSUInteger nargs, si
     Class c = rv_rec_real_class(_kind);
     id sig = c ? [(id)c instanceMethodSignatureForSelector:sel] : nil;
     if (!sig) sig = [super methodSignatureForSelector:sel];
-    if (!sig) sig = rv_app_signature(sel);   /* recorded as the caller passed it; fails at replay (2z) */
+    if (!sig) sig = rv_app_signature(sel);   /* recorded as the caller passed it; fails at replay */
     return sig ? sig : pectin_stub_signature(sel);
 }
 - (void)rvRecFail:(const char *)m {
@@ -9446,13 +9427,8 @@ static id rv_rec_make(PectinV3DCommandBuffer *cb, int kind, id desc) {
     rv_cb_add_op(cb, RV_OP_ENCODER, r, 0);
     return [r autorelease];
 }
-/* -parallelRenderCommandEncoderWithDescriptor: (2x; before, PECTIN_RESOLVE_FALLBACK answered nil).
- * Metal runs the sub-encoders' work in the order they were created, as one render pass: one load
- * of the attachments, one store. V3D draws a pass from one control list, so each sub-encoder
- * records (PectinV3DRecEncoder, from any thread) and -endEncoding replays them one after the
- * other on one PectinV3DAppRenderEncoder, each starting from a new encoder's draw state; the
- * parallel encoder's own store actions come last. A command buffer that records (deferred
- * execution) keeps the whole pass as one recorded encoder. Applications only. */
+/* Each thread records its own encoder. Replay in creation order on a single V3D
+ * control list so the pass loads and stores its attachments only once. */
 @interface PectinV3DParallelRenderEncoder : NSObject {
 @public
     PectinV3DCommandBuffer *_cb;   /* not retained, as the other encoders */
@@ -9528,11 +9504,11 @@ static id rv_rec_make(PectinV3DCommandBuffer *cb, int kind, id desc) {
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup { }
-/* see the blit encoder's: earlier encoders have finished (2z) */
+/* see the blit encoder's: earlier encoders have finished */
 - (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b { (void)a; (void)b; }
 - (id)methodSignatureForSelector:(SEL)sel {
     id sig = [super methodSignatureForSelector:sel];
-    if (!sig) sig = rv_app_signature(sel);   /* 2z: as the caller passed it */
+    if (!sig) sig = rv_app_signature(sel);   /* as the caller passed it */
     return sig ? sig : pectin_stub_signature(sel);
 }
 /* anything else is not done: the command buffer fails naming it */
@@ -10969,7 +10945,7 @@ static int pectin_present_timing_fd(void) {
 }
 - (NSUInteger)status { return __atomic_load_n(&_status, __ATOMIC_ACQUIRE); }
 /* MTLGPUProtection options the caller set; content protection itself (which keeps the output from
- * unprotected readers) is not something V3D can enforce: only stored and reported back (2z) */
+ * unprotected readers) is not something V3D can enforce: only stored and reported back */
 - (NSUInteger)protectionOptions { return _rvProtection; }
 - (void)setProtectionOptions:(NSUInteger)o { _rvProtection = o; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
@@ -11001,7 +10977,7 @@ static int pectin_present_timing_fd(void) {
 @implementation PectinV3DCommandQueue
 PECTIN_RESOLVE_FALLBACK
 - (void)dealloc { if (_rvSlots) dispatch_release(_rvSlots); if (_label) [_label release]; [super dealloc]; }
-/* residency sets: every allocation of this device is in GPU memory while it exists (2z) */
+/* residency sets: every allocation of this device is in GPU memory while it exists */
 - (void)addResidencySet:(id)r { (void)r; }
 - (void)addResidencySets:(const id *)r count:(NSUInteger)c { (void)r; (void)c; }
 - (void)removeResidencySet:(id)r { (void)r; }
@@ -11144,10 +11120,7 @@ PECTIN_RESOLVE_FALLBACK
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
-        /* 2z5: one background compile at a time in WindowServer, set before its first pipeline (a
-         * compile uses up to three threads: fragment, coordinate and vertex shader, at utility
-         * QoS); the Pi 5 has four cores and WindowServer's frames need theirs. 2z4 compiled on four
-         * threads at once. */
+        /* One pipeline compile can use three cores. Leave time for WindowServer to render. */
         mfrp_set_compile_threads(1);
     } else {
         /* Apps can opt out with PECTIN_NO_METAL_APP.
@@ -11218,11 +11191,8 @@ PECTIN_RESOLVE_FALLBACK
     }
     return sCompiler;
 }
-/* G3: Metal reads featureProfile to pick the compiler's LLVM version and a metallib's AIR slice:
- * 10000-10002 (and below 8) are the profiles it treats as frozen (_MTLDeviceIsFrozen), i.e. not a
- * current Apple GPU (an M5 answers 12). Measured on a Mac: QuartzCore's and SkyLight's libraries
- * give the same AIR under 10001 as under the GPU's own profile, and Metal source of every language
- * version (2.0-4.0) still compiles. */
+/* Metal uses this frozen feature profile to select the compiler and AIR slice
+ * without identifying V3D as an Apple GPU. */
 - (NSUInteger)featureProfile { return 10001; }
 - (void)initFeatureQueries { }
 - (id)architecture {
@@ -11241,10 +11211,8 @@ PECTIN_RESOLVE_FALLBACK
 }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (NSUInteger)readWriteTextureSupport { return 1; }
-- (NSUInteger)argumentBuffersSupport { return 0; /* Tier 1: no Tier 2 (C3, B10) */ }
-/* G4: threadgroup memory lives in a GPU buffer (no on-chip shared memory on V3D); mfcs places a
- * dispatch's [[threadgroup(n)]] buffers at the lengths set (setThreadgroupMemoryLength:atIndex:)
- * and refuses a dispatch above this in all */
+- (NSUInteger)argumentBuffersSupport { return 0; /* Tier 1 */ }
+/* V3D backs threadgroup memory with a GPU buffer. The limit covers all bindings combined. */
 - (NSUInteger)maxThreadgroupMemoryLength { return MFCS_MAX_THREADGROUP_MEMORY; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 96; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
@@ -11271,10 +11239,7 @@ PECTIN_RESOLVE_FALLBACK
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRaytracing { return NO; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
-/* (2z; before, the stub left both untouched.) On this Mac both are the same reading of the
- * mach_absolute_time clock in nanoseconds (CLOCK_UPTIME_RAW; measured: cpu == gpu). The GPU time
- * this device reports (GPUStartTime / GPUEndTime) is on that clock too, so the GPU timestamp is the
- * same reading. */
+/* Use the same uptime clock for both timestamps and command buffer execution times. */
 - (void)sampleTimestamps:(uint64_t *)cpu gpuTimestamp:(uint64_t *)gpu {
     static struct PectinTimebase tb = { 0, 0 };
     if (!tb.denom) mach_timebase_info(&tb);
@@ -11328,13 +11293,13 @@ PECTIN_RESOLVE_FALLBACK
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
  * device lacks (BC or PVRTC texture compression) */
 - (BOOL)supportsFeatureSet:(NSUInteger)fs { (void)fs; return NO; }
-/* 2q: V3D's tile buffer holds 1 or 4 samples per pixel (TILE_RENDERING_MODE_CFG multisample_mode_4x);
+/* V3D's tile buffer holds 1 or 4 samples per pixel (TILE_RENDERING_MODE_CFG multisample_mode_4x);
  * 4x textures, render passes, resolves, sample masks, per-sample shading and texture2d_ms reads */
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 4; }
 /* The encoder and pipeline accept one view. V3D has no multiview support. */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 /* V3D's 4x sample positions (fixed: no programmable positions; Mesa v3d_get_sample_position for
- * V3D 4.2+: x = 0.5 + {-1, 3, -3, 1}[i] / 8, y = 1/8 + i / 4), in the same order as this Mac's GPU
+ * V3D 4.2+: x = 0.5 + {-1, 3, -3, 1}[i] / 8, y = 1/8 + i / 4), in the same order as the host Mac's GPU
  * reports and renders its own (ms_capture): (0.375, 0.125), (0.875, 0.375), (0.125, 0.625),
  * (0.625, 0.875) */
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)pos count:(NSUInteger)count {
@@ -11442,12 +11407,10 @@ static const char *rv_tex_desc_refusal(id desc, BOOL iosurface, char *buf, size_
     else return NULL;
     return buf;
 }
-/* G4: the largest texture V3D is known to handle - Mesa's V3D_MAX_IMAGE_DIMENSION, for the TMU
- * and the tile buffer: "The HW can do 16384 (15), but we run into hangs when we expose that"
- * (broadcom/common/v3d_limits.h) - per 1D/2D/cube dimension; 3D 2048 per dimension; 2048 slices */
+/* Mesa limits V3D texture dimensions to avoid GPU hangs (broadcom/common/v3d_limits.h). */
 #define RV_MAX_TEX_DIM 4096u
-/* plain 2D textures without multisampling: what Mesa's v3d_nonmsaa_texture_size_limit reports. Geekbench's
- * RAW test needs 4208 x 3122; MetalPerformanceShaders retries a refused temporary texture without end. */
+/* Single-sample 2D textures use Mesa’s larger v3d_nonmsaa_texture_size_limit.
+ * MetalPerformanceShaders may retry refused temporary allocations indefinitely. */
 #define RV_MAX_TEX_DIM_2D 7680u
 #define RV_MAX_TEX_DIM_3D 2048u
 #define RV_MAX_TEX_LAYERS 2048u
@@ -11495,7 +11458,7 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
         else if (kind == RV_TEX_CUBE) imgs = 6;
         else if ((kind == RV_TEX_1D_ARRAY || kind == RV_TEX_2D_ARRAY) && [desc respondsToSelector:@selector(arrayLength)])
             imgs = [desc arrayLength] ? [desc arrayLength] : 1;
-        else if (kind == RV_TEX_CUBE_ARRAY)   /* 2r: 6 images per cube, slice 6 * index + face */
+        else if (kind == RV_TEX_CUBE_ARRAY)   /* 6 images per cube, slice 6 * index + face */
             imgs = 6u * ([desc respondsToSelector:@selector(arrayLength)] && [desc arrayLength] ? [desc arrayLength] : 1u);
         if (kind == RV_TEX_1D || kind == RV_TEX_1D_ARRAY) h = 1;
     }
@@ -11875,7 +11838,7 @@ static id rv_new_air_render_pipeline(PectinV3DDevice *dev, id desc, NSError **er
             if (a && rv_msg_u(a, @selector(pixelFormat), 0)) rt_over = i;
         }
     }
-    /* 2z2: what the descriptor asks for that V3D cannot do, before anything is translated - a
+    /* what the descriptor asks for that V3D cannot do, before anything is translated - a
      * post-tessellation vertex function ([[patch]]: Apple reports its patchType, 1 triangle /
      * 2 quad), vertex amplification (no multiview), dynamic libraries */
     const NSUInteger patch = vf ? rv_msg_u(vf, @selector(patchType), 0) : 0;
@@ -11944,19 +11907,11 @@ static size_t gQcMtlbLen, gSlMtlbLen;
 static int gQcMtlbTried, gSlMtlbTried;
 static uint32_t rv_be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 static uint64_t rv_le64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
-/* 2z5: how much of WindowServer runs from its AIR.
- *   0  none: PECTIN_WS_AIR=0, or the word "wsair" in /private/tmp/pectin_off - every hand path;
- *   1  the default: QuartzCore's compute kernels and the Liquid Glass render passes from their
- *      AIR, and all render passes without a built-in implementation;
- *   2  2m, opt-in: every WindowServer render pipeline from its AIR. Opt in with the word "2m" in
- *      RV_WS_AIR_OPTIN (a configuration file outside the system volume and /private/tmp, so the choice
- *      survives a reboot; WindowServer only reads it), or PECTIN_WS_AIR=2m. The word "wsairall"
- *      in /private/tmp/pectin_off caps it at 1 for A/B comparisons.
- * Both files are read again every half second and a change applies from the next draw: pipelines
- * a lower level does not run fall back to the hand paths, and the AIR translations and compiles
- * still queued are cancelled (mfrp_cancel_background). Live 2z4 (2m on by default) compiled 85
- * QuartzCore pipelines at boot on WindowServer's own thread and four compile threads, and the
- * pectin_off switches did not stop it. */
+/* WindowServer AIR modes: 0 disables AIR, 1 enables compute, glass and passes without a
+ * built-in renderer, and 2 enables every render pipeline. Select mode 2 with PECTIN_WS_AIR=2m
+ * or, in diagnostic builds, the word "2m" in RV_WS_AIR_OPTIN.
+ * The wsair and wsairall switches cap the mode at 0 and 1.
+ * Lowering the mode cancels queued background work. */
 #define RV_WS_AIR_OPTIN "/Users/Shared/Pectin/ws_air"
 static int rv_ws_air_mode(void) {
     static int sEnv = -1, sOpt = 0, sLast = -1;
@@ -12239,9 +12194,7 @@ static void rv_ws_air_make(PectinV3DRenderPipelineState *pso) {
         snprintf(w->why, sizeof(w->why), "V3D back end unavailable");
         pso->_rvAirState = -1;
     } else {
-        /* 2z5: the AIR is translated on the compile thread, not here (fixed_frag_lph_cpf takes
-         * seconds per specialisation on the Pi; 2z4 did it on WindowServer's thread at pipeline
-         * creation). Pipelines with the same description are one mfrp pipeline. */
+        /* Defer AIR translation to keep pipeline creation off the WindowServer render thread. */
         w->d.defer_translation = 1;
         struct mfrp_pipeline *mp = mfrp_pipeline_create(&w->d, err, sizeof(err));
         if (mp) {
@@ -12252,8 +12205,7 @@ static void rv_ws_air_make(PectinV3DRenderPipelineState *pso) {
     }
     if (pso->_rvAirState < 0) rv_ws_air_decline(pso, w->why);
 }
-/* whether the current AIR level runs this pipeline from its AIR (2z5: checked at every draw, so
- * the switches apply to pipelines made before they changed) */
+/* Recheck the AIR mode at each draw so changes apply to existing pipelines. */
 static int rv_ws_air_allows(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, BOOL dynamicShader) {
     const int m = rv_ws_air_mode();
     const RvWsAir *w = (const RvWsAir *)pso->_rvAir;
@@ -12288,20 +12240,9 @@ static int rv_ws_fn_constants(id f, const void *bc, size_t size, struct mfcs_con
     if (!f || !pectin_is_cls(f, "PectinV3DFunction")) return 1;
     return rv_ws_air_fc((PectinV3DFunction *)f, bc, size, c->set, c->bytes, why, whyLen);
 }
-/* 2m (METAL-GAPS A5, render side): every WindowServer render pipeline runs from its AIR - the
- * QuartzCore or SkyLight library function, specialised with WindowServer's constants - through
- * mfrp, not from a hand-written approximation chosen by name. The hand paths stay only where the
- * AIR path cannot run a pipeline or a draw, each case logged in /private/tmp/pectin_ws_air.log
- * with its reason ("declined ...: hand approximation used"):
- *   - the pipeline does not translate or compile (mfrp_pipeline_create's reason);
- *   - a draw's bindings cannot be bound (target or texture without GPU memory, a texture that is
- *     the render target, a pixel format or sampler mfrp does not take);
- *   - the variant a draw needs is still compiling (WindowServer's frame does not wait for a cold
- *     compile: mfrp_draw_ready; the variant compiles on the background threads meanwhile);
- *   - the AIR level (rv_ws_air_mode, 2z5): 2m is opt-in ("2m" in RV_WS_AIR_OPTIN); by default
- *     glass and passes without a built-in renderer run from AIR. PECTIN_WS_LEGACY_COMPOSITE,
- *     PECTIN_WS_AIR=0 or "wsair" in /private/tmp/pectin_off: all hand paths; "wsairall" there: 2m
- *     off. Checked at every draw. */
+/* WindowServer specializes QuartzCore and SkyLight AIR with function constants.
+ * Use the built-in renderer if translation or binding fails, compilation is pending,
+ * or the current AIR mode excludes the pipeline. */
 static void rv_ws_air_prepare(PectinV3DRenderPipelineState *pso, id desc) {
     if (!rv_ws_air_on() || !desc || !pso->_vertName || !pso->_fragName) return;
     const int level = rv_ws_air_mode();
@@ -12445,7 +12386,7 @@ static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e) {
         sNext = sNext < 4096 ? sNext * 4 : sNext + 4096;
         uint64_t nTr = 0, nCo = 0;
         uint32_t nQ = 0, nTh = 0;
-        mfrp_debug_counts(&nTr, &nCo, &nQ, &nTh);   /* 2z5: each distinct pipeline translated once */
+        mfrp_debug_counts(&nTr, &nCo, &nQ, &nTh);
         rv_ws_air_log("AIR: %llu draws in %llu passes (last: %u draws, %llu us); hand path: %llu draws while their "
                       "variant compiled, %llu declined; %llu lost in failed passes; mfrp: %llu translations, %llu "
                       "variant compiles, %u queued, %u compile thread(s)",
@@ -12655,7 +12596,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                       (unsigned)dst->_pixelFormat, e->_airDraws);
     return YES;
 }
-/* 'desc' (2z2; nil from -newComputePipelineStateWithFunction:): its linkedFunctions are linked in,
+/* 'desc' (nil from -newComputePipelineStateWithFunction:): its linkedFunctions are linked in,
  * its label and maxTotalThreadsPerThreadgroup kept */
 static id rv_new_air_compute_pipeline(PectinV3DDevice *dev, id fn, id desc, NSError **err) {
     char msg[384];
@@ -12741,7 +12682,7 @@ static int rv_ws_foreign_lib(id pathOrURL) {
     }
     return r;
 }
-/* Which Apple library a WindowServer library was loaded from (2m): QuartzCore's default.metallib
+/* Which Apple library a WindowServer library was loaded from: QuartzCore's default.metallib
  * or SkyLight's shaders (RV_LIB_*). Pipelines made of its functions take the functions' AIR from there. */
 static id rv_lib_tag(id lib, id src) {
     if (!lib || !src || !pectin_is_cls(lib, "PectinV3DLibrary")) return lib;
@@ -13005,7 +12946,7 @@ static void pectin_warn_stub_library(void) {
 - (BOOL)supportsP3DisplaySpace { return YES; }
 - (BOOL)isFramebufferReadSupported { return YES; }
 - (BOOL)isFloat32FilteringSupported { return NO; }
-- (BOOL)supportsTextureSwizzle { return YES; /* descriptor and view swizzles (C5: mfcs_texture.swizzle) */ }
+- (BOOL)supportsTextureSwizzle { return YES; }
 - (id)deviceWrapper { return self; }
 - (id)originalObject { return self; }
 - (id)newCommandQueueWithDescriptor:(id)desc {
@@ -13029,8 +12970,7 @@ static void pectin_warn_stub_library(void) {
 - (NSUInteger)linearTextureArrayAlignmentSlice { return 64; }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)pf { (void)pf; return 64; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)pf { (void)pf; return 64; }
-/* G4: the texture sizes newTextureWithDescriptor: makes (rv_tex_size_refusal). Core Animation
- * (CA::OGL::new_metal_context) and Core Image (CIMetalDeviceGetLimits) tile larger images to these. */
+/* Keep these limits consistent with rv_tex_size_refusal so Core Animation and Core Image tile correctly. */
 - (NSUInteger)maxTextureWidth1D { return RV_MAX_TEX_DIM; }
 - (NSUInteger)maxTextureWidth2D { return RV_MAX_TEX_DIM_2D; }
 - (NSUInteger)maxTextureHeight2D { return RV_MAX_TEX_DIM_2D; }
@@ -13136,7 +13076,6 @@ static void pectin_warn_stub_library(void) {
 }
 - (id)newTextureWithDescriptor:(id)desc iosurface:(void *)iosurface plane:(NSUInteger)plane slice:(NSUInteger)slice options:(NSUInteger)opts {
     (void)opts;
-    /* slice > 0: refused for applications (C4, see the 4-argument variant) */
     return [self newTextureWithDescriptor:desc iosurface:iosurface plane:plane slice:slice];
 }
 /* Complete macOS 27 CoreAnimation / QuartzCore / SkyLight library, archive & pipeline SPIs */
@@ -13163,7 +13102,7 @@ static void pectin_warn_stub_library(void) {
     if (lib) [lib release];
 }
 - (id)newLibraryWithStitchedDescriptorSPI:(id)desc error:(NSError **)err { RV_BASE_LIB_IF(newLibraryWithStitchedDescriptorSPI:error:, desc, rv_ws_foreign_stitched(desc)); (void)desc; if (err) *err = nil; return [self newDefaultLibrary]; }
-/* MetalPerformanceShaders joins its kernels through newLibraryWithDAG: (Geekbench 7, Core ML); WindowServer keeps the built-in library */
+/* MetalPerformanceShaders uses newLibraryWithDAG: to link kernels. WindowServer uses the built-in library. */
 #define RV_BASE_LIB2(sel_, a_, b_) do { if (RV_APP_LIBS) { \
         id (*f_)(id, SEL, id, const void *, NSError **) = (id (*)(id, SEL, id, const void *, NSError **))rv_base_imp(@selector(sel_)); \
         if (f_) return f_(self, @selector(sel_), a_, (const void *)(b_), err); } } while (0)
@@ -13203,7 +13142,7 @@ static void pectin_warn_stub_library(void) {
     }
     if (pso) [pso release];
 }
-/* 2l: a tile render pipeline (MTLTileRenderPipelineDescriptor). Its tile function is a kernel on
+/* a tile render pipeline (MTLTileRenderPipelineDescriptor). Its tile function is a kernel on
  * the render pass's tile memory, which V3D has no programmable form of: mfcs runs it as a compute
  * kernel with the tile memory in memory - render target n is the colour attachment's texture, bound
  * at texture slot MFCS_TILE_RT_SLOT(n), read and written at the threadgroup's tile - and the render
@@ -13309,9 +13248,7 @@ static id rv_new_tile_pipeline(PectinV3DDevice *dev, id desc, NSError **err) {
     }
     if (pso) [pso release];
 }
-/* Mesh render pipelines (object and mesh functions): V3D has no mesh shading - applications get nil
- * and the reason (2z2; before, the descriptor went down the vertex path and failed as "function
- * without AIR bitcode"). WindowServer keeps the old route. */
+/* V3D lacks mesh shading. Report the unsupported descriptor before looking for vertex AIR. */
 - (id)rvMeshRefusal:(id)desc error:(NSError **)err {
     id mf = rv_msg_o(desc, @selector(meshFunction)), of = rv_msg_o(desc, @selector(objectFunction));
     NSString *mn = mf ? rv_msg_o(mf, @selector(name)) : nil, *on = of ? rv_msg_o(of, @selector(name)) : nil;
@@ -13349,7 +13286,7 @@ static id pectin_cs_desc_fn(id desc) {
 }
 /* Dynamic libraries a pipeline descriptor brings (preloadedLibraries / insertLibraries, or a render
  * stage's): the device has none (supportsDynamicLibraries NO), so a function that calls into one
- * cannot be translated - refused with the reason (2z2). NULL: none. */
+ * cannot be translated - refused with the reason. NULL: none. */
 static const char *rv_desc_dylibs(id desc, SEL which, const char *what, char *why, size_t whyLen) {
     NSArray *libs = [desc respondsToSelector:which] ? rv_msg_o(desc, which) : nil;
     if (![libs count]) return NULL;
@@ -13358,8 +13295,8 @@ static const char *rv_desc_dylibs(id desc, SEL which, const char *what, char *wh
     return why;
 }
 /* What a compute pipeline descriptor asks for beyond its function that V3D does not do: NULL,
- * else the reason (2w: stage input attributes - a kernel's [[stage_in]] fetched through
- * stageInputDescriptor; mfcs has no vertex fetch for compute. 2z2: dynamic libraries.) Read and
+ * else the reason (stage input attributes - a kernel's [[stage_in]] fetched through
+ * stageInputDescriptor; mfcs has no vertex fetch for compute. dynamic libraries.) Read and
  * honoured elsewhere: label, maxTotalThreadsPerThreadgroup, linkedFunctions (rv_new_air_compute_pipeline).
  * Hints that change nothing here: threadGroupSizeIsMultipleOfThreadExecutionWidth,
  * requiredThreadsPerThreadgroup (Apple keeps maxTotalThreadsPerThreadgroup), buffers' mutability,

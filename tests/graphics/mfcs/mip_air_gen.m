@@ -2,7 +2,7 @@
 // Apple's Metal front end produces it (-[MTLFunction bitcodeData]; the OS compiler, no Metal
 // Toolchain needed), written as a C array; mfcs translates it on V3D like any application kernel.
 //   graphics/compiler/mfcs_mip.metal -> graphics/compiler/mfcs_mip_air.h (default: pectin_generate_mip, MFCS_MIP / kMfcsMipAir)
-//   graphics/compiler/mfcs_mip.metal -> graphics/compiler/mfcs_mip3d_air.h pectin_generate_mip3d MFCS_MIP3D (kMfcsMip3DAir; 3D textures, 2r)
+//   graphics/compiler/mfcs_mip.metal -> graphics/compiler/mfcs_mip3d_air.h pectin_generate_mip3d MFCS_MIP3D (kMfcsMip3DAir; 3D textures)
 //   graphics/compiler/mfcs_fill_buffer.metal -> graphics/compiler/mfcs_fill_buffer_air.h pectin_fill_buffer MFCS_FILL (kMfcsFillAir)
 //   graphics/compiler/mfcs_copy_bytes.metal -> graphics/compiler/mfcs_copy_bytes_air.h pectin_copy_bytes MFCS_COPY (kMfcsCopyAir)
 #import <Foundation/Foundation.h>

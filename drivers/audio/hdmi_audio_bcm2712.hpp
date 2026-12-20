@@ -17,7 +17,9 @@ void register_device() noexcept;
 
 bool prepare() noexcept;
 bool start(uint32_t rate_hz) noexcept;
+// stop requires a settled packet. The engine asks only whether transport stopped.
 bool stop() noexcept;
+bool stop_transport() noexcept;
 bool link_ok() noexcept;
 bool link_clock_unchanged() noexcept;
 bool dma_frame(uint32_t &frame) noexcept;

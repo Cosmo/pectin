@@ -138,7 +138,7 @@ inline constexpr uint32_t kCsdQueuedCfg7 = 0x0094cu;
 
 inline constexpr uint32_t kMaxBos = 8192u;
 inline constexpr uint32_t kMaxFreeSpans = 512u;
-inline constexpr size_t kMaxBoBytes = 1024u * 1024u * 1024u;   /* one buffer (Geekbench's Feature Matching: 547 MB) */
+inline constexpr size_t kMaxBoBytes = 1024u * 1024u * 1024u;
 
 enum BoKind : uint8_t {
     kBoKindAlloc = 0,
@@ -155,8 +155,8 @@ struct BoEntry {
     uint8_t kind;
     bool prepared;
     uint8_t pins;   /* uAPI v2: queued/running jobs that reference this BO */
-    bool cpu_mapped;           /* D4: true if CPU has mapped this BO (IOSurface or IOConnectMapMemory) */
-    bool tile_scratch_cleaned; /* D4: true after initial pre-sync of pure qma/qts binner scratch BO */
+    bool cpu_mapped;           /* Mapped through IOSurface or IOConnectMapMemory. */
+    bool tile_scratch_cleaned; /* Initial cache clean completed for GPU-only tile scratch. */
     uint32_t handle;
     uint32_t gpu_va;
     uint32_t num_pages_4k;
@@ -1959,8 +1959,7 @@ struct SyncSpan {
     bool post_sync;
 };
 
-/* D4 helper: true when 'bo' is strictly the GPU-private binner tile_alloc (qma) or
- * tile_state (qts) scratch BO for a CL job and does not overlap BCL/RCL command streams. */
+/* Only skip cache maintenance for GPU-private tile scratch that does not overlap command streams. */
 inline bool is_pure_tile_scratch(const BoEntry &bo, const QueuedJob &job) noexcept {
     if (job.type != kJobCl || bo.kind != kBoKindAlloc) return false;
     const bool matches_q =

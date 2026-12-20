@@ -1,7 +1,7 @@
 /* test_mfws.c - stand-alone test of the WindowServer GPU back end (mfws).
  *
  *   test_mfws            offline: compile every pipeline variant and encode a
- *                        batch with the offline backend (this Mac)
+ *                        batch with the offline backend
  *   test_mfws --hw       on the Pi: draw through mfws into the tool's own BOs
  *                        and compare every pixel with a CPU reference
  *
@@ -921,7 +921,7 @@ ref_pack_bgra(const float c[4])
    return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-/* 2z22b: a clear-only job becomes the next pass's clear on its target, unless something samples the
+/* a clear-only job becomes the next pass's clear on its target, unless something samples the
  * target first; a CPU-written texture is cache-synced once per content generation, not once per job */
 static bool
 cl_has_handle(const struct mf_submit_cl *c, uint32_t h, int *idx)

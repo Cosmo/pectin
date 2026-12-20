@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hvs_plane.hpp"
+#include "opaque_plane.hpp"
 #include "scanout.hpp"
 
 namespace pectin::display::cursor {
@@ -111,14 +112,12 @@ constexpr Span span(unsigned input, unsigned output, unsigned skip, unsigned vis
     if (input == 2 * output)
         return {2 * skip, {2 * visible, visible, Filter::Trapezoid, 2u << 16, 0}};
 
-    const unsigned step = ((input << 16) / output) & ~1u;
-    const unsigned error = (input << 16) - step * output;
-    // Quantize the initial phase once, then advance from that same origin.
-    const int origin = int((step + error) >> 11) - 32;
-    const int center = origin + int((skip * step) >> 10);
-    const unsigned first = center > 0 ? unsigned(center) >> 6 : 0;
-    const unsigned phase = unsigned(center - int(first * 64)) & 127u;
-    return {first, {input - first, visible, Filter::Polyphase, step, phase}};
+    const hvs::PolyphaseGrid grid(static_cast<uint16_t>(input), static_cast<uint16_t>(output));
+    // Keep the original cursor midpoint when the destination clips at an edge.
+    const auto center = grid.midpoint(static_cast<uint16_t>(skip));
+    const unsigned first = center > 0 ? static_cast<unsigned>(center) >> 6 : 0;
+    const unsigned phase = static_cast<unsigned>(center - first * 64) & 127u;
+    return {first, {input - first, visible, Filter::Polyphase, grid.step_ticks, phase}};
 }
 
 struct Plane : hvs::Plane {
@@ -136,7 +135,7 @@ struct Plane : hvs::Plane {
         const unsigned pitch = row_bytes(image.width);
         address += down.offset * pitch + across.offset * 4;
         // The two desktop prefetch windows precede the two cursor windows.
-        const uint32_t ptr0 = ((512u + port * 256u) << 16) | ((15u - port) << 10) |
+        const uint32_t ptr0 = opaque_plane::prefetch(true, port) |
                               uint32_t((address >> 32) & 255);
         compose(control & ~(3u << 18), uint32_t(top << 16 | left), 0x2000fff0u,
                 across.axis, down.axis, ptr0, uint32_t(address), pitch,

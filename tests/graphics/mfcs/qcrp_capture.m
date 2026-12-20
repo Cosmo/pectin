@@ -1,4 +1,4 @@
-// qcrp_capture.m - host tool (Apple GPU): Core Animation's render pipelines as this Mac draws
+// qcrp_capture.m - host tool (Apple GPU): Core Animation's render pipelines as the host Mac draws
 // them, for test_mfcs test_qc_render (WindowServer's QuartzCore pipelines through mfrp).
 //
 // Core Animation makes its render pipelines from QuartzCore's default.metallib: library
@@ -9,7 +9,7 @@
 // Animation gave, the descriptor (colour attachment, blending, vertex layout) and the first draw:
 // buffer and setBytes contents, index data, textures, samplers, viewport, scissor.
 //
-// Each recorded draw is then replayed alone on this Mac's GPU, with the fragment function's
+// Each recorded draw is then replayed alone on the host Mac's GPU, with the fragment function's
 // constants as the Pi's WindowServer specialises the same variant (WindowServer on V3D asks for
 // one colour attachment and no memoryless ones: fc_attachment_count 1; for a variant the Pi
 // logged, tests/mfcs/qcrp_pi_constants.txt, exactly its values), on a target and textures with
@@ -315,8 +315,8 @@ static void scene(id<MTLDevice> dev, id<MTLCommandQueue> q, MTLPixelFormat pf, i
   }
 }
 
-/* ---- replay on this Mac's GPU ---- */
-/* ---- replay on this Mac's GPU ---- */
+/* ---- replay on the host Mac's GPU ---- */
+/* ---- replay on the host Mac's GPU ---- */
 static NSString *hex(const void *p, NSUInteger n) {
   NSMutableString *s = [NSMutableString string];
   for (NSUInteger i = 0; i < n; ++i) [s appendFormat:@"%02x", ((const uint8_t *)p)[i]];
@@ -463,7 +463,7 @@ static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> qc,
   id<MTLTexture> rt = pattern_tex(dev, W, H, 1, NO, tpf, QCRP_TARGET_SLOT, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
   if (!rt) { *why = [NSString stringWithFormat:@"target format %lu not handled", (unsigned long)tpf]; return 0; }
   /* a blend function that unpremultiplies the destination it reads gets valid premultiplied
-   * destinations (qcrp_pattern_premul, 2z15) */
+   * destinations (qcrp_pattern_premul) */
   const BOOL premul = mac_value(fconsts, @"fc_framebuffer_fetch") == 1 &&
                       qcrp_blend_unpremultiplies_dst(mac_value(fconsts, @"fc_blend_function"));
   if (premul) {

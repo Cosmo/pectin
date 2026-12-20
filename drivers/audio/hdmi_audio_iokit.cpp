@@ -1,5 +1,6 @@
 #include "hdmi_audio_bcm2712.hpp"
 #include "hdmi_audio_format.hpp"
+#include "hdmi_sink.hpp"
 #include "uart_log.hpp"
 #include "vma2_kpi.hpp"
 
@@ -201,7 +202,8 @@ IOReturn clip(AudioEngine *, const void *mix, void *pcm, uint32_t first, uint32_
         uint32_t left_bits, right_bits;
         mem_copy(&left_bits, bits + sample * sizeof(uint32_t), sizeof(left_bits));
         mem_copy(&right_bits, bits + (sample + 1) * sizeof(uint32_t), sizeof(right_bits));
-        const int16_t left = pcm16(left_bits), right = pcm16(right_bits);
+        const int16_t left = hdmi_packets::to_pcm16(left_bits);
+        const int16_t right = hdmi_packets::to_pcm16(right_bits);
         samples[sample] = left;
         samples[sample + 1] = right;
         write_frame(frame, left, right);
@@ -329,7 +331,7 @@ IOReturn stop_engine(AudioEngine *) noexcept {
         kpi_IOTimerEventSource_cancelTimeout(g_watchdog);
         g_timer_armed = false;
     }
-    return stop() ? kIOReturnSuccess : kIOReturnIOError;
+    return stop_transport() ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 bool engine_init_hardware(AudioEngine *engine, IOService *provider) noexcept {

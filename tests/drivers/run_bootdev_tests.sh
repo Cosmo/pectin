@@ -11,7 +11,7 @@ DTB=${2:?usage: run_bootdev_tests.sh <kext build dir> <bcm2712-rpi-5-b.dtb>}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
     -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" \
-    -I "$SRC/../drivers/wifi" -I "$SRC/../drivers/video" -I "$SRC/../drivers/ethernet" -I "$OBJ" \
+    -I "$SRC/../drivers/audio" -I "$SRC/../drivers/wifi" -I "$SRC/../drivers/video" -I "$SRC/../drivers/ethernet" -I "$OBJ" \
     "$H/bootdev_host_test.cpp" "$SRC/../drivers/storage/boot_device.cpp" -o "$W/bdtest" || exit 1
 dtc -q -I dtb -O dts -o "$W/base.dts" "$DTB" || exit 1
 ROOT=d783299b-efe0-43b3-a507-b8c17eda6147

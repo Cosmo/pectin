@@ -1,6 +1,7 @@
 /* Startup drive selection for Raspberry Pi 5. See boot_device.hpp for the design. */
 
 #include "boot_device.hpp"
+#include "hdmi_dma_route.hpp"
 #include "partition_map.hpp"
 #include "identity_guard.hpp"
 #include "cooling.hpp"
@@ -469,7 +470,7 @@ bool install_root_matching() noexcept {
 
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept {
     if (port >= 2 || !g.fdt_ok || !g.dma40_compatible || g.dma40_cells != 1 ||
-        (g.dma40_channel_mask & (1u << 10)) == 0) return nullptr;
+        !hdmi_dma::available(g.dma40_channel_mask)) return nullptr;
     const HdmiAudioNode &node = g.hdmi[port];
     if (!node.compatible[0] || !node.dma_parent || node.dma_parent != g.dma40_phandle ||
         (node.dma_request & 31u) == 0) return nullptr;

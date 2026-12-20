@@ -1,6 +1,6 @@
 // tt_capture: what reads, samples, gathers, comparisons, writes and size queries of 1D, 1D array,
 // 2D array, 3D, cube and cube-array textures and of depth textures (Depth32Float, Depth16Unorm) return on this
-// Mac's GPU - the reference for the Metal plug-in's texture types (METAL-GAPS 2o; test_mfcs
+// Mac's GPU - the reference for the Metal plug-in's texture types (test_mfcs
 // test_texture_types runs the same functions on V3D). Compute kernels write one float4 per thread
 // (or write the texture: then the reference is the whole texture after the dispatch); fragment
 // functions draw a full-target triangle into an RGBA32Float target. Writes into the current directory:
@@ -58,7 +58,7 @@ static NSString *kSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
   "  t.write(wv(g.x, g.y % n, g.y / n), uint2(g.x, g.y % n), g.y / n, lv); }\n"
   "kernel void tt_size_cube(texturecube<float> t T, OUT) {\n"
   "  O = float4(t.get_width(g.x), t.get_height(g.x), 0.0f, t.get_num_mip_levels()); }\n"
-  /* cube arrays (2r): image 6 * index + face; sections of the output: array index (the last one
+  /* cube arrays: image 6 * index + face; sections of the output: array index (the last one
    * past the end: clamped) or gather component; cube gathers */
   "kernel void tt_read_ca(texturecube_array<float, access::read> t T, OUT) { uint lv = uint(p.b), n = t.get_width(lv), k = g.y / n;\n"
   "  O = t.read(uint2(g.x, g.y % n), k % 6u, k / 6u, lv); }\n"
@@ -103,7 +103,7 @@ static NSString *kSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
   "  case 1: O = t.gather(s, uv, int2(0), component::y); break; case 2: O = t.gather(s, uv, int2(0), component::z); break;\n"
   "  default: O = t.gather(s, uv, int2(0), component::w); break; } }\n"
   "kernel void tt_gather_off(texture2d<float> t T, S, OUT) { O = t.gather(s, uvat(g, p, SZ), int2(1, -1), component::y); }\n"
-  /* nearest samples on texel edges (2z16): the coordinate (g + 0.5) * a + b texels lands on an edge
+  /* nearest samples on texel edges: the coordinate (g + 0.5) * a + b texels lands on an edge
    * for every thread (a = 2, b = 0; a = 1, b = +-0.5), where the pick is decided by the rounding of
    * the coordinate */
   "kernel void tt_edge_2d(texture2d<float> t T, S, OUT) { O = t.sample(s, ((float2(g.x, g.y % p.oh0) + 0.5f) * p.a + p.b) / SZ); }\n"
@@ -114,7 +114,7 @@ static NSString *kSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
   "#define FIN VO i [[stage_in]], constant P &p [[buffer(0)]]\n"
   "fragment float4 tt_fs_2da(FIN, texture2d_array<float> t T, S) { return t.sample(s, i.uv, uint(p.b)); }\n"
   "fragment float4 tt_fs_3d(FIN, texture3d<float> t T, S) { return t.sample(s, float3(i.uv, p.b)); }\n"
-  /* the same from the pixel position (2z16). Not from an interpolated coordinate: on an exact edge
+  /* the same from the pixel position. Not from an interpolated coordinate: on an exact edge
    * the pick then follows the last bits of the interpolation, where the GPUs differ (Pi, hw-edge:
    * V3D took the texel of the exact coordinate at 88 % of the pixels, Apple's GPU the one below it
    * in y at 90 %; uv a few ulps apart either way) */
@@ -124,7 +124,7 @@ static NSString *kSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
   "fragment float4 tt_fs_gcube(FIN, texturecube<float> t T, S) { return t.gather(s, float3(i.uv * 2.0f - 1.0f, p.b), component::y); }\n"
   "fragment float4 tt_fs_cmp(FIN, depth2d<float> t T, S) { return float4(t.sample_compare(s, i.uv, p.b)); }\n"
   "fragment float4 tt_fs_gather(FIN, texture2d<float> t T, S) { return t.gather(s, i.uv, int2(0), component::z); }\n"
-  /* LODs (2v): kernels sample 13 LODs a + x * b (x = 0..12) at three coordinates (rows); fragment
+  /* LODs: kernels sample 13 LODs a + x * b (x = 0..12) at three coordinates (rows); fragment
    * functions scale the coordinates by a (implicit LOD log2(2.74 a) on a 16x16 target of a 32x32
    * texture), b is the bias / min_lod_clamp / the y stretch of the anisotropic footprint */
   "#define LUV float2(0.31f + g.y * 0.137f, 0.27f + g.y * 0.211f)\n"
@@ -204,7 +204,7 @@ static const struct tc kCases[] = {
   { "tt_write_cube", 5, 70, 5, 5, 1, 1, -1, 0, 0, 5, 0, 30 },
   { "tt_write_cube", 5, 125, 8, 8, 1, 4, -1, 0, 1, 4, 0, 24 },
   { "tt_size_cube", 5, 70, 8, 8, 1, 4, -1, 0, 0, 4, 0, 1 },
-  /* cube arrays (2r): 5x5, 2 cubes; 8x8, 3 cubes, 4 levels */
+  /* cube arrays: 5x5, 2 cubes; 8x8, 3 cubes, 4 levels */
   { "tt_read_ca", 6, 70, 5, 5, 2, 1, -1, 0, 0, 5, 0, 60 },
   { "tt_read_ca", 6, 70, 8, 8, 3, 4, -1, 0, 1, 4, 0, 72 },
   { "tt_samp_ca", 6, 70, 5, 5, 2, 1, 0, 0, 0, 16, 16, 48 },
@@ -219,7 +219,7 @@ static const struct tc kCases[] = {
   { "tt_size_ca", 6, 70, 8, 8, 3, 4, -1, 0, 0, 4, 0, 1 },
   { "tt_cmp_ca", 6, 252, 5, 5, 2, 1, 8, 0, 0.5f, 16, 16, 48 },
   { "tt_gcmp_ca", 6, 252, 5, 5, 2, 1, 9, 0, 0.5f, 16, 16, 32 },
-  /* cube gathers (2r) */
+  /* cube gathers */
   { "tt_gather_cube", 5, 70, 5, 5, 1, 1, 1, 0, 0, 16, 16, 64 },
   { "tt_gather_cube", 5, 70, 8, 8, 1, 1, 3, 0, 0, 16, 16, 64 },
   { "tt_gather_cube", 5, 115, 2, 2, 1, 1, 1, 0, 0, 16, 16, 64 },
@@ -272,7 +272,7 @@ static const struct tc kCases[] = {
   { "tt_fs_ca", 6, 70, 5, 5, 2, 1, 1, 1, 0.35f, 13, 0, 11 },
   { "tt_fs_ca", 6, 70, 5, 5, 2, 1, 0, 0, -1.0f, 13, 0, 11 },
   { "tt_fs_gcube", 5, 70, 5, 5, 1, 1, 1, 0, 0.6f, 13, 0, 11 },
-  /* LOD clamps, bias, min_lod_clamp, anisotropy (2v): 32x32 RGBA8 with 6 levels (2D: TMU; 2D
+  /* LOD clamps, bias, min_lod_clamp, anisotropy: 32x32 RGBA8 with 6 levels (2D: TMU; 2D
    * array of 2: the shader-side path). Kernels: LODs -1.25 .. 4.75 */
   { "tt_lod_2d", 2, 70, 32, 32, 1, 6, 19, -1.25f, 0.5f, 13, 0, 3 },
   { "tt_lod_2d", 2, 70, 32, 32, 1, 6, 12, -1.25f, 0.5f, 13, 0, 3 },
@@ -325,7 +325,7 @@ static const struct tc kCases[] = {
   { "tt_fs_aniso_2d", 2, 70, 32, 32, 1, 6, 21, 0.5f, 8.0f, 16, 0, 16 },
   { "tt_fs_aniso_2d", 2, 70, 32, 32, 1, 6, 19, 0.5f, 8.0f, 16, 0, 16 },
   { "tt_fs_anisoc_2d", 2, 70, 32, 32, 1, 6, -1, 0.5f, 8.0f, 16, 0, 16 },
-  /* nearest samples on texel edges (2z16; last, so the earlier cases keep their texture seeds) */
+  /* nearest samples on texel edges (last, so the earlier cases keep their texture seeds) */
   { "tt_edge_2d", 2, 70, 32, 32, 1, 1, 0, 2.0f, 0.0f, 16, 16, 16 },
   { "tt_edge_2d", 2, 70, 32, 32, 1, 1, 0, 1.0f, 0.5f, 32, 32, 32 },
   { "tt_edge_2d", 2, 70, 32, 32, 1, 1, 0, 1.0f, -0.5f, 32, 32, 32 },
@@ -485,7 +485,7 @@ int main(void) { @autoreleasepool {
     [px writeToFile:[cn stringByAppendingString:@".tex"] atomically:NO];
     [ref writeToFile:[cn stringByAppendingString:@".ref"] atomically:NO];
     if (frag && (strstr(c->fn, "anisoc") || (c->smp >= 0 && kTtSmp[c->smp].aniso > 1))) {
-      /* the isotropic twin (2v): the same footprint through miplinear_repeat */
+      /* the isotropic twin: the same footprint through miplinear_repeat */
       MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
       rd.vertexFunction = fns[@"tt_vs"]; rd.fragmentFunction = fns[@"tt_fs_aniso_2d"];
       rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;

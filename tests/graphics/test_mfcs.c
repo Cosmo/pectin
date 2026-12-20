@@ -40,7 +40,7 @@ static struct mf_device g_tdev;   /* allocates the test's own BOs (same backend 
 static int g_hw, g_fail, g_pass;
 
 /* Offline (not --hw), with g_cl_check set: every render job submitted is validated (command_decoder.c)
- * and its statistics summed into g_cl_stats (2z: test_depth_bounds checks the packets) */
+ * and its statistics summed into g_cl_stats (test_depth_bounds checks the packets) */
 static struct mf_offline *g_off;
 static int g_cl_check;
 static struct mf_cl_stats g_cl_stats;
@@ -924,7 +924,7 @@ test_qc_backdrop(const char *dir)
  * filter with fixed-point weights (1/256 steps), the V3D kernel in fp32, so odd sizes differ
  * slightly - a CPU fp32 model of the kernel differs from Apple's levels by at most 2 units at
  * 8 bits, 3 at 10 bits, 117 at 16 bits and 0.28% for half/float, chained over all levels.
- * 3D textures (2r, the 3d_* cases): kernel pectin_generate_mip3d (AIR in graphics/compiler/mfcs_mip3d_air.h),
+ * 3D textures (the 3d_* cases): kernel pectin_generate_mip3d (AIR in graphics/compiler/mfcs_mip3d_air.h),
  * each level's planes one after the other as the plug-in lays them out, one dispatch per level. */
 static uint32_t
 mip_bpp(uint32_t pf)
@@ -1079,7 +1079,7 @@ mip_case(const char *dir, const char *name, struct mfcs_pipeline *p)
    }
 }
 
-/* a 3D case (2r): "texture3d <pf> <w> <h> <d> <levels>"; per level its planes one after the other
+/* a 3D case: "texture3d <pf> <w> <h> <d> <levels>"; per level its planes one after the other
  * (rows 64-byte aligned, levels 256-byte aligned), each level's dispatch from a one-level 3D view
  * of the level above, like the plug-in's generateMipmapsForTexture: */
 static void
@@ -1178,7 +1178,7 @@ test_generate_mip(const char *dir)
    }
    struct mfcs_pipeline *p = mfcs_pipeline_create(kMfcsMipAir, sizeof(kMfcsMipAir), MFCS_MIP_KERNEL, NULL, err, sizeof(err));
    CHECK(p, MFCS_MIP_KERNEL ": %s", err);
-   mfcs_pipeline_set_exact_sampling(p, 1u << 0);   /* as the plug-in does (2z8): levels feed levels */
+   mfcs_pipeline_set_exact_sampling(p, 1u << 0);   /* as the plug-in does: levels feed levels */
    struct mfcs_pipeline *p3 = mfcs_pipeline_create(kMfcsMip3DAir, sizeof(kMfcsMip3DAir), MFCS_MIP3D_KERNEL, NULL, err, sizeof(err));
    CHECK(p3, MFCS_MIP3D_KERNEL ": %s", err);
    struct dirent *e;
@@ -1294,8 +1294,7 @@ copy_case(struct mfcs_pipeline *p, uint32_t d_off, uint32_t d_pitch, uint32_t s_
          i++;
       CHECK(0, "copy %u rows of %u bytes (%u/%u -> %u/%u): byte %u is 0x%02x, expected 0x%02x", rows, row_bytes, s_off,
             s_pitch, d_off, d_pitch, i, ((uint8_t *)dbo->map)[i], ref[i]);
-      /* what the destination holds instead (2z11 Pi sweep: once, the first two small copies were
-       * wrong - one byte read as 0, one never written): untouched, zero, or partly copied */
+      /* Distinguish untouched bytes from bytes overwritten with zeros. */
       uint32_t ndiff = 0, nuntouched = 0, nzero = 0;
       for (uint32_t k = 0; k < dsize; k++) {
          const uint8_t got = ((uint8_t *)dbo->map)[k];
@@ -1612,20 +1611,8 @@ test_rp_fc(const char *dir)
    free(fbc);
 }
 
-/* WindowServer's pipeline creation storm (2z5; DIR/wss/: a subset of the qcrp replays - cases.txt,
- * their .txt and the library AIR). Live 2z4 made 85 distinct QuartzCore pipelines at boot, each
- * translated from the AIR on WindowServer's thread inside newRenderPipelineState (seconds per
- * fixed_frag_lph_cpf specialisation on the Pi) and compiled on four threads at once, and the
- * switches did not stop the queue. The plug-in now makes WindowServer's pipelines with
- * defer_translation and one compile thread. Here every pipeline is made that way twice (Core
- * Animation making the same one again), and:
- *   - a creation returns without translating, the second returns the same pipeline;
- *   - mfrp_cancel_background drops every queued job: nothing more starts (at most the one running
- *     finishes), and the pipelines are queued again by mfrp_draw_ready;
- *   - once the queue drains, each distinct pipeline was translated once and each of its variants
- *     compiled once (draw_ready polls during and after add nothing), on one compile thread;
- *   - memory: the footprint per kept pipeline, and no growth from a second create / compile /
- *     destroy round (printed; checked against generous bounds). */
+/* Create each WindowServer pipeline twice with deferred translation and a single compiler thread.
+ * Check that cancellation drops queued work and each distinct pipeline translates only once. */
 struct qcrp_air { char name[96]; void *bc; size_t size; };
 
 static uint64_t
@@ -1949,8 +1936,8 @@ test_ws_storm(const char *dir)
 }
 
 /* WindowServer's QuartzCore render pipelines through mfrp, as the plug-in runs them from the
- * AIR (2m): DIR/qcrp/ holds tests/graphics/mfcs/qcrp_capture.m's replays - Core Animation's own draws on
- * this Mac (vertex data, uniforms, samplers, viewport, scissor as Core Animation encoded them),
+ * AIR: DIR/qcrp/ holds tests/graphics/mfcs/qcrp_capture.m's replays - Core Animation's own draws on
+ * the host Mac (vertex data, uniforms, samplers, viewport, scissor as Core Animation encoded them),
  * each pipeline specialised as the Pi's WindowServer specialises it (the Pi's logged constants
  * and colour state, tests/graphics/mfcs/qcrp_pi_constants.txt), and the rest of the Pi's fixed_frag
  * pipelines on recorded draws of the same vertex function. The unspecialised library AIR gets
@@ -1990,7 +1977,7 @@ qcrp_half(const uint8_t *p)
 /* Core Animation's "Color" blend (fixed_frag_lph_cpf, fc_blend_function 56: SetLum and ClipColor
  * of the destination's luminance onto the source, both unpremultiplied with a 1e-4 floor), as its
  * specialised AIR computes it, but in double precision: the exact result the shader's half
- * arithmetic approximates. Inputs are the half values the shader reads (2z15). */
+ * arithmetic approximates. Inputs are the half values the shader reads. */
 static void
 qcrp_color_blend_exact(const double src[4], const double dst[4], double out[4])
 {
@@ -2236,17 +2223,8 @@ test_qc_render(const char *dir)
             const unsigned cb = qcrp_format(tpf, &nc);
             long bad = 0, closer = 0;
             double worst = 0;
-            /* Core Animation's "Color" blend on extended-range destinations (2z15): ClipColor
-             * divides by max(x - l, 1e-4) / max(l - n, 1e-4) and multiplies the rounding error of
-             * c - l by up to |k| ~ 20, so Apple's per-operation half arithmetic and V3D's
-             * float evaluation land on different sides of the exact result, sometimes far beyond
-             * the tolerance (hw-2z14: 1244 of 44088 extended-range pixels; V3D the closer one to
-             * the exact result at 1241). Where the unpremultiplied destination leaves [0, 1], a
-             * channel passes when V3D is at least as close to the exact (double precision)
-             * result as Apple, within the tolerance: |V3D - exact| <= |Apple - exact| + tol. Not
-             * a wider tolerance: a V3D result further from the exact one than Apple's still
-             * fails. Only for a source colour the draw takes from a constant vertex attribute
-             * (the oracle needs it) and no textures. */
+            /* For extended-range Color blends with a constant source, compare both GPUs to the exact
+             * blend. Allow only the reference error plus the normal tolerance. */
             int color_oracle = 0;
             double osrc[4] = { 0 };
             for (int i = 0; i < nv[1]; i++)
@@ -2302,13 +2280,8 @@ test_qc_render(const char *dir)
                         if (e != e)
                            e = 1e30;
                         tol = 4e-3 + 4e-3 * fabs((double)rv);
-                        /* An 8-bit texture sampled with a linear filter: V3D's bilinear weights are
-                         * not Apple's to the last bit (2z3, tmu_round_subtexel), which moves a
-                         * filtered sample by up to about 1 LSB of the texture, 2 where a filtered
-                         * image is multiplied by a filtered mask (Tmua). An 8-bit target hides
-                         * that within its 3-LSB tolerance; a half float target shows it, so the
-                         * tolerance here is at least the 8-bit one (measured worst 2.24 / 255,
-                         * 2z13). */
+                        /* Bilinear weight rounding affects both the image and mask. Apply the 8-bit tolerance
+                         * to filtered 8-bit sources even when the target is half precision. */
                         if (linear8 && any_linear && tol < 3.0 / 255)
                            tol = 3.0 / 255;
                         /* the "Color" blend's extended-range rule above: V3D no further from the
@@ -2360,18 +2333,13 @@ test_qc_render(const char *dir)
       printf("  QuartzCore render pipelines: all %d drawn match Apple's GPU\n", same);
 }
 
-/* Texture channel swizzles (METAL-GAPS C5; DIR/swz/ from tests/graphics/mfcs/swz_capture.m): a texture
+/* Texture channel swizzles (DIR/swz/ from tests/graphics/mfcs/swz_capture.m): a texture
  * made with MTLTextureDescriptor.swizzle (or a view made with one) read by a compute kernel,
  * sampled by a compute kernel (4 samplers, partly outside the texture: border colours are
  * swizzled too) and sampled by a fragment function, on the TMU path (V3D texture state channel
  * selects composed with the format's) and on the memory path (RGBA16Unorm, linear RGBA32F: in
  * the shader). With --hw the output is compared with Apple's. */
-/* The UIF shadow cache against WindowServer's working set (2z5). Each WindowServer frame under 2m
- * sampled about 24 distinct textures from AIR (pectin_perf live: sh h=2 m=22 every frame); the
- * cache held 16, so LRU evicted every shadow before the next frame needed it and each frame paid a
- * TFU copy per texture. Here: 2 frames, each sampling 32 distinct textures whose contents did not
- * change (same generation): the second frame must hit for every one; then one texture's
- * generation changes and only that one misses. */
+/* Reuse 32 unchanged shadows across frames. Updating one generation must invalidate only that entry. */
 static void
 test_shadow_working_set(struct mfrp_pipeline *pf)
 {
@@ -2564,14 +2532,7 @@ test_swizzle(const char *dir)
          for (unsigned i = 0; i < ow * oh * 4; i++) {
             const double e = fabs((double)g[i] - (double)ref[i]);
             double tol = k == 0 ? 1e-3 + 1e-3 * fabs((double)ref[i]) : 4e-3 + 3e-3 * fabs((double)ref[i]);
-            /* Linear samples of these 8x6 textures (2z8): V3D's TMU places the bilinear weights of a
-             * texture whose size is not a power of two less exactly than Apple's GPU. On the Pi
-             * (cand-2z4 and hw-2z6pre2) sample_r8_02030405_s1 (7,9) sat at a vertical weight of
-             * 0.600 where Apple's is 0.5895 (its 1/256-rounded exact value); the pixels around it
-             * scatter by up to 2/256 either way, the same with a 16- or a 32-bit return
-             * (hw-2z6pre2 sec-swz32: no change). Hardware filter precision, at most 1.7/255 on a
-             * channel with a 220/255 step between texels; invisible, not cumulative. So linear
-             * samples get 1/512 more (the worst seen was 1.16x the tolerance without it). */
+            /* Allow for bilinear weight rounding on non-power-of-two textures. */
             if (k != 0 && kSwzSmp[smp].linear)
                tol += 1.0 / 512.0;
             if (e / tol > worst)
@@ -2610,7 +2571,7 @@ test_swizzle(const char *dir)
              same == ran && ran == ncases ? ": all" : "");
 }
 
-/* Texture types (METAL-GAPS 2o; DIR/tt/ from tests/graphics/mfcs/tt_capture.m): 1D, 1D array, 2D array, 3D
+/* Texture types (DIR/tt/ from tests/graphics/mfcs/tt_capture.m): 1D, 1D array, 2D array, 3D
  * and cube textures and depth textures (Depth32Float, Depth16Unorm) read, sampled (every address
  * mode, r included; mipmapped levels), gathered, compared (sample_compare / gather_compare),
  * written and queried by compute kernels, and sampled by fragment functions, on the memory path.
@@ -2665,7 +2626,7 @@ test_texture_types(const char *dir)
       const uint8_t kind = type == 0 ? MFCS_TEX_1D : type == 1 ? MFCS_TEX_1D_ARRAY : type == 3 ? MFCS_TEX_2D_ARRAY
                          : type == 5 ? MFCS_TEX_CUBE : type == 6 ? MFCS_TEX_CUBE_ARRAY : type == 7 ? MFCS_TEX_3D
                          : MFCS_TEX_2D;
-      /* images per level: 6 per cube, 6 per cube of a cube array (2r) */
+      /* images per level: 6 per cube, 6 per cube of a cube array */
       const unsigned layers = type == 5 ? 6 : type == 6 ? 6 * n : n;
       /* the plug-in's layout: per level its images one after the other, rows 64-byte aligned,
        * levels 256-byte aligned; the capture's: tight */
@@ -2805,7 +2766,7 @@ test_texture_types(const char *dir)
             const float *g = (const float *)ob->map, *rf = (const float *)ref;
             dump_v3d("tt", cn, "out", g, (size_t)ow * oh * 16);
             const int exact = strstr(fn, "_read_") || strstr(fn, "_size_") || !strcmp(fn, "tt_dread");
-            /* anisotropic filtering (2v) differs between GPUs in its taps: V3D's result must be
+            /* anisotropic filtering differs between GPUs in its taps: V3D's result must be
              * closer to Apple's anisotropic one than to Apple's isotropic one (<case>.iso) */
             const int aniso = strstr(fn, "anisoc") || (smp >= 0 && kTtSmp[smp].aniso > 1);
             if (aniso) {
@@ -2825,19 +2786,10 @@ test_texture_types(const char *dir)
                bad = !(iso && il == (size_t)ow * oh * 16 && ea < ei);
                free(iso);
             }
-            /* 8-bit cube gathers: a tap off a cube corner is about the mean of the three corner
-             * texels on Apple's GPU, within 0.029 of it (2r, measured: rms 0.012 over 148 taps) */
+            /* A cube corner tap blends the three adjacent corner texels. */
             const int cube_g8 = (type == 5 || type == 6) && pfmt == 70 && (strstr(fn, "gather") || strstr(fn, "gcube"));
-            /* Mipmapped samples (2z8): two bilinear samples blended, each with V3D's weight
-             * precision (see swz: up to 2/256 of a texel off Apple's), and the blend weight; an
-             * explicit LOD's blend now steps where Apple's does (tmu_quantise_lod, Pi
-             * hw-2z6pre3 probes-2z7/lodfrac.m: 32 of 4097 LODs off by more than 0.5/255, 3072
-             * without it). Where the GPU derives the LOD itself (fragment functions sampling with
-             * implicit LOD or a bias: tt_fs_imp, tt_fs_bias, tt_fs_aniso) the two GPUs' LODs
-             * differ in their last bits as well. Measured on the Pi (cand-2z4, hw-2z6pre3): at most
-             * 1.12x the tolerance with an explicit LOD (or a compute bias), 1.64x with a derived
-             * one, 2 LSB at 8 bits, nowhere a level or texel picked wrongly. Invisible, not
-             * cumulative: mipmapped cases get 1/512 more, those with a derived LOD 1/256. */
+            /* Trilinear sampling compounds rounding from both bilinear filters and the mip blend.
+             * Implicit LODs also depend on GPU-specific derivative precision. */
             const int mipf = smp >= 0 && kTtSmp[smp].mip != 0;
             const int derived_lod = strstr(fn, "_fs_imp") || strstr(fn, "_fs_bias") || strstr(fn, "_fs_aniso");
             for (unsigned i = 0; !aniso && i < ow * oh * 4; i++) {
@@ -2871,7 +2823,7 @@ test_texture_types(const char *dir)
       printf("  texture types: %d of %d match Apple's GPU%s\n", same, ran, same == ran && ran == ncases ? ": all" : "");
 }
 
-/* 4x multisampling (ms_capture: Apple's output for the same functions and draws, this Mac's GPU).
+/* 4x multisampling (ms_capture: Apple's output for the same functions and draws, the host Mac's GPU).
  * Each case draws four triangles into a 4x texture (RGBA8, BGRA8, RGBA16F) in V3D's
  * 4x tile buffer: plain, blended, depth-tested (Depth32Float 4x, transient), over two passes (the
  * second loads the samples), with a [[sample_mask]] output, reading [[sample_mask]] /
@@ -3129,13 +3081,7 @@ test_msaa(const char *dir)
                             ref_ms[4 * i + 1], ref_ms[4 * i + 2], ref_ms[4 * i + 3]);
                }
                const float *r = (const float *)rdb->map;
-               /* Blended 8-bit targets (2z10): V3D's TLB blends an 8-bit target at 8-bit
-                * precision whatever the colour written (16- or 32-bit floats gave the same result
-                * on the Pi): of the 122880 sample channels of the "blend" case, 12832 came out
-                * 1/255 below Apple's and 304 above, none further off (hw-2z10). The samples are
-                * compared within 1/255 above; their weighted sum (weights 0.1 .. 0.4, adding up
-                * to 1) may then be 1/255 off as well. Hardware blend precision; exact results
-                * would need the blending done in the fragment function. */
+               /* The V3D tile buffer blends 8-bit targets at fixed precision. Allow one LSB of rounding error. */
                const double rd_blend8 = blend && bpp == 4 ? 1.0 / 255.0 : 0.0;
                for (size_t i = 0; i < (size_t)w * h; i++) {
                   int off = 0;
@@ -3155,10 +3101,7 @@ test_msaa(const char *dir)
                   int off = 0;
                   for (unsigned c = 0; c < 4; c++) {
                      const double a = ms_chan(pf, av, c), e = fabs(ms_chan(pf, gv, c) - a);
-                     /* V3D resolves in the TLB (4x decimate), which truncates the average where
-                      * Apple's GPU rounds it: kept on the hardware (user decision, 2z4), so a
-                      * resolved 8-bit channel may be one LSB below the rounded mean of samples
-                      * that already match within one LSB */
+                     /* Hardware resolve truncates the average, adding up to one LSB to the per-sample error. */
                      off |= !(e <= (pf == 70 || pf == 80 ? ms_tol(pf, a) + 1.0 / 255.0 : 2.0 * ms_tol(pf, a)));
                   }
                   if (off && bad_res++ < 3)
@@ -3327,11 +3270,7 @@ test_threadgroup_memory(const char *dir)
       b.threadgroup_length[0] = 32769;
       ok = mfcs_dispatch(P[0], &b, tgs, tpg, NULL, err, sizeof(err));
       CHECK(!ok && strstr(err, "maxThreadgroupMemoryLength"), "tg_rev with 32769 bytes refused (%s)", err);
-      /* 2z6: tg_mix writes b[l] for every thread, so buffer 1 needs 4 bytes per thread (256 for
-       * these 64 threads). Until 2z6 this bound 16 bytes: the kernel wrote 240 bytes past its
-       * threadgroup memory, which at a 32 KB total is past the end of the dispatch's shared memory,
-       * and V3D's MMU stopped the job (Pi, cand-2z4/2z5: "CSD submit failed"; it ran at 32512
-       * bytes and with a larger shared buffer). Not a V3D limit: 32768 bytes run. */
+      /* tg_mix writes one 32-bit word per thread in buffer 1. */
       memset(&b, 0, sizeof(b));
       b.buffers[0] = (struct mfcs_buffer){ .handle = ob->handle, .va = ob->offset, .size = 65536 };
       b.threadgroup_length[0] = 32768 - 256 - 256;
@@ -3541,23 +3480,13 @@ out:
    }
 }
 
-/* Layered rendering (2r2, tests/graphics/mfcs/lay_capture.m): renderTargetArrayLength passes whose vertex
+/* Layered rendering (tests/graphics/mfcs/lay_capture.m): renderTargetArrayLength passes whose vertex
  * functions write [[render_target_array_index]] (per instance, per provoking vertex, past the
  * pass's layers), with points, lines, strips, a transient depth buffer, loads, a fragment function
  * reading the layer, more tiles than one supertile and 20 layers. Every pipeline is created and
  * every pass encoded; with --hw each slice is compared with Apple's GPU, the slices outside the
  * pass with what they held before. */
-/* Is pixel (x, y)'s centre within 1/64 of a pixel of an edge of one of the draw's triangles? (2z9)
- * V3D 7.1 snaps vertex positions to 1/64 of a pixel (CLIPPER_XY_SCALING in 1/64ths, as Mesa's
- * v3dv / v3d use on 7.x); Apple's GPUs to a finer grid. A centre that close to an edge can fall
- * either side of it once the vertices are snapped. On the Pi (cand-2z4) the "strip" case's
- * vertices (28.8, 25.6, ... pixels: not on either grid) put 21 pixels differently, every one with
- * its centre 1/256 pixel or less from an edge: 6 on the two lower edges in each of the 3 slices
- * (uncovered on V3D, covered on Apple's GPU) and 3 in slice 1 on the edge two triangles of
- * different layers share (the other triangle's on the other GPU). Nothing else differs: not a
- * wrong triangle or provoking vertex. Hardware sub-pixel precision; one pixel along an edge, not
- * cumulative. Triangle lists
- * (3) and strips (4) only; vertices: lay_capture's 48-byte records, clip-space xy with w = 1. */
+/* Allow for vertex snapping only within 1/64 pixel of a triangle edge. */
 static int
 lay_on_edge(const float *vtx, unsigned nv, unsigned prim, unsigned w, unsigned h, unsigned x, unsigned y)
 {
@@ -3780,7 +3709,7 @@ test_layered(const char *dir)
       printf("  layered rendering: %d of %d match Apple's GPU\n", same, ncases);
 }
 
-/* [[point_size]] / [[point_coord]] (2t), against pt_capture (pt/): every case clears a 2D
+/* [[point_size]] / [[point_coord]], against pt_capture (pt/): every case clears a 2D
  * texture (or a 2D array rendered layered) and draws points, or triangles from a vertex function
  * that writes [[point_size]], with the case's viewport. Points are placed so that no square edge
  * passes through a pixel centre: every pixel must match (colours within one 8-bit step;
@@ -3919,7 +3848,7 @@ test_points(const char *dir)
  * each case draws 256 one-pixel points carrying its results for vertex v as a flat colour into a
  * 16x16 RGBA32Float target (pa_geom: two triangles), with <sec>_fs. --hw: every pixel bit for bit
  * as on Apple's GPU.
- *   pa (2z11): private arrays and constant tables indexed at run time: zero-filled initialisers
+ *   pa: private arrays and constant tables indexed at run time: zero-filled initialisers
  *      (llvm.memset), struct copies (llvm.memcpy, constant buffer -> private and private ->
  *      private), program-scope 'constant' tables, half and uchar arrays
  *   fm: non-finite arithmetic, conversion to half and half addition
@@ -4045,7 +3974,7 @@ test_vertex_points(const char *dir, const char *sec, const char *label)
       printf("  %s: %d of %d match Apple's GPU\n", label, same, ncases);
 }
 
-/* Depth state of draws (2u, tests/graphics/mfcs/dep_capture.m): a black full-target quad at depth 0.75 written
+/* Depth state of draws (tests/graphics/mfcs/dep_capture.m): a black full-target quad at depth 0.75 written
  * to a Depth32Float attachment, then eight strips at depths just in front of (behind) it with a depth
  * bias, slope scale and clamp; the strips drawn show the offset V3D applied. --hw: every pixel as on
  * Apple's GPU. */
@@ -4170,16 +4099,7 @@ test_depth_state(const char *dir)
                int off = 0;
                for (unsigned c = 0; c < 4; c++)
                   off |= abs((int)gv[c] - (int)av[c]) > 1;
-               /* The slope term (2z7): V3D's applied slope offset is a little coarser than Apple's.
-                * Measured on the Pi (hw-2z6pre2: the "slope" case's pass again at slope factors 20
-                * to 164; probes-2z7/depmodel.py has the row model): V3D draws as if the factor
-                * kept 4 bits after the leading one (38 .. 39.5 alike, 40 .. 41.5 alike, 80 .. 82
-                * alike) and the result were about 2.5% low (40 acts as 39, 80 as 78, 20 as 19.5).
-                * The packet carries the factor like Mesa's v3dv (f187, 40.0 exact); units-only and
-                * clamped offsets match Apple exactly. So this is the hardware's slope precision:
-                * a strip edge set by the slope term may move by one row (here 1/16 of the strip's
-                * depth range, 6e-5 in depth) - invisible, not cumulative. Only cases with a slope
-                * factor and only pixels of a strip whose drawn rows differ by one are let through. */
+               /* V3D quantizes slope offsets more coarsely. Allow a one-row edge shift only for nonzero slopes. */
                if (off && slope != 0.0f && x / 8 < 8 && abs(row_diff[x / 8]) == 1) {
                   off = 0;
                   slope_rows++;
@@ -4208,7 +4128,7 @@ test_depth_state(const char *dir)
       printf("  depth state: %d of %d match Apple's GPU\n", same, ncases);
 }
 
-/* Vertex buffer strides (2w): vst_capture's cases - fixed layout strides, and
+/* Vertex buffer strides: vst_capture's cases - fixed layout strides, and
  * MTLBufferLayoutStrideDynamic layouts with the binding's attributeStride (none: 0) - drawn on
  * V3D, compared with Apple's output with --hw. Each case also checks the attribute record's
  * stride that mfrp chose (mfrp_debug_last_vb_stride). */
@@ -4335,7 +4255,7 @@ test_vertex_stride(const char *dir)
       printf("  vertex strides: %d of %d match Apple's GPU\n", same, ncases);
 }
 
-/* Render pass barriers (2y): bar_capture's cases - draw 0 writes a gradient into attachment A,
+/* Render pass barriers: bar_capture's cases - draw 0 writes a gradient into attachment A,
  * the barrier (mfrp_pass_barrier), draw 1 reads A as a texture and writes its inverse into
  * attachment B. Each case checks that the barrier ended the pass's job (mfrp_debug_pass_barriers);
  * with --hw B is compared with the output Metal defines (Apple's GPUs have no such barriers). */
@@ -4487,11 +4407,11 @@ test_barrier(const char *dir)
       printf("  render pass barriers: %d of %d match Metal's definition\n", same, ncases);
 }
 
-/* The depth bounds test (2z): dbt_capture's cases - depth 0.2 / 0.8 stored in the left / right
+/* The depth bounds test: dbt_capture's cases - depth 0.2 / 0.8 stored in the left / right
  * half, then the case's bounds (mfrp_draw_state.depth_bounds) and two red draws. Offline each case
  * checks the jobs' packets (CFG_BITS' depth bounds test on for exactly the two bounded draws, with
  * the case's DEPTH_BOUNDS_TEST_LIMITS; none without bounds); with --hw the colour target is
- * compared with this Mac's GPU's. */
+ * compared with the reference GPU's. */
 static void
 test_depth_bounds(const char *dir)
 {
@@ -4633,12 +4553,7 @@ test_depth_bounds(const char *dir)
       printf("  depth bounds: %d of %d match this Mac's GPU\n", same, ncases);
 }
 
-/* Which threads form a quad (thread_index_in_quadgroup, quad_shuffle_xor): qmap_capture's qmap_k
- * (a kernel, 2D threadgroups: Apple's quads are 4 consecutive threads), qmap_t (a tile function:
- * 2x2 quads in tile_thread()'s order) and qmap_h (the same with half4 shuffles, as QuartzCore's
- * tile_downsample_* do) at 4x4, 8x8 and 16x16. Each thread writes its position,
- * quad lane and the positions quad_shuffle_xor 1 and 2 give it; with --hw this must equal Apple's
- * (2z2 hardware run: tile_downsample_4/8 and tile_average_luma_quad, which sum quads, differed). */
+/* Compare quad lane order and both shuffle axes with the reference output. */
 static void
 test_quad_map(const char *dir)
 {
@@ -4710,7 +4625,7 @@ test_quad_map(const char *dir)
       printf("  quad map: %d of 9 match this Mac's GPU\n", same);
 }
 
-/* A kernel's statically linked visible functions (2z2, mfcs_pipeline_create_linked): lnk_capture's
+/* A kernel's statically linked visible functions (mfcs_pipeline_create_linked): lnk_capture's
  * lnk_k calls lnk_f (linkedFunctions.functions) and lnk_g (.privateFunctions). Without them the
  * kernel is refused, as Apple refuses it; with them it is made and run (256 threads, 64 per
  * threadgroup); with --hw the output must equal Apple's bit for bit (exact float arithmetic). */

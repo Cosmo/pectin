@@ -1,4 +1,4 @@
-// Host test of 2l: tile render pipelines. Their tile function (QuartzCore's tile_*, or an
+// Host test: tile render pipelines. Their tile function (QuartzCore's tile_*, or an
 // application's) runs on V3D as an mfcs kernel over the colour attachments (test_mfcs
 // test_tile_kernels checks the pixels against Apple's GPU). Here, without V3D: a tile descriptor is
 // refused with the reason - not turned into a render pipeline that draws nothing - the render

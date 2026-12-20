@@ -1,7 +1,7 @@
-// Host test of 2o (texture types): 1D arrays, 2D arrays, 3D and cube textures are made with their
+// Host test of texture types: 1D arrays, 2D arrays, 3D and cube textures are made with their
 // type, depth / array length and every image (per level, one after the other); uploads and
 // read-backs address array slices, cube faces and 3D depth planes; views take slice ranges and the
-// type changes Metal allows; cube arrays (2r) hold 6 images per cube; multisample arrays are refused; sampler states keep
+// type changes Metal allows; cube arrays hold 6 images per cube; multisample arrays are refused; sampler states keep
 // the r address mode and the compare function. What shaders read, sample, compare and write is
 // checked on V3D against Apple's output by test_mfcs test_texture_types.
 #import <Foundation/Foundation.h>
@@ -156,7 +156,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   [c getBytes:gf bytesPerRow:16 bytesPerImage:64 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 slice:6];
   CHECK(gf[0] == 0x77, "face 6 does not exist (nothing copied)");
 
-  /* cube array 4x4, 2 cubes, 2 levels (2r): slice 6 * index + face */
+  /* cube array 4x4, 2 cubes, 2 levels: slice 6 * index + face */
   td = [MTLTextureDescriptor new];
   td.textureType = MTLTextureTypeCubeArray; td.pixelFormat = MTLPixelFormatRGBA8Unorm; td.width = 4; td.height = 4;
   td.arrayLength = 2; td.mipmapLevelCount = 2; td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
@@ -204,7 +204,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   /* refusals */
   td = [MTLTextureDescriptor new];
   td.textureType = MTLTextureType2DMultisampleArray; td.pixelFormat = MTLPixelFormatRGBA8Unorm; td.width = 8; td.height = 8; td.sampleCount = 4; td.arrayLength = 2;
-  CHECK(![dev newTextureWithDescriptor:td], "a multisample array is refused (4x textures: 2q, ms_host_test)");
+  CHECK(![dev newTextureWithDescriptor:td], "a multisample array is refused (4x textures: ms_host_test)");
   td = [MTLTextureDescriptor new];
   td.textureType = MTLTextureType2D; td.pixelFormat = MTLPixelFormatDepth32Float; td.width = 8; td.height = 6;
   id<MTLTexture> dt = [dev newTextureWithDescriptor:td];

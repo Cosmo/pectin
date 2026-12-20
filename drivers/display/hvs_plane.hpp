@@ -1,6 +1,8 @@
 #pragma once
 
 #include "transfer.hpp"
+#include "sampling_grid.hpp"
+#include "inverse_grid.hpp"
 
 namespace pectin::display::hvs {
 
@@ -29,6 +31,9 @@ constexpr uint32_t coefficient_word(unsigned i) noexcept {
     return value;
 }
 
+// HVS uses a 16.16 sampling step with 64 subpixel phases.
+using PolyphaseGrid = sampling_grid::grid<65536, 2, 64>;
+
 enum class Filter { Identity, Polyphase, Trapezoid };
 
 // A clipped plane keeps the original sampling interval. Its visible
@@ -40,11 +45,11 @@ struct Axis {
 
     static constexpr Axis desktop(uint32_t input, uint32_t output) noexcept {
         if (input == output) return {input, output, Filter::Identity, 0, 0};
-        const uint32_t step = (input << 16) / output;
-        if (2 * input > 3 * output) return {input, output, Filter::Trapezoid, step, 0};
-        const uint32_t increment = step & ~1u;
-        const uint32_t correction = ((input << 16) - increment * output) >> 11;
-        return {input, output, Filter::Polyphase, increment, (correction - 32u) & 127u};
+        if (2 * input > 3 * output)
+            return {input, output, Filter::Trapezoid, inverse_grid::step(input, output), 0};
+        const PolyphaseGrid grid(static_cast<uint16_t>(input), static_cast<uint16_t>(output));
+        return {input, output, Filter::Polyphase, grid.step_ticks,
+                static_cast<uint32_t>(grid.first_boundary) & 127u};
     }
 };
 
@@ -111,7 +116,7 @@ private:
 
     void trapezoid(Axis axis) noexcept {
         words[size++] = axis.increment << 8;
-        words[size++] = UINT32_MAX / axis.increment;
+        words[size++] = inverse_grid::below(axis.increment);
     }
 };
 

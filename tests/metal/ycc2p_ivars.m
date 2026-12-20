@@ -1,4 +1,4 @@
-// Host check (1a2): the bundle's IOSurface texture for a 2-plane Y'CbCr surface records both planes.
+// Host check: the bundle's IOSurface texture for a 2-plane Y'CbCr surface records both planes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>

@@ -1,9 +1,9 @@
 // mip_capture [graphics/compiler/mfcs_mip.metal]: what -[MTLBlitCommandEncoder generateMipmapsForTexture:]
-// writes on this Mac's GPU, as the reference for the Metal plug-in's GPU implementation (kernel
+// writes on the host Mac's GPU, as the reference for the Metal plug-in's GPU implementation (kernel
 // pectin_generate_mip, graphics/compiler/mfcs_mip.metal; test_mfcs test_generate_mip runs it on V3D).
 // For each case <fmt>_<w>x<h>: <case>.txt ("texture <MTLPixelFormat> <width> <height> <levels>")
 // and <case>.l<N>, level N's texels in tight rows (.l0: the generated contents uploaded).
-// 3D textures (2r): 3d_<fmt>_<w>x<h>x<d>, "texture3d <MTLPixelFormat> <width> <height> <depth> <levels>",
+// 3D textures: 3d_<fmt>_<w>x<h>x<d>, "texture3d <MTLPixelFormat> <width> <height> <depth> <levels>",
 // level N's planes one after the other (kernel pectin_generate_mip3d of the same source).
 // With the kernel source as argument it first checks that the kernel, run on this GPU, produces
 // Apple's levels bit for bit (the claim mfcs_mip.metal makes).
@@ -90,7 +90,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       }
       ++cases;
     }
-  /* 3D textures (2r) */
+  /* 3D textures */
   int cases3 = 0;
   for (unsigned fi = 0; fi < sizeof F / sizeof *F; ++fi)
     for (unsigned si = 0; si < sizeof S3 / sizeof *S3; ++si) {

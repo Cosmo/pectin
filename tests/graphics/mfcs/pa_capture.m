@@ -1,9 +1,9 @@
 // pa_capture: private arrays and constant tables indexed at run time in vertex functions, on
-// this Mac's GPU - the reference for air2nir's thread-private memory (2z11). test_mfcs
+// the host Mac's GPU - the reference for air2nir's thread-private memory. test_mfcs
 // test_private_arrays draws the same functions on V3D.
 // The MSL idioms (each one a vertex function):
 //   pa_quad      'float2 c[6] = { ... }; c[vid]' with zero components: clang writes the array with
-//                llvm.memset + stores (what air2nir refused before 2z11)
+//                llvm.memset + stores
 //   pa_zero      'float a[16] = {}', written and read at run-time indices
 //   pa_table     program-scope 'constant' tables (float2, ushort, uchar), indexed at run time
 //                (SceneKit's ManipulatorInstancedCube_vert idiom: an addrspace(2) global)

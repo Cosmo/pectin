@@ -1,8 +1,4 @@
-// Host test of 2i: -fillBuffer:range:value: runs on V3D (kernel pectin_fill_buffer), not as a CPU
-// memset. Without V3D (this Mac) it cannot run: the command buffer ends in Error with the reason
-// and the buffer is untouched. A range outside the buffer is an error; an empty range does
-// nothing; after an unreached wait the call is recorded and replayed. The bytes themselves are
-// checked on V3D by test_mfcs test_fill_buffer.
+// A buffer fill without V3D must report an error and leave the buffer unchanged.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>

@@ -61,12 +61,12 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
         [dev supportsFamily:MTLGPUFamilyCommon1], "Common1 only");
   CHECK(![dev supportsFeatureSet:10000], "macOS_GPUFamily1_v1 unavailable");
   CHECK([dev argumentBuffersSupport] == 0, "argument buffers tier 1");
-  CHECK([dev supportsTextureSampleCount:4], "sample count 4 YES (2q: V3D's 4x tile buffer)");
+  CHECK([dev supportsTextureSampleCount:4], "sample count 4 YES");
   /* textures */
   MTLTextureDescriptor *bc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA width:64 height:64 mipmapped:NO];
   CHECK(([dev newTextureWithDescriptor:bc] == nil), "BC1 descriptor refused");
   CHECK(([dev newSharedTextureWithHandle:nil] == nil), "shared texture handle nil");
-  /* limits (G4) */
+  /* Device limits */
   CHECK([dev maxTextureWidth2D] == 7680 && [dev maxTextureHeight2D] == 7680 &&
         [dev maxTextureDimensionCube] == 4096, "2D/cube texture size %lu", (unsigned long)[dev maxTextureWidth2D]);
   CHECK([dev maxColorAttachments] == 4, "colour attachments %lu", (unsigned long)[dev maxColorAttachments]);
@@ -87,7 +87,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   /* always */
   CHECK([dev maxThreadgroupMemoryLength] == 32768 && [dev maxComputeThreadgroupMemory] == 32768, "threadgroup memory 32768");
   CHECK([dev featureProfile] == 10001, "featureProfile 10001 (a frozen, non-Apple profile to Metal)");
-  /* arch (G3) */
+  /* GPU architecture */
   NSString *an = [[dev architecture] name];
   CHECK([an isEqualToString:@"broadcom_v3d71"], "architecture.name %s", an.UTF8String);
   /* setThreadgroupMemoryLength:atIndex: is kept for the dispatch */

@@ -26,3 +26,9 @@ Note: The MIT License above applies to original tooling, build/test harnesses,
 and documentation authored in this lab repository. Patches and separate source
 forks derived from upstream third-party projects remain under their respective
 upstream licenses as documented in THIRD_PARTY_NOTICES.md.
+
+---
+
+Selected BCM2712 HDMI settings and register write sequences adapted from Project Malum
+Copyright (c) 2026 Project Malum contributors
+Source https://github.com/Cam396/ProjectMalum/tree/6eb67584438479bf85375c3d11cf9374d7ce0c75/malum-kext

@@ -1,5 +1,5 @@
-// pt_capture: [[point_size]] and [[point_coord]] on this Mac's GPU - the reference for the V3D
-// render back end's points (2t: mfrp has V3D take the size per vertex from the VPM, keys point
+// pt_capture: [[point_size]] and [[point_coord]] on the host Mac's GPU - the reference for the V3D
+// render back end's points (mfrp has V3D take the size per vertex from the VPM, keys point
 // draws so the vertex stage applies Apple's limits and the fragment stage reads V3D's implicit
 // point varyings; test_mfcs test_points runs the same functions and draws on V3D).
 // Measured on Apple's GPU (M-series, macOS 27):

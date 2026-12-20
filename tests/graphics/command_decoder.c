@@ -76,7 +76,7 @@ struct vctx {
    struct clif_dump *clif;
    struct mf_cl_stats *st;
    FILE *log;
-   /* binning state the draws see (2z): CFG_BITS' depth bounds test, DEPTH_BOUNDS_TEST_LIMITS seen */
+   /* binning state the draws see: CFG_BITS' depth bounds test, DEPTH_BOUNDS_TEST_LIMITS seen */
    bool depth_bounds_on, depth_bounds_set;
 };
 

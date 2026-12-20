@@ -1,8 +1,8 @@
-// bar_capture: render pass barriers - the functions (compiled by this Mac's Metal front end) and the
-// expected output for the V3D render back end's mfrp_pass_barrier (2y: the pass's job ends at the
+// bar_capture: render pass barriers - the functions (compiled by the host Mac's Metal front end) and the
+// expected output for the V3D render back end's mfrp_pass_barrier (the pass's job ends at the
 // barrier and the next one loads the attachments; before, the barriers were no-ops). test_mfcs
 // test_barrier draws the same on V3D. Apple's GPUs do not have these barriers - Metal's validation
-// layer on this Mac: "-textureBarrier is not supported on this device", "scope cannot contain
+// layer on the host Mac: "-textureBarrier is not supported on this device", "scope cannot contain
 // MTLBarrierScopeRenderTargets", "afterStages can not contain MTLRenderStageTile or
 // MTLRenderStageFragment on this device", and without it draw 1 reads 0 - so the expected output is
 // computed from Metal's definition (the Mac2 family GPUs' behaviour), not read back.

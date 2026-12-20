@@ -64,7 +64,7 @@ static struct {
    struct mf_bo twin_bo;                /* onepass: the BGRA copy of dst, RT1 */
    struct mf_job job;
    struct mf_bo foreign[MAX_FOREIGN];
-   uint64_t foreign_gen[MAX_FOREIGN];   /* 2z22b synctrack: content generation sampled (0 = unknown/mixed) */
+   uint64_t foreign_gen[MAX_FOREIGN];   /* synctrack: content generation sampled (0 = unknown/mixed) */
    uint32_t nforeign;
    uint32_t vb_used, param_used;
    uint32_t upload_sm_used, upload_lg_used;
@@ -257,8 +257,8 @@ mfws_init_backend(const struct mf_backend_ops *ops, void *backend, const char *l
    return ok;
 }
 
-/* 2z22b live A/B switches: whole words in /private/tmp/pectin_off (the file the plug-in's own switches
- * use), read again at most every half second. Each word turns one 2z22 change off:
+/* Runtime switches: whole words in /private/tmp/pectin_off (the file the plug-in's own switches
+ * use), read again at most every half second. Each word turns one optimization off:
  *   tilecover  a pass that loads its target loads and stores its draws' whole bounding box again
  *   videofilter  a film's texels each read their own luma and chroma again
  *   onepass    the display's BGRA copy is made by a second job again
@@ -2277,7 +2277,7 @@ wait_all_locked(void)
       wait_slot_locked((g_cur_slot + k) % NSUB);
 }
 
-/* ---- 2z22b clearfold: a clear-only job becomes the clear of the next pass on its target ----
+/* ---- clearfold: a clear-only job becomes the clear of the next pass on its target ----
  * WindowServer clears an offscreen target, renders something else, then draws into the cleared target
  * (load). Submitted as is, the clear is a job of its own (~0.3 ms each, 3 per frame under load). Clear
  * then draws is what a pass with load action CLEAR does, so the clear is held back and the next pass
@@ -2473,7 +2473,7 @@ twin_of(const struct mfws_surface *dst)
 static bool
 begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const float clear_rgba[4])
 {
-   /* 2z22b clearfold: a pass on the held clear's surface starts with that clear (a load becomes it,
+   /* clearfold: a pass on the held clear's surface starts with that clear (a load becomes it,
     * a new clear replaces it); a pass on another part of its BO lets it go first */
    float held[4];
    if (g_pclear.active && same_surface(dst, &g_pclear.dst)) {
@@ -2543,7 +2543,7 @@ begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const flo
    return true;
 }
 
-/* ---- 2z22b synctrack: textures already cache-synced at their current content ----
+/* ---- synctrack: textures already cache-synced at their current content ----
  * A texture the CPU wrote is not GPU-clean (gpu_clean = 0) until the GPU writes it, so every job that
  * samples it cache-synced (cleaned) the whole BO again: the desktop picture, 14-15 MB, once per frame.
  * One clean after the last CPU write is enough. A successful submit cleans each BO it does not mark
@@ -2592,7 +2592,7 @@ synced_record_locked(void)
    }
 }
 
-/* a sampled texture needs no pre-sync: GPU-clean, or already synced at this content (2z22b) */
+/* a sampled texture needs no pre-sync: GPU-clean, or already synced at this content */
 static bool
 tex_clean(const struct mfws_surface *s)
 {
@@ -3392,7 +3392,7 @@ draw_locked(const struct mfws_draw *d)
    }
    if (g_dead)
       return 0;
-   /* 2z22b clearfold: after the switch above (which may just have held a clear back) */
+   /* clearfold: after the switch above (which may just have held a clear back) */
    pclear_check_draw_locked(&d->dst, d->tex, ntex);
    if (g_dead)
       return 0;

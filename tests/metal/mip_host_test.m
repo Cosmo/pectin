@@ -1,9 +1,4 @@
-// Host test of 2g: -generateMipmapsForTexture: is implemented by the blit encoder (no longer the
-// zero-returning forwarder, which left the levels unwritten and the command buffer Completed).
-// Without V3D (this Mac) the GPU kernel cannot run, so the command buffer must end in Error
-// with the reason; a one-level texture is a no-op; after an unreached wait the call is recorded
-// and replayed in order. 2r: 3D textures run kernel pectin_generate_mip3d, cube arrays the 2D kernel
-// per face. The levels themselves are checked on V3D by test_mfcs test_generate_mip.
+// Check mip generation errors and deferred ordering without V3D. A single level needs no work.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
@@ -29,7 +24,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   NSString *why = c.error.localizedDescription ?: @"";
   CHECK(c.status == MTLCommandBufferStatusError && [why containsString:@"generateMipmapsForTexture:"],
         "no V3D: command buffer Error with the reason (status %lu: %s)", (unsigned long)c.status, why.UTF8String);
-  // 3D (2r): the GPU kernel pectin_generate_mip3d, not a refusal of 3D textures; without V3D its
+  // 3D: the GPU kernel pectin_generate_mip3d, not a refusal of 3D textures; without V3D its
   // pipeline cannot be made, so Error with that reason
   MTLTextureDescriptor *t3d = [MTLTextureDescriptor new];
   t3d.textureType = MTLTextureType3D; t3d.pixelFormat = MTLPixelFormatRGBA8Unorm; t3d.width = 8; t3d.height = 8; t3d.depth = 8;
@@ -44,7 +39,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   why = c3.error.localizedDescription ?: @"";
   CHECK(t3 && t3.depth == 8 && c3.status == MTLCommandBufferStatusError && [why containsString:@"pectin_generate_mip3d"] &&
         ![why containsString:@"3D textures:"], "3D: the 3D kernel, no V3D: Error (%s)", why.UTF8String);
-  // cube array (2r): its 12 faces through the 2D kernel
+  // cube array: its 12 faces through the 2D kernel
   MTLTextureDescriptor *tcd = [MTLTextureDescriptor new];
   tcd.textureType = MTLTextureTypeCubeArray; tcd.pixelFormat = MTLPixelFormatRGBA8Unorm; tcd.width = 8; tcd.height = 8;
   tcd.arrayLength = 2; tcd.mipmapLevelCount = 4;

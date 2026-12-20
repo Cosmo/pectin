@@ -14,7 +14,7 @@ kernel void pectin_generate_mip(texture2d<float, access::sample> src [[texture(0
     const float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     dst.write(src.sample(s, uv, level(0.0f)), gid);
 }
-// 3D textures (2r): level l from level l - 1, each texel the trilinear sample of the level above
+// 3D textures: level l from level l - 1, each texel the trilinear sample of the level above
 // at its normalised centre (a 2x2x2 box for even sizes) - bit-exact with Apple's
 // generateMipmapsForTexture: on 3D textures (tests/graphics/mfcs/mip_capture.m, 3d_* cases). Its AIR:
 // mip_air_gen graphics/compiler/mfcs_mip.metal graphics/compiler/mfcs_mip3d_air.h pectin_generate_mip3d MFCS_MIP3D.

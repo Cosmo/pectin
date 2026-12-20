@@ -1374,15 +1374,8 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
             fk.color_fmt[i].swizzle[c] = c;
          if (fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA0 + i))
             fk.cbufs |= 1u << i;
-         /* 8-bit UNorm targets take the colour as 32-bit floats too (2z10). With the 16-bit
-          * float writes Mesa uses, the TLB converted an fp16 value: 0.1f is 0.09998 in fp16,
-          * stored as 25 where Apple's GPUs store 26 (0.1 x 255 = 25.5 rounds up), 0.3f became
-          * 77 only by luck. A value within 0.06 of a half step went either way, so on the Pi
-          * (cand-2z9) ms_fs_read, which weighs the 4 samples a fragment function reads, saw
-          * 1/255 in 3089-3625 of 7680 pixels of 6 cases. With 32-bit writes the TLB converts
-          * the float itself and every covered sample matches Apple's (hw-2z10). Targets that
-          * the tile buffer holds as fp16 (16F, sRGB, 10-bit) keep the 16-bit writes: their
-          * values pass through fp16 there anyway. */
+         /* Write UNorm8 colors as float32 to avoid rounding twice through fp16.
+          * Targets stored as fp16 in the tile buffer can use half-precision writes. */
          if (f32 || uint_ || rt_formats[i] == MF_FORMAT_RGBA8_UNORM || rt_formats[i] == MF_FORMAT_BGRA8_UNORM ||
              rt_formats[i] == MF_FORMAT_R8_UNORM || rt_formats[i] == MF_FORMAT_RG8_UNORM)
             fk.f32_color_rb |= 1u << i;
@@ -1476,7 +1469,7 @@ cs_compile(struct mf_device *dev, nir_shader *vs_bin, uint32_t tex_32bit_mask, s
    ck.base.sampler_is_32b = tex_32bit_mask;
    ck.base.is_last_geometry_stage = true;
    ck.is_coord = true;
-   /* [[point_size]] (2t): into the VPM, where the record's "point size in shaded vertex data"
+   /* [[point_size]]: into the VPM, where the record's "point size in shaded vertex data"
     * makes V3D take it (v3dv_pipeline.c pipeline_populate_v3d_vs_key) */
    ck.per_vertex_point_size = vs_writes_psiz(vs_bin);
    const bool ok = compile_one(dev, vs_bin, &ck.base, cs, 2, "cs", log);
@@ -1566,7 +1559,7 @@ mf_pipeline_compile_fs_targets_cb(struct mf_device *dev, struct nir_shader *fs,
                    nrt ? rt_formats : &none, nrt, ms, inputs_cb, cb_ctx, out, log);
 }
 
-/* ---- layered rendering (2r2) --------------------------------------------------------------
+/* ---- layered rendering --------------------------------------------------------------
  * V3D takes a primitive's layer only from a geometry shader (the GS vertex header, which
  * v3d_nir_lower_io fills from VARYING_SLOT_LAYER, clamping layers past the framebuffer's to 0 -
  * where Apple's GPU puts them too, lay_capture). The vertex function's layer output moves to a
@@ -1688,7 +1681,7 @@ mf_pipeline_compile_layered_vertex(struct mf_device *dev, struct nir_shader *vs,
    lv->data.location = slot;
    lv->data.interpolation = INTERP_MODE_FLAT;
    nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
-   /* [[point_size]] (2t): the GS passes it on (layer_gs_build copies every VS output) */
+   /* [[point_size]]: the GS passes it on (layer_gs_build copies every VS output) */
    const bool psiz = vs_writes_psiz(vs);
 
    nir_shader *gs = layer_gs_build(dev, vs, gs_prim, (unsigned)slot);

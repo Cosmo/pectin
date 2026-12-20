@@ -60,10 +60,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
  * running passes are not held up by it */
 static pthread_mutex_t g_front_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mf_iokit g_kio;
-/* the IOKit backend the device submits through: g_kio (mfcs_init), or the caller's
- * (mfcs_init_backend with mf_iokit_ops); NULL for other backends. Its last_kr / last_job_us
- * describe the last submit (2z6: errors used to print g_kio's, which mfcs_init_backend never
- * touches, so a failed submit in test_mfcs --hw read "kr 0x0"). */
+/* Read errors and timings from the active IOKit backend, which may be supplied by the caller. */
 static struct mf_iokit *g_kio_used;
 static void rp_drain_locked(void);
 static void rp_wait_handle_locked(uint32_t handle);
@@ -180,7 +177,7 @@ static const struct fmt_desc k_formats[] = {
    { 125, F_RGBA32F, 16, 0, 1 },
    { 240, F_GBGR422, 2, 0, 0 }, { 241, F_BGRG422, 2, 0, 0 }, { 53, F_R32UI, 4, 0, 0 },
    { 252, F_D32F, 4, 0, 0 },   { 250, F_D16, 2, 0, 0 },
-   /* (at the end: variant keys hold the index) Geekbench's Path Tracer samples an RGBA8Uint sky */
+   /* Append formats here to keep indices in existing variant keys stable. */
    { 13, F_INT, 1, 0, 0, 1, 8, 0 },    { 14, F_INT, 1, 0, 0, 1, 8, 1 },
    { 23, F_INT, 2, 0, 0, 1, 16, 0 },   { 24, F_INT, 2, 0, 0, 1, 16, 1 },
    { 33, F_INT, 2, 0, 0, 2, 8, 0 },    { 34, F_INT, 2, 0, 0, 2, 8, 1 },
@@ -622,13 +619,8 @@ mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t tex_mask)
       p->exact_tex_mask = tex_mask;
 }
 
-/* Formats whose TMU result is not the exact value (2z8): RGB10A2 and the 16-bit floats return
- * as fp16 and filter in fp16. On the Pi (cand-2z4, hw-2z6pre2) the TMU gave RGB10A2's 2-bit
- * alpha 1/3 and 2/3 as fp16 0.33325 and 0.66650, so the mean of two texels of alpha 1 and 2 came
- * out 0.49988 and a mip level stored alpha 1 where Apple's GPU stores 2 (2.0x the tolerance two
- * levels down: a level is made from the one above); a 32-bit return did not change it (the
- * filtering is the format's). 8-bit formats are exact in fp16; 32-bit floats already take the
- * memory path when filtered. */
+/* The TMU filters RGB10A2 and 16-bit float textures at half precision even with
+ * a 32-bit result. Use the memory path when rounding would propagate through mip levels. */
 static bool
 tmu_inexact_format(const struct fmt_desc *f)
 {
@@ -662,7 +654,7 @@ struct lower_ctx {
    uint32_t tmu_forbidden_mask;       /* bit t = slot t must stay on raw memory (e.g. written in CS) */
    uint32_t max_units;                /* 0 = MF_MAX_DRAW_TEXTURES */
    unsigned tex_mem_base, tex_param_base;
-   /* render stages (2v): levels past 0 of texture slot t come from mip table slot
+   /* render stages: levels past 0 of texture slot t come from mip table slot
     * mip_slot_base + t of the parameter block (RP_MIP_TABLE); *mip_used gets its bit */
    uint32_t *mip_used;
    unsigned mip_slot_base;
@@ -716,7 +708,7 @@ def_is_const_zero(const nir_def *d)
 
 /* Per-mip-level parameters (width, height, pitch, rel_byte_off) for texture slot 't'.
  * Level 0 (or render-stage UBO path) reads the fixed PARAM_TEX slot with offset 0. */
-/* Render stages' mip table (2v): after the parameter slots, per table slot (rp_mip_slot) 16
+/* Render stages' mip table: after the parameter slots, per table slot (rp_mip_slot) 16
  * entries of 16 bytes - levels 0..14 as kernels have them (width, height, pitch, offset from
  * level 0; levels past the texture's last repeat it) and in entry 15 the last level. Filled by
  * mfrp_draw for the slots a variant uses. */
@@ -973,7 +965,7 @@ tex_compare(nir_builder *b, const struct lower_ctx *lc, nir_def *v)
 }
 
 /* Images of texture slot 't': at level 0 (params) and at level 'lod' (a 3D texture halves its
- * depth per level, arrays and cubes keep their count). Render stages: from the mip table (2v). */
+ * depth per level, arrays and cubes keep their count). Render stages: from the mip table. */
 static nir_def *
 tex_layers(nir_builder *b, const struct lower_ctx *lc, unsigned t, bool is_3d, nir_def *lod)
 {
@@ -1128,11 +1120,8 @@ cube_fetch(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f,
    return tex_compare(b, lc, fetch_at(b, lc, f, t, x, y, n, pitch, layer_off(b, base_off, face, n, pitch)));
 }
 
-/* Texel (x, y) of face 'face' where x or y may be one texel off the face (bilinear taps): Apple
- * GPUs filter across cube edges (seamless). A tap off one edge reads the texel of the adjacent
- * face its centre's direction falls in; a tap off a corner reads the corner texel of the X face
- * among the three faces there (measured, tests/mfcs/tex_capture.m; 2r: so for 16-bit float and
- * depth formats - 8-bit formats average the three corner texels, cube_tap) */
+/* For seamless cube filtering, map taps beyond one edge to the adjacent face.
+ * For float and depth formats, a corner tap uses the X face. */
 static nir_def *
 cube_tap_x(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, unsigned t, nir_def *face,
            nir_def *x, nir_def *y, nir_def *n, nir_def *pitch, nir_def *base_off)
@@ -1165,10 +1154,7 @@ cube_tap_x(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f,
                     cube_fetch(b, lc, f, t, f2, x2, y2, n, pitch, base_off));
 }
 
-/* 8-bit unorm formats: Apple GPUs make a tap off a cube corner the mean of the three texels at
- * that corner (the face's corner texel and its neighbours across the two edges); 16-bit float
- * and depth formats read the X face's (2r, measured with tt_capture: RGBA8 samples 0 of 1280
- * pixels off by more than 2.5/255 this way, 30 the other way; RGBA16F 0 the X-face way) */
+/* For 8-bit normalized textures, average the three corner texels instead. */
 static bool
 cube_corner_mean(const struct fmt_desc *f)
 {
@@ -1193,9 +1179,7 @@ cube_tap(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, u
    return nir_bcsel(b, corner, nir_fmul_imm(b, m, 1.0 / 3.0), v);
 }
 
-/* Linear cube filtering and gathers place the taps at texel coordinates with 8 fractional bits
- * (Apple GPUs, measured with tt_capture: RGBA16F cube samples move from 2.4e-3 to 2e-4 of Apple's,
- * gathers near a texel centre pick Apple's four texels) */
+/* Cube gathers and linear filtering use eight fractional bits for texel positions. */
 static nir_def *
 cube_snap(nir_builder *b, nir_def *u)
 {
@@ -1497,18 +1481,8 @@ sample_levels(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr *t
    return l1 ? nir_flrp(b, c0, sample_any(b, lc, tex, f, t, s, coord, linear, l1, off), frac) : c0;
 }
 
-/* Sampling with Metal's LOD rules (2v; measured on Apple's GPU, r2u/lod.m, lod2.m, lod3.m):
- *  - lod: the level asked for (level()), else the implicit LOD (fragment functions; kernels have
- *    no derivatives: 0) plus bias();
- *  - then max(lod, min_lod_clamp), then the sampler's lodMinClamp and lodMaxClamp, in that order
- *    (a maximum below the minimum wins);
- *  - the minification filter where that LOD is above 0, magnification else - samplers that are
- *    not mipmapped too, which sample level 0 at any LOD;
- *  - mip filter nearest: level ceil(lod - 0.5) (1.5 -> 1); linear: between floor(lod) and the next
- *    level; levels past the texture's last sample the last one.
- * Before 2v this path sampled level 0 for implicit LODs and bias, dropped min_lod_clamp and the
- * sampler's clamps, and filtered explicit levels with the magnification filter.
- * Anisotropic filtering is not done here: this path samples isotropically. */
+/* Apply the shader minimum before the sampler clamps. The maximum wins if the bounds cross.
+ * For nearest mip filtering, exact half-level ties select the lower level. */
 static nir_def *
 sample_filtered(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr *tex, const struct fmt_desc *f,
                 unsigned t, const struct sampler_key *s, nir_def *coord, bool is_1d)
@@ -1541,12 +1515,7 @@ sample_filtered(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr 
          l0 = nir_f2u32(b, fl);
          l1 = nir_iadd_imm(b, l0, 1);
          frac = nir_fsub(b, lc_, fl);
-         /* an explicit LOD's fraction floored to 1/64, as Apple's GPUs blend two levels (2z8;
-          * measured: probes-2z7/lodfrac.m, LOD i/4096 between a level of 0 and one of 255 steps
-          * at every 64th i). The exact fraction was up to 1/64 of the step between levels off
-          * (Pi, cand-2z4: tt_samp_2da linear_miplinear 1.63x the tolerance; matches with this).
-          * Not for implicit LODs: Apple's derivative LOD is not floored that way (flooring it
-          * made tt_fs_imp_2da 1.68x on the Pi) */
+         /* Quantize explicit mip blends to 1/64. Derivative-based LODs use the full fraction. */
          if (tex->op == nir_texop_txl)
             frac = nir_fmul_imm(b, nir_ffloor(b, nir_fmul_imm(b, frac, 64.0)), 1.0 / 64.0);
       }
@@ -1665,23 +1634,9 @@ swz_apply(nir_builder *b, nir_def *res, uint32_t app, bool integer)
 
 static const struct sampler_key *smp_key(struct lower_ctx *lc, unsigned s);
 
-/* Linear filtering's sub-texel position, as Apple's GPUs take it: rounded to 1/256 of a texel
- * (half up). V3D's TMU truncates it to 1/256, so its weights are up to 1/256 short of Apple's
- * (0.5 became 127/256, 2/3 170/256 where Apple has 128 and 171: generateMipmaps of 16-bit float
- * and 10-bit textures and linear samples of every format differed by up to 1/256 of the step
- * between texels on the Pi, 2z2 hardware run). Measured on this Mac (q/subtexel/st.m): the weight
- * steps at (x - 0.5) * 256 = k + 0.5; nearest picks are not rounded (they change exactly at the
- * texel edge). So linear samples get half a 1/256 step added to their coordinate - then V3D's
- * truncation rounds as Apple does: 1/512 of a texel of the level sampled (the base level, or for
- * an explicit LOD its level), 1/512 of a pixel for pixel coordinates. A sampler that filters
- * linearly in one direction only is left alone (the level decides which filter applies). */
-/* The LOD fraction of a linear mip blend as Apple's GPUs take it (2z8): floored to 1/64.
- * Measured on this Mac (probes-2z7/lodfrac.m: explicit LOD i/4096 between a level of 0 and one of
- * 255): the blend steps exactly at every 64th i. V3D's TMU takes a finer fraction: the same
- * probe on the Pi (test_mfcs run with probes-2z7's AIR, hw-2z6pre3) had 3072 of the 4097 LODs
- * more than 0.5/255 off Apple's without this, 32 with it. So the explicit
- * LOD is clamped to the sampler's range and floored to 1/64 here; V3D's own clamp then leaves it
- * as it is. Implicit LODs are the TMU's own. */
+/* V3D truncates linear filter weights to eight fractional bits. Bias by half a step
+ * at the sampled level to round to nearest. Nearest sampling must keep exact texel edges. */
+/* Clamp before rounding explicit LODs down to a multiple of 1/64. */
 static void
 tmu_quantise_lod(nir_builder *b, nir_tex_instr *t, const struct sampler_key *s)
 {
@@ -1713,12 +1668,7 @@ tmu_round_subtexel(nir_builder *b, nir_tex_instr *t, const struct sampler_key *s
       b->cursor = nir_before_instr(&t->instr);
       const int li = t->op == nir_texop_txl ? nir_tex_instr_src_index(t, nir_tex_src_lod) : -1;
       if (li < 0 && s->mip) {
-         /* an implicit LOD whose level the sampler's clamps decide (2z8): lodMinClamp >=
-          * lodMaxClamp pins the LOD to lodMaxClamp, and a range inside one level does too. The
-          * rounding is then for that level's texels, not the base level's (Pi: tt_fs_imp
-          * miplinear_min3_max1, which samples level 1 only, went from 5 values off and 1.36x
-          * the tolerance (cand-2z4) to 1 value at 1.11x (hw-2z6pre3)). Other implicit
-          * LODs keep the base level's (the level is known only to the TMU). */
+         /* When the sampler clamps force one mip level, round in texels of that level. */
          const float lmin = fmaxf(smp_lod_min_f(s), 0.0f), lmax = fmaxf(smp_lod_max_f(s), 0.0f);
          int lv0, lv1;
          if (s->mip == 1) {
@@ -1733,12 +1683,7 @@ tmu_round_subtexel(nir_builder *b, nir_tex_instr *t, const struct sampler_key *s
             size = nir_imax(b, nir_ishr_imm(b, size, lv0 < 15 ? lv0 : 15), nir_imm_int(b, 1));
       }
       if (li >= 0 && s->mip) {
-         /* the level an explicit LOD samples (the finer one of a linear mip blend): the LOD in
-          * the sampler's clamps (lodMinClamp, then lodMaxClamp: hi wins, smp_key_lod), rounded
-          * to the nearest level for a nearest mip filter, else its floor (2z3 hardware run: the
-          * unclamped floor took level 3 for tt_lod_*_min3_max1, which samples level 1, and level
-          * 1 for mipnearest_1_5to2_5 - a bias for the wrong texel size, up to 2.8x the
-          * tolerance). V3D clamps the level to the texture's levels; so does the size here. */
+         /* Use the clamped level for nearest sampling and the finer level for a linear blend. */
          nir_def *lod = t->src[li].src.ssa;
          lod = nir_fmax(b, lod, nir_imm_float(b, smp_lod_min_f(s)));
          lod = nir_fmin(b, lod, nir_imm_float(b, smp_lod_max_f(s)));
@@ -1778,7 +1723,7 @@ rp_tmu_try(nir_builder *b, struct lower_ctx *lc, nir_tex_instr *t, const struct 
    if (nir_tex_instr_src_index(t, nir_tex_src_offset) >= 0)
       return false;
    /* min_lod_clamp: the TMU's minimum LOD is sampler state, this one is per sample - the memory
-    * path applies it (2v) */
+    * path applies it */
    if (nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0)
       return false;
    unsigned skey = 0xff;
@@ -4210,7 +4155,7 @@ decode_inline_sampler(uint64_t bits, struct sampler_key *k)
    k->normalized = !((bits >> 15) & 1);
    k->border = (bits >> 56) & 3;
    k->addr_r = addr[(bits >> 6) & 7];
-   /* compare_func (bits 16-19, measured with this Mac's Metal compiler: 1 less, 2 less_equal,
+   /* compare_func (bits 16-19, measured with the host Mac's Metal compiler: 1 less, 2 less_equal,
     * 3 greater, 4 greater_equal, 5 equal, 6 not_equal, 7 always, 8 never = the default) as
     * MTLCompareFunction (0 never, 1 less, 2 equal, 3 less_equal, 4 greater, 5 not_equal,
     * 6 greater_equal, 7 always) */
@@ -4220,7 +4165,7 @@ decode_inline_sampler(uint64_t bits, struct sampler_key *k)
     * glass_background_* (LOD log2 of the blur radius) 2 */
    k->mip = (bits >> 13) & 3;
    /* max_anisotropy(n) is n - 1 in bits 20-23, lod_clamp(min, max) half floats in bits 24-39 and
-    * 40-55 (measured with this Mac's Metal compiler: defaults 1, 0 and 65504) */
+    * 40-55 (measured with the host Mac's Metal compiler: defaults 1, 0 and 65504) */
    smp_key_lod(k, _mesa_half_to_float((uint16_t)(bits >> 24)), _mesa_half_to_float((uint16_t)(bits >> 40)),
                (unsigned)((bits >> 20) & 15) + 1);
 }
@@ -4312,15 +4257,9 @@ wrap_bo(struct mf_bo *bo, uint32_t handle, uint32_t va)
    return wrap_bo_ex(bo, handle, va, ~0u, false, false);
 }
 
-/* run a dispatch in slices of about CS_SLICE_US. The kernel driver stops a compute job after 500 ms (and
- * resets the GPU), and one job at a time uses the compute queue, so a long one also holds up the desktop. Apple's
- * GPUs have no such limit that applications know of: Geekbench's Super Resolution runs convolutions of over 0.5 s.
- * The time of a workgroup is measured per variant; before it is known, and whenever slices take longer than
- * expected, the next one is small. A slice never grows more than 8 times over the one before it.
- * where every thread loops for as long as its data says, earlier jobs tell nothing about the next one
- * (Path Tracer's shadow rays: 1.8 ms for an empty scene, then 1.6 s for the same number of groups). Large jobs of
- * such a shader always start with a small slice, go on in eighths at most, and no slice is longer than
- * CS_SAFE_US at the highest cost ever seen. */
+/* Split long dispatches to keep the shared compute queue responsive and avoid the
+ * 500 ms GPU watchdog. For data-dependent loops, bound slice size using the peak
+ * workgroup cost because an earlier slice may have done much less work. */
 #define CS_SAFE_US 200000.0f
 #define CS_UNEVEN_THREADS (256u * 1024u)
 static bool
@@ -4332,7 +4271,7 @@ cs_run_sliced(struct variant *v, struct mf_compute_dispatch *d, uint64_t *us, un
    d->all_y = ny;
    d->all_z = nz;
    uint64_t done = 0, last = 0;
-   float top = 0;   /* the dearest group of this job */
+   float top = 0;   /* peak time per workgroup */
    *us = 0;
    *slices = 0;
    while (done < all) {
@@ -4350,8 +4289,7 @@ cs_run_sliced(struct variant *v, struct mf_compute_dispatch *d, uint64_t *us, un
          want = 1;
       if (want > 1u << 22)
          want = 1u << 22;
-      /* a box from 'done' on: part of a row, whole rows of a layer, or whole layers; the
-       * hardware takes at most 65,535 in each direction (Geekbench's Photo Filter asks for 1,048,576) */
+      /* Each axis is limited to 65,535 groups. Split at row and layer boundaries. */
       const uint32_t x = (uint32_t)(done % nx), y = (uint32_t)(done / nx % ny), z = (uint32_t)(done / nx / ny);
       d->base_x = x;
       d->base_y = y;
@@ -4384,8 +4322,7 @@ cs_run_sliced(struct variant *v, struct mf_compute_dispatch *d, uint64_t *us, un
       }
       const uint64_t t = rp_last_job_us();
       const float per = (float)(t > 81 ? t - 80 : 1) / (float)n;   /* (submitting takes about 80 us) */
-      /* Groups of one job can cost very different times (Geekbench's Path Tracer: rays that hit nothing, then
-       * ones that cross the whole scene), so a cheap stretch must not make the next slice long. */
+      /* Raise the cost estimate immediately, but lower it only after the entire dispatch. */
       if (per > v->us_per_wg)
          v->us_per_wg = per;
       if (per > top)
@@ -4809,7 +4746,7 @@ rp_lower_base_vertex(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
-/* [[point_size]] in a point draw (2t), as Apple's GPUs draw it (tests/mfcs/pt_capture.m): sizes
+/* [[point_size]] in a point draw, as Apple's GPUs draw it (tests/mfcs/pt_capture.m): sizes
  * from 511 up, +inf and NaN make 511-pixel points; sizes below 1/16 (0 and negative ones) make
  * none. V3D takes the size from the VPM as it is, after the compiler's clamp to at least 1
  * (vir.c: nir_lower_point_size(1, 0)), so the clamp at the top is made here and a point too
@@ -4956,11 +4893,11 @@ struct vertex_bindings {
 };
 
 struct rp_key {
-   /* a vertex function writing [[render_target_array_index]] (2r2): 1 + the MF_GS_PRIM_* class of
+   /* a vertex function writing [[render_target_array_index]]: 1 + the MF_GS_PRIM_* class of
     * the draw's primitives, which the layer geometry shader takes in; 0: no geometry shader */
    uint8_t layer_prim;
    /* a point draw whose vertex function writes [[point_size]] or whose fragment function reads
-    * [[point_coord]] (2t): rp_lower_point_size, FS compiled with is_points */
+    * [[point_coord]]: rp_lower_point_size, FS compiled with is_points */
    uint8_t points;
    uint32_t raster_fragment_mask;
    struct vertex_bindings vertex;
@@ -5015,7 +4952,7 @@ struct mfrp_pipeline {
    uint32_t nvariants;
    uint32_t refs;                /* the application's + one per queued compile */
    bool destroyed;               /* the application released it */
-   /* 2z5, defer_translation: the AIR is translated on a compile thread (xlate under lock; the
+   /* defer_translation: the AIR is translated on a compile thread (xlate under lock; the
     * stages, attributes and texture masks are read only once it is RP_X_DONE). ddesc is the
     * description kept for it, with its own copies of the names and constants. Such pipelines
     * with the same description are shared (share_key, app_refs: the creators still holding it). */
@@ -5222,16 +5159,16 @@ rp_constants(const struct mfcs_constants *in, struct mf_air_constants *out)
    return out;
 }
 
-/* 2z5: deferred pipelines with the same description (mfrp_pipeline_desc.defer_translation) */
+/* deferred pipelines with the same description (mfrp_pipeline_desc.defer_translation) */
 static pthread_mutex_t g_rp_share_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mfrp_pipeline *g_rp_share;
-/* 2z5: counters (mfrp_debug_counts) and the compile thread limit (mfrp_set_compile_threads) */
+/* counters (mfrp_debug_counts) and the compile thread limit (mfrp_set_compile_threads) */
 static uint64_t g_rp_ntranslations, g_rp_ncompiles;
 static unsigned g_rp_thread_limit;
 
 /* The AIR of both stages translated into the pipeline's NIR templates, and what the draws need
  * from them (attributes, texture masks); false + err if it does not translate or does not fit the
- * pipeline. Runs in mfrp_pipeline_create, or on a compile thread for defer_translation (2z5). */
+ * pipeline. Runs in mfrp_pipeline_create, or on a compile thread for defer_translation. */
 /* One entry per linked pair of QuartzCore stages. Never store pointers,
  * Metal resources or unresolved descriptor addresses. Only the deferred
  * (WS) path uses this cache. All sizes covered by the payload checksum. */
@@ -5509,7 +5446,7 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    memcpy(p->layout, d->layout, sizeof(p->layout));
 
    if (d->defer_translation) {
-      /* 2z5: translated on a compile thread (mfrp_draw_ready queues it again if it is cancelled) */
+      /* translated on a compile thread (mfrp_draw_ready queues it again if it is cancelled) */
       if (d->vs_linked_count || d->fs_linked_count) {
          snprintf(err, err_size, "linked functions are not taken with deferred translation");
          free(p);
@@ -5538,7 +5475,7 @@ mfrp_pipeline_destroy(struct mfrp_pipeline *p)
    if (!p)
       return;
    if (p->share_key) {
-      /* a shared deferred pipeline (2z5): released when its last creator releases it */
+      /* a shared deferred pipeline: released when its last creator releases it */
       pthread_mutex_lock(&g_rp_share_lock);
       pthread_mutex_lock(&p->lock);
       const bool last = --p->app_refs == 0;
@@ -5687,9 +5624,7 @@ rp_thread_start(pthread_t *t, void *(*fn)(void *), void *arg, bool detached)
    if (detached)
       pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0);
    else
-      /* a compile's helper threads (coordinate / vertex shader) at its own QoS: a background
-       * compile stays background (2z5; they used to start at the default QoS, ahead of
-       * WindowServer's own work) */
+      /* Inherit the compile thread’s QoS so helpers cannot outrank WindowServer. */
       pthread_attr_set_qos_class_np(&attr, qos_class_self(), 0);
    if (detached)
       pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -5843,7 +5778,7 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    ms.clip_distances = vs->info.clip_distance_array_size;
 
    if (key->layer_prim) {
-      /* layered (2r2): the coordinate and vertex shaders are compiled for the layer geometry
+      /* layered: the coordinate and vertex shaders are compiled for the layer geometry
        * shader that is made from the vertex outputs and the FS's inputs, after the FS */
       const uint64_t tf = rp_now_us();
       if (!mf_pipeline_compile_fs_targets_cb(&g_dev, fs, p->nattrs, p->attr_comps, p->rt_fmt, p->nrt, v->tex32, &ms,
@@ -6056,7 +5991,7 @@ rp_compile_worker(void *arg)
       struct rp_variant *v = j->v;
       free(j);
       if (!v) {
-         /* a deferred pipeline's translation (2z5) */
+         /* a deferred pipeline's translation */
          pthread_mutex_lock(&p->lock);
          const bool tmine = p->xlate == RP_X_QUEUED && !p->destroyed;
          if (tmine)
@@ -6125,7 +6060,7 @@ rp_queue_compile(struct mfrp_pipeline *p, const struct rp_key *key)
       logf_("mfrp: %s: no compile thread, compiled at its first draw", p->name);
 }
 
-/* ---- deferred translation (2z5) ------------------------------------------------ */
+/* ---- deferred translation ------------------------------------------------ */
 
 /* Queues the translation of deferred pipeline p (RP_X_PENDING) on the compile threads. */
 static void
@@ -6472,11 +6407,7 @@ mfrp_debug_counts(uint64_t *translations, uint64_t *compiles, uint32_t *queued, 
 static void
 rp_predict_prim(const struct mfrp_pipeline *p, struct rp_key *key)
 {
-   /* points only when the pipeline says so (inputPrimitiveTopology): QuartzCore's generic
-    * functions write [[point_size]] and read [[point_coord]] and are drawn as triangles. A wrong
-    * guess compiles a variant no draw uses (20 s for the larger QuartzCore fragment functions on
-    * this Mac) and makes mfrp_draw_ready answer "not ready" until it is done (2t predicted points
-    * from the functions alone) */
+   /* Use the declared topology. QuartzCore triangle shaders can also access point attributes. */
    const bool points = p->topology_class == 1;
    /* as mfrp_draw keys a draw of that primitive */
    key->points = points && (p->vs.info.writes_point_size || p->fs.info.reads_point_coord);
@@ -6510,7 +6441,7 @@ mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size)
       snprintf(err, err_size, "draw without a pipeline");
       return -1;
    }
-   /* a deferred pipeline (2z5): translated on a compile thread first */
+   /* a deferred pipeline: translated on a compile thread first */
    pthread_mutex_lock(&p->lock);
    const int xs = p->xlate;
    if (xs == RP_X_FAILED)
@@ -6644,7 +6575,7 @@ struct mfrp_pass {
    struct mf_rt_target rts[MFRP_MAX_RTS];
    uint32_t nrt;
    uint32_t samples;               /* 1, or 4: 4x tile buffer (mf_job.msaa), attachments in V3D's sample layout */
-   uint32_t layers;                /* layered pass (2r2): 1, or renderTargetArrayLength */
+   uint32_t layers;                /* layered pass: 1, or renderTargetArrayLength */
    struct mf_surface resolve_surf[MFRP_MAX_RTS];   /* resolve textures (bo NULL: none) */
    bool zs_on;
    enum mf_format zs_fmt;
@@ -6653,7 +6584,7 @@ struct mfrp_pass {
    struct mf_zs_target zs[2];   /* depth and stencil, independently loaded and stored */
    struct mf_bo *zs_scratch[2];
    uint32_t njobs, draws_done;
-   uint32_t barriers;              /* jobs ended by mfrp_pass_barrier (2y) */
+   uint32_t barriers;              /* jobs ended by mfrp_pass_barrier */
    void (*prepare_split)(void *);
    void *prepare_ctx;
    /* These refer to pass-owned arena uploads or client BO wrappers, never
@@ -6758,9 +6689,7 @@ rp_bo_take_locked(uint32_t size, bool need_map, const char *tag)
       struct mf_bo *b = g_rp_bo_pool[i];
       if (!b || b->size < size)
          continue;
-      /* Segregate CPU-mapped (mfrp_upload) and unmapped GPU-only (mfrp_tex/mfrp_zs)
-       * BOs so an unmapped BO is never handed to a CPU caller and a mapped BO does
-       * not defeat D4 cache-sync skipping on GPU-only paths. */
+      /* Keep GPU-only buffers unmapped so the kernel can skip cache maintenance. */
       if ((b->map != NULL) != need_map)
          continue;
       /* Accept exact match or up to 2x requested size to avoid memory bloat */
@@ -6816,10 +6745,7 @@ rp_bo_give_locked(struct mf_bo *bo)
  * across passes and frames with 0 TFU copies and 0 dc civac on cache hit.
  * Always called with g_lock held.
  * ------------------------------------------------------------------------ */
-/* 2z5: 64 entries (was 16). A WindowServer frame with its render pipelines from AIR (2m) samples
- * about two dozen distinct textures; with 16 entries LRU evicted each shadow before the next
- * frame came back to it, so every frame made a TFU copy of every texture (live 2z4: h=2 m=22 per
- * frame, 130-320 ms of shadow copies). The byte limit below still bounds the memory. */
+/* Keep enough shadows for reuse across WindowServer frames. Eviction forces another TFU copy. */
 #define RP_SHADOW_CACHE_MAX       64u
 #define RP_SHADOW_CACHE_MAX_BYTES (128u * 1024u * 1024u)
 
@@ -7840,9 +7766,7 @@ rp_split(struct mfrp_pass *ps, enum mf_rp_end reason, char *err, size_t err_size
    mf_perf_record_mfrp(mf_perf_now_ns() - t0, &ps->job, reason, 0);
    ps->gpu_us += rp_last_job_us();
    ps->draws_done += draws;
-   /* Invalidate cached shadows of any colour target this job wrote: a split job stores every
-    * target, whatever the pass's own store action (2y: before, only targets the pass stores at
-    * its end, so a texture copy of a DontCare target made before a barrier stayed in use) */
+   /* Splitting a pass stores all targets, even those discarded at the end of the pass. */
    for (uint32_t i = 0; i < ps->nrt; i++)
       if (ps->rts[i].surf.bo)
          shadow_cache_invalidate_locked(ps->rts[i].surf.bo->handle, ps->output.sid);
@@ -8295,7 +8219,6 @@ rp_sampler_state(struct mf_texture_binding *tb, const struct sampler_key *k)
    tb->border = k && (k->addr_s == MFCS_ADDR_CLAMP_BORDER || k->addr_t == MFCS_ADDR_CLAMP_BORDER) && k->border < 3
                    ? border[k->border] : RP_BORDER_0000;
    tb->mip_filter = k ? (k->mip < 3 ? k->mip : 0) : 1;
-   /* 2v: the LOD clamps and anisotropy (before: 0 .. 15 and none whatever the sampler said) */
    tb->min_lod = k ? k->lod_min : 0;
    tb->max_lod = (uint16_t)(k ? SMP_LOD_TOP - k->lod_max_c : SMP_LOD_TOP);
    tb->max_aniso = k ? k->aniso : 0;
@@ -8308,13 +8231,8 @@ static void
 rp_canonical_key(const struct mfrp_pipeline *p, struct rp_key *key)
 {
    const struct fmt_desc *rgba16f = fmt_lookup(115);
-   /* The draw's bindings decide whether a slot the shader would let the TMU take really goes
-    * there (rp_tmu_try): a format the TMU cannot sample (RGBA16Unorm …) or a 32-bit float
-    * texture with a linear filter stays on the memory path, which compiles the format, the
-    * swizzle and the whole sampler in - those slots, and the samplers used with them, keep their
-    * full keys. (Before, they were keyed by class: fragment samples of RGBA16Unorm lost their
-    * address modes and filter and RGBA32Float linear samples their swizzle and borders - 2z3
-    * hardware run, swz frag_rgba16_* and frag_rgba32f_*_s1/s2, up to 248x the tolerance.) */
+   /* Memory sampling compiles the format, swizzle and sampler into the shader.
+    * Retain full keys for these bindings, including unsupported TMU formats and linear float32 reads. */
    uint32_t mem_tex = 0, mem_smp = 0;
    for (unsigned t = 0; t < MFCS_MAX_TEXTURES; t++) {
       if (!(p->fs.tmu_tex_mask & (1u << t)) || !key->fs_tex[t])
@@ -8358,12 +8276,8 @@ rp_canonical_key(const struct mfrp_pipeline *p, struct rp_key *key)
                used_32 = true;
          }
       struct sampler_key *k = &key->fs_smp[s];
-      /* the filter stays in the key: a linear one gets the sub-texel rounding in the shader
-       * (tmu_round_subtexel; 2z3 hardware run: fragment samples of 8-bit and 16-bit float
-       * textures were still truncated, swz frag_* up to 1.43x the tolerance, because the class
-       * key had dropped it), and 32-bit float textures are refused linear filtering at
-       * compile time; for an explicit LOD the mip filter and LOD clamps pick the level whose
-       * texel size it rounds to */
+      /* The filter controls subtexel rounding. Explicit LODs also need the mip filter
+       * and clamps to determine the texel size at the sampled level. */
       (void)used_32;
       const struct sampler_key c = { .used = k->used, .normalized = k->normalized,
                                      .min_linear = k->min_linear, .mag_linear = k->mag_linear,
@@ -8478,7 +8392,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
        * stack table would do; the upload arena keeps it simple */
       ubos = calloc(RP_NUM_UBOS, sizeof(*ubos));
       offs = calloc(RP_NUM_UBOS, sizeof(*offs));
-      /* the mip table up to the last slot the variant reads (2v) */
+      /* the mip table up to the last slot the variant reads */
       const uint32_t nslots = v->mip_used ? 32u - (uint32_t)__builtin_clz(v->mip_used) : 0;
       const uint32_t pbytes = nslots ? RP_MIP_TABLE + nslots * RP_MIP_SLOT_BYTES : RP_PARAM_BYTES;
       uint8_t *pb = rp_alloc(ps, pbytes, &tb, &toff);
@@ -8673,8 +8587,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
                snprintf(err, err_size, "%s: vertex buffer %u is not bound", p->name, bi);
                goto out_free;
             }
-            /* a dynamic layout: the binding's attributeStride (2w; before, 0xffffffff from
-             * MTLBufferLayoutStrideDynamic went to the attribute record) */
+            /* Resolve dynamic strides from the binding before emitting the attribute record. */
             vb->stride = p->layout[bi].stride == MFRP_STRIDE_DYNAMIC ? bb->attr_stride : p->layout[bi].stride;
             if (s == 0)
                g_last_vb_stride = vb->stride;

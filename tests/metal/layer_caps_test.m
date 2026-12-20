@@ -1,6 +1,4 @@
-// Host check (1c): a real CAMetalLayer on the bundle's device (alloc only, no V3D): nextDrawable gives
-// a drawable whose texture is the device's IOSurface texture, -presentDrawable: + -commit present that
-// real CAMetalDrawable; plus C4 descriptor refusals and G1-G8 answers for an application.
+// Check drawable presentation, descriptor validation and device capabilities without V3D.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -34,30 +32,30 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     [(id<MTLCommandBuffer>)cb commit];
     CHECK(gPresents == 1, "presented by commit (CAMetalDrawable -present called %d time)", gPresents);
   }
-  // --- C4 refusals (application)
+  // Unsupported application descriptors
   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:YES];
   id ok2d = [dev newTextureWithDescriptor:td];
   CHECK(ok2d && [ok2d mipmapLevelCount] == 7, "2D BGRA8 with mipmaps made (%lu levels)", (unsigned long)[ok2d mipmapLevelCount]);
   td.textureType = MTLTextureType2DArray; td.arrayLength = 4;
-  id arr = [dev newTextureWithDescriptor:td];   /* 2o: made with its type (was refused before 2o) */
-  CHECK(arr && [arr textureType] == MTLTextureType2DArray && [arr arrayLength] == 4, "2D array made (2o)");
+  id arr = [dev newTextureWithDescriptor:td];
+  CHECK(arr && [arr textureType] == MTLTextureType2DArray && [arr arrayLength] == 4, "2D array made");
   MTLTextureDescriptor *cube = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm size:32 mipmapped:NO];
   id cb = [dev newTextureWithDescriptor:cube];
-  CHECK(cb && [cb textureType] == MTLTextureTypeCube, "cube made (2o)");
+  CHECK(cb && [cb textureType] == MTLTextureTypeCube, "cube made");
   MTLTextureDescriptor *ms = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
   ms.textureType = MTLTextureType2DMultisample; ms.sampleCount = 4;
-  CHECK([dev newTextureWithDescriptor:ms] != nil, "4x multisample made (2q)");
+  CHECK([dev newTextureWithDescriptor:ms] != nil, "4x multisample made");
   MTLTextureDescriptor *bc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA width:64 height:64 mipmapped:NO];
   CHECK([dev newTextureWithDescriptor:bc] == nil, "BC1 refused");
   MTLTextureDescriptor *yp = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500 width:64 height:64 mipmapped:NO];
   CHECK([dev newTextureWithDescriptor:yp] == nil, "2-plane Y'CbCr without an IOSurface refused");
   MTLTextureDescriptor *d32 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:64 height:64 mipmapped:NO];
   CHECK([dev newTextureWithDescriptor:d32] != nil, "Depth32Float made");
-  // --- G1-G8 (application answers)
+  // Application feature queries
   CHECK([dev supportsFamily:MTLGPUFamilyCommon1] && ![dev supportsFamily:MTLGPUFamilyCommon2] && ![dev supportsFamily:MTLGPUFamilyCommon3] &&
         ![dev supportsFamily:MTLGPUFamilyMac2] && ![dev supportsFamily:MTLGPUFamilyApple1] && ![dev supportsFamily:MTLGPUFamilyMetal3], "families: Common1 only");
   CHECK(![dev supportsFeatureSet:10000], "macOS_GPUFamily1_v1 NO");
-  CHECK([dev supportsTextureSampleCount:1] && [dev supportsTextureSampleCount:4] && ![dev supportsTextureSampleCount:2], "sample counts: 1 and 4 (2q)");
+  CHECK([dev supportsTextureSampleCount:1] && [dev supportsTextureSampleCount:4] && ![dev supportsTextureSampleCount:2], "sample counts: 1 and 4");
   CHECK([(id<MTLDevice>)dev argumentBuffersSupport] == MTLArgumentBuffersTier1, "argument buffers Tier 1");
   CHECK(![(id<MTLDevice>)dev supports32BitFloatFiltering] && ![(id<MTLDevice>)dev supports32BitMSAA], "no 32-bit float filtering, no 32-bit MSAA");
   printf(fails ? "FAILED: %d\n" : "PASSED\n", fails);

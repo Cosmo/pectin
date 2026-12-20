@@ -1,4 +1,4 @@
-// Host test of 2f: PectinV3DLibrary (the library WindowServer gets) makes Core Animation's
+// PectinV3DLibrary (the library WindowServer gets) makes Core Animation's
 // backdrop capture kernel the way Core Animation asks for it - MTLFunctionDescriptor with
 // name backdrop_capture_compute_tile_lph, specializedName Kbdsd_TimgXhu_Isrc and named +
 // indexed function constants - and keeps what the AIR pipeline needs: the specialised name

@@ -1,4 +1,4 @@
-// Host test of 2m: what this host can check of WindowServer's AIR render path without V3D.
+// WindowServer AIR pipeline tests without V3D.
 // A library tagged as QuartzCore's or SkyLight's passes its origin to every function made from it
 // (newFunctionWithName:, constants, MTLFunctionDescriptor), so a pipeline takes the functions' AIR
 // from that metallib; the WindowServer render encoder carries the AIR pass state and ends cleanly

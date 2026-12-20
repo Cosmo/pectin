@@ -1,9 +1,4 @@
-// Host test of 2k: the blit copies run on V3D (kernel pectin_copy_bytes), not as CPU memcpy - buffer
-// to buffer below the TFU's large aligned blocks, and every texture copy (to a texture, from and to a
-// buffer, any level). Without V3D (this Mac) they cannot run: the command buffer ends in Error with
-// the reason and the destination is untouched. Regions Metal does not allow are errors with their
-// reason; empty regions do nothing; after an unreached wait a copy is recorded and replayed. The
-// bytes themselves are checked on V3D by test_mfcs test_copy_bytes.
+// Check copy validation and command buffer errors without V3D.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>

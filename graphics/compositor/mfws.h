@@ -197,7 +197,7 @@ struct mfws_surface {
    uint8_t gpu_clean;         /* 1 = no CPU writes since last V3D write/sync (skip pre-sync) */
    uint8_t no_post_sync;      /* 1 = WindowServer will not read on CPU next (skip post-sync) */
    uint64_t gen;              /* textures: content generation (changes on every CPU or GPU write; 0 = unknown).
-                               * 2z22b: once a submit has cache-synced the BO at this generation, later jobs
+                               * once a submit has cache-synced the BO at this generation, later jobs
                                * treat it as GPU-clean until the generation changes */
 };
 

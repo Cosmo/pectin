@@ -1,4 +1,4 @@
-// Host test of the GPU bundle's app-Metal object code (1c): loads the built bundle's arm64 slice
+// Host test of the GPU bundle's app-Metal object code: loads the built bundle's arm64 slice
 // into this process (its only constructor installs crash handlers) and drives
 // PectinV3DEvent / PectinV3DCommandBuffer / -newBufferWithIOSurface: without any V3D.
 #import <Foundation/Foundation.h>
@@ -52,7 +52,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   }
   CHECK([dev _deviceWrapper] == dev, "the device does not keep its wrapper alive");
 
-  // --- C7 shared events
+  // Shared events
   id<MTLSharedEvent> e = [dev newSharedEvent];
   CHECK(e && [(id)e conformsToProtocol:@protocol(MTLSharedEvent)], "newSharedEvent conforms to MTLSharedEvent (%s)", class_getName([(id)e class]));
   id ne = [dev newEvent];
@@ -119,7 +119,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   [(id<MTLCommandBuffer>)cb2 commit];
   CHECK(e.signaledValue == 200, "a command buffer signal never lowers the value (stays 200)");
 
-  // --- C6 newBufferWithIOSurface
+  // IOSurface buffers
   IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @32, (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') });
   @autoreleasepool {
   id<MTLBuffer> b = nil;
