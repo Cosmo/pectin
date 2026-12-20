@@ -4226,6 +4226,12 @@ static void rv_mirror_prepare_render(void *ctx) {
 static void rv_mirror_writeback(struct rv_mirror_set *ms) {
     for (NSUInteger i = 0; i < ms->n; ++i) rv_buf_writeback(ms->b[i]);
 }
+/* Where a texture starts in its GPU memory: a view, or a plane of an IOSurface, starts past the base. */
+static NSUInteger rv_tex_gpu_offset(PectinV3DTexture *t) {
+    if (t->_iosurface && IOSurfaceGetBaseAddress(t->_iosurface))
+        return (NSUInteger)((uint8_t *)t->_contents - (uint8_t *)IOSurfaceGetBaseAddress(t->_iosurface));
+    return t->_rvViewBaseOff;
+}
 /* An attachment made from a buffer lives in that buffer's mirror. */
 static void rv_attachment_writeback(PectinV3DTexture *t) {
     PectinV3DTexture *root = rv_tex_root(t);
@@ -5437,15 +5443,19 @@ PECTIN_APP_FALLBACK("blit command encoder")
         const NSUInteger bpp = pectin_bpp(dst->_pixelFormat);
         BOOL done = NO;
         mfws_flush();
+        // The TFU takes 64-byte aligned addresses. Other starts take the copy below.
+        const uint64_t sVa = (uint64_t)src->_gpuVa + rv_tex_gpu_offset(src);
+        const uint64_t dVa = (uint64_t)dst->_gpuVa + rv_tex_gpu_offset(dst);
         if (sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) && src->_boHandle && dst->_boHandle &&
-            src->_gpuVa && dst->_gpuVa && so.x == 0 && so.y == 0 && do_.x == 0 && do_.y == 0 && bpp == 4) {
+            src->_gpuVa && dst->_gpuVa && so.x == 0 && so.y == 0 && do_.x == 0 && do_.y == 0 && bpp == 4 &&
+            !((sVa | dVa) & 63u) && sVa <= UINT32_MAX && dVa <= UINT32_MAX) {
             uint64_t sh1 = src->_boHandle, sh2 = dst->_boHandle;
             IOConnectCallScalarMethod(_cb->_conn, 7, &sh1, 1, NULL, NULL);
             IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
             PectinTfuJob tfu;
             memset(&tfu, 0, sizeof(tfu));
-            tfu.iia = src->_gpuVa; tfu.iis = (uint32_t)(src->_pitch >> 2);
-            tfu.ioa = dst->_gpuVa; tfu.ios = ((uint32_t)h << 16) | (uint32_t)w;
+            tfu.iia = (uint32_t)sVa; tfu.iis = (uint32_t)(src->_pitch >> 2);
+            tfu.ioa = (uint32_t)dVa; tfu.ios = ((uint32_t)h << 16) | (uint32_t)w;
             tfu.ioc = ((uint32_t)(dst->_pitch >> 2)) << 16;
             tfu.icfg = (101u << 16);
             uint64_t dtUs = 0; uint32_t oc = 1;
@@ -5954,10 +5964,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
             (void)pectin_tex_ensure_gpu_va(t); /* IOSurface: imported into the GPU address space */
             mt->handle = t->_boHandle;
             mt->va = t->_gpuVa;
-            if (t->_iosurface && IOSurfaceGetBaseAddress(t->_iosurface))
-                mt->offset = (uint32_t)((uint8_t *)t->_contents - (uint8_t *)IOSurfaceGetBaseAddress(t->_iosurface));
-            else
-                mt->offset = (uint32_t)t->_rvViewBaseOff;
+            mt->offset = (uint32_t)rv_tex_gpu_offset(t);
         }
         if (!mt->va) mt->handle = 0;
         if (!mt->va && rv_cs_tex_mirror(mt, t)) texMir |= 1u << i;
