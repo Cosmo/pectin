@@ -150,6 +150,7 @@ struct NvmeDriver {
     uint64_t trim_ops;
     uint64_t io_errors;
     uint32_t resets;
+    bool write_cache; /* the drive's volatile write cache is enabled */
 };
 
 NvmeDriver *g_nvme = nullptr;
@@ -275,16 +276,17 @@ void cleanup_driver(NvmeDriver *drv) noexcept {
 }
 
 protocol::Outcome issue_locked(NvmeDriver &d, QueuePair &q, const protocol::Command &cmd,
-                               uint64_t timeout_us) noexcept {
+                               uint64_t timeout_us, uint32_t *value = nullptr) noexcept {
     QueuePort port{d, q, timeout_us};
-    const auto result = q.cursor.execute(port, q.depth, cmd, nullptr);
+    const auto result = q.cursor.execute(port, q.depth, cmd, value);
     if (result != protocol::Outcome::success) ++d.io_errors;
     if (protocol::lost_queue(result)) d.needs_reset = true;
     return result;
 }
 
-bool admin_command(NvmeDriver &d, const protocol::Command &cmd, uint64_t timeout_us) noexcept {
-    return issue_locked(d, d.admin_q, cmd, timeout_us) == protocol::Outcome::success;
+bool admin_command(NvmeDriver &d, const protocol::Command &cmd, uint64_t timeout_us,
+                   uint32_t *value = nullptr) noexcept {
+    return issue_locked(d, d.admin_q, cmd, timeout_us, value) == protocol::Outcome::success;
 }
 
 /* Offer the allocated host memory buffer. After a controller reset, MR tells
@@ -635,6 +637,23 @@ IOReturn blk_doSynchronizeCache(void *) noexcept {
     platform::ScopedIoLock guard(g_nvme->lock);
     const auto fl = protocol::flush();
     return submit_io_cmd_locked(*g_nvme, fl) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+// IONVMeBlockStorageDevice: the volatile write cache, switched with Set Features.
+IOReturn blk_getWriteCacheState(void *, bool *enabled) noexcept {
+    if (!g_nvme) return kIOReturnNotReady;
+    if (!g_nvme->info.supports_vwc) return kIOReturnUnsupported;
+    if (enabled) *enabled = g_nvme->write_cache;
+    return kIOReturnSuccess;
+}
+
+IOReturn blk_setWriteCacheState(void *, bool enable) noexcept {
+    if (!g_nvme || !g_nvme->online) return kIOReturnNotReady;
+    if (!g_nvme->info.supports_vwc) return kIOReturnUnsupported;
+    platform::ScopedIoLock guard(g_nvme->lock);
+    if (!admin_command(*g_nvme, protocol::write_cache(enable), 1000000ULL)) return kIOReturnIOError;
+    g_nvme->write_cache = enable;
+    return kIOReturnSuccess;
 }
 
 IOReturn blk_doDiscard(void *, uint64_t block, uint64_t nblks) noexcept {
@@ -1020,6 +1039,9 @@ bool register_nvme() noexcept {
         return false;
     }
     setup_host_memory(*drv);
+    uint32_t cache = 0;
+    if (drv->info.supports_vwc && admin_command(*drv, protocol::write_cache_state(), 1000000ULL, &cache))
+        drv->write_cache = cache & 1;
 
     drv->online = true;
     drv->info.online = true;
@@ -1154,6 +1176,8 @@ bool register_nvme() noexcept {
     storage::BlockService<describe_nvme, blk_doSynchronizeCache>::install(g_blk_vptr);
     set_vslot(g_blk_vptr, kpi::kSlotBlkDoAsyncReadWrite, blk_doAsyncReadWrite);
     set_vslot(g_blk_vptr, kpi::kSlotBlkDoDiscard, blk_doDiscard);
+    set_vslot(g_blk_vptr, kpi::kSlotBlkGetWriteCacheState, blk_getWriteCacheState);
+    set_vslot(g_blk_vptr, kpi::kSlotBlkSetWriteCacheState, blk_setWriteCacheState);
     set_vslot(g_blk_vptr, kpi::kSlotBlkDoUnmap, blk_doUnmap);
 
     auto *blk = static_cast<IOService *>(g_blk_inst);

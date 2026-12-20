@@ -65,6 +65,20 @@ constexpr Command transfer(bool write, uint64_t lba, uint32_t blocks,
 
 constexpr Command flush() noexcept { return Command{{0, 1}}; }
 
+// Volatile Write Cache feature (FID 06h). Bit 0 of the value enables the cache.
+constexpr Command write_cache(bool enable) noexcept {
+    Command c{{0x09}};             // Set Features
+    c.word[10] = 6;
+    c.word[11] = enable;
+    return c;
+}
+
+constexpr Command write_cache_state() noexcept {
+    Command c{{0x0a}};             // Get Features, current value
+    c.word[10] = 6;
+    return c;
+}
+
 struct Range {
     uint32_t attributes;
     uint32_t blocks;
