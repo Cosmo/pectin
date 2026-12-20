@@ -7,6 +7,16 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#if __ARM_FEATURE_SHA512
+#include <arm_neon.h>
+
+static uint64_t next(uint64_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state;
+}
+#endif
 
 static void interrupts(void) {
     uint32_t bank[1024], cpu[8] = {0};
@@ -63,10 +73,42 @@ static void firmware(void) {
     assert(cnt == 256);
 }
 
+// Results of an Apple M5 Max. With the instructions, the host checks more values itself.
+static void sha512_vectors(void) {
+    static const uint64_t want[4][2] = {
+        {0x8a3082d37786c97fULL, 0x1a3b2280dfce9d19ULL}, {0xaa29ad798972771cULL, 0x80761c6d2971f138ULL},
+        {0x6f907deb1d5cb34dULL, 0x025f4455394160f3ULL}, {0xb7835d6115e3d26dULL, 0x4d59edfbab44c54dULL},
+    };
+    const uint64_t d[2] = {0x0123456789abcdefULL, 0xfedcba9876543210ULL};
+    const uint64_t n[2] = {0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL};
+    const uint64_t m[2] = {0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL};
+    const enum lane_op ops[4] = {HashFirst, HashSecond, ScheduleFirst, ScheduleSecond};
+    for (unsigned i = 0; i != 4; ++i) {
+        uint64_t got[2];
+        sha512_result(ops[i], d, n, m, got);
+        assert(got[0] == want[i][0] && got[1] == want[i][1]);
+    }
+#if __ARM_FEATURE_SHA512
+    uint64_t seed = 0x9e3779b97f4a7c15ULL;
+    for (unsigned k = 0; k != 100000; ++k) {
+        uint64_t x[2], y[2], z[2], got[2], hw[2];
+        for (unsigned i = 0; i != 2; ++i) { x[i] = next(&seed); y[i] = next(&seed); z[i] = next(&seed); }
+        const uint64x2_t vx = vld1q_u64(x), vy = vld1q_u64(y), vz = vld1q_u64(z);
+        const uint64x2_t results[4] = {vsha512hq_u64(vx, vy, vz), vsha512h2q_u64(vx, vy, vz),
+                                       vsha512su0q_u64(vx, vy), vsha512su1q_u64(vx, vy, vz)};
+        for (unsigned i = 0; i != 4; ++i) {
+            sha512_result(ops[i], x, y, z, got);
+            vst1q_u64(hw, results[i]);
+            assert(got[0] == hw[0] && got[1] == hw[1]);
+        }
+    }
+#endif
+}
+
 static void instructions(void) {
     assert(vector_op(0xce000000) == XorThree && vector_op(0xce008000) == Unsupported);
     assert(vector_op(0xce200000) == BitClearXor && vector_op(0xce608c00) == RotateXor);
-    assert(vector_op(0xce608800) == Unsupported && vector_op(0xce80fc00) == XorRotate);
+    assert(vector_op(0xce60a800) == Unsupported && vector_op(0xce80fc00) == XorRotate);
     assert(lane_result(XorThree, 5, 6, 9, 0) == 10);
     assert(lane_result(BitClearXor, 5, 6, 3, 0) == 1);
     assert(lane_result(RotateXor, 5, 1ULL << 63, 0, 0) == 4);
@@ -75,6 +117,12 @@ static void instructions(void) {
         assert(lane_result(XorRotate, 0x123456789abcdef1ULL, 1, 0, i) == expected);
         expected = (expected >> 1) | (expected << 63);
     }
+    // The SHA-512 encodings of BoringSSL's sha512_block_data_order_hw.
+    assert(vector_op(0xce6680a3) == HashFirst && vector_op(0xce608423) == HashSecond);
+    assert(vector_op(0xcec08230) == ScheduleFirst && vector_op(0xce678af0) == ScheduleSecond);
+    assert(vector_op(0xcec08630) == Unsupported && vector_op(0xcec18230) == Unsupported);
+    assert(vector_op(0xce609000) == Unsupported && whole_register(ScheduleFirst) && !whole_register(XorRotate));
+    sha512_vectors();
     assert(a76_instruction(0xd50342df, application) == 0xd50342df);
     assert(a76_instruction(0xd50342df, kernel_image) == 0xd50342df);
     assert(a76_instruction(0xd53be0c3, application) == 0xd53be043);

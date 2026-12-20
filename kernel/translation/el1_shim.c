@@ -391,8 +391,13 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         read_qreg(ss, (w >> 5) & 31, n);
         read_qreg(ss, (w >> 16) & 31, m);
         if (op == XorThree || op == BitClearXor) read_qreg(ss, (w >> 10) & 31, a);
-        for (unsigned i = 0; i != 2; ++i)
-            result[i] = lane_result(op, n[i], m[i], a[i], (w >> 10) & 63);
+        if (whole_register(op)) {
+            read_qreg(ss, w & 31, a);
+            sha512_result(op, a, n, m, result);
+        } else {
+            for (unsigned i = 0; i != 2; ++i)
+                result[i] = lane_result(op, n[i], m[i], a[i], (w >> 10) & 63);
+        }
         write_qreg(ss, w & 31, result);
         ss->pc += 4;
         return SHIM_HANDLED;
