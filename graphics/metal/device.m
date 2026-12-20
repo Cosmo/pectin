@@ -71,6 +71,10 @@ extern kern_return_t IOConnectMapMemory64(mach_port_t conn, uint32_t memType,
     mach_port_t task, mach_vm_address_t *addr, mach_vm_size_t *sz, uint32_t opts);
 extern kern_return_t IOConnectUnmapMemory64(mach_port_t conn, uint32_t memType, mach_port_t intoTask,
                                              mach_vm_address_t atAddress);
+extern kern_return_t mach_vm_deallocate(mach_port_t task, mach_vm_address_t addr, mach_vm_size_t size);
+extern kern_return_t mach_vm_remap(mach_port_t task, mach_vm_address_t *addr, mach_vm_size_t size, mach_vm_address_t mask,
+                                   int flags, mach_port_t from, mach_vm_address_t at, int copy, int *now, int *most,
+                                   unsigned inheritance);
 extern uint32_t IOSurfaceGetID(void *surface);
 extern uint32_t IOSurfaceGetSeed(void *surface);
 extern kern_return_t IOSurfaceLock(void *surface, uint32_t options, uint32_t *seed);
@@ -449,6 +453,11 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     void *_contents;
     BOOL _isNoCopy;
     id _deallocator;
+    /* newBufferWithBytesNoCopy in WindowServer: the caller's address. _contents is in the driver's own mapping of
+     * the same memory (rv_map_client_memory). */
+    void *_clientBytes;
+    mach_vm_address_t _clientMap;
+    mach_vm_size_t _clientMapSize;
     NSString *_label;
     /* GPU mirror of a buffer without a BO of its own (see rv_buf_gpu) */
     uint32_t _mirHandle, _mirVa;
@@ -3858,6 +3867,32 @@ static void *rv_buf_cpu(PectinV3DBuffer *b) {
     rv_heap_unlock(&gRvMapLock);
     return b->_contents;
 }
+/* SkyLight wraps the memory of a window in a buffer and unmaps it without waiting for the draws that use it. An Apple
+ * GPU has the pages mapped itself. Here the CPU reads them, on another thread and later than the call, so the buffer
+ * needs a mapping of its own. */
+static BOOL rv_map_client_memory(PectinV3DBuffer *b) {
+    const mach_vm_address_t page = 16384u, at = (mach_vm_address_t)(uintptr_t)b->_clientBytes;
+    const mach_vm_address_t start = at & ~(page - 1u);
+    const mach_vm_size_t size = (at - start + b->_length + page - 1u) & ~(page - 1u);
+    mach_vm_address_t map = 0;
+    int now = 0, most = 0;
+    const kern_return_t kr = mach_vm_remap(mach_task_self(), &map, size, 0, 1 /* VM_FLAGS_ANYWHERE */, mach_task_self(),
+                                           start, 0 /* share */, &now, &most, 2 /* VM_INHERIT_NONE */);
+    if (kr != KERN_SUCCESS) {
+        static int logs;
+        if (logs < 8) {
+            ++logs;
+            char m[128];
+            snprintf(m, sizeof(m), "newBufferWithBytesNoCopy: %lu bytes cannot be mapped (0x%x)", (unsigned long)b->_length, (unsigned)kr);
+            pectin_public_log(m);
+        }
+        return NO;
+    }
+    b->_clientMap = map;
+    b->_clientMapSize = size;
+    b->_contents = (void *)(uintptr_t)(map + (at - start));
+    return YES;
+}
 @implementation PectinV3DBuffer
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithDevice:(PectinV3DDevice *)dev conn:(mach_port_t)conn length:(NSUInteger)len {
@@ -3897,7 +3932,7 @@ PECTIN_RESOLVE_FALLBACK
 - (instancetype)initNoCopyWithDevice:(PectinV3DDevice *)dev bytes:(void *)ptr length:(NSUInteger)len deallocator:(id)dealloc {
     self = [super init];
     if (!self) return nil;
-    _device = dev; _conn = 0; _length = len; _contents = ptr; _isNoCopy = YES;
+    _device = dev; _conn = 0; _length = len; _contents = _clientBytes = ptr; _isNoCopy = YES;
     _deallocator = dealloc ? [dealloc copy] : nil;
     return self;
 }
@@ -3935,11 +3970,12 @@ PECTIN_RESOLVE_FALLBACK
         if (_deallocator) {
             struct pectin_block_literal *b = (struct pectin_block_literal *)_deallocator;
             uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-            if (fn) ((void (*)(void *, void *, NSUInteger))fn)(b, _contents, _length);
+            if (fn) ((void (*)(void *, void *, NSUInteger))fn)(b, _clientBytes, _length);
             [_deallocator release];
             _deallocator = nil;
         }
         _contents = NULL;
+        if (_clientMap) mach_vm_deallocate(mach_task_self(), _clientMap, _clientMapSize);
     } else if (_boHandle && _conn) {
         mfrp_wait_resource(_boHandle);
         if (_ownedBoMap) rv_unmap_owned_bo(_conn, _boHandle, _ownedBoMap);
@@ -3950,7 +3986,10 @@ PECTIN_RESOLVE_FALLBACK
     if (_label) [_label release];
     [super dealloc];
 }
-- (void *)contents { return rv_buf_cpu(self); }
+- (void *)contents {
+    void *cpu = rv_buf_cpu(self);
+    return _clientMap ? _clientBytes : cpu;
+}
 - (NSUInteger)length { return _length; }
 - (uint64_t)gpuAddress { return _gpuVa ? (uint64_t)_gpuVa : (uint64_t)(uintptr_t)_contents; }
 - (uint32_t)boHandle { return _boHandle; }
@@ -4977,7 +5016,6 @@ PECTIN_RESOLVE_FALLBACK
  *   event, which another process can signal - when a poller (0.5 ms) sees the page change.
  * - -waitUntilSignaledValue:timeoutMS: waits for the value. */
 extern kern_return_t mach_vm_allocate(mach_port_t task, mach_vm_address_t *addr, mach_vm_size_t size, int flags);
-extern kern_return_t mach_vm_deallocate(mach_port_t task, mach_vm_address_t addr, mach_vm_size_t size);
 extern kern_return_t mach_make_memory_entry_64(mach_port_t task, uint64_t *size, uint64_t offset, int permission,
                                                mach_port_t *object_handle, mach_port_t parent_entry);
 extern kern_return_t mach_vm_map(mach_port_t task, mach_vm_address_t *addr, mach_vm_size_t size, mach_vm_address_t mask,
@@ -11871,7 +11909,14 @@ PECTIN_RESOLVE_FALLBACK
 - (id)newBufferWithBytesNoCopy:(void *)ptr length:(NSUInteger)length options:(NSUInteger)options deallocator:(id)dealloc {
     (void)options;
     if (!ptr || !length) return [self newBufferWithLength:(length ? length : 4096) options:options];
-    return [[PectinV3DBuffer alloc] initNoCopyWithDevice:self bytes:ptr length:length deallocator:dealloc];
+    PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initNoCopyWithDevice:self bytes:ptr length:length deallocator:dealloc];
+    if (b && gIsWindowServer && !rv_map_client_memory(b)) {
+        [b->_deallocator release];   /* the memory stays the caller's */
+        b->_deallocator = nil;
+        [b release];
+        return nil;
+    }
+    return b;
 }
 /* Keep IOSurface failures visible to every client, including WindowServer. */
 static void rv_iosurface_refused(uint32_t sid, const char *why) {
