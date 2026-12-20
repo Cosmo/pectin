@@ -9,8 +9,8 @@
  *   - Line-rate RP1 AXI pipelining (GEM_AMP = 0x00010808: ar2r=8, aw2w=8, aw2b_fill=1)
  *   - IEEE 802.3x PAUSE hardware flow control + 16-beat AXI bursts + full packet SRAM
  *   - BCM54213PE RGMII-ID PHY MDIO management (1000/100/10 Mbps Full/Half Duplex)
- *   - Adaptive ultra-low-latency NAPI RX/TX batching (up to 128 chained mbufs/call via
- *     ifnet_input_extended) + full BSD ifnet (en0), BPF (tcpdump), & SIOCGIFMEDIA support
+ *   - Interrupt-driven RX/TX (up to 128 chained mbufs per ifnet_input_extended call), XNU
+ *     input polling under load, full BSD ifnet (en0), BPF (tcpdump) & SIOCGIFMEDIA support
  */
 
 #include "eth_rp1_macb.hpp"
@@ -34,7 +34,7 @@ inline constexpr uint32_t kRxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached 
 inline constexpr uint32_t kTxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached ml_io_map ring) */
 inline constexpr uint32_t kRxBufSize     = 2048u;
 inline constexpr uint32_t kRxBufOffset   = 2u;   /* 2-byte RBOF -> 4-byte aligned IP header */
-inline constexpr uint32_t kNapiBatchMax  = 128u;
+inline constexpr uint32_t kRxBatchMax    = 128u;
 inline constexpr uint32_t kTxMaxSegs     = 24u;
 
 /* Cadence GEM register offsets */
@@ -237,7 +237,6 @@ struct DriverState {
     bool promisc;
     bool running;
     bool online;
-    volatile uint64_t last_activity_us;
 
     uint64_t rx_packets;
     uint64_t tx_packets;
@@ -608,7 +607,7 @@ void log_stats_if_due(uint64_t now) noexcept {
 }
 
 /* =========================================================================
- * RX & TX Ring Allocation, Arming, Zero-Copy Reclaim, and NAPI Processing
+ * RX & TX Ring Allocation, Arming, Zero-Copy Reclaim and Delivery
  * ========================================================================= */
 mbuf_t alloc_rx_mbuf(uint64_t *out_pa) noexcept {
     mbuf_t m = nullptr;
@@ -799,7 +798,7 @@ uint32_t poll_rx_batch() noexcept {
     platform::ScopedIoLock guard(g_drv->rx_lock);
     if (g_drv->rx_polled) return 0;
     InputBatch batch{*g_drv};
-    auto count = gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, kNapiBatchMax,
+    auto count = gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, kRxBatchMax,
                                          kRxBufSize - kRxBufOffset, batch);
     batch.submit();
     return count;
@@ -884,7 +883,6 @@ Queued queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     if (d.mmio.rd32(kRegTsr) & kTsrTgo) d.tx_kick_pending = true;
     d.mmio.wr32(kRegNcr, d.mmio.rd32(kRegNcr) | kNcrTstart);
     ++d.tx_packets;
-    d.last_activity_us = now_usec();
     return Queued::sent;
 }
 
@@ -1093,7 +1091,6 @@ void interrupt_worker_thread(void *) {
             kpi_IOLockUnlock(d.tx_lock);
         }
         const uint64_t now = now_usec();
-        if (rx_n || tx_n) d.last_activity_us = now;
         const uint64_t phy_period = d.link_up ? 2000000ULL : 500000ULL;
         if (now - last_phy_us >= phy_period) {
             last_phy_us = now;
@@ -1102,56 +1099,6 @@ void interrupt_worker_thread(void *) {
         log_stats_if_due(now);
         if (rx_n || tx_n) continue;   // keep draining with the GEM masked
         wait_for_interrupt(d, last_phy_us + phy_period);
-    }
-}
-
-/* =========================================================================
- * Adaptive Ultra-Low-Latency NAPI RX/TX Engine Thread
- *   - Active traffic window (5 ms): sub-10 us hot poll -> <0.25 ms RTT & 900+ Mbps
- *   - Idle window: 1 ms sleep -> <0.1% CPU utilization
- * ========================================================================= */
-void napi_worker_thread(void *) {
-    uint64_t last_phy_us = now_usec();
-    for (;;) {
-        const uint32_t rx_n = poll_rx_batch();
-
-        uint32_t tx_n = 0u;
-        if (g_drv->tx_tail != g_drv->tx_head) {
-            kpi_IOLockLock(g_drv->tx_lock);
-            tx_n = reclaim_tx_locked();
-            kpi_IOLockUnlock(g_drv->tx_lock);
-        }
-
-        const uint64_t now = now_usec();
-        if (rx_n > 0u || tx_n > 0u) {
-            g_drv->last_activity_us = now;
-            if (rx_n >= kNapiBatchMax) {
-                /* Saturated Gigabit stream: immediately drain next batch! */
-                continue;
-            }
-            __asm__ volatile("yield");
-            continue;
-        }
-
-        /* Monitor BCM54213PE PHY link state: every 2 s with link, every 500 ms while waiting for it */
-        if (now - last_phy_us >= (g_drv->link_up ? 2000000ULL : 500000ULL)) {
-            last_phy_us = now;
-            poll_phy_link(true);
-        }
-        log_stats_if_due(now);
-
-        /* 3-tier adaptive NAPI polling:
-         *   0..500 us after packet  -> yield-poll (sub-100 us RTT, 940 Mbps line-rate!)
-         *   500 us..10 ms           -> 5 us pause (keeps interactive flows snappy)
-         *   > 10 ms idle            -> 1 ms IOSleep (<0.1% idle CPU) */
-        const uint64_t idle_us = now - g_drv->last_activity_us;
-        if (idle_us < 500ULL) {
-            __asm__ volatile("yield");
-        } else if (idle_us < 10000ULL) {
-            udelay(5u);
-        } else {
-            kpi_IOSleep(1u);
-        }
     }
 }
 
@@ -1367,15 +1314,15 @@ bool register_ethernet() noexcept {
     g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
 
     /* Configure GEM_NCFGR for 1000FD until the PHY reports the real result. Autoneg was just
-     * restarted in phy_configure(), so the link is normally still down here; the NAPI thread
+     * restarted in phy_configure(), so the link is normally still down here; the worker
      * polls BMSR every 500 ms, reprograms NCFGR to the negotiated speed and posts KEV_DL_LINK_ON. */
     g_drv->mtu = 1500u;
     g_drv->speed_mbps = 1000u;
     g_drv->full_duplex = true;
     apply_mac_link_config(1000u, true, false);
     {
-        /* Non-blocking initial PHY poll; 1000BASE-T autoneg takes ~2-3 s and the NAPI
-         * background thread already polls BMSR every 500 ms and posts KEV_DL_LINK_ON. */
+        /* Non-blocking initial PHY poll; 1000BASE-T autoneg takes ~2-3 s and the
+         * worker checks BMSR every 500 ms and posts KEV_DL_LINK_ON. */
         if (g_drv->phy_ok) (void)poll_phy_link(false);
         const int bmsr = mdio_read(g_phy_addr, kMiiBmsr);
         klog("[pectin:ethernet] async autoneg started: BMSR=0x%04x an_done=%u link=%s %u Mbps %s\n",
@@ -1384,21 +1331,23 @@ bool register_ethernet() noexcept {
              g_drv->full_duplex ? "FD" : "HD");
     }
 
+    // Every Pi 5 family tree wires the GEM interrupt; without it en0 does not appear.
+    if (!route_interrupt(*g_drv)) {
+        klog("[pectin:ethernet] interrupt not routed, Ethernet stays off\n");
+        return false;
+    }
     if (!publish_interface(*g_drv)) return false;
 
-    /* Enable GEM RX + TX hardware engines & launch adaptive ultra-low-latency NAPI thread! */
+    /* Enable the GEM RX + TX engines and start the interrupt worker */
     g_drv->running = true;
     g_drv->mmio.wr32(kRegNcr, kNcrMpe | kNcrRe | kNcrTe);
     g_drv->online = true;
-    g_drv->last_activity_us = now_usec();
-    g_drv->last_stats_us = g_drv->last_activity_us;
+    g_drv->last_stats_us = now_usec();
     update_timesync_link(g_drv->link_up, g_drv->speed_mbps);
     if (g_drv->link_up) post_link_event(true);
-    if (route_interrupt(*g_drv)) {
-        kpi_IOCreateThread(interrupt_worker_thread, nullptr);
-    } else {
-        klog("[pectin:ethernet] interrupt not routed, polling the rings\n");
-        kpi_IOCreateThread(napi_worker_thread, nullptr);
+    if (!kpi_IOCreateThread(interrupt_worker_thread, nullptr)) {
+        klog("[pectin:ethernet] worker thread failed to start\n");
+        return false;
     }
 
     klog("[pectin:ethernet] ONLINE! en0 (RP1 Cadence GEM 64-bit DMA, %u/%u uncached rings, HW CSUM, AMP=0x10808) "
