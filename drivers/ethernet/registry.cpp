@@ -160,6 +160,8 @@ void set_eth_medium_dict(void *service) noexcept {
         return;
     }
     kpi_IORegistryEntry_setPropU64(eth, "IOInterfaceUnit", 0ULL, 32u);
+    // IONetworkInterface::setUnitNumber publishes both. Apps find the machine's own MAC by this flag.
+    kpi_IORegistryEntry_setPropBool(eth, "IOPrimaryInterface", eth_if_isPrimary(eth));
     kpi_IORegistryEntry_setPropU64(eth, "IOInterfaceType", 6ULL, 32u);
     kpi_IORegistryEntry_setPropU64(eth, "IOMaxTransferUnit", 1500ULL, 32u);
     if (have_mac && !set_timesync_mac_property(eth, mac)) {
