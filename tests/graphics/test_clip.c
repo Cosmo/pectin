@@ -54,5 +54,20 @@ int main(void)
    }
    mfrp_pipeline_destroy(p);
    puts("PASS UChar2 numeric and integer fetch, explicit fragment depth and late depth test");
+   d.vs_name = "clip_vertex";
+   d.fs_name = "facing_fragment";
+   d.depth_format = 0;
+   d.layout[0].stride = 20;
+   d.attr[0].format = 31;
+   d.attr[1].format = 13;
+   d.attr[1].offset = 16;
+   p = mfrp_pipeline_create(&d, err, sizeof(err));
+   v = p ? rp_get_variant(p, &key, err, sizeof(err)) : NULL;
+   if (!v) {
+      fprintf(stderr, "facing fragment failed: %s\n", err);
+      return 1;
+   }
+   mfrp_pipeline_destroy(p);
+   puts("PASS a bool truncated to a bool");
    return 0;
 }

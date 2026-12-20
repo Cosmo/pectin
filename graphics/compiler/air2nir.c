@@ -2679,6 +2679,8 @@ emit_imageblock_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigne
 static nir_def *
 convert(nir_builder *b, nir_def *x, char k, char dk, unsigned bits)
 {
+   if (bits == 1 && x->bit_size == 1)
+      return x;
    if (bits == 1)
       return k == 'f' ? nir_fneu(b, x, nir_imm_floatN_t(b, 0, x->bit_size))
                       : nir_ine(b, x, nir_imm_intN_t(b, 0, x->bit_size));
@@ -4299,7 +4301,9 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       nir_def *s = OPD(0);
       if (!s)
          break;
-      if (s->bit_size == 1)
+      if (s->bit_size == 1 && bits == 1)
+         set_def(c, inst, s);   /* a NIR bool, whatever the AIR type it came from */
+      else if (s->bit_size == 1)
          set_def(c, inst, op == LLVMSExt ? nir_ineg(b, nir_b2iN(b, s, bits)) : nir_b2iN(b, s, bits));
       else if (bits == 1)
          set_def(c, inst, nir_ine_imm(b, nir_iand_imm(b, s, 1), 0));
