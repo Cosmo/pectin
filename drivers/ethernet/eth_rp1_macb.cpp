@@ -201,6 +201,8 @@ struct DriverState {
     uint8_t *tx_lin_va;
 
     bool tx_lin_busy;      /* tx_lin holds a frame the GEM has not finished sending */
+    mbuf_t tx_held;        /* dequeued frame the ring had no room for; the start thread owns it */
+    bool tx_stalled;       /* the start callback stopped on a full ring (tx_lock) */
     uint64_t dma_hi_mask;  /* 0x10_0000_0000ULL (64 GiB hole-free RC_BAR4) */
     uint64_t rp1_bar1_pa;  /* Live RP1 BAR1 CPU physical base (0x1c_0000_0000 or 0x1f_0000_0000) */
 
@@ -683,13 +685,18 @@ bool init_rings() noexcept {
     return true;
 }
 
-/* Reclaim all hardware-completed TX descriptors (caller MUST hold tx_lock) */
+/* Reclaim all hardware-completed TX descriptors (caller MUST hold tx_lock). Room in the ring
+ * restarts a start callback that stopped on a full ring. */
 uint32_t reclaim_tx_locked() noexcept {
     platform::dsb_ld();
     const unsigned total = gem::retire<kTxRingSize>(
         g_drv->tx_ring, g_drv->tx_meta, g_drv->tx_tail, g_drv->tx_head, g_drv->tx_lin_busy,
         [](mbuf_t m) { kpi_mbuf_freem(m); });
     if (total) platform::dsb_st();
+    if (total && g_drv->tx_stalled && g_drv->ifp) {
+        g_drv->tx_stalled = false;
+        kpi_ifnet_start(g_drv->ifp);
+    }
     return total;
 }
 
@@ -774,8 +781,11 @@ struct OutputMapping {
     }
 };
 
-bool queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
+enum class Queued { sent, full, dropped };
+
+Queued queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     platform::ScopedIoLock guard(d.tx_lock);
+    if (!d.running) return Queued::dropped;
     const auto status = d.mmio.rd32(kRegTsr) & 255;
     if (status) d.mmio.wr32(kRegTsr, status);
     reclaim_tx_locked();
@@ -783,8 +793,10 @@ bool queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     OutputMapping mapping;
     const auto head = d.tx_head;
     if (!frame.gather(packet, mapping, TxRing::available(head, d.tx_tail), d.tx_lin_busy)) {
-        ++d.tx_drops;
-        return false;
+        if (!frame.count) return Queued::dropped;
+        // Completion restarts the start callback, as a full ring does in IONetworkInterface.
+        d.tx_stalled = true;
+        return Queued::full;
     }
     if (frame.linear) {
         kpi_mbuf_copydata(packet, 0, length, d.tx_lin_va);
@@ -798,41 +810,52 @@ bool queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     d.mmio.wr32(kRegNcr, d.mmio.rd32(kRegNcr) | kNcrTstart);
     ++d.tx_packets;
     d.last_activity_us = now_usec();
-    return true;
+    return Queued::sent;
 }
 
-errno_t macb_output(ifnet_t ifp, mbuf_t m) noexcept {
-    if (!m) return 0;
-    if (!g_drv || !g_drv->running) {
-        kpi_mbuf_freem(m);
-        return 0;
-    }
+// XNU's start callback runs on the interface's own thread, one call at a
+// time. Dequeue while the ring has room; a frame that does not fit waits
+// in tx_held until transmit completion calls ifnet_start again.
+void macb_start(ifnet_t ifp) noexcept {
+    if (!g_drv) return;
+    auto &d = *g_drv;
+    for (;;) {
+        mbuf_t m = d.tx_held;
+        d.tx_held = nullptr;
+        const bool fresh = !m;
+        if (fresh && kpi_ifnet_dequeue(ifp, &m)) return;
+        if (!m) return;
 
-    const size_t total_len = kpi_mbuf_pkthdr_len(m);
-    if (total_len < gem::header_bytes || total_len > gem::max_frame) {
-        kpi_mbuf_freem(m);
-        kpi_ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
-        return 0;
-    }
-
-    kpi_bpf_tap_out(ifp, kDltEn10mb, m, nullptr, 0u);
-
-    if (g_drv->tx_frame_logs < kFrameLogMax) {
-        uint8_t hdr[64];
-        const size_t hl = total_len < sizeof(hdr) ? total_len : sizeof(hdr);
-        if (kpi_mbuf_copydata(m, 0u, hl, hdr) == 0) {
-            log_frame("TX", ++g_drv->tx_frame_logs, hdr, static_cast<uint32_t>(hl),
-                      static_cast<uint32_t>(total_len));
+        const size_t total_len = kpi_mbuf_pkthdr_len(m);
+        if (!d.running || total_len < gem::header_bytes || total_len > gem::max_frame) {
+            kpi_mbuf_freem(m);
+            kpi_ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+            continue;
+        }
+        if (fresh) {
+            kpi_bpf_tap_out(ifp, kDltEn10mb, m, nullptr, 0u);
+            if (d.tx_frame_logs < kFrameLogMax) {
+                uint8_t hdr[64];
+                const size_t hl = total_len < sizeof(hdr) ? total_len : sizeof(hdr);
+                if (kpi_mbuf_copydata(m, 0u, hl, hdr) == 0)
+                    log_frame("TX", ++d.tx_frame_logs, hdr, static_cast<uint32_t>(hl),
+                              static_cast<uint32_t>(total_len));
+            }
+        }
+        switch (queue_frame(d, m, uint32_t(total_len))) {
+        case Queued::sent:
+            kpi_ifnet_stat_increment_out(ifp, 1u, total_len, 0u);
+            break;
+        case Queued::full:
+            d.tx_held = m;
+            return;
+        case Queued::dropped:
+            ++d.tx_drops;
+            kpi_mbuf_freem(m);
+            kpi_ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+            break;
         }
     }
-
-    if (!queue_frame(*g_drv, m, uint32_t(total_len))) {
-        kpi_mbuf_freem(m);
-        kpi_ifnet_stat_increment_out(ifp, 0, 0, 1);
-        return 55; // ENOBUFS
-    }
-    kpi_ifnet_stat_increment_out(ifp, 1u, total_len, 0u);
-    return 0;
 }
 
 } // namespace
@@ -955,7 +978,9 @@ bool is_gem_module(uint32_t mid) noexcept {
 bool publish_interface(DriverState &d) noexcept {
     static constexpr char identifier[] = "rp1-gem-en0";
     static constexpr uint8_t broadcast[] = {255, 255, 255, 255, 255, 255};
-    ifnet_init_params network{};
+    ifnet_init_eparams network{};
+    network.ver = kIfnetInitVersion2;
+    network.len = sizeof network;
     network.name = "en";
     network.uniqueid = identifier;
     network.uniqueid_len = sizeof identifier - 1;
@@ -963,7 +988,7 @@ bool publish_interface(DriverState &d) noexcept {
     network.family = kIfnetFamilyEther;
     network.softc = &d;
     network.ioctl = macb_ioctl;
-    network.output = macb_output;
+    network.start = macb_start;
     network.framer = kpi_ether_frameout;
     network.demux = kpi_ether_demux;
     network.check_multi = kpi_ether_check_multi;
@@ -971,9 +996,9 @@ bool publish_interface(DriverState &d) noexcept {
     network.del_proto = kpi_ether_del_proto;
     network.broadcast_len = sizeof broadcast;
     network.broadcast_addr = broadcast;
-    const auto allocated = kpi_ifnet_allocate(&network, &d.ifp);
+    const auto allocated = kpi_ifnet_allocate_extended(&network, &d.ifp);
     if (allocated || !d.ifp) {
-        klog("[pectin:ethernet] ifnet_allocate(en0) failed: err=%d\n", allocated);
+        klog("[pectin:ethernet] ifnet_allocate_extended(en0) failed: err=%d\n", allocated);
         return false;
     }
 

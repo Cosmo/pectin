@@ -114,6 +114,58 @@ struct ifnet_init_params {
     const void *broadcast_addr;
     uint32_t broadcast_len;
 };
+// XNU's version 2 ifnet_init_eparams (bsd/net/kpi_interface.h). The offsets
+// are the ones ifnet_allocate_extended reads in the 26B131 kernel.
+struct ifnet_init_eparams {
+    uint32_t ver, len, flags;
+    const void *uniqueid;
+    uint32_t uniqueid_len;
+    const char *name;
+    uint32_t unit;
+    ifnet_family_t family;
+    uint32_t type;
+    uint32_t sndq_maxlen;
+    errno_t (*output)(ifnet_t, mbuf_t);
+    errno_t (*pre_enqueue)(ifnet_t, mbuf_t);
+    void (*start)(ifnet_t);
+    void *output_ctl;
+    uint32_t output_sched_model, output_target_qdelay;
+    uint64_t output_bw, output_bw_max, output_lt, output_lt_max;
+    uint16_t start_delay_qlen, start_delay_timeout;
+    uint32_t reserved_output[3];
+    void *input_poll, *input_ctl;
+    uint32_t rcvq_maxlen, reserved_input;
+    uint64_t input_bw, input_bw_max, input_lt, input_lt_max;
+    uint64_t reserved_rates[2];
+    errno_t (*demux)(ifnet_t, mbuf_t, char *, protocol_family_t *);
+    errno_t (*add_proto)(ifnet_t, protocol_family_t, const void *, uint32_t);
+    errno_t (*del_proto)(ifnet_t, protocol_family_t);
+    errno_t (*check_multi)(ifnet_t, const sockaddr *);
+    errno_t (*framer)(ifnet_t, mbuf_t *, const sockaddr *, const char *, const char *, uint32_t *, uint32_t *);
+    void *softc;
+    errno_t (*ioctl)(ifnet_t, unsigned long, void *);
+    errno_t (*set_bpf_tap)(ifnet_t, uint32_t, void *);
+    void (*detach)(ifnet_t);
+    void (*event)(ifnet_t, const void *);
+    const void *broadcast_addr;
+    uint32_t broadcast_len;
+    void *framer_extended;
+    uint32_t subfamily;
+    uint16_t tx_headroom, tx_trailer;
+    uint32_t rx_mit_ival;
+    uint64_t reserved_tail;
+};
+static_assert(sizeof(ifnet_init_eparams) == 344);
+static_assert(__builtin_offsetof(ifnet_init_eparams, sndq_maxlen) == 52);
+static_assert(__builtin_offsetof(ifnet_init_eparams, start) == 72);
+static_assert(__builtin_offsetof(ifnet_init_eparams, output_sched_model) == 88);
+static_assert(__builtin_offsetof(ifnet_init_eparams, input_poll) == 144);
+static_assert(__builtin_offsetof(ifnet_init_eparams, demux) == 216);
+static_assert(__builtin_offsetof(ifnet_init_eparams, softc) == 256);
+static_assert(__builtin_offsetof(ifnet_init_eparams, broadcast_len) == 304);
+static_assert(__builtin_offsetof(ifnet_init_eparams, framer_extended) == 312);
+static_assert(__builtin_offsetof(ifnet_init_eparams, rx_mit_ival) == 328);
+inline constexpr uint32_t kIfnetInitVersion2 = 2;
 struct OSObject;
 struct OSMetaClass;
 struct OSDictionary;
@@ -415,6 +467,9 @@ pectin::addr64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(pectin::IOMemo
 uint32_t kpi_kauth_getuid(void);
 pectin::errno_t kpi_ifnet_release(pectin::ifnet_t interface);
 pectin::errno_t kpi_ifnet_allocate(const pectin::ifnet_init_params *init, pectin::ifnet_t *interface);
+pectin::errno_t kpi_ifnet_allocate_extended(const pectin::ifnet_init_eparams *init, pectin::ifnet_t *interface);
+void kpi_ifnet_start(pectin::ifnet_t interface);
+pectin::errno_t kpi_ifnet_dequeue(pectin::ifnet_t interface, pectin::mbuf_t *packet);
 pectin::errno_t kpi_ifnet_attach(pectin::ifnet_t interface, const pectin::sockaddr_dl *ll_addr);
 pectin::errno_t kpi_ifnet_input_extended(pectin::ifnet_t interface, pectin::mbuf_t first_packet,
                                         pectin::mbuf_t last_packet,
