@@ -5545,11 +5545,15 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
    LLVMValueRef node = NULL;
    int stage = -1;
    for (int s = 0; s < 3 && !node; s++) {
-      unsigned n = LLVMGetNamedMetadataNumOperands(c.mod, stages[s]);
-      LLVMValueRef nodes[64];
-      if (n > 64)
-         n = 64;
-      LLVMGetNamedMetadataOperands(c.mod, stages[s], nodes);
+      /* LLVM writes every operand. A library can have hundreds of kernels. */
+      const unsigned n = LLVMGetNamedMetadataNumOperands(c.mod, stages[s]);
+      LLVMValueRef *nodes = n ? malloc(n * sizeof(*nodes)) : NULL;
+      if (n && !nodes) {
+         snprintf(err, err_size, "out of memory");
+         goto out_mod;
+      }
+      if (n)
+         LLVMGetNamedMetadataOperands(c.mod, stages[s], nodes);
       for (unsigned i = 0; i < n; i++) {
          LLVMValueRef ops[4];
          if (md_ops(nodes[i], ops, 4) >= 3 && ops[0] == fn) {
@@ -5557,6 +5561,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
             stage = stage_ids[s];
          }
       }
+      free(nodes);
    }
    if (!node) {
       snprintf(err, err_size, "function is not vertex, fragment, or kernel");

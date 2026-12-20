@@ -68,6 +68,6 @@ int main(void)
       return 1;
    }
    mfrp_pipeline_destroy(p);
-   puts("PASS a bool truncated to a bool");
+   puts("PASS a fragment function past the 64th of its stage, and a bool truncated to a bool");
    return 0;
 }

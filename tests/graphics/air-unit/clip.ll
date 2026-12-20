@@ -58,7 +58,8 @@ define <{ <4 x half>, float }> @depth_fragment() {
 !4 = !{!5, !6}
 !5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4"}
 !6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"ushort2"}
-!air.fragment = !{!7, !15, !19}
+; Libraries can list hundreds of functions of one stage. Look past the 64th.
+!air.fragment = !{!7, !15, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !7, !19}
 !7 = !{ptr @clip_fragment, !8, !10}
 !8 = !{!9}
 !9 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
