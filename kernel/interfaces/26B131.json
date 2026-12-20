@@ -219,6 +219,7 @@
         "kSlotGetMetaClass": [7, "__ZNK9IOService12getMetaClassEv"],
         "kSlotFree": [22, "__ZN9IOService4freeEv"],
         "kSlotConfigureReport": [137, "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"],
+        "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
         "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
         "kSlotStart": [190, "__ZN9IOService5startEPS_"],
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],

@@ -37,6 +37,7 @@ struct ControllerInfo {
     uint32_t hmminds_pages;
     uint16_t hmmaxd;
     uint64_t hmb_bytes;
+    uint32_t rtd3e_us;
     bool supports_trim;
     bool supports_vwc;
     char model[41];
@@ -77,6 +78,7 @@ struct Report {
         text(4, result.serial);
         text(24, result.model);
         text(64, result.firmware);
+        result.rtd3e_us = little<uint32_t>(88);
         result.hmpre_pages = little<uint32_t>(272);
         result.hmmin_pages = little<uint32_t>(276);
         result.hmminds_pages = little<uint32_t>(332);

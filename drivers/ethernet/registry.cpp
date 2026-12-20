@@ -2,6 +2,7 @@
 // address before the rest of the board (including the display) is ready.
 #include "eth_rp1_macb.hpp"
 #include "rp1.hpp"
+#include "power_plane.hpp"
 #include "vma2_kpi.hpp"
 
 namespace pectin::eth {
@@ -108,6 +109,11 @@ void set_eth_medium_dict(void *service) noexcept {
     set_vslot(g_eth_ctrl_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_eth_ctrl_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_eth_ctrl_vptr, kpi::kSlotGetMetaClass, eth_ctrl_getMetaClass);
+    // IONetworkController::systemWillShutdown has the driver stop before power-off and restart.
+    set_vslot(g_eth_ctrl_vptr, kpi::kSlotSystemWillShutdown, +[](void *self, uint32_t specifier) noexcept {
+        if (power::stopping(specifier)) pectin::eth::shutdown();
+        kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
+    });
     auto *ctrl = static_cast<IOService *>(g_eth_ctrl_instance);
     kpi_IOService_ctor(ctrl, g_eth_ctrl_meta.as_meta());
     install_vptr(ctrl, g_eth_ctrl_vptr);
@@ -133,6 +139,7 @@ void set_eth_medium_dict(void *service) noexcept {
         return;
     }
     kpi_IOService_start(ctrl, ctrl_parent);
+    if (!power::join(ctrl)) klog("[pectin:ethernet] not in the power plane: DMA keeps running at shutdown\n");
     kpi_IOService_registerService(ctrl, 0u);
     mem_zero(g_eth_if_instance, kEthInstanceSize);
     set_vslot(g_eth_if_vptr, kpi::kSlotDtorD1, dtor_noop);

@@ -146,6 +146,7 @@ inline constexpr uint32_t kNcrMpe        = (1u << 4);
 inline constexpr uint32_t kNcrClrstat    = (1u << 5);
 inline constexpr uint32_t kNcrTstart     = (1u << 9);
 inline constexpr uint32_t kNcrThalt      = (1u << 10);
+inline constexpr uint32_t kTsrTgo        = (1u << 3);  /* a frame is being transmitted */
 
 /* DMACFG bits */
 inline constexpr uint32_t kDmacfgFbldo16 = 16u;
@@ -833,6 +834,23 @@ errno_t macb_output(ifnet_t ifp, mbuf_t m) noexcept {
     kpi_ifnet_stat_increment_out(ifp, 1u, total_len, 0u);
     return 0;
 }
+
+} // namespace
+
+// Stop both DMA engines before the system powers off or restarts, so the
+// controller writes no frame into memory that macOS has handed back.
+void shutdown() noexcept {
+    if (!g_drv || !g_drv->online) return;
+    auto &d = *g_drv;
+    platform::ScopedIoLock guard(d.tx_lock);
+    d.running = false;
+    d.mmio.wr32(kRegNcr, kNcrMpe | kNcrThalt);
+    (void)platform::wait_us_until(2000, 10, [&] { return !(d.mmio.rd32(kRegTsr) & kTsrTgo); });
+    d.mmio.wr32(kRegNcr, kNcrMpe);
+    (void)d.mmio.rd32(kRegNcr);   // the write has reached RP1
+}
+
+namespace {
 
 void configure_interface(DriverState &d, ifnet_t interface) noexcept {
     const auto update = iface::changes(d.running, d.promisc, kpi_ifnet_flags(interface));

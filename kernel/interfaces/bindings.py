@@ -332,6 +332,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_registerPowerDriver", "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem"),
     ("kpi_IOService_makeUsable", "__ZN9IOService10makeUsableEv"),
     ("kpi_IOService_changePowerStateTo", "__ZN9IOService18changePowerStateToEm"),
+    ("kpi_IOService_systemWillShutdown", "__ZN9IOService18systemWillShutdownEj"),
     ("kpi_vtable_AppleUSBHostController", "__ZTV22AppleUSBHostController"),
     ("kpi_vtable_AppleUSBHostPort", "__ZTV16AppleUSBHostPort"),
     ("kpi_gMetaClass_AppleUSBHostPort", "__ZN16AppleUSBHostPort10gMetaClassE"),

@@ -22,6 +22,16 @@ struct Timing {
 };
 
 constexpr bool fatal(uint32_t value) { return value & 2; }
+
+// Normal shutdown notification: CC.SHN = 01b, done when CSTS.SHST reads 10b.
+constexpr uint32_t shutdown(uint32_t config) { return (config & ~(3u << 14)) | (1u << 14); }
+constexpr bool shut_down(uint32_t status) { return ((status >> 2) & 3) == 2; }
+
+// RTD3E in microseconds, at least the 5 s Linux waits for and at most a minute.
+constexpr uint32_t shutdown_ms(uint32_t rtd3e_us) {
+    const uint32_t ms = rtd3e_us / 1000 + (rtd3e_us % 1000 != 0);
+    return ms < 5000 ? 5000 : ms > 60000 ? 60000 : ms;
+}
 constexpr bool settled(uint32_t value, bool enabled) {
     // A fatal controller may still be disabled during recovery.
     return enabled ? (value & 3) == 1 : !(value & 1);

@@ -356,7 +356,14 @@ static void host_memory_buffer() {
     assert(plan_host_memory(69836, 0, 0, 0, 64 * mib + 100).target == 64 * mib);
 }
 
+static void shutdown_notification() {
+    static_assert(shutdown(0x00460001) == 0x00464001 && shutdown(0x0046c001) == 0x00464001);
+    static_assert(!shut_down(0x1) && !shut_down(0x5) && shut_down(0x9) && !shut_down(0xd));
+    static_assert(shutdown_ms(0) == 5000 && shutdown_ms(8000001) == 8001 && shutdown_ms(90000000) == 60000);
+}
+
 int main() {
+    shutdown_notification();
     host_memory_buffer();
     smart_requests();
     smart_sampling();

@@ -16,6 +16,7 @@
 #include "storage_props.hpp"
 #include "vma2_kpi.hpp"
 #include "block_io.hpp"
+#include "power_plane.hpp"
 #include "media.hpp"
 
 namespace pectin::nvme {
@@ -602,6 +603,23 @@ bool publish_smart(NvmeDriver &d, IOService *block) noexcept {
     return true;
 }
 
+// IONVMeController::systemWillShutdown: a normal shutdown notification before
+// power-off or restart, so the drive saves its state and counts no unsafe shutdown.
+void prov_systemWillShutdown(void *self, uint32_t specifier) noexcept {
+    if (power::stopping(specifier) && g_nvme) {
+        auto &d = *g_nvme;
+        platform::ScopedIoLock guard(d.lock);
+        if (d.online) {
+            d.online = false;
+            d.bar0.wr32(protocol::config, protocol::shutdown(d.bar0.rd32(protocol::config)));
+            const bool done = platform::wait_us_until(uint64_t(protocol::shutdown_ms(d.info.rtd3e_us)) * 1000, 1000,
+                                                      [&] { return protocol::shut_down(d.bar0.rd32(protocol::status)); });
+            klog("[pectin:nvme] shutdown notification %s\n", done ? "complete" : "timed out");
+        }
+    }
+    kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
+}
+
 storage::Media describe_nvme(void *) noexcept {
     const auto *disk = g_nvme;
     return {
@@ -1097,6 +1115,7 @@ bool register_nvme() noexcept {
     set_vslot(g_prov_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_prov_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_prov_vptr, kpi::kSlotGetMetaClass, prov_getMetaClass);
+    set_vslot(g_prov_vptr, kpi::kSlotSystemWillShutdown, prov_systemWillShutdown);
     auto *prov = static_cast<IOService *>(g_prov_inst);
     kpi_IOService_ctor(prov, g_prov_meta.as_meta());
     install_vptr(prov, g_prov_vptr);
@@ -1164,6 +1183,7 @@ bool register_nvme() noexcept {
 
     if (!kpi_IOService_attach(prov, ctrl_parent)) return false;
     kpi_IOService_start(prov, ctrl_parent);
+    if (!power::join(prov)) klog("[pectin:nvme] not in the power plane: no shutdown notification\n");
     if (!kpi_IOService_attach(blk, prov)) return false;
     kpi_IOService_start(blk, prov);
     kpi_IOService_registerService(blk, 0u);
