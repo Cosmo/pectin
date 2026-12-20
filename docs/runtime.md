@@ -130,8 +130,10 @@ would switch the active console to serial.
 
 Stage 1 still draws the first logo. The firmware option changes the display
 flag passed to [XNU’s console initialization](https://github.com/apple-oss-distributions/xnu/blob/main/pexpert/arm/pe_init.c).
-The kernel image already contains its own `-v`. The display driver preserves
-the selected mode when it replaces the framebuffer. Firmware and early
+The kernel image already contains its own `-v`. When the display driver
+replaces the framebuffer, the text starts again on an empty screen. It stops
+with WindowServer’s first picture, so the desktop stays clean. Messages from
+after that are in the system log. Firmware and early
 loader messages remain on UART. On hardware, check for text before and after
 the HDMI mode change, then verify the login screen and desktop. Repeat
 without `-v` to check the normal progress screen.

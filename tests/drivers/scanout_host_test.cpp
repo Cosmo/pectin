@@ -3,6 +3,7 @@
 #include "hvs_plane.hpp"
 #include "swap.hpp"
 #include "display_bcm2712.hpp"
+#include "text_console.hpp"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -400,7 +401,39 @@ static void observations() {
     assert(counters.armed == 4 && counters.confirmed == 2 && counters.uncertain == 2);
 }
 
+// A stand-in for XNU's console: what it believes about the screen.
+static void text_console() {
+    using pectin::display::TextConsole;
+    struct Screen { unsigned columns; };
+    struct { unsigned columns = 240, cleared = 0; bool acquired = true, enabled = true; } kernel;
+    unsigned video = kernel.columns, requests = 0;
+    const auto request = [&](Screen *screen, uint32_t operation) {
+        ++requests;
+        if (screen) video = screen->columns;
+        if (operation == TextConsole::ReleaseScreen) kernel.acquired = kernel.enabled = false;
+        if (operation == TextConsole::AcquireScreen && !kernel.acquired) {
+            kernel.acquired = kernel.enabled = true;
+            kernel.columns = video;
+            ++kernel.cleared;
+        }
+    };
+    TextConsole console;
+    console.stop(request);              // a graphical boot
+    assert(!requests && kernel.enabled);
+    Screen wide{320}, tall{135};
+    console.move(&wide, request);
+    assert(kernel.enabled && kernel.columns == 320 && kernel.cleared == 1);
+    console.move(&tall, request);       // a second framebuffer before the desktop
+    assert(kernel.enabled && kernel.columns == 135 && kernel.cleared == 2);
+    console.stop(request);
+    assert(!kernel.enabled);
+    const auto before = requests;
+    console.stop(request);              // every later swap
+    assert(requests == before);
+}
+
 int main() {
+    text_console();
     display_scaling();
     cursor_scaling();
     cursor_plane();

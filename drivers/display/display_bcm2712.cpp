@@ -15,6 +15,7 @@
 #include "board_planes.hpp"
 #include "board_timing.hpp"
 #include "scanout_storage.hpp"
+#include "text_console.hpp"
 #include "display_firmware_scanout.hpp"
 #include "hdmi_kms_bcm2712.hpp"
 #include "receiver_gate.hpp"
@@ -31,7 +32,6 @@ namespace pectin::display {
 namespace {
 
 inline constexpr uint32_t kPEGraphicsMode = 1u;
-inline constexpr uint32_t kPETextMode = 2u;
 inline constexpr uint32_t kProvInstanceSize = 0x180u;
 inline constexpr uint32_t kMfbInstanceSize  = 0x2000u;
 inline constexpr uint32_t kUcInstanceSize   = 0x280u;
@@ -155,6 +155,8 @@ struct DisplayState {
 };
 
 DisplayState g_primary;
+TextConsole g_text_console;
+bool g_text_boot = false;   /* the booter selected the text console */
 DisplayState g_secondary;
 IOLock *g_dual_lock = nullptr;
 uintptr_t g_dual_owner = 0;
@@ -708,6 +710,24 @@ bool alloc_vc_fb_safe(uint32_t w, uint32_t h, mbox::FramebufferInfo &fbi) noexce
     return true;
 }
 
+void set_boot_console(IOService *platform, PE_Video &video) noexcept {
+    if (!g_text_boot) {
+        kpi_IOPlatformExpert_setConsoleInfo(platform, &video, kPEGraphicsMode);
+        return;
+    }
+    g_text_console.move(&video, [platform](PE_Video *info, uint32_t operation) {
+        kpi_IOPlatformExpert_setConsoleInfo(platform, info, operation);
+    });
+}
+
+void stop_text_console() noexcept {
+    g_text_console.stop([](PE_Video *info, uint32_t operation) {
+        if (auto *platform = kpi_IOService_getPlatform())
+            kpi_IOPlatformExpert_setConsoleInfo(platform, info, operation);
+    });
+}
+
+// Not for the text console, which starts on an empty screen.
 bool prepare_boot_frame(const DisplayState &d, scanout::Canvas target) noexcept {
     const auto &fb = d.fb;
     const uint64_t bytes = uint64_t(fb.stride) * fb.height;
@@ -808,7 +828,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
         target_desc = next_fb.desc;
     }
 
-    if (!completed && change == ModeChange::AdoptStage1) {
+    if (!completed && change == ModeChange::AdoptStage1 && !g_text_boot) {
         auto *pixels = static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(target_desc));
         const bool copied = prepare_boot_frame(d, {pixels, timing.width, timing.height, stride});
         if (copied) cpu_cache_clean_inv(pixels, frame_bytes);
@@ -1424,6 +1444,7 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
     // are serialized by the connection, with no verified ticket contract.
     const uint32_t ticket = in_size == 0x6e0u ? in[0x98u / 4u] : st->swaps.issued;
     if (!st->swaps.claim(ticket)) return kIOReturnNotReady;
+    stop_text_console();
     if (st->display->secondary && !routed) return kIOReturnNotReady;
     if (routed && __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != st->owner) {
         return kIOReturnUnsupported;
@@ -2267,7 +2288,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
         targets[i] = {t, storage.phys, stride, list_base(i != 0),
                       d.edid_mode.is_hdmi, d.edid_mode.scdc_supported};
     }
-    if (copy_console) {
+    if (copy_console && !g_text_boot) {
         auto *pixels = reinterpret_cast<uint8_t *>(g_kms_fb0.pixels);
         if (!prepare_boot_frame(g_primary, {pixels, first.width, first.height, targets[0].stride}))
             return false;
@@ -2348,8 +2369,7 @@ bool register_display() noexcept {
     const IOReturn kr = kpi_IOPlatformExpert_getConsoleInfo(platform, &vid);
     // Preserve the booter's selection across both framebuffer replacements.
     // PE_Video uses a boolean, while setConsoleInfo takes an operation code.
-    const bool text = kr == kIOReturnSuccess && vid.v_display == 0;
-    const auto consoleMode = text ? kPETextMode : kPEGraphicsMode;
+    g_text_boot = kr == kIOReturnSuccess && vid.v_display == 0;
 
     /* Choose boot resolution: pi5_res=WxH > EDID preferred > VC 0x00040003 > Stage-1 PE_Video > 1920x1080 */
     uint32_t req_w = 1920u, req_h = 1080u;
@@ -2405,12 +2425,12 @@ bool register_display() noexcept {
         vid.v_width    = static_cast<unsigned long>(fbi.width);
         vid.v_height   = static_cast<unsigned long>(fbi.height);
         vid.v_depth    = static_cast<unsigned long>(fbi.depth);
-        vid.v_display  = text ? 0ul : 1ul;
+        vid.v_display  = g_text_boot ? 0ul : 1ul;
         vid.v_length   = static_cast<unsigned long>(fbi.size);
         // XNU initialize_screen uses bit 0 to identify a physical address after VM startup.
         auto console = vid;
         console.v_baseAddr |= 1ul;
-        kpi_IOPlatformExpert_setConsoleInfo(platform, &console, consoleMode);
+        set_boot_console(platform, console);
         g_primary.fb_frame_bytes = fbi.pitch * fbi.height;
         g_primary.fb_double_buffered = (fbi.virtual_height >= fbi.height * 2u) &&
                                (fbi.size >= g_primary.fb_frame_bytes * 2u);
@@ -2629,9 +2649,9 @@ bool register_display() noexcept {
                 vid.v_width    = static_cast<unsigned long>(g_primary.fb.width);
                 vid.v_height   = static_cast<unsigned long>(g_primary.fb.height);
                 vid.v_depth    = 32ul;
-                vid.v_display  = text ? 0ul : 1ul;
+                vid.v_display  = g_text_boot ? 0ul : 1ul;
                 vid.v_length   = g_primary.fb_frame_bytes;
-                kpi_IOPlatformExpert_setConsoleInfo(platform, &vid, consoleMode);
+                set_boot_console(platform, vid);
                 klog("[pectin:disp] Native KMS boot mode active (HDMI%u): %ux%u@%u.%03uHz pa=0x%llx stride=%u\n",
                      g_primary.port, g_primary.fb.width, g_primary.fb.height,
                      g_primary.active_refresh_mhz / 1000u, g_primary.active_refresh_mhz % 1000u,
