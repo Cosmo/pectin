@@ -292,34 +292,45 @@ sync_handles(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t n
    return ok;
 }
 
+/* Waits until half of the queued jobs are done, so that the GPU still has work when the next one arrives. They can
+ * all belong to other clients, whose failures do not matter here. False: the queue does not move. */
+static bool
+wait_queue(struct mf_iokit *k)
+{
+   uint64_t state[PECTIN_QUEUE_WORDS] = { 0 };   /* [0] completed, [1] submitted */
+   uint32_t n = PECTIN_QUEUE_WORDS;
+   if (IOConnectCallScalarMethod(k->conn, PECTIN_QUERY_QUEUE, NULL, 0, state, &n) != KERN_SUCCESS)
+      return false;
+   if (state[1] <= state[0])
+      return true;
+   const uint64_t in[2] = { state[0] + (state[1] - state[0] + 1) / 2, k->wait_timeout_us };
+   const uint64_t t0 = mf_perf_now_ns();
+   const kern_return_t kr = IOConnectCallScalarMethod(k->conn, PECTIN_WAIT_SEQNO, in, 2, NULL, NULL);
+   mf_perf_record_kcall(MF_PERF_K_WAIT, mf_perf_now_ns() - t0, 0);
+   return kr != kIOReturnTimeout && kr != kIOReturnBadArgument;
+}
+
+/* Waits while the queue is full. A job that is not submitted is missing from the picture. */
 static uint64_t
 submit_queued(struct mf_iokit *k, uint32_t method, const void *request, size_t bytes, enum mf_perf_kcall kind)
 {
-   uint64_t seq = 0;
-   uint32_t oc = 1;
-   uint64_t t0 = mf_perf_now_ns();
-   kern_return_t kr = IOConnectCallMethod(k->conn, method, NULL, 0, request, bytes, &seq, &oc, NULL, NULL);
-   mf_perf_record_kcall(kind, mf_perf_now_ns() - t0, 0);
-   /* The queue is full. Wait for a job in the middle of it, so that the GPU still has work when the
-    * next one arrives, and for a later one if that gave no room. */
-   for (uint64_t behind = PECTIN_QUEUE_JOBS / 2; kr == kIOReturnBusy && k->last_seqno; behind /= 2) {
-      mf_perf_record_kcall(MF_PERF_K_BUSY, 0, 0);
-      if (k->last_seqno > behind)
-         (void)v2_wait(k, k->last_seqno - behind);
-      oc = 1;
-      seq = 0;
-      t0 = mf_perf_now_ns();
-      kr = IOConnectCallMethod(k->conn, method, NULL, 0, request, bytes, &seq, &oc, NULL, NULL);
+   const uint64_t start = mf_perf_now_ns();
+   for (;;) {
+      uint64_t seq = 0;
+      uint32_t oc = 1;
+      const uint64_t t0 = mf_perf_now_ns();
+      const kern_return_t kr = IOConnectCallMethod(k->conn, method, NULL, 0, request, bytes, &seq, &oc, NULL, NULL);
       mf_perf_record_kcall(kind, mf_perf_now_ns() - t0, 0);
-      if (!behind)
-         break;
-   }
-   if (kr != KERN_SUCCESS || !seq) {
+      if (kr == KERN_SUCCESS && seq)
+         return seq;
+      if (kr == kIOReturnBusy) {
+         mf_perf_record_kcall(MF_PERF_K_BUSY, 0, 0);
+         if (mf_perf_now_ns() - start < (uint64_t)k->wait_timeout_us * 1000u && wait_queue(k))
+            continue;
+      }
       k->last_kr = kr;
       return 0;
    }
-   k->last_seqno = seq;
-   return seq;
 }
 
 static PectinTfuJob
@@ -507,7 +518,6 @@ io_submit_csd(void *ctx, const struct mf_submit_csd *s)
       kr = IOConnectCallMethod(k->conn, PECTIN_SUBMIT_CSD2, NULL, 0, &q, sizeof(q), &seq, &oc, NULL, NULL);
       if (kr == KERN_SUCCESS) {
          if (!seq || !mf_iokit_wait_seqno(k, seq)) return false;
-         k->last_seqno = seq;
          us = (mf_perf_now_ns() - t0) / 1000;
       }
    } else {

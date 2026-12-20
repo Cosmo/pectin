@@ -1893,7 +1893,7 @@ struct QueuedJob {
     uint8_t type;
     bool cancelled;
     bool private_memory;
-    uint8_t pad_;
+    bool desktop;
     uint32_t flags;
     uint32_t bo_count;
     uint32_t pad2_;
@@ -1934,6 +1934,7 @@ struct JobQueue {
     QueueStorage *storage;
     uint32_t head;            /* next job to run */
     uint32_t count;           /* queued, not yet popped */
+    uint32_t clients;         /* of those, the jobs of other clients than the desktop */
     volatile uint32_t count_atomic;
     uint64_t submitted;       /* last seqno handed out */
     volatile uint64_t submitted_atomic;
@@ -1953,6 +1954,16 @@ JobQueue q{};
  * like one without it until a v2 client appears. Called with no lock held; the
  * first-use race is closed by doing it under g.lock. */
 void worker_thread(void *) noexcept;
+
+/* Frees the slot of the next job. With q.lock held. */
+void pop_job_locked() noexcept {
+    QueuedJob &job = q.storage->ring[q.head];
+    if (!job.desktop) --q.clients;
+    job.type = kJobFree;
+    q.head = (q.head + 1u) % kQueueDepth;
+    --q.count;
+    __atomic_store_n(&q.count_atomic, q.count, __ATOMIC_RELEASE);
+}
 
 bool ensure_queue() noexcept {
     if (q.worker_started) return true;
@@ -2065,10 +2076,7 @@ void worker_thread(void *) noexcept {
                 q.worker_sleeping = false;
             }
             copy_job(job, q.storage->ring[q.head]);
-            q.storage->ring[q.head].type = kJobFree;
-            q.head = (q.head + 1u) % kQueueDepth;
-            --q.count;
-            __atomic_store_n(&q.count_atomic, q.count, __ATOMIC_RELEASE);
+            pop_job_locked();
             q.running_owner = job.owner;
             kpi_IOLockUnlock(q.lock);
             mem_zero(&cur_bcl, sizeof(cur_bcl));
@@ -2177,10 +2185,7 @@ void worker_thread(void *) noexcept {
                             if ((bin || compute) && !cand.cancelled && cand.owner == job.owner &&
                                 (cand.flags & kV2FlagCacheSync) == 0u && g.mappings.idle()) {
                                 copy_job(pref, cand);
-                                q.storage->ring[q.head].type = kJobFree;
-                                q.head = (q.head + 1u) % kQueueDepth;
-                                --q.count;
-                                __atomic_store_n(&q.count_atomic, q.count, __ATOMIC_RELEASE);
+                                pop_job_locked();
                                 q.prefetched_owner = pref.owner;
                                 paired = compute;
                                 has_pref = bin;
@@ -2432,10 +2437,11 @@ V2Result queue_job(QueuedJob &job, uint64_t *seqno, const uint32_t *written = nu
     }
 
     /* 2. enqueue */
-    const bool desktop = display::owns_dual_presentation(job.owner);
+    job.desktop = display::owns_dual_presentation(job.owner);
     kpi_IOLockLock(q.lock);
-    const bool room = pectin_queue_room(q.count, desktop);
+    const bool room = pectin_queue_room(q.count, q.clients, job.desktop);
     if (room) {
+        if (!job.desktop) ++q.clients;
         job.seqno = ++q.submitted;
         __atomic_store_n(&q.submitted_atomic, job.seqno, __ATOMIC_RELEASE);
         copy_job(q.storage->ring[(q.head + q.count) % kQueueDepth], job);

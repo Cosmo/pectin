@@ -42,11 +42,16 @@ fake_method(mach_port_t conn, uint32_t method, const uint64_t *in, uint32_t nin,
 static kern_return_t
 fake_scalar(mach_port_t conn, uint32_t method, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout)
 {
-   call(method == PECTIN_WAIT_SEQNO ? 'W' : method == PECTIN_SYNC_BUFFER ? 'S' : '?');
+   call(method == PECTIN_WAIT_SEQNO ? 'W' : method == PECTIN_SYNC_BUFFER ? 'S' : method == PECTIN_QUERY_QUEUE ? 'Q' : '?');
+   if (method == PECTIN_QUERY_QUEUE) {
+      out[0] = completed;
+      out[1] = submitted;
+      return KERN_SUCCESS;
+   }
    if (method != PECTIN_WAIT_SEQNO)
       return KERN_SUCCESS;
    waited = in[0];
-   if (wait_result == KERN_SUCCESS) {
+   if (wait_result == KERN_SUCCESS && out) {
       out[0] = completed;
       out[2] = last_failed;
    }
@@ -124,14 +129,24 @@ int main(void)
    calls[0] = 0;
    CHECK(mf_iokit_wait_writer(&io, 150) && !calls[0] && !g_writes.count);
 
-   /* a full queue: wait until half of it is done, then for later jobs */
-   io.last_seqno = submitted = 1000;
+   /* a full queue: wait until half of it is done, also when all of its jobs are from other clients */
+   submitted = 1000;
+   completed = 900;
    busy = 1;
-   CHECK(render(7, true) == 1001 && !strcmp(calls, "RWR") && waited == 872);
+   CHECK(render(7, true) == 1001 && !strcmp(calls, "RQWR") && waited == 950);
    busy = 3;
-   CHECK(render(7, true) == 1002 && !strcmp(calls, "RWRWRWR") && waited == 1001 - 32);
-   busy = 100;
-   CHECK(!render(7, true) && waited == 1002 && io.last_kr == (uint32_t)kIOReturnBusy);
+   CHECK(render(7, true) == 1002 && !strcmp(calls, "RQWRQWRQWR") && waited == 951);
+   busy = 1;
+   wait_result = kIOReturnIOError;   /* that job failed, which is up to its own client */
+   CHECK(render(7, true) == 1003 && !strcmp(calls, "RQWR"));
+   wait_result = KERN_SUCCESS;
+   completed = submitted;
+   busy = 1;
+   CHECK(render(7, true) == 1004 && !strcmp(calls, "RQR"));
+   busy = 1;
+   wait_result = kIOReturnTimeout;   /* a queue that does not move */
+   CHECK(!render(7, true) && !strcmp(calls, "RQW") && io.last_kr == (uint32_t)kIOReturnBusy);
+   wait_result = KERN_SUCCESS;
    busy = 0;
 
    /* one answer covers all jobs that have ended, but not the failed one and those before it */

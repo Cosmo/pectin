@@ -508,8 +508,10 @@ static void releases() {
 
 int main() {
     releases();
-    assert(pectin_queue_room(63, 0) && !pectin_queue_room(64, 0));
-    assert(pectin_queue_room(64, 1) && pectin_queue_room(255, 1) && !pectin_queue_room(256, 1));
+    // A full desktop leaves clients their slots, and the other way round.
+    assert(pectin_queue_room(256, 0, 0) && pectin_queue_room(256 + 63, 63, 0));
+    assert(!pectin_queue_room(64, 64, 0) && !pectin_queue_room(256 + 64, 64, 0));
+    assert(pectin_queue_room(64, 64, 1) && pectin_queue_room(255 + 64, 64, 1) && !pectin_queue_room(256, 0, 1));
     independence();
     converted_sources();
     completions();
