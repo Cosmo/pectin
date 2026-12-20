@@ -660,6 +660,7 @@ void update_perf_stats() noexcept {
     put_u64("V3DAddressBytes", cur.address_bytes);
     put_u64("V3DAddressHoles", cur.address_holes);
     put_u64("V3DAddressLostBytes", cur.address_lost_bytes);
+    put_u64("V3DDeadlineExtensions", cur.deadline_extensions);
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));

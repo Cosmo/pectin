@@ -40,6 +40,7 @@ struct PerfStats {
     uint64_t recoveries;
     uint64_t failed_resets;
     uint64_t address_bytes, address_holes, address_lost_bytes; // GPU address space
+    uint64_t deadline_extensions; // control-list jobs given more time while still advancing
 };
 
 void query_info(DeviceInfo &out) noexcept;

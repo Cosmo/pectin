@@ -123,6 +123,7 @@ inline constexpr uint32_t kCleCt0Cs  = 0x00100u;
 inline constexpr uint32_t kCleCt1Cs  = 0x00104u;
 inline constexpr uint32_t kCleCt0Ea  = 0x00108u;
 inline constexpr uint32_t kCleCt0Ca  = 0x00110u;
+inline constexpr uint32_t kCleCt0Ra  = 0x00118u;  /* CT1CA and CT1RA follow at +4 */
 inline constexpr uint32_t kCleCt0Qts = 0x0015cu;
 inline constexpr uint32_t kCleCt0Qba = 0x00160u;
 inline constexpr uint32_t kCleCt1Qba = 0x00164u;
@@ -198,6 +199,7 @@ struct IrqState {
     uint64_t fast_hits;
     uint64_t irq_waits;
     uint64_t timeouts;
+    uint64_t extensions;    /* control-list deadlines extended because the CLE moved */
 };
 
 struct State {
@@ -996,12 +998,43 @@ bool alloc_dyn_oom_for_bcl(BclExecState &st) noexcept {
     return true;
 }
 
+/* The v3d driver of Raspberry Pi OS gives a bin or render job 500 ms and, when that runs out,
+ * another 500 ms whenever the control-list pointers of its CLE thread moved since the last
+ * look. threads: bit 0 binning (CT0), bit 1 rendering (CT1). The record starts at zero. */
+struct ClProgress {
+    uint32_t current[2], ret[2];
+};
+
+bool cl_advanced(ClProgress &p, unsigned threads) noexcept {
+    bool moved = false;
+    for (unsigned t = 0; t < 2; ++t) {
+        if (!(threads & (1u << t))) continue;
+        const uint32_t ca = g.core0.rd32(kCleCt0Ca + 4 * t), ra = g.core0.rd32(kCleCt0Ra + 4 * t);
+        moved = moved || ca != p.current[t] || ra != p.ret[t];
+        p.current[t] = ca;
+        p.ret[t] = ra;
+    }
+    return moved;
+}
+
+bool wait_cl_events(unsigned threads, uint32_t core_mask, uint32_t hub_mask, uint64_t &deadline_abs,
+                    uint32_t poll_timeout_us, ClProgress &progress, uint32_t &out_core, uint32_t &out_hub) noexcept {
+    for (;;) {
+        if (wait_v3d_events(core_mask, hub_mask, deadline_abs, poll_timeout_us, out_core, out_hub)) return true;
+        if (!cl_advanced(progress, threads)) return false;
+        g.irq.extensions++;
+        deadline_abs = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+        poll_timeout_us = 500000u;
+    }
+}
+
 bool finish_bcl_hw(const ClJobReq &req, BclExecState &st) noexcept {
     uint32_t poll_rem_us = 500000u;
+    ClProgress progress{};
     for (;;) {
         uint32_t csts = 0u, hsts = 0u;
-        const bool got = wait_v3d_events(kIntFlDone | kIntOutOMem, kHubIntMmuErr, st.deadline,
-                                         poll_rem_us, csts, hsts);
+        const bool got = wait_cl_events(1u, kIntFlDone | kIntOutOMem, kHubIntMmuErr, st.deadline,
+                                        poll_rem_us, progress, csts, hsts);
         if (!got) break;
         if ((hsts & kHubIntMmuErr) != 0u) {
             vlog("[pectin:gpu] BCL MMU FAULT hsts=0x%08x vio=0x%08x ct0cs=0x%08x\n",
@@ -1070,10 +1103,11 @@ bool submit_cl_locked(const ClJobReq &req, uint64_t *elapsed_us) noexcept {
         const uint64_t start = now_usec();
         g.core0.wr32(kCleCt1Qba, req.rcl_start);
         g.core0.wr32(kCleCt1Qea, req.rcl_end);
-        const uint64_t rcl_deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+        uint64_t rcl_deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
 
         uint32_t csts = 0u, hsts = 0u;
-        const bool got = wait_v3d_events(kIntFrDone, kHubIntMmuErr, rcl_deadline, 500000u, csts, hsts);
+        ClProgress progress{};
+        const bool got = wait_cl_events(2u, kIntFrDone, kHubIntMmuErr, rcl_deadline, 500000u, progress, csts, hsts);
         bool rdone = false;
         if (got) {
             if ((hsts & kHubIntMmuErr) != 0u) {
@@ -2018,7 +2052,8 @@ inline bool is_pure_tile_scratch(const BoEntry &bo, const QueuedJob &job) noexce
 bool run_pair(const ClJobReq &cl, const CsdJobReq &csd, uint64_t &render_us) noexcept {
     clear_irq_state(kIntFrDone | kIntCsdDoneV7, kHubIntMmuErr);
     const uint64_t start = now_usec();
-    const uint64_t deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+    uint64_t deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+    ClProgress progress{};
     g.core0.wr32(kCleCt1Qba, cl.rcl_start);
     g.core0.wr32(kCleCt1Qea, cl.rcl_end);
     start_compute(csd);
@@ -2028,7 +2063,8 @@ bool run_pair(const ClJobReq &cl, const CsdJobReq &csd, uint64_t &render_us) noe
         const uint64_t elapsed = now_usec() - start;
         const uint32_t left = elapsed >= 500000 ? 0u : static_cast<uint32_t>(500000 - elapsed);
         uint32_t core = 0, hub = 0;
-        if (!wait_v3d_events(pending, kHubIntMmuErr, deadline, left, core, hub) ||
+        const unsigned threads = (pending & kIntFrDone) ? 2u : 0u;
+        if (!wait_cl_events(threads, pending, kHubIntMmuErr, deadline, left, progress, core, hub) ||
             (hub & kHubIntMmuErr) || !(core & pending)) return false;
         const uint64_t end = now_usec() - start;
         if (core & kIntFrDone) render_us = end;
@@ -2207,11 +2243,12 @@ void worker_thread(void *) noexcept {
                         g.core0.wr32(kCleCt1Qba, job.cl.rcl_start);
                         g.core0.wr32(kCleCt1Qea, job.cl.rcl_end);
                         start_bcl_hw_regs(pref.cl, pref_bcl);
-                        const uint64_t rcl_deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+                        uint64_t rcl_deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
                         g.pipe_hits++;
 
                         bool rdone = false;
                         uint32_t poll_rem_us = 500000u;
+                        ClProgress progress{};
                         while (!rdone || (pref_bcl.active && !pref_bcl.done && pref_bcl.ok)) {
                             if (rdone && pref_bcl.deferred_dyn_oom) {
                                 pref_bcl.deferred_dyn_oom = false;
@@ -2228,8 +2265,9 @@ void worker_thread(void *) noexcept {
                             if (cmask == 0u) break;
 
                             uint32_t csts = 0u, hsts = 0u;
-                            const bool got = wait_v3d_events(cmask, kHubIntMmuErr, rcl_deadline,
-                                                             poll_rem_us, csts, hsts);
+                            const unsigned threads = (rdone ? 0u : 2u) | ((cmask & kIntFlDone) ? 1u : 0u);
+                            const bool got = wait_cl_events(threads, cmask, kHubIntMmuErr, rcl_deadline,
+                                                            poll_rem_us, progress, csts, hsts);
                             if (!got) {
                                 if (!rdone) {
                                     vlog("[pectin:gpu] RCL(pipe) timeout ct1cs=0x%08x ct0cs=0x%08x sts=0x%08x\n",
@@ -2294,11 +2332,12 @@ void worker_thread(void *) noexcept {
                         const uint64_t rcl_t0 = now_usec();
                         g.core0.wr32(kCleCt1Qba, job.cl.rcl_start);
                         g.core0.wr32(kCleCt1Qea, job.cl.rcl_end);
-                        const uint64_t rcl_deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
+                        uint64_t rcl_deadline = g.irq.enabled ? make_deadline_us(500000ULL) : 0ULL;
 
                         uint32_t csts = 0u, hsts = 0u;
-                        const bool got = wait_v3d_events(kIntFrDone, kHubIntMmuErr, rcl_deadline,
-                                                         500000u, csts, hsts);
+                        ClProgress progress{};
+                        const bool got = wait_cl_events(2u, kIntFrDone, kHubIntMmuErr, rcl_deadline,
+                                                        500000u, progress, csts, hsts);
                         bool rdone = false;
                         if (got) {
                             if ((hsts & kHubIntMmuErr) != 0u) {
@@ -2629,6 +2668,7 @@ void query_perf_stats(PerfStats &out) noexcept {
     out.address_bytes = uint64_t(__atomic_load_n(&g.pages.frontier, __ATOMIC_RELAXED) - BufferPages::base) << 12;
     out.address_holes = __atomic_load_n(&g.pages.used, __ATOMIC_RELAXED);
     out.address_lost_bytes = uint64_t(__atomic_load_n(&g.pages.lost, __ATOMIC_RELAXED)) << 12;
+    out.deadline_extensions = __atomic_load_n(&g.irq.extensions, __ATOMIC_RELAXED);
 }
 
 }  // namespace pectin::v3d
