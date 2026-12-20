@@ -133,7 +133,9 @@ struct ifnet_init_eparams {
     uint64_t output_bw, output_bw_max, output_lt, output_lt_max;
     uint16_t start_delay_qlen, start_delay_timeout;
     uint32_t reserved_output[3];
-    void *input_poll, *input_ctl;
+    void (*input_poll)(ifnet_t, uint32_t flags, uint32_t max_count, mbuf_t *first, mbuf_t *last,
+                       uint32_t *count, uint32_t *bytes);
+    errno_t (*input_ctl)(ifnet_t, uint32_t command, uint32_t length, void *argument);
     uint32_t rcvq_maxlen, reserved_input;
     uint64_t input_bw, input_bw_max, input_lt, input_lt_max;
     uint64_t reserved_rates[2];
@@ -166,6 +168,14 @@ static_assert(__builtin_offsetof(ifnet_init_eparams, broadcast_len) == 304);
 static_assert(__builtin_offsetof(ifnet_init_eparams, framer_extended) == 312);
 static_assert(__builtin_offsetof(ifnet_init_eparams, rx_mit_ival) == 328);
 inline constexpr uint32_t kIfnetInitVersion2 = 2;
+inline constexpr uint32_t kIfnetInitInputPoll = 0x2;
+// input_ctl commands and models, as IONetworkInterface::actionInputCtl handles them.
+inline constexpr uint32_t kIfnetCtlSetInputModel = 1, kIfnetCtlGetInputModel = 2;
+inline constexpr uint32_t kIfnetModelInputPollOff = 0, kIfnetModelInputPollOn = 1;
+struct ifnet_model_params {
+    uint32_t model, reserved[3];
+};
+static_assert(sizeof(ifnet_model_params) == 16);
 struct OSObject;
 struct OSMetaClass;
 struct OSDictionary;

@@ -216,6 +216,8 @@ struct DriverState {
     bool tx_stalled;       /* the start callback stopped on a full ring (tx_lock) */
     bool tx_kick_pending;  /* TSTART was written while TGO was set and may be lost (tx_lock) */
     IOSimpleLock *irq_lock;
+    IOLock *rx_lock;       /* one reader of the receive ring at a time */
+    bool rx_polled;        /* XNU polls the receive ring and its interrupts stay off (rx_lock) */
     bool irq_pending;      /* the GEM interrupted since the worker last armed it (irq_lock) */
     uint64_t irqs;
     uint64_t dma_hi_mask;  /* 0x10_0000_0000ULL (64 GiB hole-free RC_BAR4) */
@@ -778,23 +780,66 @@ struct InputBatch {
         return true;
     }
 
-    void submit() {
+    void check_status() {
         const auto status = driver.mmio.rd32(kRegRsr);
         if (status & 15) driver.mmio.wr32(kRegRsr, status & 15);
         if (status & 8)
             klog("[pectin:ethernet] RX HRESP error! RSR=0x%08x RBQP=0x%08x tail=%u\n",
                  status, driver.mmio.rd32(gem::rx_base), driver.rx_tail);
+    }
+
+    void submit() {
+        check_status();
         if (first) kpi_ifnet_input_extended(driver.ifp, first, last, &stats);
     }
 };
 
 uint32_t poll_rx_batch() noexcept {
     if (!g_drv->running || !g_drv->ifp) return 0;
+    platform::ScopedIoLock guard(g_drv->rx_lock);
+    if (g_drv->rx_polled) return 0;
     InputBatch batch{*g_drv};
     auto count = gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, kNapiBatchMax,
                                          kRxBufSize - kRxBufOffset, batch);
     batch.submit();
     return count;
+}
+
+// XNU's poller, once input polling is on: hand back up to max_count frames.
+void macb_input_poll(ifnet_t, uint32_t, uint32_t max_count, mbuf_t *first, mbuf_t *last,
+                     uint32_t *count, uint32_t *bytes) noexcept {
+    InputBatch batch{*g_drv};
+    if (g_drv->running && max_count) {
+        platform::ScopedIoLock guard(g_drv->rx_lock);
+        gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, max_count, kRxBufSize - kRxBufOffset, batch);
+        batch.check_status();
+    }
+    if (first) *first = batch.first;
+    if (last) *last = batch.last;
+    if (count) *count = batch.stats.packets_in;
+    if (bytes) *bytes = batch.stats.bytes_in;
+}
+
+void wake_worker(DriverState &d) noexcept;
+
+// XNU switches between interrupts and polling by the rate of receive wakeups, as for
+// IONetworkController::setInputPacketPollingEnable. Polling keeps receive interrupts off.
+errno_t macb_input_ctl(ifnet_t, uint32_t command, uint32_t length, void *argument) noexcept {
+    auto &d = *g_drv;
+    auto *params = static_cast<ifnet_model_params *>(argument);
+    if (length != sizeof(ifnet_model_params) || !params) return 22;   // EINVAL
+    if (command == kIfnetCtlGetInputModel) {
+        params->model = __atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE) ? kIfnetModelInputPollOn
+                                                                         : kIfnetModelInputPollOff;
+        return 0;
+    }
+    if (command != kIfnetCtlSetInputModel || params->model > kIfnetModelInputPollOn) return 22;
+    {
+        platform::ScopedIoLock guard(d.rx_lock);
+        __atomic_store_n(&d.rx_polled, params->model == kIfnetModelInputPollOn, __ATOMIC_RELEASE);
+    }
+    if (params->model == kIfnetModelInputPollOff) wake_worker(d);   // take the ring back
+    return 0;
 }
 
 struct OutputMapping {
@@ -990,21 +1035,33 @@ bool route_interrupt(DriverState &d) noexcept {
     return true;   // the interrupt keeps its reference to the nub
 }
 
+void wake_worker(DriverState &d) noexcept {
+    if (!d.irq_lock) return;
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = true;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
+}
+
 bool rings_have_work(const DriverState &d) noexcept {
     platform::dsb_ld();
-    return (d.rx_ring[d.rx_tail].low & gem::rx_owned) ||
+    const bool rx = !__atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE);
+    return (rx && (d.rx_ring[d.rx_tail].low & gem::rx_owned)) ||
            (d.tx_tail != d.tx_head && (d.tx_ring[d.tx_tail].status & gem::tx_owned));
 }
 
 // Unmask the GEM and sleep until it interrupts or until_us passes. Returns masked again.
 void wait_for_interrupt(DriverState &d, uint64_t until_us) noexcept {
     constexpr uint32_t irqs = kRxIrqs | kTxIrqs;
+    const uint32_t armed = __atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE) ? kTxIrqs : irqs;
     bool prev = kpi_ml_set_interrupts_enabled(false);
     kpi_IOSimpleLockLock(d.irq_lock);
     d.irq_pending = false;
     kpi_IOSimpleLockUnlock(d.irq_lock);
     kpi_ml_set_interrupts_enabled(prev);
-    d.mmio.wr32(kRegIer, irqs);
+    d.mmio.wr32(kRegIer, armed);
     if (!rings_have_work(d)) {
         const uint64_t now = now_usec();
         uint64_t deadline = 0;
@@ -1111,6 +1168,9 @@ bool publish_interface(DriverState &d) noexcept {
     ifnet_init_eparams network{};
     network.ver = kIfnetInitVersion2;
     network.len = sizeof network;
+    network.flags = kIfnetInitInputPoll;
+    network.input_poll = macb_input_poll;
+    network.input_ctl = macb_input_ctl;
     network.name = "en";
     network.uniqueid = identifier;
     network.uniqueid_len = sizeof identifier - 1;
@@ -1248,7 +1308,8 @@ bool register_ethernet() noexcept {
 
     g_drv->tx_lock = kpi_IOLockAlloc();
     g_drv->mdio_lock = kpi_IOLockAlloc();
-    if (!g_drv->tx_lock || !g_drv->mdio_lock) return false;
+    g_drv->rx_lock = kpi_IOLockAlloc();
+    if (!g_drv->tx_lock || !g_drv->mdio_lock || !g_drv->rx_lock) return false;
 
     /* Route ALL RP1 64-bit DMA through 0x10_0000_0000 (bcm2712-rpi-5-b.dts inbound RP1 1x->PCIe 1x
      * -> RC_BAR4 64 GiB @ 0x10_0000_0000 -> Host 0x0), eliminating the 0x80000000..0xBFFFFFFF hole! */
