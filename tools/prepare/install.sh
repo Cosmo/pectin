@@ -103,6 +103,14 @@ if [ -f account.plist ]; then
     cp -Rp "$data/Library/User Template/Non_localized/." "$home/"
     chown -R 501:20 "$home"
     chmod 750 "$home"
+    if [ -f authorized_keys ]; then
+        notice "Installing SSH public key"
+        mkdir "$home/.ssh"
+        (umask 077; cp authorized_keys "$home/.ssh/authorized_keys")
+        chown -R 501:20 "$home/.ssh"
+        chmod 700 "$home/.ssh"
+        chmod 600 "$home/.ssh/authorized_keys"
+    fi
     touch "$data/private/var/db/.AppleSetupDone"
     if [ -f kcpassword ]; then
         notice "Setting up automatic login"

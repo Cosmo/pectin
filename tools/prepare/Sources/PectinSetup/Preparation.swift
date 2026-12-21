@@ -12,7 +12,9 @@ public struct Preparation {
     }
 
     public func assemble(for drive: Drive?, account: String?, autoLogin: Bool = false,
-                         ssh: Bool = false, use: (URL) throws -> Void) throws {
+                         ssh: Bool = false, sshKey: URL? = nil, bootLog: String = "default",
+                         uartConsole: String = "debug", fanCurve: String = "default",
+                         use: (URL) throws -> Void) throws {
         let fm = FileManager.default
         let base = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("build/prepare")
         let scratch = base.appendingPathComponent(UUID().uuidString)
@@ -25,6 +27,10 @@ public struct Preparation {
         if let account { arguments += ["--account", account] }
         if autoLogin { arguments.append("--auto-login") }
         if ssh { arguments.append("--ssh") }
+        if let sshKey { arguments += ["--ssh-key", sshKey.path] }
+        if bootLog != "default" { arguments += ["--boot-log", bootLog] }
+        if uartConsole != "debug" { arguments += ["--uart-console", uartConsole] }
+        if fanCurve != "default" { arguments += ["--fan-curve", fanCurve] }
         try Command.run("/opt/homebrew/bin/python3", arguments)
         if drive != nil { try use(scratch.appendingPathComponent("writes.json")) }
     }

@@ -116,10 +116,16 @@ def main():
     parser.add_argument("--account")
     parser.add_argument("--auto-login", action="store_true")
     parser.add_argument("--ssh", action="store_true")
+    parser.add_argument("--ssh-key", type=Path)
+    parser.add_argument("--boot-log", choices=layout.BOOT_LOGS, default="default")
+    parser.add_argument("--uart-console", choices=layout.UART_CONSOLES, default="debug")
+    parser.add_argument("--fan-curve", choices=layout.FAN_CURVES, default="default")
     parser.add_argument("--runtime", type=Path)
     args = parser.parse_args()
     if args.auto_login and not args.account:
         parser.error("--auto-login requires --account NAME")
+    if args.ssh_key and (not args.account or not args.ssh):
+        parser.error("--ssh-key requires --account NAME and --ssh")
     if args.build != "26B131" or os.geteuid() == 0:
         raise ValueError("Expected a supported release and an unprivileged user")
     if sys.version_info < (3, 11):
@@ -140,7 +146,10 @@ def main():
         if args.size:
             print("Preparing a direct-boot macOS drive image…", flush=True)
             sources.helper(directory)
-            layout.assemble(args.work, directory, runtime, args.size, args.account, auto_login=args.auto_login, ssh=args.ssh)
+            layout.assemble(args.work, directory, runtime, args.size, args.account,
+                            auto_login=args.auto_login, ssh=args.ssh, ssh_key=args.ssh_key,
+                            boot_log=args.boot_log, uart_console=args.uart_console,
+                            fan_curve=args.fan_curve)
 
 
 if __name__ == "__main__":
