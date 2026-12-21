@@ -688,8 +688,25 @@ Rates apply_locked(bool arm, bool v3d, bool read_back) noexcept {
 }
 
 void thermal_watchdog_thread(void *) {
+    constexpr uint64_t kPmPhys = 0x107d200000ULL;
+    constexpr uint32_t kPmPassword = 0x5a000000u;
+    constexpr uint32_t kPmRstc = 0x1cu;
+    constexpr uint32_t kPmWdog = 0x24u;
+    MmioRegion pm_wdt{};
+    uint32_t wdt_sec = 0u;
+    if (kpi_PE_parse_boot_argn("pi5_hw_wdt", &wdt_sec, sizeof(wdt_sec)) && wdt_sec != 0u) {
+        if (wdt_sec == 1u) wdt_sec = 15u;
+        else if (wdt_sec < 5u) wdt_sec = 5u;
+        else if (wdt_sec > 15u) wdt_sec = 15u;
+        if (pm_wdt.map(kPmPhys, 0x1000u)) {
+            pm_wdt.wr32(kPmWdog, kPmPassword | (wdt_sec << 16));
+            pm_wdt.wr32(kPmRstc, kPmPassword | (pm_wdt.rd32(kPmRstc) & 0xffffffcfu) | 0x20u);
+            klog("[pectin:wdt] BCM2712 hardware watchdog armed (timeout=%us, pet=5s)\n", wdt_sec);
+        }
+    }
     for (;;) {
         kpi_IOSleep(5000u);
+        if (pm_wdt.valid()) pm_wdt.wr32(kPmWdog, kPmPassword | (wdt_sec << 16));
         uint32_t temp = 0;
         if (!get_temperature(&temp)) continue;
         const bool hot = clock_policy::Policy::throttled(clock_limited(), temp);
