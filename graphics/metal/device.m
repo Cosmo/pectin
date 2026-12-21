@@ -1582,8 +1582,11 @@ static inline uint32_t pectin_tex_ensure_uif_va(PectinV3DTexture *tex) {
     uint32_t linVa = pectin_tex_ensure_gpu_va(tex);
     if (!linVa) return 0u;
     if (!tex->_uifGpuVa) {
+        static int sNoMips = -1;
+        if (__atomic_load_n(&sNoMips, __ATOMIC_RELAXED) < 0)
+            __atomic_store_n(&sNoMips, getenv("PECTIN_NO_MIPS") != NULL, __ATOMIC_RELAXED);
         uint32_t w = (uint32_t)tex->_width, h = (uint32_t)tex->_height;
-        const uint32_t maxLevel = getenv("PECTIN_NO_MIPS") ? 0 : pectin_mip_count(w, h);
+        const uint32_t maxLevel = __atomic_load_n(&sNoMips, __ATOMIC_RELAXED) ? 0 : pectin_mip_count(w, h);
         const PectinSurface surface = pectin_surface(pectin_texture(w, h, maxLevel));
         uint64_t ubytes = surface.bytes;
         uint64_t out3[3] = {0, 0, 0}; uint32_t oc = 3;
@@ -6220,8 +6223,11 @@ fail:
      * downsample, blur) are not executed. Their outputs are marked so draws that sample them are
      * skipped - the unblurred backdrop then shows through the material's tint instead of garbage. */
     if (gIsWindowServer) {
+        static int sNoCsCpu = -1;
+        if (__atomic_load_n(&sNoCsCpu, __ATOMIC_RELAXED) < 0)
+            __atomic_store_n(&sNoCsCpu, getenv("PECTIN_NO_CS_CPU") != NULL, __ATOMIC_RELAXED);
         const char *cfn = _pso->_fnName ? [_pso->_fnName UTF8String] : NULL;
-        if (cfn && !getenv("PECTIN_NO_CS_CPU") && !rv_off("cscpu")) {
+        if (cfn && !__atomic_load_n(&sNoCsCpu, __ATOMIC_RELAXED) && !rv_off("cscpu")) {
             const uint8_t *u = NULL; NSUInteger ul = 0;
             if (_inlineLens[0]) { u = _inlineBytes[0]; ul = _inlineLens[0]; }
             else if (_boundBufs[0] && _boundBufs[0]->_contents && _boundOffs[0] < _boundBufs[0]->_length) {
@@ -8041,7 +8047,10 @@ static PectinMeshSource pectin_mesh_source(PectinV3DRenderCommandEncoder *encode
     PectinV3DTexture *texture = encoder->_textures.fragment[0];
     if (!texture) return source;
 
-    if (!getenv("PECTIN_NO_TMU")) {
+    static int sNoTmu = -1;
+    if (__atomic_load_n(&sNoTmu, __ATOMIC_RELAXED) < 0)
+        __atomic_store_n(&sNoTmu, getenv("PECTIN_NO_TMU") != NULL, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&sNoTmu, __ATOMIC_RELAXED)) {
         const uint32_t address = pectin_tex_ensure_uif_va(texture);
         const PectinTexture layout = pectin_texture(texture->_width, texture->_height, texture->_uifMaxLevel);
         if (address && pectin_sampler(&gDev.hwCtx, layout, address, true, true, false,
@@ -8232,7 +8241,10 @@ static int gPectinPresentSeq = 0;
         PectinDesktopPass batch = {&gDev.hwCtx, _wsHwPassActive, 0};
         PectinDesktopInput input;
         bool queued = false;
-        if (batch.engine->initialized && !getenv("PECTIN_WS_NO_HW") &&
+        static int sWsNoHw = -1;
+        if (__atomic_load_n(&sWsNoHw, __ATOMIC_RELAXED) < 0)
+            __atomic_store_n(&sWsNoHw, getenv("PECTIN_WS_NO_HW") != NULL, __ATOMIC_RELAXED);
+        if (batch.engine->initialized && !__atomic_load_n(&sWsNoHw, __ATOMIC_RELAXED) &&
             pectin_desktop_input(&input, layer.source, texture_coverage(src), target, destination)) {
             const uint32_t targetAddress = pectin_tex_ensure_gpu_va(_colorTex);
             const uint32_t sourceAddress = pectin_tex_ensure_gpu_va(src);
@@ -10555,8 +10567,11 @@ static int gPectinCommitLog = 0;
                                 ((uint32_t)(clamp01((float)cc.green) * 255.0f) << 8)  |
                                 ((uint32_t)(clamp01((float)cc.blue)  * 255.0f));
                 NSUInteger bpp = pectin_bpp(tex->_pixelFormat);
-                /* Client 3D Metal apps (PECTIN_METAL_APP / PECTIN_METAL_APP): open a real batched Hardware V3D 7.1.7 3D pass! */
-                if (!gIsWindowServer && (getenv("PECTIN_METAL_APP") || getenv("PECTIN_METAL_APP")) &&
+                /* Client 3D Metal apps (PECTIN_METAL_APP): open a real batched Hardware V3D 7.1.7 3D pass! */
+                static int sMetalApp = -1;
+                if (__atomic_load_n(&sMetalApp, __ATOMIC_RELAXED) < 0)
+                    __atomic_store_n(&sMetalApp, getenv("PECTIN_METAL_APP") != NULL, __ATOMIC_RELAXED);
+                if (!gIsWindowServer && __atomic_load_n(&sMetalApp, __ATOMIC_RELAXED) &&
                     gDev.hwCtx.initialized && bpp == 4 && (tex->_pitch & 3u) == 0) {
                     uint32_t dstVa = pectin_tex_ensure_gpu_va(tex);
                     const PectinRenderTarget target = {
@@ -11914,7 +11929,7 @@ PECTIN_RESOLVE_FALLBACK
      * the experimental application render passes (PECTIN_METAL_APP); application compute
      * pipelines use mfcs, which allocates on first use. */
     if (!gDev.hwCtx.initialized && !getenv("PECTIN_CPU_ONLY") &&
-        (gDev.isWindowServer || getenv("PECTIN_METAL_APP") || getenv("PECTIN_METAL_APP"))) {
+        (gDev.isWindowServer || getenv("PECTIN_METAL_APP"))) {
         if (gDev.iprev && pectin_initialize(&gDev.hwCtx, gDev.conn, &info)) {
             char msg[96];
             snprintf(msg, sizeof(msg), "V3D %u.%u.%u HW %u-QPU 3D/2D ENGINE ONLINE!",
@@ -12027,7 +12042,7 @@ PECTIN_RESOLVE_FALLBACK
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return NO; }
 - (BOOL)isRemovable { return NO; }
-- (uint64_t)recommendedMaxWorkingSetSize { return 4ULL * 1024ULL * 1024ULL * 1024ULL; }
+- (uint64_t)recommendedMaxWorkingSetSize { return [self sharedMemorySize]; }
 /* an eighth of the memory: 1 GB (the kernel's limit) with 8 GB, 512 MB with 4 GB */
 - (NSUInteger)maxBufferLength {
     extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
@@ -12079,8 +12094,12 @@ PECTIN_RESOLVE_FALLBACK
 - (id)newCommandQueue { return [self newCommandQueueWithMaxCommandBufferCount:64]; }
 - (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
     PectinV3DCommandQueue *q = [[PectinV3DCommandQueue alloc] init];
-    const char *async = gIsWindowServer ? NULL : getenv("PECTIN_ASYNC_CB");
-    if (async && !strcmp(async, "1")) {
+    static int sAsyncCb = -1;
+    if (__atomic_load_n(&sAsyncCb, __ATOMIC_RELAXED) < 0) {
+        const char *a = getenv("PECTIN_ASYNC_CB");
+        __atomic_store_n(&sAsyncCb, a && !strcmp(a, "1"), __ATOMIC_RELAXED);
+    }
+    if (!gIsWindowServer && __atomic_load_n(&sAsyncCb, __ATOMIC_RELAXED)) {
         q->_rvLimit = maxCount ? maxCount : 64;
         if (q->_rvLimit > ((NSUInteger)-1 >> 1) ||
             !(q->_rvSlots = dispatch_semaphore_create((intptr_t)q->_rvLimit))) {
