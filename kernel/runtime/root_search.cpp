@@ -7,7 +7,6 @@
 #include "fan_rp1.hpp"
 #include "header.hpp"
 #include "rp1.hpp"
-#include "freeze_probe.hpp"
 #include "nvram_controller.hpp"
 #include "hdmi_audio_bcm2712.hpp"
 #include "v3d_service.hpp"
@@ -62,7 +61,6 @@ void connect_peripherals() {
     // Complete the WLAN probe before Bluetooth takes over the shared GPIO words.
     wifi::probe();
     bt::register_bluetooth();
-    freeze_probe::start();
 }
 
 // The serial BSD startup path can retry root selection. Consume the one

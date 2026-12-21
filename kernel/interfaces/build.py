@@ -73,7 +73,6 @@ SOURCES = [
     "pl011.cpp",
     "apple_block_raw.cpp",
     "nvstore_ean.cpp",
-    "freeze_probe.cpp",
     "apple_usb.cpp",
     "apple_usb_dma.cpp",
     "bluetooth_cyw43455.cpp",
