@@ -558,18 +558,24 @@ void issue_transfer(uint64_t lba, uint32_t count, bool is_read, Transport path) 
     g_ctl.mmio.wr32(command::issue, request.command);
 }
 
-bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
+bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read,
+                         const Segment *segs = nullptr, uint32_t seg_count = 0u,
+                         void *cache_va = nullptr) noexcept {
     if (!g_ctl.use_adma2 || !g_ctl.desc_va || count == 0u || count > g_ctl.capacity.blocks()) return false;
+    if (!segs) {
+        segs = g_ctl.dma_segs;
+        seg_count = g_ctl.dma_seg_count;
+        cache_va = g_ctl.bounce;
+    }
     if (!wait_inhibit(0x03u, 1000u)) return false;
 
     const uint32_t total_bytes = count * kBlockSize;
-    const auto desc_cnt = describe(g_ctl.desc_va, kMaxAdmaDescs, g_ctl.dma_segs,
-                                   g_ctl.dma_seg_count, total_bytes);
+    const auto desc_cnt = describe(g_ctl.desc_va, kMaxAdmaDescs, segs, seg_count, total_bytes);
     if (!desc_cnt) return false;
 
     /* Ensure descriptor table & data buffer are coherent with SDHCI DMA master */
     cpu_cache_clean_inv(g_ctl.desc_va, static_cast<size_t>(desc_cnt) * sizeof(Descriptor));
-    cpu_cache_clean_inv(g_ctl.bounce, total_bytes);
+    if (cache_va) cpu_cache_clean_inv(cache_va, total_bytes);
 
     /* Select 64-bit ADMA2 in HOST_CTL1 bits [4:3] = 0b11 (0x18) */
     uint32_t hc1 = g_ctl.mmio.rd32(kRegHostCtl1);
@@ -604,7 +610,7 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
     }
 
     if (is_read) {
-        cpu_cache_clean_inv(g_ctl.bounce, total_bytes);
+        if (cache_va) cpu_cache_clean_inv(cache_va, total_bytes);
     } else {
         return wait_inhibit(0x02u, 1000u);
     }
@@ -1124,32 +1130,16 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     if (!selected.mhz) return false;
     g_ctl.active_mhz = selected.mhz;
 
-    /* Data cards stay read-only by default. Startup selection runs after the GPT read. */
-    g_ctl.read_only = true;
-    int rw_arg = 0;
-    if (kpi_PE_parse_boot_argn("pectin_sdhci_rw", &rw_arg, sizeof(rw_arg)) && rw_arg == 1) {
-        g_ctl.read_only = false;
+    g_ctl.read_only = false;
+    int rw_arg = 1;
+    if (kpi_PE_parse_boot_argn("pectin_sdhci_rw", &rw_arg, sizeof(rw_arg)) && rw_arg == 0) {
+        g_ctl.read_only = true;
     }
 
-    /* Optional 8 MiB sequential read self-benchmark (enable via pectin_sdhci_bench=1) */
-    uint32_t mbps = 0u;
-    int bench_arg = 0;
-    if (kpi_PE_parse_boot_argn("pectin_sdhci_bench", &bench_arg, sizeof(bench_arg)) &&
-        bench_arg == 1 && g_ctl.block_count >= 16384ULL) {
-        const uint64_t t0 = now_usec();
-        const auto bench = storage::issue(0, 16384, card::sector, g_ctl.capacity.blocks(),
-            [](storage::Chunk chunk) { return transfer(chunk.lba, chunk.blocks, true, g_ctl.bounce); });
-        const uint64_t dt = now_usec() - t0;
-        if (bench.complete && dt > 0ULL) {
-            /* 8 MiB = 8,388,608 bytes; MB/s = (8388608 / dt_us) */
-            mbps = static_cast<uint32_t>((8ULL * 1000000ULL) / dt);
-        }
-    }
-
-    klog("[pectin:sd] ONLINE! mode=%s clk=%uMHz dma=%s cmd23=%d bench=%uMB/s RCA=0x%04x "
+    klog("[pectin:sd] ONLINE! mode=%s clk=%uMHz dma=%s cmd23=%d RCA=0x%04x "
          "SDHC=%d CSDv%u CID=%08x:%08x ro=%d sectors=%llu (%llu MiB)\n",
          g_ctl.mode_name, g_ctl.active_mhz, g_ctl.use_adma2 ? "ADMA2-64" : "PIO",
-         g_ctl.has_cmd23 ? 1 : 0, mbps,
+         g_ctl.has_cmd23 ? 1 : 0,
          g_ctl.rca >> 16, g_ctl.sdhc ? 1 : 0, csd_ver + 1u, cid3, cid2,
          g_ctl.read_only ? 1 : 0,
          static_cast<unsigned long long>(g_ctl.block_count),
@@ -1349,6 +1339,8 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
     }
 
     const bool write = dir == kIODirectionOut;
+    IOMemoryMap *buf_map = g_ctl.use_adma2 ? kpi_IOMemoryDescriptor_map(buffer, 0u) : nullptr;
+    const uintptr_t buf_va = buf_map ? kpi_IOMemoryMap_getVirtualAddress(buf_map) : 0u;
     auto copy = [&](uint64_t offset, uint64_t bytes) {
         const auto copied = write
             ? kpi_IOMemoryDescriptor_readBytes(buffer, offset, g_ctl.bounce, bytes)
@@ -1361,8 +1353,31 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
     const auto result = storage::issue(block, count, kBlockSize, g_ctl.capacity.blocks(), [&](storage::Chunk chunk) {
         if (!is_active_instance(self) || !__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE)) return false;
+        if (g_ctl.use_adma2 && buf_va) {
+            Segment segs[kMaxAdmaDescs];
+            uint32_t seg_count = 0u;
+            uint64_t off = 0u;
+            bool direct_ok = true;
+            while (off < chunk.bytes) {
+                if (seg_count >= kMaxAdmaDescs) { direct_ok = false; break; }
+                IOByteCount slen = 0u;
+                const uint64_t spa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(
+                    buffer, chunk.offset + off, &slen, 0u);
+                if (!spa || !slen || (spa & 3u) != 0u) { direct_ok = false; break; }
+                const uint64_t rem = chunk.bytes - off;
+                if (slen > rem) slen = rem;
+                segs[seg_count++] = {spa, static_cast<uint32_t>(slen)};
+                off += slen;
+            }
+            if (direct_ok && seg_count > 0u &&
+                transfer_adma2_once(chunk.lba, chunk.blocks, !write, segs, seg_count,
+                                    reinterpret_cast<void *>(buf_va + static_cast<uintptr_t>(chunk.offset)))) {
+                return true;
+            }
+        }
         return storage::buffered(chunk, write, copy, card);
     });
+    if (buf_map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(buf_map));
     kpi_IOLockUnlock(g_ctl.lock);
     complete_storage(completion, result.complete ? kIOReturnSuccess : kIOReturnIOError, result.bytes);
     return kIOReturnSuccess;
@@ -1907,11 +1922,6 @@ bool register_service() noexcept {
         return true;
     }
     g_ctl.is_root_card = true;
-    // During restore the RAM disk is root. Firmware still identifies the
-    // installation card. Never infer write permission from APFS alone.
-    int rw = 0;
-    if (bootdev::booted_from_sd() && !kpi_PE_parse_boot_argn("pectin_sdhci_rw", &rw, sizeof rw))
-        g_ctl.read_only = false;
     klog("[pectin:sd] card holds the startup partition -> publishing now (root candidate)\n");
     return publish_block_device();
 }
