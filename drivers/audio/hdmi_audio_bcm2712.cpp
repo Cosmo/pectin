@@ -356,9 +356,9 @@ uint32_t mai_thresholds() noexcept {
 } // namespace
 
 bool enabled() noexcept {
-    int pi = 0, audio = 0;
-    return kpi_PE_parse_boot_argn("pectin_pi5", &pi, sizeof(pi)) && pi == 1 &&
-           kpi_PE_parse_boot_argn("pectin_hdmi_audio", &audio, sizeof(audio)) && audio == 1;
+    int pi = 0, audio = 1;
+    (void)kpi_PE_parse_boot_argn("pectin_hdmi_audio", &audio, sizeof(audio));
+    return kpi_PE_parse_boot_argn("pectin_pi5", &pi, sizeof(pi)) && pi == 1 && audio != 0;
 }
 
 void capture_boot_sink(uint32_t port, const uint8_t *edid, size_t length, uint32_t hvs_version,

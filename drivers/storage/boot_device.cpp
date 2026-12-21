@@ -433,8 +433,9 @@ const char *read_firmware_fdt() noexcept {
         targets=d->next;
         kpi_IOFreeData(d,sizeof(*d));
     }
-    uint32_t probe = 0;
-    if (!why && kpi_PE_parse_boot_argn("pi5_hevc_probe", &probe, sizeof(probe)) && probe == 1u) {
+    uint32_t probe = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &probe, sizeof(probe));
+    if (!why && probe != 0u) {
         const uint32_t mask = hevc::Tree{copy, static_cast<uint32_t>(size)}.observe();
         const hevc::Tree tree{copy, static_cast<uint32_t>(size)};
         uint32_t reason=0;

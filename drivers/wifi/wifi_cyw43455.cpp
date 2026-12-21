@@ -104,8 +104,9 @@ bool identify_chip(sdio::Bcm2712Host &host, Backplane &bus, WlanCores &cores, bo
 }  // namespace
 
 void probe() noexcept {
-    int enabled = 0;
-    if (!kpi_PE_parse_boot_argn("pi5_wifi", &enabled, sizeof(enabled)) || enabled != 1) return;
+    int enabled = 1;
+    (void)kpi_PE_parse_boot_argn("pi5_wifi", &enabled, sizeof(enabled));
+    if (enabled == 0) return;
     mbox::Telemetry board{};
     mbox::query_telemetry(board);
     const bool new_style = (board.board_rev & (1u << 23)) != 0u;
@@ -122,16 +123,16 @@ void probe() noexcept {
         return;
     }
 
-    int firmware_enabled = 0;
-    const bool run_firmware = kpi_PE_parse_boot_argn("pi5_wifi_fw", &firmware_enabled, sizeof(firmware_enabled))
-                           && firmware_enabled == 1;
+    int firmware_enabled = 1;
+    (void)kpi_PE_parse_boot_argn("pi5_wifi_fw", &firmware_enabled, sizeof(firmware_enabled));
+    const bool run_firmware = firmware_enabled != 0;
     const bool is_d0 = platform::is_bcm2712_d0(board.board_rev);
     int debug = 0;
     kpi_PE_parse_boot_argn("pi5_wifi_debug", &debug, sizeof(debug));
 #if PECTIN_WIFI_NATIVE_RUNTIME
-    int native_enabled = 0;
-    kpi_PE_parse_boot_argn("pi5_wifi_native", &native_enabled, sizeof(native_enabled));
-    if (native_enabled == 1) {
+    int native_enabled = 1;
+    (void)kpi_PE_parse_boot_argn("pi5_wifi_native", &native_enabled, sizeof(native_enabled));
+    if (native_enabled != 0) {
         if (debug == 1) {
             klog("[pectin:wifi] choose one radio owner: pi5_wifi_native or pi5_wifi_debug\n");
             return;

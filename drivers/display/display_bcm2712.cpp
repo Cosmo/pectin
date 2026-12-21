@@ -2616,8 +2616,9 @@ bool register_display() noexcept {
                      mbox::parse_edid_full(d.edid_raw, d.edid_len, d.edid_mode);
         g_secondary_prepared = d.has_edid;
     } else if (hdmi_kms::is_supported()) {
-        uint32_t dual_en = 0u;
-        if (kpi_PE_parse_boot_argn("pectin_dual_hdmi", &dual_en, sizeof(dual_en)) && dual_en == 1u) {
+        uint32_t dual_en = 1u;
+        (void)kpi_PE_parse_boot_argn("pectin_dual_hdmi", &dual_en, sizeof(dual_en));
+        if (dual_en != 0u) {
             auto &d = g_secondary;
             const uint32_t sec_port = ddc_port ^ 1u;
             d.port = sec_port;
@@ -2743,10 +2744,10 @@ bool register_display() noexcept {
         if (need_boot_kms) {
             if (!g_primary.fb_lock) g_primary.fb_lock = kpi_IOLockAlloc();
             const auto change = stage1_matches ? ModeChange::AdoptStage1 : ModeChange::Boot;
-            uint32_t dual = 0;
+            uint32_t dual = 1u;
+            (void)kpi_PE_parse_boot_argn("pectin_dual_hdmi", &dual, sizeof(dual));
             paired = g_boot_scanouts_valid && g_secondary_prepared && g_secondary.has_edid &&
-                     g_secondary.edid_mode.timing_count &&
-                     kpi_PE_parse_boot_argn("pectin_dual_hdmi", &dual, sizeof(dual)) && dual == 1u;
+                     g_secondary.edid_mode.timing_count && dual != 0u;
             if (paired ? boot_pair(target, stage1_matches) : kms_apply_mode(g_primary, target, change)) {
                 if (g_boot_scanouts_valid && g_primary.port < 2u) {
                     g_boot_scanouts[g_primary.port].fb = g_primary.fb;
@@ -3392,8 +3393,9 @@ bool publish_secondary_display_node() noexcept {
 
 void register_dual_boot_display() noexcept {
     if (g_primary.blocked() || g_secondary.blocked()) return;
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pectin_dual_hdmi", &enabled, sizeof(enabled)) || enabled != 1u ||
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pectin_dual_hdmi", &enabled, sizeof(enabled));
+    if (enabled == 0u ||
         !g_dual_lock || !g_secondary_prepared || !g_primary.mfb_instance || !v3d::is_online()) return;
 
     BootHdmiScanout primary;

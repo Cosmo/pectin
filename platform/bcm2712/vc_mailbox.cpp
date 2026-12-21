@@ -251,9 +251,9 @@ bool call_property(uint32_t *words, uint32_t count) noexcept {
 // and RPI_FIRMWARE_HEVC_CLK_ID. One transaction, no register or rate changes.
 // A set rate alone does not establish that the clock is running.
 void probe_hevc_clock() noexcept {
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled)) || enabled != 1u)
-        return;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
+    if (enabled == 0u) return;
 
     constexpr uint32_t clock_id = 11u;
     constexpr uint32_t tags[] = {0x00030001u, kTagGetClockRate, kTagGetMaxClockRate, kTagGetClockMeasured};
@@ -335,9 +335,9 @@ bool clock_sample(const char *cmd, uint32_t &hz) noexcept {
 // Both points precede the thermal watchdog and CPU governor. No retries.
 // Keep firmware sampling separate from GET_CLOCK_MEASURED's non-echoed IDs.
 [[clang::noinline]] void hevc_bracket(bool post) noexcept {
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled)) || enabled != 1u)
-        return;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
+    if (enabled == 0u) return;
     ClockPair first{}, last{};
     uint32_t measured = 0u, arm = 0u;
     uint32_t mask = hevc_pair(first) ? 1u : 0u;
@@ -617,8 +617,9 @@ void isp_publish(const IspClockReport &r,unsigned point) noexcept {
 }
 
 bool isp_requested() noexcept {
-    uint32_t enabled=0;
-    return g.ready && kpi_PE_parse_boot_argn("pi5_hevc_probe",&enabled,sizeof(enabled)) && enabled==1u;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
+    return g.ready && enabled != 0u;
 }
 
 [[clang::noinline]] void isp_boot(bool post) noexcept {
@@ -803,9 +804,9 @@ bool fixture_clocks_live() noexcept {
     return hevc_clock_owned() && !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE);
 }
 bool hevc_clock_hold(bool require_on,uint32_t *version,volatile uint32_t **mapping) noexcept {
-    uint32_t enabled=0;
-    if (!g.ready || !kpi_PE_parse_boot_argn("pi5_hevc_hold",&enabled,sizeof(enabled)) ||
-        enabled!=1u) return false;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_hold", &enabled, sizeof(enabled));
+    if (!g.ready || enabled == 0u) return false;
     // Serialize ownership with any generic setter already on the mailbox.
     kpi_IOLockLock(g.lock);
     const bool taken=g.hevc_claimed;
