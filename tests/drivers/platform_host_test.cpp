@@ -72,7 +72,7 @@ void kpi_IOLockLock(IOLock *) { assert(!locks); ++locks; }
 void kpi_IOLockUnlock(IOLock *) { assert(locks == 1); --locks; }
 IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(IOOptionBits flags, size_t n, size_t align) {
     ++allocations;
-    assert(flags == 0x13 && n == 8192 && align == 16384);
+    assert(flags == 0x413 && n == 8192 && align == 16384);   // contiguous, write-combined
     return fault == Fault::allocation ? nullptr : &backing;
 }
 IOReturn kpi_IOGeneralMemoryDescriptor_prepare(IOMemoryDescriptor *, IODirection dir) {
@@ -89,10 +89,9 @@ addr64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(IOMemoryDescriptor *, 
     *length = fault == Fault::fragmented ? 8191 : 8192;
     return fault == Fault::missing ? 0 : 0x8000;
 }
-void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(IOBufferMemoryDescriptor *) { return nullptr; }
-uintptr_t kpi_ml_io_map(uint64_t address, uint64_t n) {
-    assert(address == 0x8000 && n == 8192);
-    return fault == Fault::mapping ? 0 : 0xc000;
+alignas(16) static uint8_t mapped[8192];
+void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(IOBufferMemoryDescriptor *) {
+    return fault == Fault::mapping ? nullptr : mapped;
 }
 void kpi_OSObject_release(const OSObject *ptr) {
     assert(ptr == reinterpret_cast<OSObject *>(&backing));
@@ -110,7 +109,8 @@ static void verify_buffers() {
         releases = completions = 0;
         assert(region.alloc(4097, 16384) == (fault == Fault::none));
         if (region.valid()) {
-            assert(region.phys == 0x8000 && region.size_bytes == 8192 && region.uncached_va == 0xc000);
+            assert(region.phys == 0x8000 && region.size_bytes == 8192 &&
+                   region.uncached_va == reinterpret_cast<uintptr_t>(mapped));
             assert(!releases && !completions);
         } else assert(fault != Fault::none);
         region.release();

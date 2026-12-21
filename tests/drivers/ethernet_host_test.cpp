@@ -168,7 +168,10 @@ static void send() {
 
 struct Memory {
     unsigned fail, requests = 0, mappings = 0;
-    unsigned allocate() { return ++requests == fail ? 0 : requests; }
+    unsigned allocate(bool uncached) {
+        assert(uncached == (requests + 1 != 4));
+        return ++requests == fail ? 0 : requests;
+    }
     void *prepare(unsigned id, uint64_t &address, bool uncached) {
         assert(id && id <= 4 && requests == 4 && uncached == (id != 4));
         address = 0x10000ull * id;

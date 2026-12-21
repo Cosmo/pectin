@@ -7,6 +7,9 @@ namespace pectin::platform {
 // Descriptor ownership moves explicitly during a display mode change.
 // Callers release the retired region after the hardware stops using it.
 // Keep this a plain value type with no implicit destructor.
+// IOKit maps the buffer write-combined, as Apple allocates uncached DMA
+// memory: the descriptor owns the only CPU mapping, normal non-cacheable
+// memory. Order the CPU's accesses against the device with barriers.
 struct UncachedDmaRegion {
     IOBufferMemoryDescriptor *desc{};
     uint64_t phys{};
@@ -29,9 +32,10 @@ struct UncachedDmaRegion {
         if (!bytes || bytes > limit) return false;
         constexpr size_t mask = 4095;
         const size_t capacity = (bytes + mask) & ~mask;
-        constexpr IOOptionBits contiguous = 0x10;
+        constexpr IOOptionBits contiguous = 0x10;      // kIOMemoryPhysicallyContiguous
+        constexpr IOOptionBits write_combine = 0x400;  // kIOMapWriteCombineCache
         auto *storage = kpi_IOBufferMemoryDescriptor_withOptions(
-            contiguous | kIODirectionInOut, capacity, alignment);
+            contiguous | write_combine | kIODirectionInOut, capacity, alignment);
         if (!storage) return false;
 
         auto *memory = reinterpret_cast<IOMemoryDescriptor *>(storage);
@@ -43,13 +47,9 @@ struct UncachedDmaRegion {
         IOByteCount span = 0;
         const auto address = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(memory, 0, &span, 0);
         if (address && span >= capacity) {
-            // Publish the uncached alias only after clearing the cached copy.
-            if (auto *cached = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(storage)) {
-                mem_zero(cached, capacity);
-                cpu_cache_clean_inv(cached, capacity);
-            }
-            if (auto alias = kpi_ml_io_map(address, capacity)) {
-                *this = {storage, address, alias, capacity};
+            if (auto *mapped = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(storage)) {
+                mem_zero(mapped, capacity);
+                *this = {storage, address, reinterpret_cast<uintptr_t>(mapped), capacity};
                 __asm__ volatile ("dsb sy" ::: "memory");
                 return true;
             }

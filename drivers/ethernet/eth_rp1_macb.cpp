@@ -635,9 +635,13 @@ void arm_rx_desc(uint32_t idx, uint64_t dma_pa) noexcept {
     RxRing::receive(g_drv->rx_ring, idx, dma_pa, platform::dsb_st);
 }
 
+// Descriptor rings and the parked page are write-combined, the only CPU mapping
+// of each, as Apple allocates uncached DMA memory. The linear copy stays cached.
 struct RingMemory {
-    IOBufferMemoryDescriptor *allocate() const {
-        return kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, kHostPageSize, kHostPageSize);
+    IOBufferMemoryDescriptor *allocate(bool uncached) const {
+        constexpr IOOptionBits write_combine = 0x400;  // kIOMapWriteCombineCache
+        return kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut | (uncached ? write_combine : 0),
+                                                        kHostPageSize, kHostPageSize);
     }
 
     void *prepare(IOBufferMemoryDescriptor *buffer, uint64_t &physical, bool uncached) const {
@@ -648,11 +652,8 @@ struct RingMemory {
         if (!address || bytes < kHostPageSize) return nullptr;
         physical = address;
         auto *cpu = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(buffer);
-        if (!cpu || !uncached) return cpu;
-        // Flush the original cache lines before DMA sees the uncached alias.
-        mem_zero(cpu, kHostPageSize);
-        cpu_cache_clean_inv(cpu, kHostPageSize);
-        return reinterpret_cast<void *>(kpi_ml_io_map(address, kHostPageSize));
+        if (cpu && uncached) mem_zero(cpu, kHostPageSize);
+        return cpu;
     }
 };
 

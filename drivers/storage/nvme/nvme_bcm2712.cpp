@@ -259,15 +259,20 @@ struct QueuePort {
     const volatile protocol::Completion *peek(uint16_t slot, bool phase) noexcept {
         auto *entry = pair.cq_dma.as<volatile protocol::Completion>() + slot;
         platform::dsb_ld();
-        return bool(entry->status & 1u) == phase ? entry : nullptr;
+        if (bool(entry->status & 1u) != phase) return nullptr;
+        platform::dsb_ld();   // read the entry only after its phase bit
+        return entry;
     }
 
     // The caller sleeps until the completion interrupt, as IONVMeController does.
     const volatile protocol::Completion *wait(uint16_t slot, bool phase) noexcept {
         auto *entry = pair.cq_dma.as<volatile protocol::Completion>() + slot;
+        // The queue is normal non-cacheable memory: read the entry only after its phase bit.
         const auto ready = [&]() noexcept {
             platform::dsb_ld();
-            return bool(entry->status & 1u) == phase;
+            const bool posted = bool(entry->status & 1u) == phase;
+            if (posted) platform::dsb_ld();
+            return posted;
         };
         uint64_t now = 0, span = 0;
         kpi_clock_get_uptime(&now);

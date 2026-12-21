@@ -566,6 +566,7 @@ void run_capture_selftest(CamDriverState &s, uint32_t port) noexcept {
     dump_port_diagnostics_locked(s, port);
     CamPortState &ps = s.ports[port];
     if (got_frame && ps.have_completed_frame) {
+        platform::dsb_ld();
         const uint8_t *buf = ps.ring[ps.ready_buf_idx].as<const uint8_t>();
         uint32_t nonzero = 0u;
         uint32_t hash = 0x811c9dc5u;
@@ -703,6 +704,7 @@ bool poll_completed_frame(uint32_t port, const uint8_t *&out_va, uint32_t &out_s
     (void)poll_frame_locked(*g_cam, port);
     const CamPortState &ps = g_cam->ports[port];
     if (!ps.have_completed_frame) return false;
+    platform::dsb_ld();   // the frame is normal non-cacheable memory: read it after completion
     out_va = ps.ring[ps.ready_buf_idx].as<const uint8_t>();
     out_stride = ps.stride_bytes;
     out_w = ps.active_mode.width;

@@ -68,7 +68,16 @@ const void *kpi_OSData_getBytesNoCopy(const OSData *) { return g_fdt_range; }
 unsigned int kpi_OSData_getLength(const OSData *) { return getenv("BAD_RANGE_LEN") ? 12u : 16u; }
 void kpi_OSObject_release(const OSObject *) {}
 void kpi_OSObject_retain(const OSObject *) {}
-uintptr_t kpi_ml_io_map(uint64_t pa, uint64_t) { return static_cast<uintptr_t>(pa); }  // identity
+// The firmware FDT is read through a temporary IOKit mapping; the harness maps it 1:1.
+static uint64_t g_mapped_pa;
+IOMemoryDescriptor *kpi_IOMemoryDescriptor_withPhysicalAddress(addr64_t pa, IOByteCount, IODirection) {
+    g_mapped_pa = pa;
+    return reinterpret_cast<IOMemoryDescriptor *>(&g_mapped_pa);
+}
+IOMemoryMap *kpi_IOMemoryDescriptor_map(IOMemoryDescriptor *, IOOptionBits) {
+    return reinterpret_cast<IOMemoryMap *>(&g_mapped_pa);
+}
+uintptr_t kpi_IOMemoryMap_getVirtualAddress(IOMemoryMap *) { return static_cast<uintptr_t>(g_mapped_pa); }
 void *kpi_IOMallocData(size_t n) { return calloc(1, n); }
 void kpi_IOFreeData(void *p, size_t) { free(p); }
 int kpi_uuid_parse(const char *in, uint8_t out[16]) { return uuid_parse(in, out); }

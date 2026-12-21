@@ -376,17 +376,31 @@ const char *copy_firmware_fdt(uint8_t *&copy, uint32_t &length) noexcept {
     const uint64_t page_base = pa & ~(static_cast<uint64_t>(kHostPageSize) - 1u);
     const uint64_t offset = pa - page_base;
     const uint64_t map_len = (offset + size + kHostPageSize - 1u) & ~(static_cast<uint64_t>(kHostPageSize) - 1u);
-    const uintptr_t va = kpi_ml_io_map(page_base, map_len);
-    if (!va) return "could not map the firmware FDT";
+    // A temporary IOKit mapping of the firmware's pages, gone again once the copy is taken.
+    auto *memory = kpi_IOMemoryDescriptor_withPhysicalAddress(page_base, map_len, kIODirectionIn);
+    auto *map = memory ? kpi_IOMemoryDescriptor_map(memory, 0u) : nullptr;
+    const uintptr_t va = map ? kpi_IOMemoryMap_getVirtualAddress(map) : 0u;
+    const auto unmap = [&] {
+        if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        if (memory) kpi_OSObject_release(reinterpret_cast<const OSObject *>(memory));
+    };
+    if (!va) {
+        unmap();
+        return "could not map the firmware FDT";
+    }
     const uint32_t words = static_cast<uint32_t>((size + 3u) / 4u);
     copy = static_cast<uint8_t *>(kpi_IOMallocData(static_cast<size_t>(words) * 4u));
-    if (!copy) return "out of memory copying the firmware FDT";
+    if (!copy) {
+        unmap();
+        return "out of memory copying the firmware FDT";
+    }
     const auto *src = reinterpret_cast<const volatile uint32_t *>(va + offset);
     for (uint32_t i = 0; i < words; ++i) {
         const uint32_t w = src[i];
         mem_copy(copy + 4u * i, &w, 4u);
     }
     __asm__ volatile("dmb ld" ::: "memory");
+    unmap();
     length = static_cast<uint32_t>(size);
     return nullptr;
 }
