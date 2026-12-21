@@ -31,14 +31,22 @@ Prefer information obtained directly from the hardware or firmware. Discover val
 
 Compatibility with macOS may require translating, synthesizing or overriding reported information. Allow such exceptions when justified by a verified requirement. Keep them as narrowly scoped as possible and document their purpose, tradeoffs and impact.
 
-A capability may be provided through hardware, software or a combination of both, provided its advertised behavior is implemented correctly.
+Use the hardware the Raspberry Pi provides whenever it fits the task: hardware accelerators, DMA, IOMMUs, CPU instruction extensions and interrupts over software implementations, PIO and polling loops. Verify what the silicon actually supports against Raspberry Pi hardware documentation and firmware device trees—do not assume Apple-silicon hardware that the Pi lacks, and do not leave Pi hardware unused when it can offload work.
+
+Use software or polling only when the hardware lacks the capability, during early startup before interrupts and DMA are available, or when macOS deliberately requires it for a specific scenario (such as a polled path alongside an interrupt-driven one). Keep such paths narrowly scoped to that scenario and document why they exist.
+
+### Configuration, flags and diagnostics
+
+Prefer native macOS interfaces—frameworks, preferences, telemetry and system logging—and native Raspberry Pi configuration—`config.txt`, firmware overlays and the Device Tree—over custom boot arguments, environment variables, flag files, IORegistry properties or wrapper utilities.
+
+Hardware discovered at runtime should work out of the box without opt-in boot arguments. Reserve custom flags for narrowly scoped diagnostics, keep normal startup quiet and free of bring-up self-tests, and retire superseded fallbacks, polling paths and parallel implementations once the native path is verified.
 
 ## Before implementing
 
 - **Explain non-obvious tradeoffs, constraints and departures from existing patterns before coding. Get the user's approval before choosing a fallback.**
-- Start from a documented requirement, reproduced failure or verified interface. Check exact names, case, values, units and layouts against specifications, SDK headers or observed data. Resolve uncertainty with a focused test or diagnostic. Avoid speculative code paths.
+- Start from a documented requirement, reproduced failure or verified interface. Check exact names, case, values, units and layouts against specifications, SDK headers, Raspberry Pi hardware documentation and—when matching macOS behavior—a reference Mac running the target build. Resolve uncertainty with a focused test or diagnostic. Avoid speculative code paths.
 - Preserve platform identity, compatibility with existing disks, AMFI enforcement and user consent. Investigate failed integrity checks before changing expected values.
-- Before removing a workaround, identify its trigger and test both the normal and affected paths.
+- Before removing a workaround, identify its trigger and test both the normal and affected paths. When a hardware-backed or native path replaces a workaround, software fallback or bring-up probe, remove the old path instead of maintaining both.
 
 ## Project structure
 
@@ -53,7 +61,7 @@ Group code by responsibility and lifetime. Separate build-time work from runtime
 | [tools/](tools/README.md) | Installer and utilities grouped by subsystem. Document where each runs, what it changes and required privileges. |
 | [tests/](tests/) and [docs/](docs/) | Regression tests, hardware probes, guides and measured limitations |
 
-Follow the language's filename conventions and nearby examples, such as `snake_case` for C++ and `UpperCamelCase` for Swift types and their files. Use `pectin` for the project and C++ namespace, `Pectin` for globally registered classes, `PECTIN_` for environment variables and `pectin_` for boot arguments. Trace callers and persistent identifiers before renaming inherited symbols.
+Follow the language's filename conventions and nearby examples, such as `snake_case` for C++ and `UpperCamelCase` for Swift types and their files. When a custom identifier is genuinely needed, use `pectin` for the project and C++ namespace, `Pectin` for globally registered classes, `PECTIN_` for environment variables and `pectin_` for boot arguments. Trace callers and persistent identifiers before renaming inherited symbols.
 
 ## Third-party work and licenses
 
