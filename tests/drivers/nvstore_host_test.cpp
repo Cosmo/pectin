@@ -66,6 +66,7 @@ void pectin_darwin_iolog_tramp(const char *fmt, const uint64_t *args, size_t cou
 void kpi_IOSleep(unsigned int ms) { usleep(ms * 1000u); }
 void *kpi_IOMallocData(size_t size) { return calloc(1, size); }
 void kpi_IOFreeData(void *a, size_t) { free(a); }
+static pthread_cond_t g_wait_cond = PTHREAD_COND_INITIALIZER;
 IOLock *kpi_IOLockAlloc(void) {
     auto *m = static_cast<pthread_mutex_t *>(malloc(sizeof(pthread_mutex_t)));
     pthread_mutex_init(m, nullptr);
@@ -74,6 +75,22 @@ IOLock *kpi_IOLockAlloc(void) {
 void kpi_IOLockLock(IOLock *l) { pthread_mutex_lock(reinterpret_cast<pthread_mutex_t *>(l)); }
 void kpi_IOLockUnlock(IOLock *l) { pthread_mutex_unlock(reinterpret_cast<pthread_mutex_t *>(l)); }
 void kpi_IOLockFree(IOLock *l) { free(l); }
+uint64_t kpi_mach_absolute_time(void) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+void kpi_nanoseconds_to_absolutetime(uint64_t ns, uint64_t *result) { *result = ns; }
+int kpi_IOLockSleepDeadline(IOLock *l, void *, uint64_t deadline, uint32_t) {
+    struct timespec ts{};
+    ts.tv_sec = static_cast<time_t>(deadline / 1000000000ULL);
+    ts.tv_nsec = static_cast<long>(deadline % 1000000000ULL);
+    return pthread_cond_timedwait(&g_wait_cond, reinterpret_cast<pthread_mutex_t *>(l), &ts);
+}
+void kpi_IOLockWakeup(IOLock *, void *, bool oneThread) {
+    if (oneThread) pthread_cond_signal(&g_wait_cond);
+    else pthread_cond_broadcast(&g_wait_cond);
+}
 int kpi_PE_parse_boot_argn(const char *name, void *out, int max_len) {
     char env[64];
     snprintf(env, sizeof env, "BA_%s", name);

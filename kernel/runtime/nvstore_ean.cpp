@@ -323,6 +323,7 @@ inline Mode mode_now() noexcept { return static_cast<Mode>(__atomic_load_n(&g_st
 void decide_locked(Mode m, const char *why) noexcept {
     if (mode_now() != Mode::Undecided) return;
     __atomic_store_n(&g_st.mode, static_cast<uint32_t>(m), __ATOMIC_RELEASE);
+    if (IOLock *lk = store_lock()) kpi_IOLockWakeup(lk, &g_st.mode, false);
     klog("[pectin:nv] store mode: %s (%s)\n", m == Mode::Persistent ? "PERSISTENT" : "VOLATILE (RAM only)", why);
 }
 
@@ -826,29 +827,27 @@ void start_probe_once() noexcept {
 void wait_decided() noexcept {
     if (mode_now() != Mode::Undecided) return;
     IOLock *lk = store_lock();
+    if (!lk) return;
+    platform::ScopedIoLock guard(lk);
     const uint64_t start = now_usec();
     bool logged = false;
-    for (;;) {
-        if (mode_now() != Mode::Undecided) return;
+    while (mode_now() == Mode::Undecided) {
         const uint64_t now = now_usec();
         const bool entry = __atomic_load_n(&g_st.entry_seen, __ATOMIC_ACQUIRE);
-        const char *why = nullptr;
-        if (!entry && now - start > kEntryWaitUs) {
-            why = "kext entry not reached in 30 s (keystore blocks bsd_init?)";
-        } else if (entry && now > g_st.entry_usec &&
-                   now - g_st.entry_usec > static_cast<uint64_t>(g_st.store_wait_sec) * 1000000ULL) {
-            why = "no verified startup keystore appeared in time";
-        }
-        if (why && lk) {
-            platform::ScopedIoLock guard(lk);
-            decide_locked(Mode::Volatile, why);
+        const uint64_t limit = entry ? g_st.entry_usec + static_cast<uint64_t>(g_st.store_wait_sec) * 1000000ULL
+                                     : start + kEntryWaitUs;
+        if (now >= limit) {
+            decide_locked(Mode::Volatile, entry ? "no verified startup keystore appeared in time"
+                                                : "kext entry not reached in 30 s (keystore blocks bsd_init?)");
             return;
         }
         if (!logged) {
             logged = true;
             klog("[pectin:nv] keystore waiting for the keystore...\n");
         }
-        kpi_IOSleep(kPollMs);
+        uint64_t delta = 0u;
+        kpi_nanoseconds_to_absolutetime((limit - now) * 1000ULL, &delta);
+        kpi_IOLockSleepDeadline(lk, &g_st.mode, kpi_mach_absolute_time() + delta, 0u);
     }
 }
 
@@ -1054,6 +1053,7 @@ void init() noexcept {
         }
         g_st.entry_usec = now_usec();
         __atomic_store_n(&g_st.entry_seen, true, __ATOMIC_RELEASE);
+        kpi_IOLockWakeup(lk, &g_st.mode, false);
         klog("[pectin:nv] init: identity %s (board rev %08x), wait %us%s%s\n", mac_ok ? "ok" : "UNAVAILABLE",
              tel.board_rev, g_st.store_wait_sec, g_st.rebind ? ", rebind" : "", g_st.disabled ? ", disabled" : "");
         if (g_st.disabled) {
