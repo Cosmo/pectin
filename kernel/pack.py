@@ -690,12 +690,14 @@ tb_done:
         off_mem_reg, len_mem_reg = dt_offs["/device-tree/memory/reg"]
         off_pram_reg, len_pram_reg = dt_offs["/device-tree/pram/reg"]
         off_fb_mm, len_fb_mm = dt_offs["/device-tree/chosen/memory-map/Framebuffer"]
+        off_rnd, len_rnd = dt_offs["/device-tree/chosen/random-seed"]
         assert (len_sn >= 17 and len_mlb >= 18 and len_ucid == 8 and len_die == 8
                 and len_chip == 4 and len_board == 4 and len_dram_sz == 8
                 and len_mem_reg == 16 and len_pram_reg == 16 and len_fb_mm == 16
+                and len_rnd == 256 and off_rnd % 4 == 0
                 and off_dram_sz % 4 == 0 and off_mem_reg % 4 == 0
                 and off_pram_reg % 4 == 0 and off_fb_mm % 4 == 0)
-        print(f"[pectin:pack] Stage-1 OTP identity: sn@+{hex(off_sn)} mlb@+{hex(off_mlb)} ucid@+{hex(off_ucid)} die@+{hex(off_die)} chip@+{hex(off_chip)} board@+{hex(off_board)} dram-size@+{hex(off_dram_sz)} mem@+{hex(off_mem_reg)} pram@+{hex(off_pram_reg)} fb@+{hex(off_fb_mm)}")
+        print(f"[pectin:pack] Stage-1 OTP identity: sn@+{hex(off_sn)} mlb@+{hex(off_mlb)} ucid@+{hex(off_ucid)} die@+{hex(off_die)} chip@+{hex(off_chip)} board@+{hex(off_board)} dram-size@+{hex(off_dram_sz)} mem@+{hex(off_mem_reg)} pram@+{hex(off_pram_reg)} fb@+{hex(off_fb_mm)} rnd@+{hex(off_rnd)}")
         id_query_asm = f"""
     /* Query Pi 5 OTP board revision (0x00010002) & 64-bit unique serial (0x00010004)
      * via independent VideoCore Property Mailbox call (works even headless).
@@ -703,8 +705,9 @@ tb_done:
     bl      id_mbox_query
 """
         id_patch_asm = f"""
-    /* Patch live Pi 5 OTP identity into DeviceTree in RAM at {hex(DT_PA)} */
+    /* Patch live Pi 5 OTP identity and hardware TRNG seed into DeviceTree in RAM at {hex(DT_PA)} */
     bl      id_patch_dt
+    bl      trng_seed_dt
 """
         if args.dynamic_ram:
             memsize_patch_asm = f"""
@@ -970,6 +973,42 @@ id_patch_dt:
 id_patch_ret:
     ret
 
+/* Seed /device-tree/chosen/random-seed (256B) from BCM2712 iproc-rng200 @ 0x107d208000.
+ * XORs 64 hardware-generated 32-bit words into the DT random-seed so each boot receives
+ * fresh hardware entropy while preserving the pack-time seed on timeout.
+ * Preserves x20..x28. */
+trng_seed_dt:
+    mov     x12, x30
+    ldr     x9, =0x107d208000
+    ldr     w0, [x9, #0x00]           /* RNG_CTRL */
+    orr     w0, w0, #1                /* RNG_RBGEN enable */
+    str     w0, [x9, #0x00]
+    dsb     sy
+    ldr     x4, ={hex(DT_PA)}
+    ldr     x1, ={hex(off_rnd)}
+    add     x4, x4, x1                /* dst = DT_PA + off_rnd */
+    mov     w5, #64                   /* 64 * 4 = 256 bytes */
+    mov     w6, #0                    /* words mixed */
+1:  mov     w7, #0x10000              /* bounded poll per word */
+2:  ldr     w0, [x9, #0x24]           /* RNG_FIFO_COUNT */
+    ands    w0, w0, #0xff
+    b.ne    3f
+    subs    w7, w7, #1
+    b.ne    2b
+    b       4f
+3:  ldr     w1, [x9, #0x20]           /* RNG_FIFO_DATA */
+    ldr     w2, [x4]
+    eor     w2, w2, w1
+    str     w2, [x4], #4
+    add     w6, w6, #1
+    subs    w5, w5, #1
+    b.ne    1b
+4:  cbz     w6, 5f
+    adr     x0, msg_trng_ok
+    bl      puts
+5:  mov     x30, x12
+    ret
+
 .balign 16
 mbox_id_req:
     .word 48, 0
@@ -980,6 +1019,8 @@ mbox_id_req:
 id_hex:      .ascii "0123456789abcdef"
 id_alph:     .ascii "0123456789ABCDEFGHJKLMNPQRSTVWXY"
 msg_id_active: .ascii "[pectin:boot] factory serial published"
+    .byte 13, 10, 0
+msg_trng_ok: .ascii "[pectin:boot] iproc-rng200 seeded /chosen/random-seed (256B)"
     .byte 13, 10, 0
 .balign 4
 """
