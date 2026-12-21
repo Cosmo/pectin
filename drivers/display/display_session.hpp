@@ -201,7 +201,8 @@ bool set_boot_pair(uint32_t primary, const BootTarget (&targets)[2],
     using namespace native;
     auto scope = acquire_display_manager();
     mem_zero(results, sizeof(results));
-    if (primary >= 2 || !scope.query(display_boot_enabled(scope)) || state.chip != 0x53 ||
+    if (primary >= 2 || !scope.query(display_boot_enabled(scope)) ||
+        (state.chip != 0x53 && state.chip != 0x54) ||
         !state.firmware[0] || !state.firmware[1])
         return false;
 

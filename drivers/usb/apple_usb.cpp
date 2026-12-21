@@ -13,13 +13,13 @@ namespace {
 constinit Bridge bridge;
 
 struct ControllerInfo {
-    uint64_t phys;
+    uint64_t offset;
     unsigned line;
     constexpr uint32_t intid() const { return rp1::msi::intid(line); }
 };
 constexpr ControllerInfo kControllers[kFunctions] = {
-    {0x1c00200000ULL, rp1::msi::usb0},
-    {0x1c00300000ULL, rp1::msi::usb1},
+    {0x200000ULL, rp1::msi::usb0},
+    {0x300000ULL, rp1::msi::usb1},
 };
 
 // AppleVirtualPlatformPCIEMSIController requires a valid frame even
@@ -35,12 +35,12 @@ bool bring_up() {
     const auto mask = bootdev::usb_interrupts(tuning);
     if (!mask) return false;
     const auto base = rp1::acquire().base;
-    if (base + 0x200000 != kControllers[0].phys || !rp1::msi::prepare(base)) return false;
+    if (!base || !rp1::msi::prepare(base)) return false;
     for (unsigned i = 0; i < kFunctions; ++i) {
         if (!(mask & (1u << i))) continue;
         const auto &host = kControllers[i];
         MmioRegion mmio;
-        if (!mmio.map(host.phys, 0x10000)) continue;
+        if (!mmio.map(base + host.offset, 0x10000)) continue;
         const auto caps = xhci::host::probe(mmio, tuning[i]);
         if (!caps.valid() || !caps.dwc3() || caps.runtime > 0xffdc || !(mmio.rd32(0x10) & 1) ||
             !caps.interrupters || caps.interrupters > rp1::msi::usbLines)
