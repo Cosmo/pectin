@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#define PECTIN_HDMI_AUDIO_HOST_TEST 1
 #include <cassert>
 #include <cstdint>
 #include <cstring>

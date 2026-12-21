@@ -83,7 +83,8 @@ static_assert(sizeof(Dma4Block) == 32);
 // BCM2711 DMA4 field limits only. The caller must supply reachable bus
 // addresses, the address of this block on that bus and the correct request.
 constexpr bool build_dma4_ring(uint64_t samples, uint64_t block, uint64_t fifo,
-                               uint64_t bytes, uint32_t request, Dma4Block& out) noexcept {
+                               uint64_t bytes, uint32_t request, Dma4Block& out,
+                               bool int_enable = false) noexcept {
     constexpr uint64_t payload_limit = uint64_t{1} << 40;
     constexpr uint64_t block_limit = uint64_t{1} << 37;
     constexpr uint64_t read_size = 16;
@@ -105,12 +106,13 @@ constexpr bool build_dma4_ring(uint64_t samples, uint64_t block, uint64_t fifo,
         (block < fifo_end && fifo < block_end))
         return false;
 
+    constexpr uint32_t ti_inten = 1u << 0;
     constexpr uint32_t paced_write = 1u << 15;
     constexpr uint32_t single_write = 1u << 2;
     constexpr uint32_t increment = 1u << 12;
     constexpr uint32_t read_128 = 2u << 13;
     out = {{
-        paced_write | (request << 9) | single_write,
+        paced_write | (request << 9) | single_write | (int_enable ? ti_inten : 0u),
         static_cast<uint32_t>(samples),
         static_cast<uint32_t>(samples >> 32) | increment | read_128,
         static_cast<uint32_t>(fifo),

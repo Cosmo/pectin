@@ -133,12 +133,12 @@ consteval AudioInfoFrame stereo_info_frame() noexcept {
 using DmaControlBlock = audio_transport::Dma4Block;
 
 constexpr bool dma_block(uint64_t samples, uint64_t block, uint64_t fifo, uint32_t dreq,
-                         DmaControlBlock &out) noexcept {
+                         DmaControlBlock &out, bool int_enable = false) noexcept {
     // Pi 5 allocation and DMA cursor limits are narrower than the descriptor fields.
     constexpr uint64_t limit = 1ULL << 36;
     if (samples > limit - kDmaBytes || block > limit - sizeof(out) ||
         (samples >> 32) != ((samples + kDmaBytes) >> 32)) return false;
-    return audio_transport::build_dma4_ring(samples, block, fifo, kDmaBytes, dreq, out);
+    return audio_transport::build_dma4_ring(samples, block, fifo, kDmaBytes, dreq, out, int_enable);
 }
 
 } // namespace pectin::hdmi_audio

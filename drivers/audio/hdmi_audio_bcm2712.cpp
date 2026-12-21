@@ -415,6 +415,62 @@ bool link_clock_unchanged() noexcept {
         observation{Sample{g_phy, kPhyVco}, [](uint32_t word) noexcept { return word == g_running_vco; }});
 }
 
+static void (*g_wrap_cb)(void *, uint64_t) noexcept = nullptr;
+static void *g_wrap_ctx = nullptr;
+static bool g_dma_irq_enabled = false;
+#ifndef PECTIN_HDMI_AUDIO_HOST_TEST
+static IOService *g_dma_irq_nub = nullptr;
+static constexpr unsigned kDma10IntId = 122u; /* BCM2712 DMA40 ch10 GIC SPI 90 */
+static constexpr uint32_t kDmaInt = 1u << 2;
+
+static int64_t dma10_relay(bool enable) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = kDma10IntId;
+    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+static void dma10_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    const uint32_t cs = g_dma.rd32(kDmaCs);
+    if ((cs & kDmaInt) != 0u) {
+        g_dma.wr32(kDmaCs, (cs & ~kDmaError) | kDmaInt);
+        const uint64_t ts = kpi_mach_absolute_time();
+        if (auto *cb = __atomic_load_n(&g_wrap_cb, __ATOMIC_ACQUIRE)) {
+            cb(__atomic_load_n(&g_wrap_ctx, __ATOMIC_RELAXED), ts);
+        }
+    }
+}
+
+static void setup_dma10_irq() noexcept {
+    if (g_dma_irq_enabled) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/dma10");
+    if (!entry) return;
+    g_dma_irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!g_dma_irq_nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(g_dma_irq_nub);
+    if (kpi_IOService_registerInterrupt(g_dma_irq_nub, 0, owner, dma10_irq_handler, nullptr) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(g_dma_irq_nub, 0) != kIOReturnSuccess || dma10_relay(true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(g_dma_irq_nub, 0);
+        return;
+    }
+    g_dma_irq_enabled = true;
+    klog("[pectin:audio] DMA10 wrap interrupt enabled (GIC INTID=%u)\n", kDma10IntId);
+}
+#else
+static void setup_dma10_irq() noexcept {}
+#endif
+
+void set_wrap_callback(void (*cb)(void *, uint64_t) noexcept, void *ctx) noexcept {
+    __atomic_store_n(&g_wrap_ctx, ctx, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wrap_cb, cb, __ATOMIC_RELEASE);
+}
+
+bool irq_active() noexcept { return g_dma_irq_enabled; }
+
 bool prepare() noexcept {
     if (!sink_ready(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE))) return false;
     uint32_t dma_request = 0;
@@ -431,10 +487,11 @@ bool prepare() noexcept {
         !g_phy.map(port.phy, kPhyVco + sizeof(uint32_t)) || !g_rm.map(port.rate_manager, kRmOffset + sizeof(uint32_t)) ||
         !link_ok() || !idle_dma() || (g_hdmi.rd32(kPacketConfig) & kPacketEnable) == 0 ||
         !g_buffer.alloc(kDmaBytes + sizeof(DmaControlBlock), kHostPageSize)) return false;
+    setup_dma10_irq();
     DmaControlBlock block{};
     const uint64_t fifo = kHdAudio + port.mai_offset + kMaiData;
     const uint32_t dreq = dma_request & 31u;
-    if (!dma_block(g_buffer.phys, g_buffer.phys + kDmaBytes, fifo, dreq, block)) {
+    if (!dma_block(g_buffer.phys, g_buffer.phys + kDmaBytes, fifo, dreq, block, g_dma_irq_enabled)) {
         g_buffer.release();
         return false;
     }
