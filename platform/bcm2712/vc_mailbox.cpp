@@ -60,6 +60,7 @@ struct State {
     IOLock *lock;
     MmioRegion reg;
     MmioRegion dma;
+    MmioRegion avs_tmon;
     uint32_t board_rev;
     clock_policy::Policy clocks; // g.lock covers a policy change and both firmware calls
     uint32_t arm_ceiling;        // read by governor and diagnostics without the mailbox
@@ -767,6 +768,7 @@ bool init() noexcept {
     klog("[pectin:mailbox] Starting thermal watchdog thread...\n");
     kpi_IOCreateThread(thermal_watchdog_thread, nullptr);
     g.initialized = true;
+    (void)g.avs_tmon.map(0x107d542000ULL, 0x300u);
     cpu_dvfs_start();
     klog("[pectin:mailbox] Mailbox ready!\n");
     return true;
@@ -908,6 +910,16 @@ bool get_clock_measured(uint32_t clk_id, uint32_t *out_hz) noexcept {
 }
 
 bool get_temperature(uint32_t *out_millic) noexcept {
+    if (g.avs_tmon.valid()) {
+        const uint32_t v = g.avs_tmon.rd32(0x200u);
+        if ((v & 0x400u) != 0u) {
+            const int32_t mc = 450000 - 550 * static_cast<int32_t>(v & 0x3ffu);
+            if (mc > 0 && mc < 150000) {
+                if (out_millic) *out_millic = static_cast<uint32_t>(mc);
+                return true;
+            }
+        }
+    }
     return query_u32(kTagGetTemperature, 0u, out_millic);
 }
 
