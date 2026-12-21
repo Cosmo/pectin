@@ -77,6 +77,8 @@ extern kern_return_t mach_vm_remap(mach_port_t task, mach_vm_address_t *addr, ma
                                    unsigned inheritance);
 extern uint32_t IOSurfaceGetID(void *surface);
 extern uint32_t IOSurfaceGetSeed(void *surface);
+extern void IOSurfaceIncrementUseCount(void *surface);
+extern void IOSurfaceDecrementUseCount(void *surface);
 extern kern_return_t IOSurfaceLock(void *surface, uint32_t options, uint32_t *seed);
 extern kern_return_t IOSurfaceUnlock(void *surface, uint32_t options, uint32_t *seed);
 extern void *IOSurfaceGetBaseAddress(void *surface);
@@ -1043,6 +1045,8 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     BOOL _aheadUsed, _aheadLeft;   /* it has such encoders; and work that ran at once */
     uint32_t _aheadSurface;        /* the display surface they draw to */
     BOOL _aheadGoesOn;             /* its picture is not shown: WindowServer draws on before it swaps */
+    void **_rvHeld;                /* IOSurfaces its recorded work uses, in use until it completes */
+    int _rvHeldCount, _rvHeldCap;
     struct rv_cb_op *_rvOps;
     int _rvNops, _rvCapOps, _rvPc;
     PectinV3DCommandBuffer *_rvNext;
@@ -10075,6 +10079,42 @@ static bool rv_ahead_run(const struct mf_stream_op *op) {
     return done;
 }
 
+/* The IOSurfaces that a command buffer's GPU work reads or writes count as in use until the command buffer
+ * completes, as IOGPU's fences keep them (IOGPU::createIOFence, IOSurface::createFenceWithTransaction). WindowServer's
+ * recorded work runs after its commit, so a pool must not hand such a surface back to its producer before that. */
+static void *rv_object_surface(id o) {
+    if (o && pectin_is_cls(o, "PectinV3DTexture")) {
+        PectinV3DTexture *root = rv_tex_root((PectinV3DTexture *)o);
+        return root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
+    }
+    if (o && pectin_is_cls(o, "PectinV3DBuffer")) return ((PectinV3DBuffer *)o)->_iosurface;
+    return NULL;
+}
+static void rv_cb_hold(PectinV3DCommandBuffer *cb, id o) {
+    void *surface = rv_object_surface(o);
+    if (!surface) return;
+    for (int i = 0; i < cb->_rvHeldCount; ++i) if (cb->_rvHeld[i] == surface) return;
+    if (cb->_rvHeldCount == cb->_rvHeldCap) {
+        const int cap = cb->_rvHeldCap ? 2 * cb->_rvHeldCap : 8;
+        void **held = realloc(cb->_rvHeld, (size_t)cap * sizeof(*held));
+        if (!held) __builtin_trap();
+        cb->_rvHeld = held;
+        cb->_rvHeldCap = cap;
+    }
+    CFRetain(surface);
+    IOSurfaceIncrementUseCount(surface);
+    cb->_rvHeld[cb->_rvHeldCount++] = surface;
+}
+static void rv_cb_release_held(PectinV3DCommandBuffer *cb) {
+    for (int i = 0; i < cb->_rvHeldCount; ++i) {
+        IOSurfaceDecrementUseCount(cb->_rvHeld[i]);
+        CFRelease(cb->_rvHeld[i]);
+    }
+    free(cb->_rvHeld);
+    cb->_rvHeld = NULL;
+    cb->_rvHeldCount = cb->_rvHeldCap = 0;
+}
+
 @interface PectinV3DAheadEncoder : NSObject {
 @public
     struct rv_ahead *_h;
@@ -10093,6 +10133,7 @@ static bool rv_ahead_run(const struct mf_stream_op *op) {
     _h->cb = [cb retain];
     _h->thread = pthread_self();
     cb->_aheadUsed = YES;
+    rv_cb_hold(cb, start->target);
     PectinV3DTexture *t = start->target;
     if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
     *(struct rv_pass_start *)mf_stream_begin(RV_AHEAD_BEGIN, _h, sizeof(*start)) = *start;
@@ -10161,6 +10202,7 @@ static BOOL rv_ahead_bytes(uint32_t kind, struct rv_ahead *h, const void *bytes,
     if (!rv_ahead_bytes(RV_AHEAD_FBYTES, _h, bytes, len, idx)) [[self rvReal] setFragmentBytes:bytes length:len atIndex:idx];
 }
 - (void)setVertexBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    rv_cb_hold(_h->cb, buf);
     rv_ahead_put(RV_AHEAD_VBUF, _h, (struct rv_ahead_arg){ .object = buf, .a = off, .b = idx }, NO);
 }
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
@@ -10170,6 +10212,7 @@ static BOOL rv_ahead_bytes(uint32_t kind, struct rv_ahead *h, const void *bytes,
     for (NSUInteger i = 0; i < r.length; ++i) [self setVertexBuffer:(b ? b[i] : nil) offset:(o ? o[i] : 0) atIndex:r.location + i];
 }
 - (void)setFragmentBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    rv_cb_hold(_h->cb, buf);
     rv_ahead_put(RV_AHEAD_FBUF, _h, (struct rv_ahead_arg){ .object = buf, .a = off, .b = idx }, NO);
 }
 - (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
@@ -10179,6 +10222,7 @@ static BOOL rv_ahead_bytes(uint32_t kind, struct rv_ahead *h, const void *bytes,
     for (NSUInteger i = 0; i < r.length; ++i) [self setFragmentBuffer:(b ? b[i] : nil) offset:(o ? o[i] : 0) atIndex:r.location + i];
 }
 - (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i {
+    rv_cb_hold(_h->cb, t);
     rv_ahead_put(RV_AHEAD_FTEX, _h, (struct rv_ahead_arg){ .object = t, .a = i }, NO);
 }
 - (void)setFragmentTextures:(const id *)t withRange:(NSRange)r {
@@ -10186,6 +10230,7 @@ static BOOL rv_ahead_bytes(uint32_t kind, struct rv_ahead *h, const void *bytes,
         [self setFragmentTexture:(t ? t[i] : nil) atIndex:r.location + i];
 }
 - (void)setVertexTexture:(id)t atIndex:(NSUInteger)i {
+    rv_cb_hold(_h->cb, t);
     rv_ahead_put(RV_AHEAD_VTEX, _h, (struct rv_ahead_arg){ .object = t, .a = i }, NO);
 }
 - (void)setVertexTextures:(const id *)t withRange:(NSRange)r {
@@ -10193,6 +10238,7 @@ static BOOL rv_ahead_bytes(uint32_t kind, struct rv_ahead *h, const void *bytes,
         [self setVertexTexture:(t ? t[i] : nil) atIndex:r.location + i];
 }
 - (void)useResource:(id)o usage:(NSUInteger)u {
+    rv_cb_hold(_h->cb, o);
     if (o) rv_ahead_put(RV_AHEAD_USE, _h, (struct rv_ahead_arg){ .object = o, .a = u }, NO);
 }
 - (void)useResource:(id)o usage:(NSUInteger)u stages:(NSUInteger)st { (void)st; [self useResource:o usage:u]; }
@@ -10308,6 +10354,7 @@ PECTIN_APP_FALLBACK("command buffer")
     for (int i = 0; i < _rvNops; ++i) if (_rvOps[i].obj) [_rvOps[i].obj release];
     free(_rvOps);
     rv_cb_undefer_count(self); /* recorded but never committed */
+    rv_cb_release_held(self);
     if (_rvCompletedGroup) {
         dispatch_release(_rvScheduledGroup);
         dispatch_release(_rvCompletedGroup);
@@ -10783,6 +10830,7 @@ static void rv_overlap_finish(void *ctx) {
         }
         __atomic_store_n(&cb->_status, (NSUInteger)(cb->_rvErr[0] ? 5 : 4), __ATOMIC_RELEASE);
         __atomic_store_n(&cb->_rvOverlap, 0, __ATOMIC_RELEASE);
+        rv_cb_release_held(cb);
         rv_handlers_run(o->done, cb);
         [cb release];
     }
@@ -11518,11 +11566,13 @@ static int pectin_present_timing_fd(void) {
     if (sDefer) {
         /* experiment: completion handlers of this command buffer run after the NEXT commit */
         pectin_flush_deferred_done();
+        rv_cb_release_held(self);
         for (int i = 0; i < completed.n; ++i) pectin_defer_done(self, completed.list[i]);
         free(completed.list);
         _status = 4;
     } else {
     _status = _rvErr[0] ? 5 /* MTLCommandBufferStatusError */ : 4;
+    rv_cb_release_held(self);
     rv_handlers_run(completed, self);
     }
     if (logIdx) {

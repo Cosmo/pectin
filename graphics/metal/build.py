@@ -137,6 +137,8 @@ exports:
     symbols:
       - _IOSurfaceGetID
       - _IOSurfaceGetSeed
+      - _IOSurfaceIncrementUseCount
+      - _IOSurfaceDecrementUseCount
       - _IOSurfaceCopyValue
       - _IOSurfaceGetPixelFormat
       - _IOSurfaceLock

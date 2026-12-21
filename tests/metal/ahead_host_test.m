@@ -2,6 +2,7 @@
 // Make the same calls on both kinds of encoder and compare what arrives: state, draws, order, object lifetimes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
@@ -208,6 +209,33 @@ int main(int argc, char **argv) {
         CHECK([calls isEqual:want] && !main, "commit after the draws, handlers on another thread");
         if (![calls isEqual:want]) NSLog(@"%@", calls);
         CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "completed");
+    }
+
+    // an IOSurface that recorded work samples stays in use until that work has completed, as IOGPU's fences keep it
+    @autoreleasepool {
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64, (id)kIOSurfaceBytesPerElement: @4,
+            (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+        CHECK(surface && !IOSurfaceIsInUse(surface), "a new surface is not in use");
+        id tex = make("PectinV3DTexture");
+        void **field = (void **)((uint8_t *)(__bridge void *)tex +
+                                 ivar_getOffset(class_getInstanceVariable(objc_getClass("PectinV3DTexture"), "_iosurface")));
+        *field = surface;
+        id<MTLCommandBuffer> cb = make("PectinV3DCommandBuffer");
+        id<MTLRenderCommandEncoder> e = ((id (*)(id, SEL, id, const void *))objc_msgSend)([aheadCls alloc], initSel, cb, &start);
+        [e setFragmentTexture:tex atIndex:0];
+        [e setFragmentTexture:tex atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+        CHECK(IOSurfaceIsInUse(surface), "bound to recorded work: in use");
+        __block BOOL inUseWhenDone = YES;
+        [cb addCompletedHandler:^(id b) { inUseWhenDone = IOSurfaceIsInUse(surface); }];
+        [cb commit];
+        [cb waitUntilCompleted];
+        for (int i = 0; i < 200 && inUseWhenDone; i++) usleep(5000);
+        CHECK(!inUseWhenDone && !IOSurfaceIsInUse(surface), "given back once the work has completed");
+        *field = NULL;
+        CFRelease(surface);
     }
     printf("%s\n", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;
