@@ -153,6 +153,10 @@ AES_SYMS = [
     ("kpi_aes_gMetaClass", "__ZN16IOAESAccelerator10gMetaClassE"),
     ("kpi_aes_start", "__ZN16IOAESAccelerator5startEP9IOService"),
     ("kpi_aes_completeAESQuantum", "__ZN16IOAESAccelerator18completeAESQuantumEP23IOAESAcceleratorCommand"),
+    ("kpi_aes_encrypt_key", "_aes_encrypt_key"),
+    ("kpi_aes_decrypt_key", "_aes_decrypt_key"),
+    ("kpi_aes_encrypt_cbc", "_aes_encrypt_cbc"),
+    ("kpi_aes_decrypt_cbc", "_aes_decrypt_cbc"),
 ]
 AES_SLOTS = [
     ("kSlotDtorD1_check", "__ZN16IOAESAcceleratorD1Ev", 0),

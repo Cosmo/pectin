@@ -42,6 +42,10 @@ extern const uint8_t kpi_aes_gMetaClass[];
 bool kpi_aes_start(void *self, pectin::IOService *provider);
 void kpi_aes_completeAESQuantum(void *self, void *cmd);
 extern const uint8_t kpi_aes_seed_table[];
+int kpi_aes_encrypt_key(const uint8_t *key, int key_len_bytes, void *ctx);
+int kpi_aes_decrypt_key(const uint8_t *key, int key_len_bytes, void *ctx);
+int kpi_aes_encrypt_cbc(const uint8_t *in, const uint8_t *iv, uint32_t num_blk, uint8_t *out, void *ctx);
+int kpi_aes_decrypt_cbc(const uint8_t *in, const uint8_t *iv, uint32_t num_blk, uint8_t *out, void *ctx);
 }
 
 namespace pectin::aes {
@@ -49,136 +53,33 @@ namespace pectin::aes {
 namespace {
 
 /* ---------------------------------------------------------------------------------------------
- * AES (FIPS-197), byte oriented, general-purpose registers only (kext is -mgeneral-regs-only).
+ * Hardware-accelerated AES via XNU's corecrypto KPI (ARMv8 FEAT_AES on Cortex-A76).
  * ------------------------------------------------------------------------------------------- */
-constexpr uint8_t kSbox[256] = {
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+struct alignas(16) CoreCryptoAesCtx {
+    uint8_t opaque[0x140];
 };
-
-struct InvSbox {
-    uint8_t v[256];
-    constexpr InvSbox() : v() {
-        for (int i = 0; i < 256; ++i) v[kSbox[i]] = static_cast<uint8_t>(i);
-    }
-};
-constexpr InvSbox kInvSbox{};
-
-inline uint8_t xtime(uint8_t x) noexcept {
-    return static_cast<uint8_t>((x << 1) ^ ((x & 0x80u) ? 0x1bu : 0x00u));
-}
-inline uint8_t gmul(uint8_t a, uint8_t b) noexcept {
-    uint8_t r = 0;
-    while (b) {
-        if (b & 1u) r ^= a;
-        a = xtime(a);
-        b >>= 1;
-    }
-    return r;
-}
-
-struct AesKey {
-    uint8_t rk[240];
-    uint32_t rounds;
-};
-
-bool aes_expand(AesKey &k, const uint8_t *key, uint32_t bits) noexcept {
-    uint32_t nk = 0;
-    if (bits == 128u) { nk = 4u; k.rounds = 10u; }
-    else if (bits == 192u) { nk = 6u; k.rounds = 12u; }
-    else if (bits == 256u) { nk = 8u; k.rounds = 14u; }
-    else return false;
-    const uint32_t total = 4u * (k.rounds + 1u);
-    for (uint32_t i = 0; i < nk * 4u; ++i) k.rk[i] = key[i];
-    uint8_t rcon = 0x01u;
-    for (uint32_t i = nk; i < total; ++i) {
-        uint8_t t[4] = {k.rk[4 * (i - 1)], k.rk[4 * (i - 1) + 1], k.rk[4 * (i - 1) + 2], k.rk[4 * (i - 1) + 3]};
-        if (i % nk == 0u) {
-            const uint8_t t0 = t[0];
-            t[0] = static_cast<uint8_t>(kSbox[t[1]] ^ rcon);
-            t[1] = kSbox[t[2]];
-            t[2] = kSbox[t[3]];
-            t[3] = kSbox[t0];
-            rcon = xtime(rcon);
-        } else if (nk > 6u && i % nk == 4u) {
-            for (auto &b : t) b = kSbox[b];
-        }
-        for (uint32_t j = 0; j < 4u; ++j) k.rk[4 * i + j] = static_cast<uint8_t>(k.rk[4 * (i - nk) + j] ^ t[j]);
-    }
-    return true;
-}
-
-void aes_encrypt_block(const AesKey &k, const uint8_t in[16], uint8_t out[16]) noexcept {
-    uint8_t s[16];
-    for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ k.rk[i]);
-    for (uint32_t r = 1; r <= k.rounds; ++r) {
-        uint8_t t[16];
-        /* SubBytes + ShiftRows (state is column-major: s[4*c + row]) */
-        for (int c = 0; c < 4; ++c) {
-            for (int row = 0; row < 4; ++row) t[4 * c + row] = kSbox[s[4 * ((c + row) & 3) + row]];
-        }
-        if (r != k.rounds) {
-            for (int c = 0; c < 4; ++c) {
-                const uint8_t a0 = t[4 * c], a1 = t[4 * c + 1], a2 = t[4 * c + 2], a3 = t[4 * c + 3];
-                const uint8_t all = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
-                t[4 * c]     = static_cast<uint8_t>(a0 ^ all ^ xtime(static_cast<uint8_t>(a0 ^ a1)));
-                t[4 * c + 1] = static_cast<uint8_t>(a1 ^ all ^ xtime(static_cast<uint8_t>(a1 ^ a2)));
-                t[4 * c + 2] = static_cast<uint8_t>(a2 ^ all ^ xtime(static_cast<uint8_t>(a2 ^ a3)));
-                t[4 * c + 3] = static_cast<uint8_t>(a3 ^ all ^ xtime(static_cast<uint8_t>(a3 ^ a0)));
-            }
-        }
-        for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(t[i] ^ k.rk[16 * r + i]);
-    }
-    for (int i = 0; i < 16; ++i) out[i] = s[i];
-}
-
-void aes_decrypt_block(const AesKey &k, const uint8_t in[16], uint8_t out[16]) noexcept {
-    uint8_t s[16];
-    for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ k.rk[16 * k.rounds + i]);
-    for (uint32_t r = k.rounds; r-- > 0;) {
-        uint8_t t[16];
-        /* InvShiftRows + InvSubBytes */
-        for (int c = 0; c < 4; ++c) {
-            for (int row = 0; row < 4; ++row) t[4 * ((c + row) & 3) + row] = kInvSbox.v[s[4 * c + row]];
-        }
-        for (int i = 0; i < 16; ++i) t[i] = static_cast<uint8_t>(t[i] ^ k.rk[16 * r + i]);
-        if (r != 0u) {
-            for (int c = 0; c < 4; ++c) {
-                const uint8_t a0 = t[4 * c], a1 = t[4 * c + 1], a2 = t[4 * c + 2], a3 = t[4 * c + 3];
-                t[4 * c]     = static_cast<uint8_t>(gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9));
-                t[4 * c + 1] = static_cast<uint8_t>(gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13));
-                t[4 * c + 2] = static_cast<uint8_t>(gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11));
-                t[4 * c + 3] = static_cast<uint8_t>(gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14));
-            }
-        }
-        for (int i = 0; i < 16; ++i) s[i] = t[i];
-    }
-    for (int i = 0; i < 16; ++i) out[i] = s[i];
-}
 
 /* One request's mode state over a stream of 16-byte blocks. */
 enum class Mode : uint32_t { Cbc, Ecb, Ctr };
 
 struct Stream {
-    AesKey key;
+    CoreCryptoAesCtx ctx;
     Mode mode;
     bool encrypt;
     uint8_t iv[16];  /* CBC chaining value / CTR counter */
 };
+
+bool aes_init_key(Stream &st, const uint8_t *key, uint32_t bits) noexcept {
+    int key_bytes = 0;
+    if (bits == 128u) key_bytes = 16;
+    else if (bits == 192u) key_bytes = 24;
+    else if (bits == 256u) key_bytes = 32;
+    else return false;
+    const bool use_enc = st.encrypt || (st.mode == Mode::Ctr);
+    const int rc = use_enc ? kpi_aes_encrypt_key(key, key_bytes, &st.ctx)
+                           : kpi_aes_decrypt_key(key, key_bytes, &st.ctx);
+    return rc == 0;
+}
 
 void ctr_increment(uint8_t ctr[16]) noexcept {
     for (int i = 15; i >= 0; --i) {
@@ -186,34 +87,41 @@ void ctr_increment(uint8_t ctr[16]) noexcept {
     }
 }
 
-void stream_blocks(Stream &st, uint8_t *buf, size_t len) noexcept {
-    for (size_t off = 0; off + 16u <= len; off += 16u) {
-        uint8_t *b = buf + off;
-        uint8_t tmp[16];
-        switch (st.mode) {
-        case Mode::Ecb:
-            if (st.encrypt) aes_encrypt_block(st.key, b, b);
-            else aes_decrypt_block(st.key, b, b);
-            break;
-        case Mode::Cbc:
-            if (st.encrypt) {
-                for (int i = 0; i < 16; ++i) b[i] = static_cast<uint8_t>(b[i] ^ st.iv[i]);
-                aes_encrypt_block(st.key, b, b);
-                for (int i = 0; i < 16; ++i) st.iv[i] = b[i];
-            } else {
-                for (int i = 0; i < 16; ++i) tmp[i] = b[i];
-                aes_decrypt_block(st.key, b, b);
-                for (int i = 0; i < 16; ++i) b[i] = static_cast<uint8_t>(b[i] ^ st.iv[i]);
-                for (int i = 0; i < 16; ++i) st.iv[i] = tmp[i];
-            }
-            break;
-        case Mode::Ctr:
-            aes_encrypt_block(st.key, st.iv, tmp);
-            for (int i = 0; i < 16; ++i) b[i] = static_cast<uint8_t>(b[i] ^ tmp[i]);
-            ctr_increment(st.iv);
-            break;
+bool stream_blocks(Stream &st, uint8_t *buf, size_t len) noexcept {
+    const uint32_t blocks = static_cast<uint32_t>(len >> 4);
+    if (blocks == 0u) return true;
+    switch (st.mode) {
+    case Mode::Cbc:
+        if (st.encrypt) {
+            if (kpi_aes_encrypt_cbc(buf, st.iv, blocks, buf, &st.ctx) != 0) return false;
+            mem_copy(st.iv, buf + len - 16u, 16u);
+        } else {
+            uint8_t next_iv[16];
+            mem_copy(next_iv, buf + len - 16u, 16u);
+            if (kpi_aes_decrypt_cbc(buf, st.iv, blocks, buf, &st.ctx) != 0) return false;
+            mem_copy(st.iv, next_iv, 16u);
         }
+        return true;
+    case Mode::Ecb:
+        for (size_t off = 0; off < len; off += 16u) {
+            const int rc = st.encrypt
+                ? kpi_aes_encrypt_cbc(buf + off, nullptr, 1u, buf + off, &st.ctx)
+                : kpi_aes_decrypt_cbc(buf + off, nullptr, 1u, buf + off, &st.ctx);
+            if (rc != 0) return false;
+        }
+        return true;
+    case Mode::Ctr: {
+        uint8_t ks[16];
+        for (size_t off = 0; off < len; off += 16u) {
+            if (kpi_aes_encrypt_cbc(st.iv, nullptr, 1u, ks, &st.ctx) != 0) return false;
+            uint8_t *b = buf + off;
+            for (int i = 0; i < 16; ++i) b[i] = static_cast<uint8_t>(b[i] ^ ks[i]);
+            ctr_increment(st.iv);
+        }
+        return true;
     }
+    }
+    return false;
 }
 
 void wipe(void *p, size_t n) noexcept {
@@ -322,10 +230,10 @@ IOReturn setup_stream(void *cmd, Stream &st) noexcept {
 
     if (handle == 0u) {
         const uint32_t bits = *reinterpret_cast<const uint32_t *>(kd);
-        if (!aes_expand(st.key, kd + 4, bits)) return kRetBadArgument;
+        if (!aes_init_key(st, kd + 4, bits)) return kRetBadArgument;
     } else if (handle == kHandleUid0) {
         if (g_uid_disabled) return kRetNotPermitted;
-        aes_expand(st.key, kpi::kAesUidKey, 256u); /* UID is always AES-256 (S8000 forces it) */
+        if (!aes_init_key(st, kpi::kAesUidKey, 256u)) return kRetIOError; /* UID is always AES-256 (S8000 forces it) */
     } else if (handle == kHandleGid0 || handle == kHandleGid1) {
         if (g_gid_disabled[handle - kHandleGid0]) return kRetNotPermitted;
         log_unsupported("GID key (Apple-fused, not present on this platform)", handle, op);
@@ -355,7 +263,7 @@ IOReturn run_range(void *cmd, Stream &st, uint64_t start, uint64_t len) noexcept
     for (uint64_t done = 0; done < len;) {
         const uint64_t n = (len - done > kChunk) ? kChunk : (len - done);
         if (kpi_IOMemoryDescriptor_readBytes(src, src_off + done, g_buf, n) != n) return kRetIOError;
-        stream_blocks(st, g_buf, static_cast<size_t>(n));
+        if (!stream_blocks(st, g_buf, static_cast<size_t>(n))) return kRetIOError;
         if (kpi_IOMemoryDescriptor_writeBytes(dst, dst_off + done, g_buf, n) != n) return kRetIOError;
         done += n;
     }
@@ -470,7 +378,6 @@ bool register_service() noexcept {
 
     kpi_IORegistryEntry_setName(svc, "aes", nullptr);
     kpi_IORegistryEntry_setPropStr(svc, "IOClass", "PectinPi5AESAccelerator");
-    kpi_IORegistryEntry_setPropStr(svc, "PectinAESEngine", "software (FIPS-197), UID=Pectin AKS key, no GID");
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources || !kpi_IOService_attach(svc, resources)) {
         klog("[pectin:aes] attach to IOResources failed\n");
@@ -488,12 +395,11 @@ bool register_service() noexcept {
 
 bool aes128_decrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) noexcept {
     if (!key || !in || !out) return false;
-    AesKey k{};
-    if (!aes_expand(k, key, 128u)) return false;
-    aes_decrypt_block(k, in, out);
-    volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(&k);
-    for (size_t i = 0; i < sizeof(k); ++i) p[i] = 0;
-    return true;
+    CoreCryptoAesCtx ctx{};
+    const bool ok = kpi_aes_decrypt_key(key, 16, &ctx) == 0 &&
+                    kpi_aes_decrypt_cbc(in, nullptr, 1u, out, &ctx) == 0;
+    wipe(&ctx, sizeof(ctx));
+    return ok;
 }
 
 }  // namespace pectin::aes
