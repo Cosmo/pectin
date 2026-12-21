@@ -87,10 +87,11 @@ struct Range {
 };
 static_assert(sizeof(Range) == 16);
 
-constexpr Command deallocate(uint64_t range) noexcept {
+constexpr Command deallocate(uint64_t range, uint32_t count = 1) noexcept {
     Command c{{0x09, 1}};
     c.pair(6, range);
-    c.word[11] = 1u << 2; // AD for one range
+    c.word[10] = count > 0 ? count - 1u : 0u; // NR: 0-based number of ranges
+    c.word[11] = 1u << 2; // AD: Deallocate
     return c;
 }
 
