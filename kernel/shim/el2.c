@@ -295,10 +295,13 @@ static volatile uint32_t g_idle_wfe;
 static volatile uint64_t g_idle_evnti;
 
 static uint64_t el2_idle_evnti(uint64_t freq) {
-    const uint64_t want = freq / 90000ULL;   /* ticks in ~11 us */
+    /* Period 2^(EVNTI+1) ticks (~680 us at 24 MHz -> EVNTI=13, ~1.46 kHz vs 93.7 kHz).
+     * Physical nIRQ and SEV from el2_sgi_kick() wake WFE immediately in hardware;
+     * the event stream is only a fallback heartbeat for missed physical nIRQ. */
+    const uint64_t want = freq / 1400ULL;
     uint64_t n = 0ULL;
     while (n < 15ULL && (1ULL << (n + 2ULL)) <= want) ++n;
-    return n;                                /* largest n with 2^(n+1) <= want (n >= 0) */
+    return n;
 }
 #endif
 
@@ -1142,9 +1145,9 @@ static void el2_handle_wfx(TrapFrame *tf, uint32_t iss) {
 
     const int is_wfe = ((iss & 1u) != 0u);
     const int is_idle_wfe = ((tf->spsr & 0xFu) != 0u) && ((tf->spsr & 0x80u) != 0u);
-    /* 0 us for EL0/IRQ-enabled WFE locks, 5 us for EL1 IRQ-masked WFE, 2 ms for WFI */
-    uint64_t limit = !is_wfe ? (freq / 500ULL) : (is_idle_wfe ? (freq / 200000ULL) : 0ULL);
-    uint64_t next_scan = start + (freq / 5000ULL); /* fix5: an idle core scans every 200 us */
+    /* 0 us for EL0/IRQ-enabled WFE locks, 5 us for EL1 IRQ-masked WFE, 20 ms for WFI */
+    uint64_t limit = !is_wfe ? (freq / 50ULL) : (is_idle_wfe ? (freq / 200000ULL) : 0ULL);
+    uint64_t next_scan = start + (freq / 1000ULL); /* scan every 1 ms while idle in WFE */
 
     do {
         if ((read_isr_el1() & 0x80ULL) != 0ULL) {
@@ -1171,7 +1174,7 @@ static void el2_handle_wfx(TrapFrame *tf, uint32_t iss) {
         g_seen[cpu] = now;
         if (now >= next_scan) {
             el2_kick_scan(cpu, now, freq);
-            next_scan = now + (freq / 5000ULL);
+            next_scan = now + (freq / 1000ULL);
         }
     } while ((read_cntpct() - start) < limit);
 }
@@ -1200,7 +1203,7 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     }
     gicc[0x000 / 4] = 1u;
     __asm__ volatile("dsb sy\nisb" ::: "memory");
-    if (cpu_id == 0ULL && !el2_cmdline_has("pi5_native_wfi=0")) {
+    if (cpu_id == 0ULL && el2_cmdline_has("pi5_native_wfi=1")) {
         __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(hcr));
         uint64_t freq = read_cntfrq();
         if (freq == 0ULL) freq = 54000000ULL;
