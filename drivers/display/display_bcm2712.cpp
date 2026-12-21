@@ -76,6 +76,8 @@ struct DisplayState {
     uint64_t vsync_flips = 0ULL;
     uint64_t last_flip_us = 0ULL;
     uint64_t frame_dt_accum_us = 0ULL;
+    uint64_t vbl_ts_ticks = 0ULL;
+    uint64_t vbl_seq = 0ULL;
     uint8_t edid_raw[256]{};
     uint32_t edid_len = 0u;
     bool has_edid = false;
@@ -211,6 +213,9 @@ MmioRegion g_hpd_intc{};
 bool g_hvs_irq_enabled = false;
 bool g_hpd_irq_enabled = false;
 bool g_hpd_irq_pending = false;
+uint32_t g_vsync_eof_mask = 0u;
+uint32_t g_vsync_wake = 0u;
+bool g_vsync_thread_started = false;
 
 inline constexpr uint64_t kHvsIntcPhys    = 0x107c502000ULL;
 inline constexpr uint64_t kHdmiIntcPhys   = 0x107d510600ULL;
@@ -256,12 +261,29 @@ bool register_l2_intc(const char *dt_path, uint64_t phys, unsigned intid,
 void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
     const uint32_t st = g_hvs_intc.rd32(kL2CpuStatus) & kHvsEofAllMask;
     if (!st) return;
-    g_hvs_intc.wr32(kL2CpuMaskSet, st);
+    const uint32_t keep_mask = __atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE);
+    const uint32_t to_mask = st & ~keep_mask;
+    if (to_mask) g_hvs_intc.wr32(kL2CpuMaskSet, to_mask);
     g_hvs_intc.wr32(kL2CpuClear, st);
-    if (st & hvs_eof_bit(g_primary.hvs_ch))
+    uint64_t now_ticks = 0ULL;
+    if (st & keep_mask) __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now_ticks));
+    const uint32_t pri_bit = hvs_eof_bit(g_primary.hvs_ch);
+    const uint32_t sec_bit = hvs_eof_bit(g_secondary.hvs_ch);
+    if (st & pri_bit) {
         kpi_thread_wakeup_prim(&g_primary.scan_pending, false, kThreadAwakened);
-    if (st & hvs_eof_bit(g_secondary.hvs_ch))
+        if (keep_mask & pri_bit) {
+            __atomic_store_n(&g_primary.vbl_ts_ticks, now_ticks, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_primary.vbl_seq, 1ULL, __ATOMIC_ACQ_REL);
+        }
+    }
+    if (st & sec_bit) {
         kpi_thread_wakeup_prim(&g_secondary.scan_pending, false, kThreadAwakened);
+        if (keep_mask & sec_bit) {
+            __atomic_store_n(&g_secondary.vbl_ts_ticks, now_ticks, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_secondary.vbl_seq, 1ULL, __ATOMIC_ACQ_REL);
+        }
+    }
+    if (st & keep_mask) kpi_thread_wakeup_prim(&g_vsync_wake, false, kThreadAwakened);
 }
 
 void hdmi_hpd_irq_handler(OSObject *, void *, IOService *, int) noexcept {
@@ -277,6 +299,8 @@ void setup_hvs_eof_irq() noexcept {
     if (register_l2_intc("/arm-io/hvs-intc", kHvsIntcPhys, kHvsIntId,
                          kHvsEofAllMask, hvs_eof_irq_handler, g_hvs_intc)) {
         g_hvs_irq_enabled = true;
+        const uint32_t armed = __atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE);
+        if (armed) g_hvs_intc.wr32(kL2CpuMaskClear, armed);
         klog("[pectin:hvs] HVS6 EOF interrupt enabled (GIC INTID=%u)\n", kHvsIntId);
     }
 }
@@ -523,6 +547,78 @@ uint32_t g_notify_logs = 0u;
 
 void release_port(void *port) noexcept { kpi_ipc_port_release_send(port); }
 
+void send_vsync(DisplayState &d, uint64_t ts_ticks, uint64_t vbl_seq) noexcept {
+    if (!g_notify_lock) return;
+    uint64_t freq = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (!freq) freq = 54000000ULL;
+    uint32_t refresh_mhz = d.has_edid && d.edid_mode.refresh_mhz ? d.edid_mode.refresh_mhz : 60000u;
+    const uint64_t delta_ticks = (freq * 1000ULL) / refresh_mhz;
+    uint64_t a[6] = {
+        ts_ticks & 0xffffffffULL, ts_ticks >> 32,
+        delta_ticks & 0xffffffffULL, delta_ticks >> 32,
+        vbl_seq & 0xffffffffULL, vbl_seq >> 32,
+    };
+    kpi_IOLockLock(g_notify_lock);
+    (void)g_notify.for_each_vsync([&](hotplug::NotifyClient<void> &e) {
+        if (uc_state(const_cast<void *>(e.uc))->display != &d) return;
+        (void)kpi_IOUserClient_sendAsyncResult64WithOptions(e.vsync_ref, kIOReturnSuccess, a, 6u,
+                                                            1u /* kIOUserNotifyOptionCanDrop */);
+    });
+    kpi_IOLockUnlock(g_notify_lock);
+}
+
+void vsync_notify_thread(void *) {
+    uint64_t last_pri = __atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE);
+    uint64_t last_sec = __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint64_t cur_pri = __atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE);
+        const uint64_t cur_sec = __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE);
+        if (cur_pri != last_pri) {
+            last_pri = cur_pri;
+            send_vsync(g_primary, __atomic_load_n(&g_primary.vbl_ts_ticks, __ATOMIC_ACQUIRE), cur_pri);
+        }
+        if (cur_sec != last_sec) {
+            last_sec = cur_sec;
+            send_vsync(g_secondary, __atomic_load_n(&g_secondary.vbl_ts_ticks, __ATOMIC_ACQUIRE), cur_sec);
+        }
+        if (__atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE) == last_pri &&
+            __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE) == last_sec) {
+            const int w = kpi_assert_wait_deadline(&g_vsync_wake, 0, UINT64_MAX);
+            if (__atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE) == last_pri &&
+                __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE) == last_sec &&
+                w == kThreadWaiting) {
+                (void)kpi_thread_block(nullptr);
+            } else {
+                kpi_thread_wakeup_prim(&g_vsync_wake, false, kThreadAwakened);
+            }
+        }
+    }
+}
+
+void sync_vsync_irq_mask_locked() noexcept {
+    uint32_t mask = 0u;
+    (void)g_notify.for_each_vsync([&](hotplug::NotifyClient<void> &e) {
+        if (auto *disp = uc_state(const_cast<void *>(e.uc))->display) {
+            mask |= hvs_eof_bit(disp->hvs_ch);
+        }
+    });
+    const uint32_t prev = __atomic_exchange_n(&g_vsync_eof_mask, mask, __ATOMIC_ACQ_REL);
+    if (g_hvs_irq_enabled && prev != mask) {
+        const uint32_t added = mask & ~prev;
+        const uint32_t removed = prev & ~mask;
+        if (removed) g_hvs_intc.wr32(kL2CpuMaskSet, removed);
+        if (added) {
+            g_hvs_intc.wr32(kL2CpuClear, added);
+            g_hvs_intc.wr32(kL2CpuMaskClear, added);
+        }
+    }
+    if (mask && !g_vsync_thread_started) {
+        g_vsync_thread_started = true;
+        kpi_IOCreateThread(vsync_notify_thread, nullptr);
+    }
+}
+
 /* Drops every port `uc` registered (client closed or freed). */
 void notify_forget(void *uc) noexcept {
     if (!g_notify_lock) return;
@@ -530,6 +626,7 @@ void notify_forget(void *uc) noexcept {
     uint32_t n = 0u;
     kpi_IOLockLock(g_notify_lock);
     g_notify.remove(uc, [&](void *p) { if (n < hotplug::kNotifyTypes) drop[n++] = p; });
+    sync_vsync_irq_mask_locked();
     kpi_IOLockUnlock(g_notify_lock);
     for (uint32_t i = 0; i < n; ++i) release_port(drop[i]);
 }
@@ -543,6 +640,7 @@ IOReturn mfb_uc_registerNotificationPort(void *self, void *port, uint32_t type, 
     void *old = nullptr;
     kpi_IOLockLock(g_notify_lock);
     const IOReturn rc = g_notify.register_port(self, type, port, [&](void *p) { old = p; });
+    if (type == hotplug::kNotifyVSync) sync_vsync_irq_mask_locked();
     const bool log = g_notify_logs < 24u;
     if (log) ++g_notify_logs;
     kpi_IOLockUnlock(g_notify_lock);
@@ -564,12 +662,14 @@ IOReturn mfb_uc_set_notify(void *self, task_t task, uint64_t callback, uint64_t 
         self, callback, refcon, type, [&](void *port, uint64_t cb, uint64_t rf, uint64_t ref[8]) {
             kpi_IOUserClient_setAsyncReference64(ref, port, cb, rf, task);
         });
-    const bool log = type == hotplug::kNotifyHotPlug && g_notify_logs < 24u;
+    if (type == hotplug::kNotifyVSync) sync_vsync_irq_mask_locked();
+    const bool log = (type == hotplug::kNotifyHotPlug || type == hotplug::kNotifyVSync) && g_notify_logs < 24u;
     if (log) ++g_notify_logs;
     kpi_IOLockUnlock(g_notify_lock);
     if (log) {
-        klog("[pectin:hotplug] IOMFB client 0x%llx: hot-plug callout %s (rc=0x%x)\n",
+        klog("[pectin:hotplug] IOMFB client 0x%llx: %s callout %s (rc=0x%x)\n",
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(self) & 0xffffu),
+             type == hotplug::kNotifyVSync ? "vsync" : "hot-plug",
              callback ? "armed" : "removed", static_cast<uint32_t>(rc));
     }
     return rc;
@@ -3033,7 +3133,8 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             g_hvs_intc.wr32(kL2CpuMaskClear, eof_bit);
             kpi_IOLockUnlock(d.fb_lock);
             if (wres == kThreadWaiting) (void)kpi_thread_block(nullptr);
-            g_hvs_intc.wr32(kL2CpuMaskSet, eof_bit);
+            if ((__atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE) & eof_bit) == 0u)
+                g_hvs_intc.wr32(kL2CpuMaskSet, eof_bit);
         } else {
             kpi_IOLockUnlock(d.fb_lock);
             kpi_IOSleep(1u);
