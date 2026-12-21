@@ -20,7 +20,7 @@ check_platform() {
     mode=$(/usr/sbin/ioreg -ar -k PectinNVMode -d 1 |
         /usr/bin/plutil -extract 0.PectinNVMode raw -expect string -) ||
         fail 'Run this on a board running pectin'
-    [[ $mode == persistent || $mode == volatile ]] || fail 'Unknown pectin runtime'
+    [[ $mode == persistent || $mode == persistent-readonly || $mode == volatile ]] || fail 'Unknown pectin runtime'
 }
 
 # Only an omitted selector uses the physical store backing the running macOS.

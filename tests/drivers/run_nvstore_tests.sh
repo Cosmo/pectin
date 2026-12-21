@@ -54,6 +54,7 @@ chk() { if echo "$2" | grep -qE "$3"; then echo "PASS $1"; else echo "FAIL $1"; 
 cp disk.img t.img
 o=$($T t.img read:xrtC save:3:41 save:3:42 2>&1); chk "fresh store, two saves" "$o" "READ xrtC: absent"
 o=$($T t.img read:xrtC read:xrtP 2>&1); chk "reboot keeps xrtC" "$o" "READ xrtC: rc=0 size=12288 fill=0x42"
+chk "healthy store PectinNVMode persistent" "$o" "prop PectinNVMode=persistent$"
 e1=$(echo "$o" | sed -n "s/^entropy.*=//p")
 o=$($T t.img 2>&1); chk "xART key stable across boots" "$o" "$e1"
 for n in 1 2 3; do cp t.img c.img; CRASH_AT_WRITE=$n $T c.img save:3:43 >/dev/null 2>&1
@@ -61,6 +62,7 @@ for n in 1 2 3; do cp t.img c.img; CRASH_AT_WRITE=$n $T c.img save:3:43 >/dev/nu
 cp t.img c.img; for n in 1 2 3 4 5 6; do CRASH_AT_WRITE=$n $T c.img save:2:5$n >/dev/null 2>&1; done
 o=$($T c.img read:xrtC 2>&1); chk "6 successive power losses -> still loads" "$o" "READ xrtC: rc=0"
 cp t.img c.img; o=$(FAIL_AT_WRITE=1 $T c.img save:3:45 read:xrtC 2>&1); chk "I/O error -> caller gets error, RAM unchanged" "$o" "write P=e00002ca.*|READ xrtC: rc=0 size=12288 fill=0x42"
+chk "I/O error -> PectinNVMode persistent-readonly" "$o" "prop PectinNVMode=persistent-readonly"
 o=$($T c.img read:xrtC 2>&1); chk "after I/O error disk still has last commit" "$o" "fill=0x42"
 o=$(MAC=dc:a6:32:00:00:01 $T t.img read:xrtC save:1:44 2>&1); chk "other board -> volatile, disk untouched" "$o" "VOLATILE.*different board"
 o=$($T t.img read:xrtC 2>&1); chk "original board still reads its keys" "$o" "fill=0x42"

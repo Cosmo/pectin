@@ -326,6 +326,19 @@ void decide_locked(Mode m, const char *why) noexcept {
     klog("[pectin:nv] store mode: %s (%s)\n", m == Mode::Persistent ? "PERSISTENT" : "VOLATILE (RAM only)", why);
 }
 
+const char *mode_label() noexcept {
+    if (mode_now() != Mode::Persistent) return "volatile";
+    return g_st.failed ? "persistent-readonly" : "persistent";
+}
+
+void publish_mode_locked() noexcept;
+
+/* Caller holds the store lock. Later commits fail up front; user space sees persistent-readonly. */
+void fail_store_locked() noexcept {
+    g_st.failed = true;
+    publish_mode_locked();
+}
+
 void free_images(ImageSet &set) noexcept {
     for (uint32_t i = 0; i < set.count; ++i) {
         if (set.img[i].data) kpi_IOFreeData(set.img[i].data, set.img[i].length);
@@ -418,7 +431,7 @@ IOReturn commit_locked(const ImageSet &next, int new_data_index) noexcept {
         const Image &im = next.img[new_data_index];
         if (!write_pages(slot_first_page(im.slot), im.length / kPageSize, im.data) ||
             !g_st.disk.sync(g_st.disk)) {
-            g_st.failed = true;
+            fail_store_locked();
             klog("[pectin:nv] ERROR: data write to slot %u failed; store is read-only for this boot\n", im.slot);
             return kIOReturnIOError;
         }
@@ -434,7 +447,7 @@ IOReturn commit_locked(const ImageSet &next, int new_data_index) noexcept {
     const bool ok = write_pages(target, 1u, meta) && g_st.disk.sync(g_st.disk);
     kpi_IOFreeData(meta, sizeof(MetaPage));
     if (!ok) {
-        g_st.failed = true;
+        fail_store_locked();
         klog("[pectin:nv] ERROR: metadata write (copy %u, gen %llu) failed; store is read-only for this boot\n",
              target, newest + 1u);
         return kIOReturnIOError;
@@ -903,12 +916,16 @@ bool register_ean_service_locked() noexcept {
     if (!kpi_IOService_init(svc, nullptr)) return false;
     kpi_IORegistryEntry_setName(svc, "PectinNVStoreEAN", nullptr);
     kpi_IORegistryEntry_setPropStr(svc, "IOClass", "PectinNVStoreEAN");
-    kpi_IORegistryEntry_setPropStr(svc, "PectinNVMode", mode_now() == Mode::Persistent ? "persistent" : "volatile");
+    kpi_IORegistryEntry_setPropStr(svc, "PectinNVMode", mode_label());
     if (!kpi_IOService_attach(svc, resources)) return false;
     kpi_IOService_start(svc, resources);
     kpi_IOService_registerService(svc, 0u);
     g_st.service_registered = true;
     return true;
+}
+
+void publish_mode_locked() noexcept {
+    if (g_st.service_registered) kpi_IORegistryEntry_setPropStr(g_ean_obj, "PectinNVMode", mode_label());
 }
 
 /* ---------------------------------------------------------------------------------------- */
