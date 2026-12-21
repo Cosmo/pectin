@@ -1,6 +1,7 @@
 #include "controller.hpp"
 #include "host_memory.hpp"
 #include "identify.hpp"
+#include "slots.hpp"
 #include "smart.hpp"
 #include <cassert>
 #include <cstdio>
@@ -356,6 +357,93 @@ static void host_memory_buffer() {
     assert(plan_host_memory(69836, 0, 0, 0, 64 * mib + 100).target == 64 * mib);
 }
 
+
+// A fake controller posts completions in any order; the CQ wraps and flips
+// its phase; stale and stray IDs are caught; a reset aborts what's in flight.
+static void slots() {
+    constexpr unsigned depth = 8, n = depth - 1;
+    Completion queue[depth]{};
+    unsigned tail = 0;
+    bool device_phase = true;
+    auto post = [&](uint16_t id, uint16_t code) {
+        queue[tail].id = id;
+        queue[tail].status = uint16_t(code << 1 | device_phase);
+        if (++tail == depth) { tail = 0; device_phase = !device_phase; }
+    };
+    Cursor cursor;
+    cursor.reset();
+    unsigned strays = 0;
+    auto reap_all = [&](Slots<n> &table) { return reap(queue, depth, cursor, table, strays, [] {}); };
+
+    Slots<n> table{};
+    for (unsigned i = 0; i < n; ++i) assert(table.take() == int(i));
+    assert(table.take() == -1);
+    table.release(3);
+    assert(table.take() == 3);
+    for (unsigned i = 0; i < n; ++i) table.release(int(i));
+
+    for (int round = 0; round < 100; ++round) {
+        uint16_t ids[n];
+        for (unsigned i = 0; i < n; ++i) {
+            const int s = table.take();
+            assert(s == int(i));
+            auto c = flush();
+            table.issue(s, c);
+            ids[i] = uint16_t(c.word[0] >> 16);
+            assert(ids[i] == table.entry[i].id);
+        }
+        assert(table.in_flight() == n);
+        for (unsigned i = n; i-- > 0;) post(ids[i], i == 2 ? 0x4001 : 0); // SC 1 with DNR (bit 15)
+        assert(reap_all(table) == n && reap_all(table) == 0);
+        for (unsigned i = 0; i < n; ++i) {
+            assert(table.done(int(i)));
+            assert(table.outcome(int(i)) == (i == 2 ? Outcome::no_retry : Outcome::success));
+            table.release(int(i));
+        }
+    }
+    assert(!strays);
+
+    const int s = table.take();
+    auto c = flush();
+    table.issue(s, c);
+    const uint16_t old_id = table.entry[s].id;
+    post(old_id, 0);
+    assert(reap_all(table) == 1);
+    table.release(s);
+    assert(table.take() == s);
+    table.issue(s, c);
+    assert(table.entry[s].id != old_id && (table.entry[s].id & 0x3f) == s);
+    post(old_id, 0);          // a late duplicate of the slot's previous command
+    post(0x3f, 0);            // a slot that doesn't exist
+    post(5, 0);               // a free slot
+    assert(reap_all(table) == 3 && strays == 3 && !table.done(s));
+    post(table.entry[s].id, 0);
+    assert(reap_all(table) == 1 && table.done(s) && table.outcome(s) == Outcome::success);
+    table.release(s);
+
+    const int a = table.take(), b = table.take(), owned = table.take();
+    table.issue(a, c);
+    const uint16_t a_id = table.entry[a].id;
+    table.issue(b, c);
+    post(a_id, 0);
+    assert(reap_all(table) == 1);
+    table.abort();
+    assert(table.outcome(a) == Outcome::success);
+    assert(table.done(b) && table.outcome(b) == Outcome::timeout);
+    assert(!table.done(owned) && table.entry[owned].state == Slot::owned && !table.in_flight());
+    table.issue(b, c); // a retry reuses its slot with a new ID
+    post(table.entry[b].id, 0);
+    assert(reap_all(table) == 1 && table.outcome(b) == Outcome::success);
+
+    Slots<n> fresh{};
+    const int f = fresh.take();
+    fresh.issue(f, c);
+    const uint16_t first = fresh.entry[f].id;
+    for (int i = 0; i < 1023; ++i) { fresh.issue(f, c); assert(fresh.entry[f].id != first); }
+    fresh.issue(f, c);
+    assert(fresh.entry[f].id == first); // the 10-bit sequence repeats after 1024 issues
+}
+
 int main() {
     host_memory_buffer();
     smart_requests();
@@ -367,5 +455,6 @@ int main() {
     commands();
     wrap(32);
     wrap(64);
-    puts("PASS NVMe initialization, SMART requests and refresh, reports, physical pages, queue wrap, command IDs, DMA words, errors, late and mismatched completions");
+    slots();
+    puts("PASS NVMe initialization, I/O slots, SMART requests and refresh, reports, physical pages, queue wrap, command IDs, DMA words, errors, late and mismatched completions");
 }
