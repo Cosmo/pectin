@@ -9,12 +9,19 @@ constexpr uint32_t divisor(uint32_t source, uint32_t limit) {
     return n <= 65534 ? n : 0;
 }
 
-template<class IO, class Time, class Select>
+struct NoWait {
+    void operator()(uint32_t, uint64_t) const noexcept {}
+};
+
+template<class IO, class Time, class Select, class Wait = NoWait>
 bool exchange(IO &io, Time now, Select select, uint32_t source, uint32_t limit,
-              unsigned mode, unsigned cs, const uint8_t *tx, uint8_t *rx, unsigned count) {
+              unsigned mode, unsigned cs, const uint8_t *tx, uint8_t *rx, unsigned count,
+              Wait wait = Wait{}) {
     const auto div = divisor(source,limit);
     if (!div || mode > 3 || cs > 1 || !count || !tx || !rx || (io.rd32(0x28) & 1)) return false;
     io.wr32(8,0);
+    io.wr32(0x18,0);
+    io.wr32(0x1c,0);
     io.wr32(0x2c,0);
     io.wr32(0x4c,0);
     // Hardware implements either DFS or DFS_32. Check the frame width
@@ -35,9 +42,16 @@ bool exchange(IO &io, Time now, Select select, uint32_t source, uint32_t limit,
         const auto sr = io.rd32(0x28);
         if ((sr & 0x60) || (io.rd32(0x34) & 0xe)) break;
         if (got == count && !(sr & 1)) { ok=true; break; }
-        if ((sr & 8) && got < sent) rx[got++] = static_cast<uint8_t>(io.rd32(0x60));
-        if ((sr & 2) && sent < count && sent - got < 4) io.wr32(0x60,tx[sent++]);
+        bool progress = false;
+        if ((sr & 8) && got < sent) { rx[got++] = static_cast<uint8_t>(io.rd32(0x60)); progress = true; }
+        if ((sr & 2) && sent < count && sent - got < 4) { io.wr32(0x60,tx[sent++]); progress = true; }
+        if (!progress && got < sent) {
+            const auto tnow = now();
+            if (tnow >= end) break;
+            wait(0x1eu, end - tnow); // RXFIM | RXOIM | RXUIM | TXOIM
+        }
     } while (now() < end);
+    io.wr32(0x2c,0);
     select(false);
     io.wr32(8,0);
     io.wr32(0x10,0);

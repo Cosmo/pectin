@@ -13,6 +13,8 @@ inline constexpr uint32_t kDwIcFsSclLcnt      = 0x20u;
 inline constexpr uint32_t kDwIcIntrStat       = 0x2cu;
 inline constexpr uint32_t kDwIcIntrMask       = 0x30u;
 inline constexpr uint32_t kDwIcRawIntrStat    = 0x34u;
+inline constexpr uint32_t kDwIcRxTl           = 0x38u;
+inline constexpr uint32_t kDwIcTxTl           = 0x3cu;
 inline constexpr uint32_t kDwIcClrIntr        = 0x40u;
 inline constexpr uint32_t kDwIcClrTxAbrt      = 0x54u;
 inline constexpr uint32_t kDwIcEnable         = 0x6cu;
@@ -44,6 +46,8 @@ inline constexpr uint32_t kDwStatusRfne       = 1u << 3; /* RX FIFO not empty */
 inline constexpr uint32_t kDwStatusMstAct     = 1u << 5; /* Master FSM active */
 
 /* DW_IC_RAW_INTR_STAT bits */
+inline constexpr uint32_t kDwIntrRxFull       = 1u << 2;
+inline constexpr uint32_t kDwIntrTxEmpty      = 1u << 4;
 inline constexpr uint32_t kDwIntrTxAbrt       = 1u << 6;
 inline constexpr uint32_t kDwIntrStopDet      = 1u << 9;
 

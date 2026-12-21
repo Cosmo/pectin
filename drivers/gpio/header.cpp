@@ -24,7 +24,7 @@ bool Interrupts::prepare(uint64_t base) {
 }
 
 bool Interrupts::route(unsigned vector, IOInterruptHandlerFn handler, void *argument) {
-    if (vector > 5 || !nub || (enabled & bit(vector))) return false;
+    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector) || !nub || (enabled & bit(vector))) return false;
     auto *owner = reinterpret_cast<OSObject *>(nub);
     if (kpi_IOService_registerInterrupt(nub, vector, owner, handler, argument)) return false;
     if (kpi_IOService_enableInterrupt(nub, vector)) {
@@ -46,6 +46,47 @@ struct Connection { Interface port; bool closed; };
 Connection &connection(void *client) {
     auto *end=static_cast<uint8_t *>(client)+board->clientBytes;
     return *reinterpret_cast<Connection *>(end-sizeof(Connection));
+}
+
+void i2cInterrupt(OSObject *, void *, IOService *, int) {
+    auto &b = *board;
+    kpi_IOSimpleLockLock(b.edgeLock);
+    b.wire.wr32(i2c::kDwIcIntrMask, 0);
+    b.i2cIrq = true;
+    b.irq.acknowledge(kI2cVector);
+    kpi_thread_wakeup_prim(&b.i2cIrq, false, kThreadAwakened);
+    kpi_IOSimpleLockUnlock(b.edgeLock);
+}
+
+void spiInterrupt(OSObject *, void *, IOService *, int) {
+    auto &b = *board;
+    kpi_IOSimpleLockLock(b.edgeLock);
+    b.ssi.wr32(0x2c, 0);
+    b.spiIrq = true;
+    b.irq.acknowledge(kSpiVector);
+    kpi_thread_wakeup_prim(&b.spiIrq, false, kThreadAwakened);
+    kpi_IOSimpleLockUnlock(b.edgeLock);
+}
+
+void waitBusIrq(MmioRegion &reg, uint32_t maskOff, uint32_t rawOff, bool &flag,
+                uint32_t mask, uint64_t remUs) {
+    uint64_t nowAbs = 0, deltaAbs = 0;
+    kpi_clock_get_uptime(&nowAbs);
+    kpi_nanoseconds_to_absolutetime(remUs * 1000ull, &deltaAbs);
+    int waitRes = 0;
+    {
+        EdgeGuard guard;
+        flag = false;
+        reg.wr32(maskOff, mask);
+        if ((reg.rd32(rawOff) & mask) != 0u) {
+            reg.wr32(maskOff, 0);
+            return;
+        }
+        waitRes = kpi_assert_wait_deadline(&flag, 0, nowAbs + deltaAbs);
+    }
+    if (waitRes == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    EdgeGuard guard;
+    reg.wr32(maskOff, 0);
 }
 
 IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out) {
@@ -70,8 +111,12 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
     }
     if (op==RP1I2CTransfer) {
         if (!c.i2cHz) return kIOReturnOffline;
+        auto wait=[&b](uint32_t mask, uint64_t remUs){
+            if (b.irq.enabled & bit(kI2cVector))
+                waitBusIrq(b.wire, i2c::kDwIcIntrMask, i2c::kDwIcRawIntrStat, b.i2cIrq, mask, remUs);
+        };
         auto result=i2c::transfer(b.wire,now_usec,c.busClock,c.i2cHz,n,r.bytes,r.writeCount,
-                                  out.bytes,r.readCount);
+                                  out.bytes,r.readCount,wait);
         if (result==i2c::Result::noDevice) return kIOReturnNoDevice;
         if (result!=i2c::Result::success) return kIOReturnIOError;
         out.count=r.readCount;
@@ -84,8 +129,12 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
             if (d->spi && d->address==n && d->mode!=r.mode) return kIOReturnBadArgument;
         if (r.hz>c.spiHz[n] || !spi::divisor(c.busClock,r.hz)) return kIOReturnBadArgument;
         auto select=[&pins,n](bool on){ pins.set(8-n,!on); };
+        auto wait=[&b](uint32_t mask, uint64_t remUs){
+            if (b.irq.enabled & bit(kSpiVector))
+                waitBusIrq(b.ssi, 0x2c, 0x34, b.spiIrq, mask, remUs);
+        };
         if (!spi::exchange(b.ssi,now_usec,select,c.busClock,r.hz,r.mode,n,r.bytes,
-                           out.bytes,r.writeCount)) return kIOReturnIOError;
+                           out.bytes,r.writeCount,wait)) return kIOReturnIOError;
         out.hz=c.busClock/spi::divisor(c.busClock,r.hz);
         out.count=r.readCount;
         return kIOReturnSuccess;
@@ -389,6 +438,8 @@ void start() noexcept {
     if (c.interruptMap && b.edgeLock && !pins.control.rd32(0x11c) &&
         !pins.control.rd32(0x120) && b.irq.prepare(base)) {
         b.irq.route(0,gpioInterrupt,nullptr);
+        if (c.i2cHz) b.irq.route(kI2cVector, i2cInterrupt, nullptr);
+        if (c.spiHz[0] || c.spiHz[1]) b.irq.route(kSpiVector, spiInterrupt, nullptr);
         publishSerial();
     } else c.uarts=0;
     publishControllers(b);

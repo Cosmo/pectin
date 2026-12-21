@@ -28,6 +28,7 @@ struct Controller {
     IOLock *lock;
     Claims claims;
     MmioRegion wire, ssi, clocks;
+    bool i2cIrq, spiIrq;
     Service gpio, i2c, spi;
     CustomMetaClass clientClass, serialClass, peripheralClass;
     uint64_t *clientMethods, *serialMethods;
