@@ -1867,7 +1867,6 @@ struct Dvfs {
     uint64_t pmic_uv, pmic_ua;
     bool pmic_ok;
     char state[48];
-    char selftest[256];
 };
 
 Dvfs gd{};
@@ -2059,7 +2058,6 @@ void dvfs_publish() noexcept {
     kpi_IORegistryEntry_setPropU64(pe, "Pi5CPUDVFSV3DRestores", gd.v3d_restores, 64u);
     (void)dv::format_time_in_state(gd.table, gd.tis_ns, g_tis_text, sizeof(g_tis_text));
     kpi_IORegistryEntry_setPropStr(pe, "Pi5CPUTimeInStateSeconds", g_tis_text);
-    if (gd.selftest[0]) kpi_IORegistryEntry_setPropStr(pe, "Pi5CPUDVFSSelfTest", gd.selftest);
 }
 
 void dvfs_summary() noexcept {

@@ -2401,77 +2401,6 @@ bool boot_hdmi_scanout(uint32_t port, BootHdmiScanout &out) noexcept {
     return true;
 }
 
-[[gnu::cold, clang::minsize]] static void log_hdmi_topology() noexcept {
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pi5_hdmi_probe", &enabled, sizeof(enabled)) || enabled != 1u) return;
-
-    for (uint32_t port = 0; port < 2u; ++port) {
-        uint8_t raw[256];
-        uint32_t status = 0u;
-        uint32_t len = 0u;
-        mbox::EdidMode mode;
-        const auto probe = mbox::probe_ddc(port, raw, &status);
-        if (probe == mbox::DdcProbe::kEdid && mbox::read_ddc_edid_on_port(port, raw, &len) &&
-            mbox::parse_edid_full(raw, len, mode)) {
-            klog("[pectin:hdmi-probe] HDMI%u EDID: %s 0x%04x '%s' %ux%u @ %u mHz (%u bytes)\n",
-                 port, mode.manufacturer, mode.product_id, mode.monitor_name,
-                 mode.width, mode.height, mode.refresh_mhz, len);
-        } else {
-            klog("[pectin:hdmi-probe] HDMI%u: full EDID unavailable (probe=%u DDC status=0x%x)\n",
-                 port, static_cast<uint32_t>(probe), status);
-        }
-    }
-
-    uint32_t count = 0u;
-    if (mbox::query_display_count(count)) {
-        klog("[pectin:hdmi-probe] firmware display count=%u\n", count);
-        for (uint32_t index = 0; index < count && index < 2u; ++index) {
-            uint32_t id = 0u;
-            if (mbox::get_display_id(index, id)) {
-                klog("[pectin:hdmi-probe] firmware display %u ID=%u\n", index, id);
-            } else {
-                klog("[pectin:hdmi-probe] firmware display %u ID unavailable\n", index);
-            }
-            mbox::DisplaySettings settings{};
-            if (mbox::get_display_settings(index, settings)) {
-                klog("[pectin:hdmi-probe] firmware display %u: %ux%u virtual=%ux%u pitch=%u depth=%u\n",
-                     index, settings.width, settings.height, settings.virtual_width,
-                     settings.virtual_height, settings.pitch, settings.depth);
-            } else {
-                klog("[pectin:hdmi-probe] firmware display %u settings unavailable\n", index);
-            }
-        }
-    } else {
-        klog("[pectin:hdmi-probe] firmware display count unavailable\n");
-    }
-
-    if (!g_hvs.valid() && !g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) return;
-    setup_hvs_eof_irq();
-    const uint32_t version = g_hvs.rd32(0u) & 0xffu;
-    if (version != 0x53u) {
-        klog("[pectin:hdmi-probe] HVS revision=0x%x, C0 channel probe unavailable\n", version);
-        return;
-    }
-    for (uint32_t channel = 0; channel < 3u; ++channel) {
-        if (g_secondary.fb_dram && channel == g_secondary.port) continue;
-        const auto snapshot = c0_channel_snapshot(channel);
-        const uint32_t width = snapshot.enabled() ? ((snapshot.ctrl >> 16) & kHvsAxisMask) + 1u : 0u;
-        const uint32_t height = snapshot.enabled() ? (snapshot.ctrl & kHvsAxisMask) + 1u : 0u;
-        klog("[pectin:hdmi-probe] HVS C0 ch%u: ctrl=0x%08x status=0x%08x %ux%u head=0x%x list=0x%x\n",
-             channel, snapshot.ctrl, snapshot.status, width, height, snapshot.head, snapshot.list);
-        if (!snapshot.enabled()) continue;
-
-        HvsPlane plane{};
-        uint32_t ctl0 = 0u;
-        if (!read_c0_linear_plane(channel, snapshot.list, plane, ctl0)) {
-            klog("[pectin:hdmi-probe] HVS C0 ch%u: first plane layout unavailable (ctl0=0x%08x)\n", channel, ctl0);
-            continue;
-        }
-        klog("[pectin:hdmi-probe] HVS C0 ch%u first plane: addr=0x%llx %ux%u pitch=%u ctl0=0x%08x\n",
-             channel, static_cast<unsigned long long>(plane.address), plane.width, plane.height, plane.pitch, ctl0);
-    }
-}
-
 // Only for two verified firmware scanouts before either framebuffer is
 // registered. Both output reservations stay alive for the entire transaction.
 static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept {
@@ -2531,7 +2460,7 @@ bool register_display() noexcept {
 
     IOService *resources = kpi_IOService_getResourceService();
     g_display_count = mbox::get_num_displays();
-    log_hdmi_topology();
+    if (g_hvs.valid() || g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) setup_hvs_eof_irq();
     uint32_t firmware_id = 0u;
     const int firmware_port = mbox::get_display_id(0u, firmware_id)
         ? hotplug::hdmi_port_for_display_id(firmware_id) : -1;
