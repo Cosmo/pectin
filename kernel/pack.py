@@ -532,6 +532,18 @@ def main():
     dt.children["/device-tree/arm-io"].append(mbox_path)
     dt.children[mbox_path] = []
 
+    # BCM2712 main gio L2 interrupt controller (PWR_GPIO). Both Pi 5 DTBs specify SPI 244, level high.
+    gio_intc_path = "/device-tree/arm-io/gio-intc"
+    dt.nodes[gio_intc_path] = {
+        "name": Property("name", b"gio-intc\x00"),
+        "compatible": Property("compatible", b"brcm,bcm7271-l2-intc\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7d508400, 0x10)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 276, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(gio_intc_path)
+    dt.children[gio_intc_path] = []
+
     # Stage-1 stores the firmware FDT it received in x0 here: <u64 pa, u64 totalsize>, both 0 if
     # x0 held no valid FDT. The kext (boot_device.cpp) reads the firmware's /chosen bootargs
     # (cmdline.txt of the boot partition) and /chosen/bootloader boot-mode from it to find the
