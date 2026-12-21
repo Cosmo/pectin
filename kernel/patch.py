@@ -10,15 +10,6 @@ from pathlib import Path
 from translation.el1 import SHIM_REGION, SHIM_VA, branch, off as va_to_fo
 from image import output_file
 
-VA_AVP_LATE_INIT_PATCH    = 0xFFFFFE00089A86A8
-VA_AVP_LATE_INIT_EPILOGUE = 0xFFFFFE00089A878C
-VA_HW_CRYPT               = 0xFFFFFE00089A88E0
-SZ_HW_CRYPT               = 0x1E0
-VA_AES_ENC_KEY256         = 0xFFFFFE000A6B6C30
-VA_AES_DEC_KEY256         = 0xFFFFFE000A6B6CC4
-VA_AES_ENC_CBC            = 0xFFFFFE000A6B6850
-VA_AES_DEC_CBC            = 0xFFFFFE000A6B69F0
-
 # Fix 42: Cortex-A76 non-coherent cache maintenance & NC/WC PTE coherency (26B131 vma2)
 VA_VM_FIRST_PHYS          = 0xFFFFFE0007930150
 VA_VM_LAST_PHYS           = 0xFFFFFE0007930158
@@ -54,86 +45,22 @@ def find_fileset_symbol(buf: bytes | bytearray, bundle_id: bytes, sym_name: byte
                     if kcmd == 0x2:  # LC_SYMTAB
                         symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", buf, koff + 8)
                         needle = sym_name + b"\x00"
-                        pos = buf.find(needle, stroff, stroff + strsize)
-                        if pos >= 0:
-                            strx = pos - stroff
-                            for i in range(nsyms):
-                                if struct.unpack_from("<I", buf, symoff + i * 16)[0] == strx:
-                                    return struct.unpack_from("<Q", buf, symoff + i * 16 + 8)[0]
+                        pos = stroff
+                        while True:
+                            pos = buf.find(needle, pos, stroff + strsize)
+                            if pos < 0:
+                                break
+                            if pos == stroff or buf[pos - 1] == 0:
+                                strx = pos - stroff
+                                for i in range(nsyms):
+                                    if struct.unpack_from("<I", buf, symoff + i * 16)[0] == strx:
+                                        return struct.unpack_from("<Q", buf, symoff + i * 16 + 8)[0]
+                                break
+                            pos += 1
                     koff += ksz
         off += cmdsz
     return None
 
-
-ASM_HW_CRYPT = r"""
-.text
-.global _hw_crypt
-_hw_crypt:
-    bti     c
-    pacibsp
-    tst     w4, #0xf
-    b.eq    1f
-    mov     w0, #0
-    ret
-1:
-    cbnz    w4, 2f
-    mov     w0, #1
-    ret
-2:
-    sub     sp, sp, #0x180
-    stp     x21, x22, [sp, #0x150]
-    stp     x19, x20, [sp, #0x160]
-    stp     x29, x30, [sp, #0x170]
-    add     x29, sp, #0x170
-
-    mov     w19, w0
-    cmp     w19, #0
-    csel    x20, x2, x3, ne
-    csel    x21, x3, x2, ne
-    lsr     w22, w4, #4
-
-    stp     xzr, xzr, [sp, #0x140]
-    cbz     x1, 3f
-    ldp     x8, x9, [x1]
-    stp     x8, x9, [sp, #0x140]
-3:
-    adr     x0, uid_key
-    mov     x1, sp
-    cbz     w19, do_decrypt
-
-do_encrypt:
-    bl      aes_enc_key
-    mov     x0, x20
-    add     x1, sp, #0x140
-    mov     w2, w22
-    mov     x3, x21
-    mov     x4, sp
-    bl      aes_enc_cbc
-    b       done
-
-do_decrypt:
-    bl      aes_dec_key
-    mov     x0, x20
-    add     x1, sp, #0x140
-    mov     w2, w22
-    mov     x3, x21
-    mov     x4, sp
-    bl      aes_dec_cbc
-
-done:
-    cmp     w0, #0
-    cset    w0, eq
-
-    ldp     x29, x30, [sp, #0x170]
-    ldp     x19, x20, [sp, #0x160]
-    ldp     x21, x22, [sp, #0x150]
-    add     sp, sp, #0x180
-    ret
-
-    .balign 16
-uid_key:
-    .ascii  "RavynOS-Pi5-BCM2712-AKS-UID-Key!"
-"""
 
 ASM_COHERENCY_FIX = r"""
 .text
@@ -321,17 +248,6 @@ def linked_text(assembly, architecture, address, capacity, **bindings):
     return text, symbols
 
 
-def assemble_hw_crypt():
-    data, symbols = linked_text(
-        ASM_HW_CRYPT, "armv8.5-a", VA_HW_CRYPT, SZ_HW_CRYPT,
-        aes_enc_key=VA_AES_ENC_KEY256, aes_dec_key=VA_AES_DEC_KEY256,
-        aes_enc_cbc=VA_AES_ENC_CBC, aes_dec_cbc=VA_AES_DEC_CBC,
-    )
-    if symbols.get("_hw_crypt") != VA_HW_CRYPT:
-        raise ValueError("Unexpected platform service address")
-    return data + struct.pack("<I", 0xd503201f) * ((SZ_HW_CRYPT - len(data)) // 4)
-
-
 def assemble_coherency_fix(base_va):
     return linked_text(
         ASM_COHERENCY_FIX, "armv8.2-a", base_va, SHIM_VA + SHIM_REGION - base_va,
@@ -344,68 +260,61 @@ def assemble_coherency_fix(base_va):
 
 
 def apply_platform_services(img):
-    hw_bytes = assemble_hw_crypt()
-    # 2a. Patch _avp_late_init skip AppleVirtualPlatformSealedRegisters infinite wait
-    fo_late = va_to_fo(VA_AVP_LATE_INIT_PATCH)
-    assert struct.unpack_from("<I", img, fo_late)[0] == 0xF0FF52A0
-    struct.pack_into("<I", img, fo_late, branch(VA_AVP_LATE_INIT_PATCH, VA_AVP_LATE_INIT_EPILOGUE))
-    print(f"[BOOT26] Patched _avp_late_init+0x74 @ {VA_AVP_LATE_INIT_PATCH:#x}")
+    # 1. Skip AppleVirtualPlatformSealedRegisters infinite wait in _avp_late_init.
+    #    The Pi has no Apple VM hypervisor MMIO device for sealed registers; _avp_sealed_register_update
+    #    already handles a NULL service pointer cleanly without fabricating measurements.
+    va_late_fn = find_fileset_symbol(img, b"com.apple.driver.AppleVPKeyStore", b"_avp_late_init")
+    assert va_late_fn is not None, "Missing AppleVPKeyStore _avp_late_init symbol"
+    va_late_patch = va_late_fn + 0x74
+    va_late_epilogue = va_late_fn + 0x158
+    fo_late = va_to_fo(va_late_patch)
+    fo_epi = va_to_fo(va_late_epilogue)
+    assert struct.unpack_from("<I", img, fo_late)[0] == 0xF0FF52A0, (
+        f"Unexpected _avp_late_init+0x74 @ {va_late_patch:#x}: {struct.unpack_from('<I', img, fo_late)[0]:#x}"
+    )
+    assert (
+        struct.unpack_from("<II", img, fo_epi) == (0xA9437BFD, 0xA9424FF4)
+        and struct.unpack_from("<I", img, fo_epi + 0x10)[0] in (0xD65F0FFF, 0xD65F03C0)
+    ), f"Unexpected _avp_late_init epilogue @ {va_late_epilogue:#x}"
+    struct.pack_into("<I", img, fo_late, branch(va_late_patch, va_late_epilogue))
+    print(f"[pectin:keystore] Patched _avp_late_init+0x74 @ {va_late_patch:#x}: skip SealedRegisters wait")
 
-    # 2b. Patch _hw_crypt with corecrypto AES-256-CBC
-    fo_hw = va_to_fo(VA_HW_CRYPT)
-    assert struct.unpack_from("<III", img, fo_hw) == (0xD503245F, 0xD503237F, 0xD102C3FF)
-    img[fo_hw : fo_hw + SZ_HW_CRYPT] = hw_bytes
-    print(f"[BOOT26] Patched _hw_crypt @ {VA_HW_CRYPT:#x} ({SZ_HW_CRYPT} bytes)")
+    # 2. Verify stock AppleVPKeyStore::_hw_crypt and AppleVirtualPlatformXART::initialize_key/load/save
+    #    are intact: all of them run natively against PectinPi5AESAccelerator (UID0 0x7d0) and
+    #    PectinNVStoreEAN (AppleNVMeEAN::ean*).
+    va_hw = find_fileset_symbol(img, b"com.apple.driver.AppleVPKeyStore", b"_hw_crypt")
+    assert va_hw is not None, "Missing AppleVPKeyStore _hw_crypt symbol"
+    assert struct.unpack_from("<III", img, va_to_fo(va_hw)) == (0xD503245F, 0xD503237F, 0xD102C3FF), (
+        f"Unexpected AppleVPKeyStore::_hw_crypt prologue @ {va_hw:#x}"
+    )
+    print(f"[pectin:keystore] AppleVPKeyStore::_hw_crypt @ {va_hw:#x}: intact (native IOAESAccelerator UID0)")
 
-    # 2c..f. Patch all 4 xART callPlatformFunction(..., waitForFunction=TRUE) -> waitForFunction=FALSE!
-    for label, va in [
-        ("_xart_seed_call+0x6c",         0xFFFFFE00089A8B48),
-        ("_xart_seed_storage_call+0x6c", 0xFFFFFE00089A8BDC),
-        ("_xart_seed_status_call+0x6c",  0xFFFFFE00089A8C70),
-        ("_xart_locker_call+0x6c",       0xFFFFFE00089A8D04),
+    for label, sym in [
+        ("AppleVirtualPlatformXART::initialize_key", b"__ZN24AppleVirtualPlatformXART14initialize_keyEv"),
+        ("AppleVirtualPlatformXART::load",           b"__ZN24AppleVirtualPlatformXART4loadEv"),
+        ("AppleVirtualPlatformXART::save",           b"__ZN24AppleVirtualPlatformXART4saveEv"),
     ]:
-        fo = va_to_fo(va)
-        orig = struct.unpack_from("<I", img, fo)[0]
-        assert orig == 0x52800022, f"{label} @ {va:#x}: expected 0x52800022, got {orig:#x}"
-        struct.pack_into("<I", img, fo, 0x52800002)  # mov w2, #0 (waitForFunction = false)
-        print(f"[BOOT27] Patched {label:30s} @ {va:#x}: mov w2, #1 -> mov w2, #0")
+        va = find_fileset_symbol(img, b"com.apple.driver.AppleVirtualPlatform", sym)
+        assert va is not None, f"Missing {label} symbol"
+        orig = struct.unpack_from("<II", img, va_to_fo(va))
+        assert orig == (0xD503245F, 0xD503237F), f"{label} @ {va:#x}: expected bti c; pacibsp, got {[hex(x) for x in orig]}"
+        print(f"[pectin:keystore] {label:42s} @ {va:#x}: intact (native IOAESAccelerator + PectinNVStoreEAN)")
 
-    # 3. (persistent-keystore.patch) AppleVirtualPlatformXART keeps its real load()/save(): they
-    #    reach the keystore through AppleNVMeEAN::ean*, which kernel/interfaces/build.py redirects
-    #    into the kext (nvstore_ean.cpp) together with initialize_key (which installs the per-board
-    #    xART key and registers the EAN service; it never waits for IOAESAccelerator). Here we only
-    #    verify that the kext redirect is in place, so a stale kernel image can never silently
-    #    boot with the original initialize_key (which waits forever for IOAESAccelerator).
-    for label, va in [
-        ("AppleVirtualPlatformXART::initialize_key+4", 0xFFFFFE0008AAD5F4),
-    ]:
-        fo = va_to_fo(va)
-        orig = struct.unpack_from("<I", img, fo)[0]
-        assert (orig & 0xFC000000) == 0x14000000, (
-            f"{label} @ {va:#x}: expected the nvstore `b` from kernel/interfaces/build.py, got {orig:#x}"
-        )
-        print(f"[BOOT29] {label:44s} @ {va:#x}: nvstore redirect present ({orig:#010x})")
-    for label, va in [
-        ("AppleVirtualPlatformXART::load+4",           0xFFFFFE0008AAD76C),
-        ("AppleVirtualPlatformXART::save+4",           0xFFFFFE0008AADAC0),
-    ]:
-        fo = va_to_fo(va)
-        orig = struct.unpack_from("<I", img, fo)[0]
-        assert orig == 0xD503237F, f"{label} @ {va:#x}: expected pacibsp (0xd503237f), got {orig:#x}"
-        print(f"[BOOT29] {label:44s} @ {va:#x}: left intact (persistent xART via keystore)")
-
-    # 4. Patch AppleKeyStore::secureRoot() (0xfffffe00089ae008) to return false immediately.
+    # 3. Patch AppleKeyStore::secureRoot() to return false immediately.
     #    AppleKeyStore::late_init() calls secureRoot() while holding AppleKeyStore::fWorkLoop,
     #    which calls AppleARMPE::callPlatformFunction("SecureRoot") and blocks forever waiting
-    #    for the SecureRootName callback (bypassed for non-sealed bare-metal APFS roots).
-    va_sr = 0xFFFFFE00089AE00C
-    fo_sr = va_to_fo(va_sr)
-    orig_sr = struct.unpack_from("<II", img, fo_sr)
-    assert orig_sr == (0xD503237F, 0xA9BD57F6), f"Unexpected AppleKeyStore::secureRoot: {[hex(x) for x in orig_sr]}"
-    struct.pack_into("<II", img, fo_sr, 0x52800000, 0xD65F03C0)  # mov w0, #0; ret
-    print(f"[BOOT29] Patched AppleKeyStore::secureRoot+4 @ {va_sr:#x}: return false (0)")
+    #    for the SecureRootName callback (absent on unsealed bare-metal APFS roots).
+    va_sr_fn = find_fileset_symbol(img, b"com.apple.driver.AppleVPKeyStore", b"__ZN13AppleKeyStore10secureRootEv")
+    assert va_sr_fn is not None, "Missing AppleKeyStore::secureRoot symbol"
+    fo_sr = va_to_fo(va_sr_fn)
+    orig_sr = struct.unpack_from("<III", img, fo_sr)
+    assert orig_sr == (0xD503245F, 0xD503237F, 0xA9BD57F6), (
+        f"Unexpected AppleKeyStore::secureRoot @ {va_sr_fn:#x}: {[hex(x) for x in orig_sr]}"
+    )
+    struct.pack_into("<II", img, fo_sr + 4, 0x52800000, 0xD65F03C0)  # keep bti c at +0; mov w0, #0; ret
+    print(f"[pectin:keystore] Patched AppleKeyStore::secureRoot+4 @ {va_sr_fn + 4:#x}: return false (0)")
 
-    # 5. Patch AppleFairplayTextCrypter::start() (0xfffffe000966eea0) to return false immediately.
+    # 4. Patch AppleFairplayTextCrypter::start() to return false immediately.
     #    It matches IOResources (IOResourceMatch=IOBSD) and synchronously calls
     #    waitForService("com_apple_driver_FairPlayIOKit", {30, 0}). Because FairPlayIOKit never
     #    starts on Pi 5, returning false after 30s leaves its match category unmatched and IOKit
@@ -416,7 +325,7 @@ def apply_platform_services(img):
         b"com.apple.IOTextEncryptionFamily",
         b"__ZN24AppleFairplayTextCrypter5startEP9IOService",
     )
-    assert va_fp == 0xFFFFFE000966EEA0, f"Unexpected AppleFairplayTextCrypter::start VA: {va_fp}"
+    assert va_fp is not None, "Missing AppleFairplayTextCrypter::start symbol"
     fo_fp = va_to_fo(va_fp)
     orig_fp = struct.unpack_from("<III", img, fo_fp)
     orig_fp_to = struct.unpack_from("<I", img, fo_fp + 0x3C)[0]

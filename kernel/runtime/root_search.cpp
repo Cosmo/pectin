@@ -1,4 +1,5 @@
 #include "aes_accel.hpp"
+#include "keystore_identity.hpp"
 #include "bluetooth_cyw43455.hpp"
 #include "boot_device.hpp"
 #include "cam_rp1_csi.hpp"
@@ -35,6 +36,7 @@ void unblock_matching() {
     eth::prepare_boot_mac();
     if (!eth::register_timesync_stub())
         klog("[pectin:platform] en0 unavailable for early clock discovery\n");
+    keystore::init();
     aes::register_service();
 }
 

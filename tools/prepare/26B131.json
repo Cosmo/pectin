@@ -1,11 +1,4 @@
 {
   "arguments": "pectin_pi5=1 pectin_cam=3 pi5_idle_wfe=1 fips_mode=64",
-  "configuration": "0x6f",
-  "store_v1": {
-    "identity": "MalumNV-identity-v1",
-    "keycheck": "MalumNV-keycheck-v1",
-    "xart": "MalumNV-xART-v1",
-    "xart_noid": "MalumNV-xART-v1-noid",
-    "magic": "MALUMNV1"
-  }
+  "configuration": "0x6f"
 }

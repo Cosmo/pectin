@@ -39,6 +39,8 @@ inline constexpr uint32_t kMboxEmpty     = 0x40000000u;
 inline constexpr uint32_t kPropChannel   = 8u;
 
 inline constexpr uint32_t kTagGetBoardRev      = 0x00010002u;
+inline constexpr uint32_t kTagGetBoardMac      = 0x00010003u;
+inline constexpr uint32_t kTagGetBoardSerial   = 0x00010004u;
 inline constexpr uint32_t kTagGetClockRate     = 0x00030002u;
 inline constexpr uint32_t kTagGetMaxClockRate  = 0x00030004u;
 inline constexpr uint32_t kTagGetTemperature   = 0x00030006u;
@@ -51,6 +53,7 @@ inline constexpr uint32_t kTagSetClockRate     = 0x00038002u;
 /* GET_GENCMD_RESULT: run a VideoCore "vcgencmd" command over the property channel (how
  * vcgencmd itself talks to the Pi 5 firmware, which has no VCHIQ gencmd service). */
 inline constexpr uint32_t kTagGetGencmdResult  = 0x00030080u;
+inline constexpr uint32_t kTagGetPrivateOtp    = 0x00030081u;
 inline constexpr uint32_t kGencmdMaxString     = 1024u;   /* vcgencmd's MAX_STRING */
 
 struct State {
@@ -1727,13 +1730,80 @@ bool get_board_mac(uint8_t out_mac[6]) noexcept {
 bool get_board_mac(uint8_t out_mac[6], uint32_t *tag_response) noexcept {
     if (tag_response) *tag_response = 0u;
     if (!g.ready || !out_mac) return false;
-    uint32_t req[8] = {32u, 0u, 0x00010003u, 8u, 0u, 0u, 0u, 0u};
+    uint32_t req[8] = {32u, 0u, kTagGetBoardMac, 8u, 0u, 0u, 0u, 0u};
     const bool success = call_property(req, 8u);
     if (tag_response) *tag_response = req[4];
     if (!success || (req[4] & 0x80000000u) == 0u) return false;
     const auto *b = reinterpret_cast<const uint8_t *>(&req[5]);
     for (uint32_t i = 0; i < 6u; ++i) out_mac[i] = b[i];
     return (out_mac[0] | out_mac[1] | out_mac[2] | out_mac[3] | out_mac[4] | out_mac[5]) != 0u;
+}
+
+bool get_board_rev(uint32_t *out_rev) noexcept {
+    if (!out_rev) return false;
+    *out_rev = 0u;
+    if (!g.ready) return false;
+    if (g.board_rev != 0u) {
+        *out_rev = g.board_rev;
+        return true;
+    }
+    uint32_t rev = 0u;
+    if (!query_no_id(kTagGetBoardRev, &rev) || rev == 0u) return false;
+    g.board_rev = rev;
+    *out_rev = rev;
+    return true;
+}
+
+bool get_board_serial(uint64_t *out_serial) noexcept {
+    if (!out_serial) return false;
+    *out_serial = 0u;
+    if (!g.ready) return false;
+    uint32_t req[8] = {32u, 0u, kTagGetBoardSerial, 8u, 0u, 0u, 0u, 0u};
+    if (!call_property(req, 8u)) return false;
+    if ((req[4] & 0x80000000u) == 0u || (req[4] & 0x7fffffffu) < 8u) return false;
+    const uint64_t serial = static_cast<uint64_t>(req[5]) | (static_cast<uint64_t>(req[6]) << 32);
+    if (serial == 0u) return false;
+    *out_serial = serial;
+    return true;
+}
+
+bool get_otp_private_key(uint8_t out_key[32]) noexcept {
+    if (!out_key) return false;
+    mem_zero(out_key, 32u);
+    if (!g.ready) return false;
+    /* Read-only GET_PRIVATE_OTP (0x00030081): 16 words total (64 bytes), value buffer 40 bytes
+     * {start_row=0, num_rows=8, 8 x 32-bit key words}. Blank on stock Pi 5 -> returns all zeros. */
+    uint32_t req[16] = {
+        64u, 0u, kTagGetPrivateOtp, 40u, 40u, 0u, 8u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    };
+    bool ok = false;
+    if (g.lock) {
+        kpi_IOLockLock(g.lock);
+        ok = call_property_locked(req, 16u);
+        auto *dma = reinterpret_cast<volatile uint32_t *>(g.dma.raw());
+        for (uint32_t i = 0; i < 16u; ++i) dma[i] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        kpi_IOLockUnlock(g.lock);
+    }
+    bool valid = false;
+    if (ok && (req[4] & 0x80000000u) != 0u && (req[4] & 0x7fffffffu) >= 40u &&
+        req[5] == 0u && req[6] == 8u) {
+        uint32_t acc = 0u;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t w = req[7u + i];
+            acc |= w;
+            out_key[4u * i]      = static_cast<uint8_t>(w);
+            out_key[4u * i + 1u] = static_cast<uint8_t>(w >> 8);
+            out_key[4u * i + 2u] = static_cast<uint8_t>(w >> 16);
+            out_key[4u * i + 3u] = static_cast<uint8_t>(w >> 24);
+        }
+        valid = (acc != 0u);
+    }
+    auto *v = reinterpret_cast<volatile uint32_t *>(req);
+    for (uint32_t i = 0; i < 16u; ++i) v[i] = 0u;
+    if (!valid) mem_zero(out_key, 32u);
+    return valid;
 }
 
 bool gencmd(const char *cmd, char *out, uint32_t out_len, uint32_t *out_status) noexcept {

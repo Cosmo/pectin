@@ -17,21 +17,17 @@
  */
 
 #include "nvstore_ean.hpp"
-// Domain separators belong to the existing disk format. Changing them loses access to saved keys.
-#include "keystore_v1.hpp"
+#include "keystore_identity.hpp"
 
 #include "boot_device.hpp"
-#include "eth_rp1_macb.hpp"
 #include "platform.hpp"
 #include "apple_block_raw.hpp"
 #include "nvme_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
-#include "vc_mailbox.hpp"
 
 /* Kernelcache addresses resolved from the reference kernelcache by kernel/interfaces/build.py
  * (nvstore_kpi_addrs.ld). */
 extern "C" {
-extern uint8_t kpi_nv_xart_entropy[32];              /* AppleVirtualPlatformXART's static _entropy */
 extern const uint8_t kpi_nv_gMetaClass_AppleNVMeEAN[]; /* AppleNVMeEAN::gMetaClass */
 }
 
@@ -70,7 +66,7 @@ inline constexpr uint8_t kNvTypeGuid[16] = {0x7au, 0xbbu, 0x9au, 0xf8u, 0xaeu, 0
 /* Apple APFS partition type, in GPT byte order. */
 inline constexpr uint8_t kApfsTypeGuid[16] = {0xefu, 0x57u, 0x34u, 0x7cu, 0x00u, 0x00u, 0xaau, 0x11u,
                                               0xaau, 0x11u, 0x00u, 0x30u, 0x65u, 0x43u, 0xecu, 0xacu};
-inline constexpr auto &kMagic = pectin::store_v1::magic;
+inline constexpr auto &kMagic = pectin::keystore::kStoreMagic;
 
 struct MetaEntry {
     uint32_t key;
@@ -120,13 +116,11 @@ struct State {
     bool entry_seen;
     bool identity_ok;
     bool failed; /* persistent store hit an I/O error: no more disk writes this boot */
-    bool key_installed;
     bool service_registered;
     bool rebind;
     bool disabled;
     uint32_t store_wait_sec;
     uint64_t entry_usec;
-    uint8_t identity[32];
     uint8_t key_check[16];
     /* persistent backend */
     StartupDisk disk;
@@ -146,7 +140,7 @@ IOLock *g_lock_storage = nullptr;
 bool g_probe_started = false;
 
 /* ---------------------------------------------------------------------------------------- */
-/* Small helpers: CRC32 (IEEE 802.3, as used by GPT) and SHA-256.                            */
+/* Small helpers: CRC32 (IEEE 802.3, as used by GPT) and byte comparisons.                   */
 
 uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t len) noexcept {
     crc = ~crc;
@@ -158,110 +152,6 @@ uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t len) noexcept {
 }
 inline uint32_t crc32(const void *p, size_t len) noexcept {
     return crc32_update(0u, static_cast<const uint8_t *>(p), len);
-}
-
-struct Sha256 {
-    uint32_t h[8];
-    uint8_t buf[64];
-    uint64_t total;
-    uint32_t fill;
-};
-
-inline uint32_t ror32(uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32u - n)); }
-
-const uint32_t kSha256K[64] = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-};
-
-void sha256_block(Sha256 &s, const uint8_t *p) noexcept {
-    uint32_t w[64];
-    for (uint32_t i = 0; i < 16u; ++i) {
-        w[i] = (static_cast<uint32_t>(p[4u * i]) << 24) | (static_cast<uint32_t>(p[4u * i + 1u]) << 16) |
-               (static_cast<uint32_t>(p[4u * i + 2u]) << 8) | static_cast<uint32_t>(p[4u * i + 3u]);
-    }
-    for (uint32_t i = 16; i < 64u; ++i) {
-        const uint32_t s0 = ror32(w[i - 15u], 7) ^ ror32(w[i - 15u], 18) ^ (w[i - 15u] >> 3);
-        const uint32_t s1 = ror32(w[i - 2u], 17) ^ ror32(w[i - 2u], 19) ^ (w[i - 2u] >> 10);
-        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-    }
-    uint32_t a = s.h[0], b = s.h[1], c = s.h[2], d = s.h[3], e = s.h[4], f = s.h[5], g = s.h[6], h = s.h[7];
-    for (uint32_t i = 0; i < 64u; ++i) {
-        const uint32_t t1 = h + (ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25)) + ((e & f) ^ (~e & g)) + kSha256K[i] + w[i];
-        const uint32_t t2 = (ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-        h = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + t2;
-    }
-    s.h[0] += a;
-    s.h[1] += b;
-    s.h[2] += c;
-    s.h[3] += d;
-    s.h[4] += e;
-    s.h[5] += f;
-    s.h[6] += g;
-    s.h[7] += h;
-}
-
-void sha256_init(Sha256 &s) noexcept {
-    static const uint32_t kInit[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-                                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-    for (uint32_t i = 0; i < 8u; ++i) s.h[i] = kInit[i];
-    s.total = 0u;
-    s.fill = 0u;
-}
-
-void sha256_update(Sha256 &s, const void *data, size_t len) noexcept {
-    const auto *p = static_cast<const uint8_t *>(data);
-    s.total += len;
-    while (len > 0u) {
-        s.buf[s.fill++] = *p++;
-        --len;
-        if (s.fill == 64u) {
-            sha256_block(s, s.buf);
-            s.fill = 0u;
-        }
-    }
-}
-
-void sha256_final(Sha256 &s, uint8_t out[32]) noexcept {
-    const uint64_t bits = s.total * 8u;
-    const uint8_t pad = 0x80u;
-    sha256_update(s, &pad, 1u);
-    const uint8_t zero = 0u;
-    while (s.fill != 56u) sha256_update(s, &zero, 1u);
-    uint8_t len_be[8];
-    for (uint32_t i = 0; i < 8u; ++i) len_be[i] = static_cast<uint8_t>(bits >> (56u - 8u * i));
-    sha256_update(s, len_be, 8u);
-    for (uint32_t i = 0; i < 8u; ++i) {
-        out[4u * i] = static_cast<uint8_t>(s.h[i] >> 24);
-        out[4u * i + 1u] = static_cast<uint8_t>(s.h[i] >> 16);
-        out[4u * i + 2u] = static_cast<uint8_t>(s.h[i] >> 8);
-        out[4u * i + 3u] = static_cast<uint8_t>(s.h[i]);
-    }
-}
-
-void sha256_tagged(const char *tag, const void *a, size_t alen, const void *b, size_t blen,
-                   uint8_t out[32]) noexcept {
-    Sha256 s;
-    sha256_init(s);
-    size_t tlen = 0;
-    while (tag[tlen] != '\0') ++tlen;
-    sha256_update(s, tag, tlen);
-    if (a && alen) sha256_update(s, a, alen);
-    if (b && blen) sha256_update(s, b, blen);
-    sha256_final(s, out);
 }
 
 inline bool bytes_equal(const void *a, const void *b, size_t len) noexcept {
@@ -319,10 +209,14 @@ IOLock *store_lock() noexcept {
 
 inline Mode mode_now() noexcept { return static_cast<Mode>(__atomic_load_n(&g_st.mode, __ATOMIC_ACQUIRE)); }
 
+/* Forward declaration: updated when the store mode is decided. */
+void publish_mode_property(Mode m) noexcept;
+
 /* Caller holds the store lock. Only the first decision counts. */
 void decide_locked(Mode m, const char *why) noexcept {
     if (mode_now() != Mode::Undecided) return;
     __atomic_store_n(&g_st.mode, static_cast<uint32_t>(m), __ATOMIC_RELEASE);
+    publish_mode_property(m);
     if (IOLock *lk = store_lock()) kpi_IOLockWakeup(lk, &g_st.mode, false);
     klog("[pectin:nv] store mode: %s (%s)\n", m == Mode::Persistent ? "PERSISTENT" : "VOLATILE (RAM only)", why);
 }
@@ -880,29 +774,45 @@ bool ensure_ean_meta() noexcept {
     return ok;
 }
 
-bool register_ean_service_locked() noexcept {
+const char *mode_prop_str(Mode m) noexcept {
+    switch (m) {
+    case Mode::Persistent: return "persistent";
+    case Mode::Volatile:   return "volatile";
+    case Mode::Undecided:  return "pending";
+    }
+    return "pending";
+}
+
+void publish_mode_property(Mode m) noexcept {
+    if (void *svc = __atomic_load_n(&g_ean_obj, __ATOMIC_ACQUIRE)) {
+        kpi_IORegistryEntry_setPropStr(svc, "PectinNVMode", mode_prop_str(m));
+    }
+}
+
+bool register_ean_service() noexcept {
     if (g_st.service_registered) return true;
     if (!g_ean_meta_ready) {
         klog("[pectin:nv] ERROR: PectinNVStoreEAN metaclass was not registered at init\n");
         return false;
     }
     g_ean_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
-    g_ean_obj = kpi_IOMallocData(kEanInstanceSize);
+    void *obj = kpi_IOMallocData(kEanInstanceSize);
     IOService *resources = kpi_IOService_getResourceService();
-    if (!g_ean_vptr || !g_ean_obj || !resources) return false;
+    if (!g_ean_vptr || !obj || !resources) return false;
     set_vslot(g_ean_vptr, kpi::kSlotDtorD1, ean_noop);
     set_vslot(g_ean_vptr, kpi::kSlotDtorD0, ean_noop);
     set_vslot(g_ean_vptr, kpi::kSlotFree, ean_noop);
     set_vslot(g_ean_vptr, kpi::kSlotGetMetaClass, ean_getMetaClass);
-    mem_zero(g_ean_obj, kEanInstanceSize);
-    auto *svc = static_cast<IOService *>(g_ean_obj);
+    mem_zero(obj, kEanInstanceSize);
+    auto *svc = static_cast<IOService *>(obj);
     kpi_IOService_ctor(svc, g_ean_meta.as_meta());
     install_vptr(svc, g_ean_vptr);
     kpi_OSMetaClass_instanceConstructed(g_ean_meta.as_meta());
     if (!kpi_IOService_init(svc, nullptr)) return false;
     kpi_IORegistryEntry_setName(svc, "PectinNVStoreEAN", nullptr);
     kpi_IORegistryEntry_setPropStr(svc, "IOClass", "PectinNVStoreEAN");
-    kpi_IORegistryEntry_setPropStr(svc, "PectinNVMode", mode_now() == Mode::Persistent ? "persistent" : "volatile");
+    __atomic_store_n(&g_ean_obj, obj, __ATOMIC_RELEASE);
+    publish_mode_property(mode_now());
     if (!kpi_IOService_attach(svc, resources)) return false;
     kpi_IOService_start(svc, resources);
     kpi_IOService_registerService(svc, 0u);
@@ -1025,42 +935,32 @@ void init() noexcept {
     if (wait_sec < 5) wait_sec = 5;
     if (wait_sec > 600) wait_sec = 600;
 
-    uint8_t mac[6] = {};
-    mbox::Telemetry tel;
-    mem_zero(&tel, sizeof(tel));
-    bool mac_ok = mbox::is_ready() && mbox::get_board_mac(mac) && !all_zero(mac, sizeof(mac));
-    if (!mac_ok) {
-        mac_ok = eth::get_mac_address(mac) && !all_zero(mac, sizeof(mac));
-    }
-    if (mbox::is_ready()) mbox::query_telemetry(tel);
-    uint8_t id_input[10];
-    mem_copy(id_input, mac, 6u);
-    for (uint32_t i = 0; i < 4u; ++i) id_input[6u + i] = static_cast<uint8_t>(tel.board_rev >> (8u * i));
+    const auto &keys = keystore::init();
+    const bool id_ok = (keys.source != keystore::UidSource::Unavailable);
 
     {
         platform::ScopedIoLock guard(lk);
         g_st.rebind = (rebind == 1);
         g_st.store_wait_sec = static_cast<uint32_t>(wait_sec);
         g_st.disabled = have_flag && disabled == 0;
-        if (mac_ok) {
-            sha256_tagged(pectin::store_v1::identity, id_input, sizeof(id_input), nullptr, 0u, g_st.identity);
-            /* Stored in the metadata so a drive moved to another board is detected (not a secret:
-             * it is a hash of the identity, which itself is derived from public board data). */
-            uint8_t check[32];
-            sha256_tagged(pectin::store_v1::keycheck, g_st.identity, sizeof(g_st.identity), nullptr, 0u, check);
-            mem_copy(g_st.key_check, check, sizeof(g_st.key_check));
+        if (id_ok) {
+            mem_copy(g_st.key_check, keys.key_check, sizeof(g_st.key_check));
             g_st.identity_ok = true;
         }
         g_st.entry_usec = now_usec();
         __atomic_store_n(&g_st.entry_seen, true, __ATOMIC_RELEASE);
         kpi_IOLockWakeup(lk, &g_st.mode, false);
-        klog("[pectin:nv] init: identity %s (board rev %08x), wait %us%s%s\n", mac_ok ? "ok" : "UNAVAILABLE",
-             tel.board_rev, g_st.store_wait_sec, g_st.rebind ? ", rebind" : "", g_st.disabled ? ", disabled" : "");
+        klog("[pectin:nv] init: identity %s (uid=%s rev=%08x), wait %us%s%s\n",
+             id_ok ? "ok" : "UNAVAILABLE", keystore::uid_source_name(keys.source), keys.board_rev,
+             g_st.store_wait_sec, g_st.rebind ? ", rebind" : "", g_st.disabled ? ", disabled" : "");
         if (g_st.disabled) {
             decide_locked(Mode::Volatile, "pectin_nv=0");
-            return;
         }
     }
+    if (!register_ean_service()) {
+        klog("[pectin:nv] ERROR: could not register the AppleNVMeEAN service\n");
+    }
+    if (g_st.disabled) return;
     // Apple's USB stack signals no attachment here, so watch for the startup media instead.
     if (bootdev::booted_from_usb()) start_probe_once();
 }
@@ -1078,6 +978,10 @@ void verify_root(uint64_t root_media_id, const char *root_name) noexcept {
     }
 }
 
+bool is_persistent() noexcept {
+    return __atomic_load_n(&g_st.mode, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(Mode::Persistent);
+}
+
 }  // namespace pectin::nvstore
 
 /* ------------------------------------------------------------------------------------------ */
@@ -1085,38 +989,6 @@ void verify_root(uint64_t root_media_id, const char *root_name) noexcept {
 
 using namespace pectin;
 using namespace pectin::nvstore;
-
-extern "C" void pectin_nv_xart_initialize_key(void *) noexcept {
-    wait_decided();
-    IOLock *lk = store_lock();
-    if (!lk) return;
-    platform::ScopedIoLock guard(lk);
-    if (!g_st.key_installed) {
-        /* Stable per-board xART key: SHA-256 over Apple's built-in entropy constant and the board
-         * identity (OTP-derived MAC + board revision). It is stable, NOT secret: anyone who can
-         * read this source and the board's MAC can recompute it. */
-        uint8_t orig[32];
-        mem_copy(orig, kpi_nv_xart_entropy, sizeof(orig));
-        uint8_t derived[32];
-        if (g_st.identity_ok) {
-            sha256_tagged(pectin::store_v1::xart, orig, sizeof(orig), g_st.identity, sizeof(g_st.identity), derived);
-        } else {
-            sha256_tagged(pectin::store_v1::xart_noid, orig, sizeof(orig), nullptr, 0u, derived);
-        }
-        mem_copy(kpi_nv_xart_entropy, derived, sizeof(derived));
-        g_st.key_installed = true;
-        klog("[pectin:nv] xART key installed (%s)\n", g_st.identity_ok ? "board-bound" : "fallback, volatile");
-    }
-    if (!register_ean_service_locked()) {
-        klog("[pectin:nv] ERROR: could not register the AppleNVMeEAN service\n");
-    }
-}
-
-namespace pectin::nvstore {
-bool is_persistent() noexcept {
-    return __atomic_load_n(&g_st.mode, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(Mode::Persistent);
-}
-}  // namespace pectin::nvstore
 
 namespace {
 IOLock *ean_enter() noexcept {
