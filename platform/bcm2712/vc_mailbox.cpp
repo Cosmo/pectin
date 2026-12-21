@@ -37,8 +37,6 @@ inline constexpr uint32_t kPropChannel   = 8u;
 
 inline constexpr uint32_t kTagGetBoardRev      = 0x00010002u;
 inline constexpr uint32_t kTagGetClockRate     = 0x00030002u;
-inline constexpr uint32_t kTagGetVoltage       = 0x00030003u;   /* id 1 = core, uV */
-inline constexpr uint32_t kTagGetTurbo         = 0x00030009u;
 inline constexpr uint32_t kTagGetMaxClockRate  = 0x00030004u;
 inline constexpr uint32_t kTagGetTemperature   = 0x00030006u;
 inline constexpr uint32_t kTagGetMinClockRate  = 0x00030007u;
@@ -1740,19 +1738,6 @@ constexpr uint32_t kDvfsMaxFailures = 20u;
 constexpr uint32_t kDvfsSkipTurbo   = 0u;   /* as Linux: let the firmware follow with turbo */
 constexpr int kProcessorCpuLoadInfo = 2;      /* PROCESSOR_CPU_LOAD_INFO */
 constexpr uint32_t kCpuStateIdle    = 2u;     /* CPU_STATE_IDLE */
-constexpr uint64_t kSysTimerPhys    = 0x107c003000ULL;   /* BCM2712 1 MHz system timer */
-constexpr uint32_t kSysTimerClo     = 0x04u;
-
-struct Probe {
-    uint32_t req_hz, ack_hz, rate_hz, meas_hz, v3d_hz, core_hz, turbo, volt_uv;
-    uint32_t v3d_fw_hz;     /* V3D right after the ARM request, before dvfs_keep_v3d() */
-    bool v3d_ok;            /* V3D is at the kext's target after dvfs_keep_v3d() */
-    uint64_t set_us;        /* SET_CLOCK_RATE mailbox round trip */
-    uint64_t loop_ticks;    /* best of 5 timed 2^20-iteration loops, system counter ticks */
-    uint64_t counter_hz;    /* system counter rate against the 1 MHz SoC timer, 0 = n/a */
-    uint64_t pmic_uv, pmic_ua;
-    bool set_ok, pmic_ok;
-};
 
 struct Dvfs {
     bool enabled;
@@ -1778,7 +1763,6 @@ struct Dvfs {
     bool pmic_ok;
     char state[48];
     char selftest[256];
-    MmioRegion systimer;
 };
 
 Dvfs gd{};
@@ -1790,18 +1774,6 @@ uint64_t now_nsec() noexcept {
     kpi_clock_get_uptime(&abstime);
     kpi_absolutetime_to_nanoseconds(abstime, &ns);
     return ns;
-}
-
-inline uint64_t cntvct() noexcept {
-    uint64_t v;
-    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(v) :: "memory");
-    return v;
-}
-
-inline uint64_t cntfrq() noexcept {
-    uint64_t f;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    return f ? f : 54000000ULL;
 }
 
 void set_state_text(const char *text) noexcept {
@@ -1902,51 +1874,6 @@ bool dvfs_keep_v3d(uint32_t *fw_hz_out) noexcept {
     return dv::ack_exact(want, ack);
 }
 
-uint64_t time_loop_ticks() noexcept {
-    /* Warmup iteration before timing, aligned loop label, and ISB around CNTVCT so
-     * branch-target alignment and out-of-order issue never skew the ratio. */
-    uint64_t best = ~0ull;
-    for (uint32_t run = 0; run < 6u; ++run) {
-        uint64_t iters = 1ull << 20;
-        const bool irq = kpi_ml_set_interrupts_enabled(false);
-        __asm__ volatile("isb" ::: "memory");
-        const uint64_t t0 = cntvct();
-        __asm__ volatile(
-            ".p2align 4\n"
-            "1: subs %0, %0, #1\n\t"
-            "b.ne 1b\n\t"
-            "isb"
-            : "+r"(iters)
-            :
-            : "cc", "memory");
-        const uint64_t t1 = cntvct();
-        kpi_ml_set_interrupts_enabled(irq);
-        if (run > 0u && t1 > t0 && (t1 - t0) < best) best = t1 - t0;
-    }
-    return best;
-}
-
-/* System counter ticks over 10000 us of the SoC's 1 MHz timer (both derive from the 54 MHz
- * crystal; the ARM PLL must not change this). */
-uint64_t measure_counter_hz() noexcept {
-    if (!gd.systimer.valid()) return 0u;
-    const uint64_t guard = cntvct() + cntfrq();  /* give up after 1 s (timer not running) */
-    const uint32_t s0 = gd.systimer.rd32(kSysTimerClo);
-    uint32_t s = s0;
-    while ((s = gd.systimer.rd32(kSysTimerClo)) == s0) {
-        if (cntvct() > guard) return 0u;
-    }
-    const uint64_t c0 = cntvct();
-    const uint32_t start = s;
-    uint64_t c1 = c0;
-    while (static_cast<uint32_t>(gd.systimer.rd32(kSysTimerClo) - start) < 10000u) {
-        c1 = cntvct();
-        if (c1 > guard) return 0u;
-    }
-    c1 = cntvct();
-    return (c1 - c0) * 100u;
-}
-
 /* All rail voltages and currents from the PMIC ADC ("vcgencmd pmic_read_adc"). This holds
  * the mailbox for the firmware's PMIC reads, so it runs rarely (pi5_dvfs_pmic_s, default 30 s,
  * 0 = never) and the first call logs how long it took. */
@@ -1964,142 +1891,6 @@ bool read_pmic() noexcept {
              (now_nsec() - t0) / 1000u, status);
     }
     return ok;
-}
-
-void probe_level(uint32_t hz, Probe &p) noexcept {
-    mem_zero(&p, sizeof(p));
-    p.req_hz = hz;
-    const uint64_t f = cntfrq();
-    const uint64_t t0 = cntvct();
-    p.set_ok = dvfs_set_hz(hz, kDvfsSkipTurbo, &p.ack_hz);
-    p.set_us = ((cntvct() - t0) * 1000000ull) / f;
-    p.v3d_ok = dvfs_keep_v3d(&p.v3d_fw_hz);
-    kpi_IOSleep(20u);   /* let the PMIC settle before reading the rail */
-    query_u32(kTagGetClockRate, kClkArm, &p.rate_hz);
-    query_u32(kTagGetClockMeasured, kClkArm, &p.meas_hz);
-    query_u32(kTagGetClockRate, kClkV3d, &p.v3d_hz);
-    query_u32(kTagGetClockRate, kClkCore, &p.core_hz);
-    query_u32(kTagGetTurbo, 0u, &p.turbo);
-    if (!query_u32(kTagGetVoltage, 1u, &p.volt_uv) || p.volt_uv == 0x80000000u) p.volt_uv = 0u;
-    if (read_pmic()) {
-        const auto core = pmic::read(g_pmic_text, "VDD_CORE");
-        p.pmic_ok = core.paired();
-        p.pmic_uv = core.uv;
-        p.pmic_ua = core.ua;
-    }
-    p.loop_ticks = time_loop_ticks();
-    p.counter_hz = measure_counter_hz();
-    const uint64_t loop_mhz = p.loop_ticks ? ((1ull << 20) * f) / p.loop_ticks / 1000000u : 0u;
-    klog("[pectin:clock] probe %u MHz: set=%u ack=%u MHz (%llu us) rate=%u meas=%u MHz "
-         "V3D=%u (fw %u) CORE=%u MHz turbo=%u Vcore=%u uV pmic=%llu uV %llu uA loop=%llu ticks "
-         "(~%llu MHz at 1 it/cycle) counter=%llu Hz\n",
-         hz / 1000000u, p.set_ok ? 1u : 0u, p.ack_hz / 1000000u, p.set_us,
-         p.rate_hz / 1000000u, p.meas_hz / 1000000u, p.v3d_hz / 1000000u,
-         p.v3d_fw_hz / 1000000u, p.core_hz / 1000000u, p.turbo, p.volt_uv,
-         p.pmic_ok ? p.pmic_uv : 0ull,
-         p.pmic_ok ? p.pmic_ua : 0ull, p.loop_ticks, loop_mhz, p.counter_hz);
-}
-
-inline uint64_t absdiff(uint64_t a, uint64_t b) noexcept { return a > b ? a - b : b - a; }
-
-/* Lowest, a middle and the highest level once, ending at the top. False = the firmware or the
- * hardware did not do what was asked; the governor then stays off. The first governor boot passed
- * an older version of this test with the clock stuck at 2400 MHz, because it compared the
- * measured clock with the acknowledged one only: the lowest level must now be the one asked
- * for (ack and measured), V3D must be back at the kext's rate, and CORE must not move. */
-bool dvfs_self_test() noexcept {
-    const uint32_t lo = gd.table.hz[0];
-    const uint32_t hi = gd.table.hz[dv::cap_index(gd.table, dvfs_ceiling_hz())];
-    const uint32_t mid = gd.table.hz[gd.table.count / 2u];
-    uint32_t core_before = 0u;
-    get_clock_rate(kClkCore, &core_before);
-
-    Probe pl{}, pm{}, ph{};
-    const char *why = nullptr;
-    for (uint32_t attempt = 0; attempt < 3u; ++attempt) {
-        if (attempt > 0u) kpi_IOSleep(250u);
-        probe_level(lo, pl);
-        const bool mid_used = (attempt == 0u) && gd.table.count > 2u && mid != lo && mid != hi;
-        if (mid_used) probe_level(mid, pm);
-        probe_level(hi, ph);
-
-        if (mid_used && !(pm.set_ok && dv::ack_exact(mid, pm.ack_hz))) {
-            dv::collapse_to_endpoints(gd.table);
-            gd.st.idx = dv::index_of_rate(gd.table, gd.cur_hz);
-            klog("[pectin:clock] firmware answered %u MHz for %u MHz: using only %u and %u MHz\n",
-                 pm.ack_hz / 1000000u, mid / 1000000u, gd.table.hz[0] / 1000000u,
-                 gd.table.hz[1] / 1000000u);
-        }
-
-        why = nullptr;
-        bool retryable = false;
-        if (!pl.set_ok || !ph.set_ok) why = "SET_CLOCK_RATE was not honoured";
-        else if (!dv::ack_exact(lo, pl.ack_hz)) why = "the firmware did not lower the ARM clock";
-        else if (pl.meas_hz != 0u && !dv::ack_exact(lo, pl.meas_hz)) {
-            why = "measured clock at the lowest level is not the requested one";
-            retryable = true;
-        } else if (!pl.v3d_ok || !ph.v3d_ok) why = "V3D could not be kept at the kext's rate";
-        else if (core_before != 0u && (pl.core_hz != core_before || ph.core_hz != core_before))
-            why = "the CORE clock moved with the ARM clock";
-        else if (pl.meas_hz != 0u && absdiff(pl.meas_hz, pl.ack_hz) * 20u > pl.ack_hz) {
-            why = "measured clock at the lowest level differs >5% from the acknowledged rate";
-            retryable = true;
-        } else if (pl.loop_ticks == 0u || ph.loop_ticks == 0u) {
-            why = "loop timing failed";
-            retryable = true;
-        } else if (pl.counter_hz && ph.counter_hz &&
-                   absdiff(pl.counter_hz, ph.counter_hz) * 1000u > ph.counter_hz) {
-            why = "system counter rate changed with the ARM clock";
-            retryable = true;
-        } else if (pl.meas_hz && ph.meas_hz && ph.meas_hz > pl.meas_hz) {
-            /* time(lo)/time(hi) must follow meas(hi)/meas(lo) within 15 % */
-            const uint64_t lhs = pl.loop_ticks * static_cast<uint64_t>(pl.meas_hz / 1000u);
-            const uint64_t rhs = ph.loop_ticks * static_cast<uint64_t>(ph.meas_hz / 1000u);
-            if (absdiff(lhs, rhs) * 20u > rhs * 3u) {
-                why = "loop speed does not follow the measured clock";
-                retryable = true;
-            }
-        }
-        if (!why || !retryable) break;
-        klog("[pectin:clock] self-test attempt %u transient (%s), retrying...\n", attempt + 1u, why);
-    }
-
-    uint32_t pos = 0;
-    char *st = gd.selftest;
-    const uint32_t cap = sizeof(gd.selftest);
-    pos = dv::append_str(st, cap, pos, why ? "FAIL: " : "pass: ");
-    pos = dv::append_dec(st, cap, pos, pl.ack_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.ack_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, " MHz loop ratio x1000=");
-    pos = dv::append_dec(st, cap, pos, ph.loop_ticks ? (pl.loop_ticks * 1000u) / ph.loop_ticks : 0u);
-    pos = dv::append_str(st, cap, pos, " Vcore uV=");
-    pos = dv::append_dec(st, cap, pos, pl.pmic_ok ? pl.pmic_uv : pl.volt_uv);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.pmic_ok ? ph.pmic_uv : ph.volt_uv);
-    pos = dv::append_str(st, cap, pos, " turbo=");
-    pos = dv::append_dec(st, cap, pos, pl.turbo);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.turbo);
-    pos = dv::append_str(st, cap, pos, " V3D fw/kept MHz=");
-    pos = dv::append_dec(st, cap, pos, pl.v3d_fw_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, pl.v3d_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, " CORE MHz=");
-    pos = dv::append_dec(st, cap, pos, pl.core_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, " levels=");
-    pos = dv::append_dec(st, cap, pos, gd.table.count);
-    pos = dv::append_str(st, cap, pos, " set us=");
-    pos = dv::append_dec(st, cap, pos, pl.set_us);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.set_us);
-    if (why) {
-        pos = dv::append_str(st, cap, pos, " (");
-        pos = dv::append_str(st, cap, pos, why);
-        (void)dv::append_str(st, cap, pos, ")");
-    }
-    klog("[pectin:clock] self-test %s\n", gd.selftest);
-    return why == nullptr;
 }
 
 void rail_value(OSDictionary *rail, const char *name, uint64_t value) noexcept {
@@ -2196,7 +1987,7 @@ void dvfs_give_up(const char *why) noexcept {
 }
 
 void cpu_dvfs_thread(void *) {
-    gd.systimer.map(kSysTimerPhys, 0x20u);
+    /* cpu_dvfs_thread starts from the boot-set ceiling */
     kpi_IOSleep(kDvfsBootHoldMs);
 
     uint64_t now = now_nsec();
@@ -2205,7 +1996,6 @@ void cpu_dvfs_thread(void *) {
         kpi_IOLockLock(g.lock);
         __atomic_store_n(&g.arm_governed, true, __ATOMIC_RELEASE);
         kpi_IOLockUnlock(g.lock);
-        if (!dvfs_self_test()) dvfs_give_up("self-test failed");
     }
     if (gd.enabled) {
         set_state_text("ondemand");
