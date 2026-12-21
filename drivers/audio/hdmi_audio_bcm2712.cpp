@@ -111,7 +111,7 @@ uint32_t g_sink_state;
 uint32_t g_sink_port;
 uint32_t g_dma_config;
 const char *g_controller_compatible;
-uint8_t g_boot_edid[256];
+uint8_t g_boot_edid[512];
 size_t g_boot_edid_length;
 char g_sink_name[32];
 uint8_t g_sink_rates, g_iec_rate = 2;
@@ -390,17 +390,31 @@ void invalidate_link() noexcept {
 void reconnect_sink(uint32_t port, const uint8_t *edid, size_t length) noexcept {
     uint32_t previous = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
     if ((previous & kSinkReady) == 0) return; // No audio sink was captured at boot.
-    bool same_edid = port == g_sink_port && length == g_boot_edid_length;
-    for (size_t i = 0; same_edid && i < length; ++i) same_edid = edid[i] == g_boot_edid[i];
-    if (!same_edid) {
+    if (port != g_sink_port || !edid || length == 0 || length > sizeof(g_boot_edid)) {
         invalidate_link();
         return;
     }
-    if (sink_ready(previous)) return;
+    bool same_edid = length == g_boot_edid_length;
+    for (size_t i = 0; same_edid && i < length; ++i) same_edid = edid[i] == g_boot_edid[i];
+    if (same_edid && sink_ready(previous)) return;
+    if (!same_edid) {
+        const uint8_t rates = edid_lpcm_rates(edid, length);
+        if (rates == 0) {
+            invalidate_link();
+            return;
+        }
+        invalidate_link();
+        previous = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
+        g_sink_rates = rates;
+        mem_copy(g_boot_edid, edid, length);
+        g_boot_edid_length = length;
+    }
     const uint32_t generation = (previous & ~kSinkFlags) + kSinkGenerationStep;
     if (__atomic_compare_exchange_n(&g_sink_state, &previous, generation | kSinkReady,
                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        vlog("[pectin:audio] HDMI%u reconnected with the same EDID\n", g_sink_port);
+        vlog("[pectin:audio] HDMI%u %s (rates=0x%02x)\n", g_sink_port,
+             same_edid ? "reconnected with the same EDID" : "hot-plugged with new EDID",
+             g_sink_rates);
     }
 }
 
