@@ -61,7 +61,7 @@ IOReturn kpi_IOReporter_configureReport(SimpleReporter *, void *, uint32_t, void
 IOReturn kpi_IOReporter_updateReport(SimpleReporter *, void *, uint32_t, void *, void *);
 }
 
-inline constexpr uint64_t kSwapChannelId = 0x494f4d4642553030ULL; // IOMFBU00
+inline constexpr uint64_t kSwapChannelId = 0x494f4d4642553031ULL; // IOMFBU01
 inline constexpr uint16_t kSwapCategory  = 0x0002u;               // kIOReportCategoryPeripheral
 inline constexpr uint64_t kSwapUnit      = 0x6400000000000000ULL; // kIOReportUnitEvents
 SimpleReporter *g_swap_reporter = nullptr;
@@ -658,7 +658,7 @@ IOService *publish_accelerator() noexcept {
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
     if (SimpleReporter *r = kpi_IOSimpleReporter_with(svc, kSwapCategory, kSwapUnit)) {
-        if (kpi_IOReporter_addChannel(r, kSwapChannelId, "subframes(0)") == kIOReturnSuccess &&
+        if (kpi_IOReporter_addChannel(r, kSwapChannelId, "subframes(1)") == kIOReturnSuccess &&
             kpi_IOSimpleReporter_setValue(r, kSwapChannelId, 0) == kIOReturnSuccess &&
             kpi_IOReportLegend_addReporterLegend(svc, r, "DCP", "swap") == kIOReturnSuccess) {
             __atomic_store_n(&g_swap_reporter, r, __ATOMIC_RELEASE);
