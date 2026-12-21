@@ -142,4 +142,53 @@ struct Controller {
     }
 };
 
+// Exponential moving average (alpha = 0.25, ~3-4 s time constant at 1 Hz) to
+// smooth raw AVS TMON sensor jitter so brief bursts don't trigger fan hunting.
+// High/critical or invalid readings bypass filtering immediately for safety.
+struct TempFilter {
+    uint32_t filtered{};
+    uint32_t update(uint32_t raw, uint32_t critical = 85000u) noexcept {
+        if (!raw || raw >= 125000u) return raw;
+        const uint32_t bypass = critical < 75000u ? critical : 75000u;
+        if (!filtered || raw >= bypass) {
+            filtered = raw;
+            return raw;
+        }
+        filtered = (filtered * 3u + raw + 2u) / 4u;
+        return filtered;
+    }
+};
+
+// Acoustic slew-rate limiter for automatic PWM transitions: glides smoothly
+// between steps (+10/s up, -8/s down) instead of snapping instantaneously.
+// Jumps straight to minimum spin-up duty from 0, cuts cleanly below 40 on
+// spindown, and snaps immediately on boot, manual control, or emergency.
+struct SlewLimiter {
+    static constexpr uint32_t kStepUp = 10u;
+    static constexpr uint32_t kStepDown = 8u;
+    static constexpr uint32_t kMinSpin = 75u;
+    static constexpr uint32_t kCutoff = 40u;
+    uint32_t current{};
+
+    uint32_t step(uint32_t target, bool snap = false) noexcept {
+        if (snap || target >= 255u || target == current) {
+            current = target;
+            return current;
+        }
+        if (target > current) {
+            if (current == 0u) {
+                current = target < kMinSpin ? target : kMinSpin;
+            } else {
+                const uint32_t delta = target - current;
+                current += delta < kStepUp ? delta : kStepUp;
+            }
+        } else {
+            const uint32_t delta = current - target;
+            current -= delta < kStepDown ? delta : kStepDown;
+            if (target == 0u && current < kCutoff) current = 0u;
+        }
+        return current;
+    }
+};
+
 } // namespace pectin::fan

@@ -127,6 +127,31 @@ static void controller(const Config &c) {
     thermal.sample(c,83000,9000);
     assert(thermal.state.duty == 255 && !thermal.state.manual && !thermal.owner);
     assert(thermal.request(&b,true,1,true) == Result::Unavailable);
+
+    // EMA temperature smoothing: single 1-tick spike doesn't trip 60 C immediately,
+    // sustained heat does, and critical/vhot bypasses smoothing immediately.
+    TempFilter tf{};
+    assert(tf.update(58000, c.critical) == 58000);
+    assert(tf.update(61000, c.critical) < 60000);
+    for (unsigned i = 0; i < 10; ++i) (void)tf.update(61000, c.critical);
+    assert(tf.filtered >= 60500);
+    assert(tf.update(76000, c.critical) == 76000);
+    assert(tf.update(0, c.critical) == 0);
+
+    // PWM slew-rate limiting: smooth glide between steps, instant spin-up from 0,
+    // clean cutoff to 0 on spindown, and instant snap on emergency.
+    SlewLimiter sl{};
+    assert(sl.step(125) == 75);
+    assert(sl.step(125) == 85);
+    for (unsigned i = 0; i < 4; ++i) (void)sl.step(125);
+    assert(sl.current == 125);
+    assert(sl.step(75) == 117);
+    for (unsigned i = 0; i < 8; ++i) (void)sl.step(75);
+    assert(sl.current == 75);
+    for (unsigned i = 0; i < 6; ++i) (void)sl.step(0);
+    assert(sl.current == 0);
+    assert(sl.step(255) == 255);
+    assert(sl.step(75, true) == 75);
 }
 
 int main(int argc, char **argv) {

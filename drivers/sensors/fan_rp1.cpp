@@ -69,6 +69,9 @@ inline constexpr uint32_t kClkAuxSrcXosc = 2u << 5;
 struct FanState {
     MmioRegion gpio, rio, pads, pwm, clk;
     Controller control;
+    TempFilter temp_filter;
+    SlewLimiter slew;
+    uint32_t applied_duty;
     IOLock *lock;
     bool pwm_ok;
 };
@@ -164,10 +167,18 @@ void poll(bool initial = false) noexcept {
         platform::ScopedIoLock guard(g_fan.lock);
         auto &c = g_fan.control;
         if (g_fan.pwm_ok) {
-            const auto prior = c.state.duty;
             const auto rpm = cfg.tach ? g_fan.pwm.rd32(kPwmTach) : UINT32_MAX;
-            c.sample(cfg,temp,rpm);
-            if (initial || prior != c.state.duty) set_level(c.state.duty);
+            const auto crit = cfg.valid ? cfg.critical : 85000u;
+            const auto filtered = g_fan.temp_filter.update(temp, crit);
+            c.sample(cfg, filtered, rpm);
+            const bool snap = initial || c.state.manual ||
+                              c.condition == Condition::Emergency ||
+                              c.condition == Condition::MissingFeedback;
+            const auto next_pwm = g_fan.slew.step(c.state.duty, snap);
+            if (initial || next_pwm != g_fan.applied_duty) {
+                g_fan.applied_duty = next_pwm;
+                set_level(next_pwm);
+            }
         } else {
             c.state.temp_millic = temp;
         }
