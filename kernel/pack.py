@@ -508,6 +508,18 @@ def main():
     dt.children["/device-tree/arm-io"].append(uarta_path)
     dt.children[uarta_path] = []
 
+    # BCM2712 SDHCI (microSD slot). Both Pi 5 DTBs specify SPI 273, level high.
+    mmc0_path = "/device-tree/arm-io/mmc0"
+    dt.nodes[mmc0_path] = {
+        "name": Property("name", b"mmc0\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2712-sdhci\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0xfff000, 0x260)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 305, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(mmc0_path)
+    dt.children[mmc0_path] = []
+
     # Stage-1 stores the firmware FDT it received in x0 here: <u64 pa, u64 totalsize>, both 0 if
     # x0 held no valid FDT. The kext (boot_device.cpp) reads the firmware's /chosen bootargs
     # (cmdline.txt of the boot partition) and /chosen/bootloader boot-mode from it to find the

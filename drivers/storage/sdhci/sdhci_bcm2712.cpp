@@ -189,6 +189,13 @@ struct Controller {
     bool publish_deferred;
     bool root_resolved;
     bool monitor_started;
+    bool irq_enabled;
+    bool cd_pending;
+    uint32_t wait_mask;
+    uint32_t wait_chan;
+    uint32_t cd_chan;
+    IOSimpleLock *irq_lock;
+    IOService *irq_nub;
     const char *mode_name;
 };
 
@@ -321,14 +328,93 @@ bool wait_inhibit(uint32_t mask, uint32_t timeout_ms) noexcept {
     }
 }
 
-/* Generic bounded poll of NORMAL/ERROR_INT_STATUS: returns the status word that matched `mask`
- * or had the error summary bit set, or 0 on timeout. */
+constexpr unsigned kSdhciIntId = 305u;        /* BCM2712 mmc0 GIC SPI 273 */
+constexpr uint32_t kIntCdBits = (1u << 6) | (1u << 7); /* Card Insertion | Card Removal */
+
+int64_t sdhci_relay(bool enable) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = kSdhciIntId;
+    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+void sdhci_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    if (!g_ctl.irq_lock) return;
+    kpi_IOSimpleLockLock(g_ctl.irq_lock);
+    const uint32_t st = g_ctl.mmio.rd32(command::interrupt);
+    if ((st & kIntCdBits) != 0u) {
+        g_ctl.mmio.wr32(command::interrupt, st & kIntCdBits);
+        g_ctl.cd_pending = true;
+        (void)kpi_thread_wakeup_prim(&g_ctl.cd_chan, false, 0);
+    }
+    if (g_ctl.wait_mask && (st & (g_ctl.wait_mask | 0x8000u)) != 0u) {
+        g_ctl.wait_mask = 0u;
+        g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+        (void)kpi_thread_wakeup_prim(&g_ctl.wait_chan, false, 0);
+    } else if (!g_ctl.wait_mask && (st & ~kIntCdBits) != 0u) {
+        g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    }
+    kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+}
+
+void setup_sdhci_irq() noexcept {
+    if (g_ctl.irq_enabled || !g_ctl.hw_ready) return;
+    g_ctl.irq_lock = kpi_IOSimpleLockAlloc();
+    if (!g_ctl.irq_lock) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/mmc0");
+    if (!entry) return;
+    g_ctl.irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!g_ctl.irq_nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(g_ctl.irq_nub);
+    if (kpi_IOService_registerInterrupt(g_ctl.irq_nub, 0, owner, sdhci_irq_handler, nullptr) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(g_ctl.irq_nub, 0) != kIOReturnSuccess || sdhci_relay(true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(g_ctl.irq_nub, 0);
+        return;
+    }
+    g_ctl.mmio.wr32(kRegIntStsEn, 0xFFFFFFFFu);
+    g_ctl.mmio.wr32(command::interrupt, kIntCdBits);
+    g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    g_ctl.irq_enabled = true;
+    klog("[pectin:sd] SDHCI interrupt enabled (GIC INTID=%u)\n", kSdhciIntId);
+}
+
+/* Wait for NORMAL/ERROR_INT_STATUS matching `mask` (or error summary bit 15):
+ * interrupt-driven when /arm-io/mmc0 IRQ is active, polled during early boot. */
 uint32_t poll_int(uint32_t mask, uint64_t timeout_us, uint32_t spin = 256u) noexcept {
-    const Deadline dl(timeout_us);
+    const uint64_t end_us = now_usec() + timeout_us;
     for (uint32_t i = 0;; ++i) {
         const uint32_t st = g_ctl.mmio.rd32(command::interrupt);
         if ((st & (mask | 0x8000u)) != 0u) return st;
-        if (dl.expired()) return 0u;
+        const uint64_t now = now_usec();
+        if (now >= end_us) return 0u;
+        if (i < 32u) {
+            __asm__ volatile("yield");
+            continue;
+        }
+        if (g_ctl.irq_enabled && g_ctl.irq_lock) {
+            uint64_t delta = 0;
+            kpi_nanoseconds_to_absolutetime((end_us - now) * 1000ULL, &delta);
+            const uint64_t abs_dl = kpi_mach_absolute_time() + delta;
+
+            const bool irq = kpi_ml_set_interrupts_enabled(false);
+            kpi_IOSimpleLockLock(g_ctl.irq_lock);
+            const uint32_t st2 = g_ctl.mmio.rd32(command::interrupt);
+            int ws = 0;
+            if ((st2 & (mask | 0x8000u)) == 0u) {
+                g_ctl.wait_mask = mask;
+                g_ctl.mmio.wr32(kRegIntSigEn, mask | 0xFFFF8000u | (g_ctl.cd_enabled ? kIntCdBits : 0u));
+                ws = kpi_assert_wait_deadline(&g_ctl.wait_chan, kThreadUnint, abs_dl);
+            }
+            kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+            kpi_ml_set_interrupts_enabled(irq);
+            if ((st2 & (mask | 0x8000u)) != 0u) return st2;
+            if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            continue;
+        }
         if (i < spin) __asm__ volatile("yield");
         else udelay(1u);
     }
@@ -495,10 +581,9 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
     g_ctl.mmio.wr32(kRegAdmaAddrHi, static_cast<uint32_t>(g_ctl.desc_pa >> 32));
     issue_transfer(lba, count, is_read, g_ctl.has_cmd23 ? Transport::adma_counted : Transport::adma);
 
+    const uint32_t st = poll_int(0x02u, kDataTimeoutUs, 4096u);
     bool xfer_ok = false;
-    const Deadline xfer_dl(kDataTimeoutUs);
-    for (uint32_t i = 0;; ++i) {
-        const uint32_t st = g_ctl.mmio.rd32(command::interrupt);
+    if (st != 0u) {
         if ((st & 0x8000u) != 0u) {
             const uint32_t aerr = g_ctl.mmio.rd32(kRegAdmaErr);
             const uint32_t cerr = g_ctl.mmio.rd32(kRegAutoCmdErr) & 0xFFFFu;
@@ -510,13 +595,6 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
         if ((st & 0x02u) != 0u) {
             g_ctl.mmio.wr32(command::interrupt, st);
             xfer_ok = true;
-            break;
-        }
-        if (xfer_dl.expired()) break;
-        if (i < 4096u) {
-            __asm__ volatile("yield");
-        } else {
-            udelay(1u);
         }
     }
     if (!xfer_ok) {
@@ -917,7 +995,7 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     udelay(15000u);
 
     g_ctl.mmio.wr32(kRegIntStsEn, 0xFFFFFFFFu);
-    g_ctl.mmio.wr32(kRegIntSigEn, 0u);
+    g_ctl.mmio.wr32(kRegIntSigEn, (g_ctl.irq_enabled && g_ctl.cd_enabled) ? kIntCdBits : 0u);
     g_ctl.mmio.wr32(command::interrupt, 0xFFFFFFFFu);
 
     if (!set_clock(400000u)) return false;
@@ -1667,11 +1745,27 @@ static void hotplug_monitor_thread(void *) {
     bool card_in = __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
                    __atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE);
     bool failed_insert = false;
-    klog("[pectin:sd] hot-plug monitor started (SD_CDET_N active-low, 250ms poll, initial=%s)\n",
-         card_in ? "inserted" : "empty");
+    klog("[pectin:sd] hot-plug monitor started (SD_CDET_N active-low, %s, initial=%s)\n",
+         g_ctl.irq_enabled ? "IRQ-driven" : "250ms poll", card_in ? "inserted" : "empty");
 
     for (;;) {
-        kpi_IOSleep(250u);
+        if (g_ctl.irq_enabled && g_ctl.irq_lock) {
+            const bool irq = kpi_ml_set_interrupts_enabled(false);
+            kpi_IOSimpleLockLock(g_ctl.irq_lock);
+            int ws = 0;
+            if (g_ctl.cd_pending) {
+                g_ctl.cd_pending = false;
+            } else {
+                uint64_t delta = 0;
+                kpi_nanoseconds_to_absolutetime(60000000000ULL, &delta);
+                ws = kpi_assert_wait_deadline(&g_ctl.cd_chan, kThreadUnint, kpi_mach_absolute_time() + delta);
+            }
+            kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+            kpi_ml_set_interrupts_enabled(irq);
+            if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
+        } else {
+            kpi_IOSleep(250u);
+        }
 
         const bool raw_present = card_physically_present_fast();
 
@@ -1942,6 +2036,7 @@ void root_device_resolved() noexcept {
         (void)publish_block_device();
     }
 
+    setup_sdhci_irq();
     int hp = 1;
     kpi_PE_parse_boot_argn("pectin_sdhci_hotplug", &hp, sizeof(hp));
     if (!hp || !g_ctl.hw_ready || g_ctl.is_root_card) return;
