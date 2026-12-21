@@ -5329,6 +5329,30 @@ static void rv_blit_tex_wrote(PectinV3DTexture *t, int host, BOOL done);
 static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, NSUInteger dOff, NSUInteger dPitch,
                               PectinV3DBuffer *src, NSUInteger sOff, NSUInteger sPitch, NSUInteger rowBytes,
                               NSUInteger rows, char *why, size_t whyLen);
+static BOOL rv_submit_tfu_v2(uint32_t conn, const PectinTfuJob *tfu,
+                             uint32_t srcBo, uint32_t dstBo, uint64_t *outUs) {
+    if (!conn || !tfu) return NO;
+    PectinQueuedTfu req;
+    memset(&req, 0, sizeof(req));
+    req.tfu = *tfu;
+    req.flags = PECTIN_JOB_CACHE_SYNC;
+    if (srcBo) req.bo_handles[req.bo_count++] = srcBo;
+    if (dstBo && dstBo != srcBo) req.bo_handles[req.bo_count++] = dstBo;
+    uint64_t seq = 0;
+    uint32_t oc = 1;
+    const double t0 = rv_host_seconds();
+    if (IOConnectCallMethod(conn, PECTIN_SUBMIT_TFU2, NULL, 0, &req, sizeof(req),
+                            &seq, &oc, NULL, NULL) == KERN_SUCCESS && seq != 0) {
+        const uint64_t in[2] = { seq, 2000000ULL };
+        uint64_t st[PECTIN_QUEUE_WORDS];
+        uint32_t stc = PECTIN_QUEUE_WORDS;
+        if (IOConnectCallScalarMethod(conn, PECTIN_WAIT_SEQNO, in, 2, st, &stc) == KERN_SUCCESS) {
+            if (outUs) *outUs = (uint64_t)((rv_host_seconds() - t0) * 1e6);
+            return YES;
+        }
+    }
+    return NO;
+}
 @implementation PectinV3DBlitCommandEncoder
 PECTIN_APP_FALLBACK("blit command encoder")
 - (void)rvUnsupported:(const char *)m { rv_blit_fail(_cb, m, "(the command buffer fails)"); }
@@ -5380,9 +5404,6 @@ PECTIN_APP_FALLBACK("blit command encoder")
     } else {
         mfws_flush();
         if (src->_boHandle && dst->_boHandle && src->_gpuVa && dst->_gpuVa) {
-            uint64_t sh1 = src->_boHandle, sh2 = dst->_boHandle;
-            IOConnectCallScalarMethod(_cb->_conn, 7, &sh1, 1, NULL, NULL);
-            IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
             if ((srcOff & 3u) == 0 && (dstOff & 3u) == 0 && (size & 3u) == 0 && size >= 1024) {
                 uint32_t pixels = (uint32_t)(size >> 2);
                 uint32_t w = (pixels >= 1024 && (pixels % 1024) == 0) ? 1024u :
@@ -5397,10 +5418,9 @@ PECTIN_APP_FALLBACK("blit command encoder")
                     tfu.ios  = (h << 16) | w;
                     tfu.ioc  = (w << 16);
                     tfu.icfg = (101u << 16);
-                    uint64_t dtUs = 0; uint32_t oc = 1;
-                    if (IOConnectCallMethod(_cb->_conn, 4, NULL, 0, &tfu, sizeof(tfu), &dtUs, &oc, NULL, NULL) == KERN_SUCCESS) {
+                    uint64_t dtUs = 0;
+                    if (rv_submit_tfu_v2(_cb->_conn, &tfu, src->_boHandle, dst->_boHandle, &dtUs)) {
                         _cb->_gpuDurationSec += (double)dtUs / 1e6;
-                        IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
                         return;
                     }
                 }
@@ -5482,19 +5502,15 @@ PECTIN_APP_FALLBACK("blit command encoder")
         if (sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) && src->_boHandle && dst->_boHandle &&
             src->_gpuVa && dst->_gpuVa && so.x == 0 && so.y == 0 && do_.x == 0 && do_.y == 0 && bpp == 4 &&
             !((sVa | dVa) & 63u) && sVa <= UINT32_MAX && dVa <= UINT32_MAX) {
-            uint64_t sh1 = src->_boHandle, sh2 = dst->_boHandle;
-            IOConnectCallScalarMethod(_cb->_conn, 7, &sh1, 1, NULL, NULL);
-            IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
             PectinTfuJob tfu;
             memset(&tfu, 0, sizeof(tfu));
             tfu.iia = (uint32_t)sVa; tfu.iis = (uint32_t)(src->_pitch >> 2);
             tfu.ioa = (uint32_t)dVa; tfu.ios = ((uint32_t)h << 16) | (uint32_t)w;
             tfu.ioc = ((uint32_t)(dst->_pitch >> 2)) << 16;
             tfu.icfg = (101u << 16);
-            uint64_t dtUs = 0; uint32_t oc = 1;
-            if (IOConnectCallMethod(_cb->_conn, 4, NULL, 0, &tfu, sizeof(tfu), &dtUs, &oc, NULL, NULL) == KERN_SUCCESS) {
+            uint64_t dtUs = 0;
+            if (rv_submit_tfu_v2(_cb->_conn, &tfu, src->_boHandle, dst->_boHandle, &dtUs)) {
                 _cb->_gpuDurationSec += (double)dtUs / 1e6;
-                IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
                 rv_tex_mark_gpu_wrote(dst, 0);
                 return;
             }
