@@ -112,6 +112,7 @@ struct DisplayState {
     uint8_t *gamma_table = nullptr;
     bool gamma_valid = false;
     bool hvs_cursor_ready = false;
+    bool blanked = false;
     uint32_t hvs_ch = 0u;
     uint32_t hvs_orig_dl = 0u;
     uint32_t hvs_active_slot = 0u;
@@ -345,23 +346,26 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
                         : (slot_b != lact && slot_b != armed) ? slot_b
                         : slot_c;
     const uint32_t base = kHvs6DlistOff + slot * 4u;
+    if (d.blanked) {
+        g_hvs.wr32(base, hvs::end);
+    } else {
+        const unsigned filter = filter_address(d.secondary);
+        const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter,
+                                   d.desktop_area);
+        for (unsigned i = 0; i < desktop.size; ++i) g_hvs.wr32(base + 4 * i, desktop.words[i]);
 
-    const unsigned filter = filter_address(d.secondary);
-    const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter,
-                               d.desktop_area);
-    for (unsigned i = 0; i < desktop.size; ++i) g_hvs.wr32(base + 4 * i, desktop.words[i]);
-
-    auto &storage = d.cursor_storage;
-    if (upload) {
-        storage.current = storage.available((lact - slot_a) / kListWords, (armed - slot_a) / kListWords);
-        d.pointer.upload(d.cursor_memory.as<volatile uint32_t>() + storage.current * cursor::bank_bytes / sizeof(uint32_t));
+        auto &storage = d.cursor_storage;
+        if (upload) {
+            storage.current = storage.available((lact - slot_a) / kListWords, (armed - slot_a) / kListWords);
+            d.pointer.upload(d.cursor_memory.as<volatile uint32_t>() + storage.current * cursor::bank_bytes / sizeof(uint32_t));
+        }
+        storage.images[(slot - slot_a) / kListWords] = storage.current;
+        const auto address = d.cursor_memory.phys + storage.current * cursor::bank_bytes;
+        const cursor::Plane pointer(d.pointer, d.fb.width, d.fb.height, address, d.hvs_primary[0], d.port, filter);
+        const uint32_t overlay = base + 4 * desktop.size;
+        for (unsigned i = 0; i < pointer.size; ++i) g_hvs.wr32(overlay + 4 * i, pointer.words[i]);
+        g_hvs.wr32(overlay + 4 * pointer.size, hvs::end);
     }
-    storage.images[(slot - slot_a) / kListWords] = storage.current;
-    const auto address = d.cursor_memory.phys + storage.current * cursor::bank_bytes;
-    const cursor::Plane pointer(d.pointer, d.fb.width, d.fb.height, address, d.hvs_primary[0], d.port, filter);
-    const uint32_t overlay = base + 4 * desktop.size;
-    for (unsigned i = 0; i < pointer.size; ++i) g_hvs.wr32(overlay + 4 * i, pointer.words[i]);
-    g_hvs.wr32(overlay + 4 * pointer.size, hvs::end);
 
     asm volatile("dsb sy" ::: "memory");
     /* SCALER6_DISPX_LPTRS is the writable dlist head pointer (bits 11:0);
@@ -1513,9 +1517,21 @@ IOSurfaceRoot *get_surface_root() noexcept {
     return g_surface_root;
 }
 
-bool set_display_blank(const DisplayState &d, bool blank) noexcept {
-    if (dual_displays_published()) return mbox::blank_screen_on_display(d.firmware_index, blank);
-    return mbox::blank_screen(blank);
+bool set_display_blank(DisplayState &d, bool blank) noexcept {
+    bool hvs_blanked = false;
+    if (d.fb_lock) {
+        kpi_IOLockLock(d.fb_lock);
+        d.blanked = blank;
+        if (d.hvs_cursor_ready && d.cursor_memory.valid()) {
+            commit_planes_locked(d);
+            hvs_blanked = true;
+        }
+        kpi_IOLockUnlock(d.fb_lock);
+    }
+    const bool mbox_ok = dual_displays_published()
+        ? mbox::blank_screen_on_display(d.firmware_index, blank)
+        : mbox::blank_screen(blank);
+    return hvs_blanked || mbox_ok;
 }
 
 /* =========================================================================
@@ -1793,11 +1809,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
                 ret = kIOReturnBadArgument;
             } else {
                 const bool on = args->scalarInput[0] != 0ULL;
-                if (!dual_displays_published()) {
-                    st->powered = on;
-                    (void)mbox::blank_screen(!on);
-                    ret = kIOReturnSuccess;
-                } else if (on == st->powered || set_display_blank(d, !on)) {
+                if (on == st->powered || set_display_blank(d, !on) || !dual_displays_published()) {
                     st->powered = on;
                     ret = kIOReturnSuccess;
                 } else {
@@ -3938,6 +3950,7 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
                 kpi_IOLockUnlock(g_primary.fb_lock);
                 if (armed_buf0) kpi_IOSleep(25u);
             }
+            g_primary.blanked = false;
             mbox::blank_screen(false);
             mbox::FramebufferInfo fbi{};
             if (!hp_bring_up(mode, fbi) || !hp_switch_fb(fbi)) {
