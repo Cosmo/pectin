@@ -30,7 +30,10 @@ inline constexpr uint32_t kMboxDmaBytes = 0x1000u;   /* mapped DMA arena; bounds
 
 inline constexpr uint32_t kMboxRegRead   = 0x00u;
 inline constexpr uint32_t kMboxRegStatus = 0x18u;
+inline constexpr uint32_t kMboxRegConfig = 0x1cu;
 inline constexpr uint32_t kMboxRegWrite  = 0x20u;
+inline constexpr uint32_t kMboxIrqData   = 0x00000001u; /* ARM_MC_IHAVEDATAIRQEN */
+inline constexpr unsigned kMboxIntId     = 65u;         /* BCM2712 GIC SPI 33 */
 inline constexpr uint32_t kMboxFull      = 0x80000000u;
 inline constexpr uint32_t kMboxEmpty     = 0x40000000u;
 inline constexpr uint32_t kPropChannel   = 8u;
@@ -63,6 +66,10 @@ struct State {
     uint32_t core_max_hz;
     bool thermal_throttled;
     bool arm_governed;
+    bool irq_enabled;
+    uint32_t irq_chan;
+    IOSimpleLock *irq_lock;
+    IOService *irq_nub;
 };
 
 State g{};
@@ -92,6 +99,71 @@ void log_failure(const char *why, uint32_t tag, uint32_t status) noexcept {
     ++g_fail_logs;
     klog("[pectin:mailbox] property call tag=0x%08x failed: %s (status=0x%08x owed=%u)\n",
          tag, why, status, g_owed_replies);
+}
+
+int64_t mbox_relay(bool enable) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = kMboxIntId;
+    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+void mbox_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    if (!g.irq_lock) return;
+    kpi_IOSimpleLockLock(g.irq_lock);
+    g.reg.wr32(kMboxRegConfig, 0u);
+    (void)kpi_thread_wakeup_prim(&g.irq_chan, false, 0);
+    kpi_IOSimpleLockUnlock(g.irq_lock);
+}
+
+void setup_mbox_irq() noexcept {
+    if (g.irq_enabled || !g.initialized) return;
+    g.irq_lock = kpi_IOSimpleLockAlloc();
+    if (!g.irq_lock) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/mailbox");
+    if (!entry) return;
+    g.irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!g.irq_nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(g.irq_nub);
+    if (kpi_IOService_registerInterrupt(g.irq_nub, 0, owner, mbox_irq_handler, nullptr) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(g.irq_nub, 0) != kIOReturnSuccess || mbox_relay(true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(g.irq_nub, 0);
+        return;
+    }
+    g.reg.wr32(kMboxRegConfig, 0u);
+    g.irq_enabled = true;
+    klog("[pectin:mbox] VideoCore mailbox interrupt enabled (GIC INTID=%u)\n", kMboxIntId);
+}
+
+void wait_mbox_data(uint64_t end_us) noexcept {
+    if (!g.irq_enabled || !g.irq_lock) {
+        udelay(1u);
+        return;
+    }
+    const uint64_t now = now_usec();
+    if (now >= end_us) return;
+    uint64_t delta = 0;
+    kpi_nanoseconds_to_absolutetime((end_us - now) * 1000ULL, &delta);
+    const uint64_t abs_dl = kpi_mach_absolute_time() + delta;
+
+    const bool irq = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(g.irq_lock);
+    int ws = 0;
+    if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) {
+        g.reg.wr32(kMboxRegConfig, kMboxIrqData);
+        if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) == 0u) {
+            g.reg.wr32(kMboxRegConfig, 0u);
+        } else {
+            ws = kpi_assert_wait_deadline(&g.irq_chan, 0u, abs_dl);
+        }
+    }
+    kpi_IOSimpleLockUnlock(g.irq_lock);
+    kpi_ml_set_interrupts_enabled(irq);
+    if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
 }
 
 /* Read and discard everything in the read FIFO; if replies are owed, wait for
@@ -137,9 +209,11 @@ bool call_property_locked(uint32_t *words, uint32_t count) noexcept {
 
     ok = false;
     t0 = now_usec();
-    while (now_usec() - t0 < kReplyTimeoutUs) {
+    const uint64_t end_us = t0 + kReplyTimeoutUs;
+    for (uint32_t spins = 0; now_usec() < end_us; ++spins) {
         if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) {
-            udelay(1u);
+            if (spins < 16u) udelay(1u);
+            else wait_mbox_data(end_us);
             continue;
         }
         const uint32_t resp = g.reg.rd32(kMboxRegRead);
@@ -2051,6 +2125,7 @@ void cpu_dvfs_thread(void *) {
 }  // namespace
 
 void cpu_dvfs_start() noexcept {
+    setup_mbox_irq();
     uint32_t on = 1u, ms = dv::kDefaultSampleMs, up = dv::kDefaultUpPermille / 10u;
     uint32_t down = dv::kDefaultDownFactor;
     kpi_PE_parse_boot_argn("pi5_dvfs", &on, sizeof(on));
