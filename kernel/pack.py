@@ -556,6 +556,30 @@ def main():
     dt.children["/device-tree/arm-io"].append(dma10_path)
     dt.children[dma10_path] = []
 
+    # BCM2712 HVS6 EOF L2 interrupt controller. Both Pi 5 DTBs specify SPI 97, level high.
+    hvs_intc_path = "/device-tree/arm-io/hvs-intc"
+    dt.nodes[hvs_intc_path] = {
+        "name": Property("name", b"hvs-intc\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2711-l2-intc\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7c502000, 0x30)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 129, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(hvs_intc_path)
+    dt.children[hvs_intc_path] = []
+
+    # BCM2712 AON HDMI0/HDMI1 HPD L2 interrupt controller. Both Pi 5 DTBs specify SPI 239, level high.
+    hdmi_intc_path = "/device-tree/arm-io/hdmi-intc"
+    dt.nodes[hdmi_intc_path] = {
+        "name": Property("name", b"hdmi-intc\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2711-l2-intc\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7d510600, 0x30)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 271, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(hdmi_intc_path)
+    dt.children[hdmi_intc_path] = []
+
     # Stage-1 stores the firmware FDT it received in x0 here: <u64 pa, u64 totalsize>, both 0 if
     # x0 held no valid FDT. The kext (boot_device.cpp) reads the firmware's /chosen bootargs
     # (cmdline.txt of the boot partition) and /chosen/bootloader boot-mode from it to find the

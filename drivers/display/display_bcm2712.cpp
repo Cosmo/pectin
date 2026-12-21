@@ -206,6 +206,90 @@ static_assert(filter_address(true) + hvs::filter_words <= 4096);
 
 MmioRegion g_hvs{};
 bool g_hvs_d0 = false;
+MmioRegion g_hvs_intc{};
+MmioRegion g_hpd_intc{};
+bool g_hvs_irq_enabled = false;
+bool g_hpd_irq_enabled = false;
+bool g_hpd_irq_pending = false;
+
+inline constexpr uint64_t kHvsIntcPhys    = 0x107c502000ULL;
+inline constexpr uint64_t kHdmiIntcPhys   = 0x107d510600ULL;
+inline constexpr uint32_t kL2CpuStatus    = 0x00u;
+inline constexpr uint32_t kL2CpuClear     = 0x08u;
+inline constexpr uint32_t kL2CpuMaskSet   = 0x10u;
+inline constexpr uint32_t kL2CpuMaskClear = 0x14u;
+inline constexpr uint32_t kHvsEofAllMask  = (1u << 2) | (1u << 9) | (1u << 16);
+inline constexpr uint32_t kHdmiHpdAllMask = (1u << 7) | (1u << 8) | (1u << 14) | (1u << 15);
+inline constexpr unsigned kHvsIntId       = 129u; /* GIC SPI 97 */
+inline constexpr unsigned kHdmiHpdIntId   = 271u; /* GIC SPI 239 */
+
+inline uint32_t hvs_eof_bit(uint32_t ch) noexcept {
+    return ch == 0u ? (1u << 2) : (ch == 1u ? (1u << 9) : (1u << 16));
+}
+
+bool register_l2_intc(const char *dt_path, uint64_t phys, unsigned intid,
+                      uint32_t mask_bits, IOInterruptHandlerFn handler,
+                      MmioRegion &reg) noexcept {
+    if (!reg.valid() && !reg.map(phys, 0x30u)) return false;
+    reg.wr32(kL2CpuMaskSet, mask_bits);
+    reg.wr32(kL2CpuClear, mask_bits);
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree(dt_path);
+    if (!entry) return false;
+    auto *nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(nub);
+    if (kpi_IOService_registerInterrupt(nub, 0, owner, handler, nullptr) != kIOReturnSuccess) return false;
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = intid;
+    register uint64_t x2 __asm__("x2") = 1u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    if (kpi_IOService_enableInterrupt(nub, 0) != kIOReturnSuccess || static_cast<int64_t>(x0) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(nub, 0);
+        return false;
+    }
+    return true;
+}
+
+void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    const uint32_t st = g_hvs_intc.rd32(kL2CpuStatus) & kHvsEofAllMask;
+    if (!st) return;
+    g_hvs_intc.wr32(kL2CpuMaskSet, st);
+    g_hvs_intc.wr32(kL2CpuClear, st);
+    if (st & hvs_eof_bit(g_primary.hvs_ch))
+        kpi_thread_wakeup_prim(&g_primary.scan_pending, false, kThreadAwakened);
+    if (st & hvs_eof_bit(g_secondary.hvs_ch))
+        kpi_thread_wakeup_prim(&g_secondary.scan_pending, false, kThreadAwakened);
+}
+
+void hdmi_hpd_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    const uint32_t st = g_hpd_intc.rd32(kL2CpuStatus) & kHdmiHpdAllMask;
+    if (!st) return;
+    g_hpd_intc.wr32(kL2CpuClear, st);
+    __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
+    kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
+}
+
+void setup_hvs_eof_irq() noexcept {
+    if (g_hvs_irq_enabled) return;
+    if (register_l2_intc("/arm-io/hvs-intc", kHvsIntcPhys, kHvsIntId,
+                         kHvsEofAllMask, hvs_eof_irq_handler, g_hvs_intc)) {
+        g_hvs_irq_enabled = true;
+        klog("[pectin:hvs] HVS6 EOF interrupt enabled (GIC INTID=%u)\n", kHvsIntId);
+    }
+}
+
+void setup_hdmi_hpd_irq() noexcept {
+    if (g_hpd_irq_enabled) return;
+    if (register_l2_intc("/arm-io/hdmi-intc", kHdmiIntcPhys, kHdmiHpdIntId,
+                         kHdmiHpdAllMask, hdmi_hpd_irq_handler, g_hpd_intc)) {
+        g_hpd_intc.wr32(kL2CpuMaskClear, kHdmiHpdAllMask);
+        g_hpd_irq_enabled = true;
+        klog("[pectin:hotplug] HDMI HPD interrupt enabled (GIC INTID=%u)\n", kHdmiHpdIntId);
+    }
+}
 ScanoutStorage g_kms_fb0{};
 ScanoutStorage g_kms_fb0_retired{};
 ScanoutStorage g_kms_fb1{};
@@ -268,6 +352,7 @@ void hvs_cursor_init(DisplayState &d) noexcept {
     if (d.blocked()) return;
     if (d.hvs_cursor_ready || d.fb.phys_addr == 0ULL || d.fb.width == 0u || d.fb.height == 0u) return;
     if (!g_hvs.valid() && !g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) return;
+    setup_hvs_eof_irq();
     const uint32_t ver = g_hvs.rd32(0x00u);
     const uint32_t ver_id = ver & 0xFFu;
     klog("[pectin:hvs] SCALER6_VERSION=0x%08x (id=0x%02x %s)\n",
@@ -2261,6 +2346,7 @@ bool boot_hdmi_scanout(uint32_t port, BootHdmiScanout &out) noexcept {
     }
 
     if (!g_hvs.valid() && !g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) return;
+    setup_hvs_eof_irq();
     const uint32_t version = g_hvs.rd32(0u) & 0xffu;
     if (version != 0x53u) {
         klog("[pectin:hdmi-probe] HVS revision=0x%x, C0 channel probe unavailable\n", version);
@@ -2932,8 +3018,25 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             return ScanoutResult::kUnavailable;
         }
         waited = true;
-        kpi_IOLockUnlock(d.fb_lock);
-        kpi_IOSleep(1u);
+        if (g_hvs_irq_enabled) {
+            const uint64_t elapsed = now_usec() - start;
+            const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;
+            const uint64_t cap_us = (rem_us < 20000u) ? rem_us : 20000u;
+            const uint32_t eof_bit = hvs_eof_bit(d.hvs_ch);
+            g_hvs_intc.wr32(kL2CpuClear, eof_bit);
+            if (scanout_latched_locked(d)) break;
+            uint64_t now_abs = 0, delta_abs = 0;
+            kpi_clock_get_uptime(&now_abs);
+            kpi_nanoseconds_to_absolutetime(cap_us * 1000ull, &delta_abs);
+            const int wres = kpi_assert_wait_deadline(&d.scan_pending, 0, now_abs + delta_abs);
+            g_hvs_intc.wr32(kL2CpuMaskClear, eof_bit);
+            kpi_IOLockUnlock(d.fb_lock);
+            if (wres == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            g_hvs_intc.wr32(kL2CpuMaskSet, eof_bit);
+        } else {
+            kpi_IOLockUnlock(d.fb_lock);
+            kpi_IOSleep(1u);
+        }
         kpi_IOLockLock(d.fb_lock);
         if (d.blocked() || d.scan_broken || !d.scan1.valid() || !scanout_capacity(d) ||
             d.scan_owner != owner || d.fb_phys_gen != generation) {
@@ -4009,17 +4112,49 @@ struct DisplayWatchGuard {
     ~DisplayWatchGuard() { if (g_dual_lock) kpi_IOLockUnlock(g_dual_lock); }
 };
 
+uint32_t hp_sleep_or_hpd(uint32_t ms) noexcept {
+    if (!g_hpd_irq_enabled) {
+        kpi_IOSleep(ms);
+        return ms;
+    }
+    const uint64_t t0 = now_usec();
+    uint64_t now_abs = 0, delta_abs = 0;
+    kpi_clock_get_uptime(&now_abs);
+    kpi_nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000ull, &delta_abs);
+    const int wres = kpi_assert_wait_deadline(&g_hpd_irq_pending, 0, now_abs + delta_abs);
+    if (__atomic_exchange_n(&g_hpd_irq_pending, false, __ATOMIC_ACQ_REL)) {
+        kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
+    }
+    if (wres == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    __atomic_store_n(&g_hpd_irq_pending, false, __ATOMIC_RELEASE);
+    const uint64_t dt_ms = (now_usec() - t0) / 1000ull;
+    return dt_ms ? static_cast<uint32_t>(dt_ms) : 1u;
+}
+
+bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
+    if (m.state == hotplug::State::kNoScanout) return false;
+    if (m.fail_streak != 0u) return false;
+    if (m.state == hotplug::State::kAbsent && m.ok_streak != 0u) return false;
+    return true;
+}
+
 void hp_thread(void *) noexcept {
-    klog("[pectin:hotplug] monitor watch started: %s, DDC seen=%u, polling every %u ms (%u ms with a display)\n",
+    setup_hdmi_hpd_irq();
+    klog("[pectin:hotplug] monitor watch started: %s, DDC seen=%u, HPD IRQ=%u\n",
          g_mon.state == hotplug::State::kConnected ? "display connected"
          : g_mon.state == hotplug::State::kNoScanout ? "monitor present, no framebuffer yet" : "no display",
-         g_mon.ddc_seen ? 1u : 0u, hotplug::Monitor::kPollAbsentMs, hotplug::Monitor::kPollConnectedMs);
+         g_mon.ddc_seen ? 1u : 0u, g_hpd_irq_enabled ? 1u : 0u);
     bool last_answer = g_mon.ddc_seen;
     hotplug::Monitor per_port[2];
     bool dual_started = false;
     for (;;) {
-        const uint32_t interval = dual_started ? hotplug::Monitor::kPollAbsentMs : g_mon.poll_interval_ms();
-        kpi_IOSleep(interval);
+        const bool settled = dual_started
+            ? (hp_monitor_settled(per_port[0]) && hp_monitor_settled(per_port[1]))
+            : hp_monitor_settled(g_mon);
+        const uint32_t interval = (g_hpd_irq_enabled && settled)
+            ? 15000u
+            : (dual_started ? hotplug::Monitor::kPollAbsentMs : g_mon.poll_interval_ms());
+        const uint32_t elapsed = hp_sleep_or_hpd(interval);
         DisplayWatchGuard guard;
         if (dual_displays_published()) {
             if (!dual_started) {
@@ -4037,8 +4172,8 @@ void hp_thread(void *) noexcept {
                     g_secondary.has_edid ? hotplug::edid_id_from(g_secondary.edid_raw, g_secondary.port) : hotplug::EdidId{});
                 dual_started = true;
             }
-            poll_dual_connector(g_primary, per_port[g_primary.port], interval);
-            poll_dual_connector(g_secondary, per_port[g_secondary.port], interval);
+            poll_dual_connector(g_primary, per_port[g_primary.port], elapsed);
+            poll_dual_connector(g_secondary, per_port[g_secondary.port], elapsed);
             continue;
         }
         hotplug::EdidId seen{};
@@ -4052,7 +4187,7 @@ void hp_thread(void *) noexcept {
         }
         DisplayChange admission(g_primary);
         if (!admission.owned || g_primary.blocked()) continue;
-        const hotplug::Event ev = g_mon.on_probe(answered, seen, interval);
+        const hotplug::Event ev = g_mon.on_probe(answered, seen, elapsed);
         if (ev == hotplug::Event::kNone) continue;
         if (ev != hotplug::Event::kRetry || g_hp_quiet_logs < 6u) {
             klog("[pectin:hotplug] event %s\n", hotplug::event_name(ev));
