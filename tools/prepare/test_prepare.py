@@ -397,34 +397,38 @@ class Tests(unittest.TestCase):
 
     def test_boot_logging_and_uart_console(self):
         root = uuid4()
+        uid = str(root).upper()
         cmd_tpl = (prepare.ROOT / "config/cmdline.txt").read_text()
         cfg_tpl = (prepare.ROOT / "config/config.txt").read_text()
 
-        self.assertEqual(
-            layout.boot_command(cmd_tpl, root, boot_log="default"),
-            f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()}\n",
-        )
-        self.assertEqual(
-            layout.boot_command(cmd_tpl, root, boot_log="hdmi"),
-            f"console=serial0,115200 quiet -v root=PARTUUID={str(root).upper()}\n",
-        )
-        self.assertEqual(
-            layout.boot_command(cmd_tpl, root, boot_log="uart"),
-            f"console=serial0,115200 root=PARTUUID={str(root).upper()}\n",
-        )
-        with self.assertRaises(ValueError):
-            layout.boot_command(cmd_tpl, root, boot_log="invalid")
+        cases = [
+            ("logo", "brief", f"console=serial0,115200 quiet root=PARTUUID={uid}\n"),
+            ("logo", "verbose", f"console=serial0,115200 root=PARTUUID={uid}\n"),
+            ("logo", "firmware", f"console=serial0,115200 quiet root=PARTUUID={uid}\n"),
+            ("logo", "off", f"root=PARTUUID={uid}\n"),
+            ("verbose", "brief", f"console=serial0,115200 quiet -v root=PARTUUID={uid}\n"),
+            ("verbose", "firmware", f"console=serial0,115200 quiet -v root=PARTUUID={uid}\n"),
+            ("verbose", "off", f"-v root=PARTUUID={uid}\n"),
+        ]
+        for hdmi, uart, expected in cases:
+            with self.subTest(hdmi=hdmi, uart=uart):
+                self.assertEqual(layout.boot_command(cmd_tpl, root, hdmi_boot=hdmi, uart_log=uart), expected)
 
-        self.assertEqual(layout.boot_config(cfg_tpl, boot_log="default", uart_console="debug"), cfg_tpl)
-        self.assertEqual(layout.boot_config(cfg_tpl, boot_log="hdmi", uart_console="debug"), cfg_tpl)
+        for hdmi, uart in [("invalid", "brief"), ("logo", "invalid"), ("verbose", "verbose")]:
+            with self.subTest(bad=(hdmi, uart)), self.assertRaises(ValueError):
+                layout.boot_command(cmd_tpl, root, hdmi_boot=hdmi, uart_log=uart)
 
-        uart_cfg = layout.boot_config(cfg_tpl, boot_log="uart", uart_console="debug")
-        self.assertIn("\nuart_2ndstage=1\n", uart_cfg)
-        self.assertNotIn("\nuart_2ndstage=0\n", uart_cfg)
-        self.assertIn("\ndtparam=uart0=on\n", uart_cfg)
-        self.assertEqual(uart_cfg.count("\n#enable_rp1_uart=1\n"), 3)
+        self.assertEqual(layout.boot_config(cfg_tpl, uart_log="brief", uart_console="debug"), cfg_tpl)
+        self.assertEqual(layout.boot_config(cfg_tpl, uart_log="off", uart_console="debug"), cfg_tpl)
 
-        hdr_cfg = layout.boot_config(cfg_tpl, boot_log="uart", uart_console="header")
+        for mode in ("verbose", "firmware"):
+            uart_cfg = layout.boot_config(cfg_tpl, uart_log=mode, uart_console="debug")
+            self.assertIn("\nuart_2ndstage=1\n", uart_cfg)
+            self.assertNotIn("\nuart_2ndstage=0\n", uart_cfg)
+            self.assertIn("\ndtparam=uart0=on\n", uart_cfg)
+            self.assertEqual(uart_cfg.count("\n#enable_rp1_uart=1\n"), 3)
+
+        hdr_cfg = layout.boot_config(cfg_tpl, uart_log="verbose", uart_console="header")
         self.assertIn("\nuart_2ndstage=1\n", hdr_cfg)
         self.assertIn("\n#dtparam=uart0=on\n", hdr_cfg)
         self.assertNotIn("\ndtparam=uart0=on\n", hdr_cfg)
@@ -434,7 +438,11 @@ class Tests(unittest.TestCase):
         self.assertNotIn("\n#dtparam=uart0_console=on\n", hdr_cfg)
 
         with self.assertRaises(ValueError):
+            layout.boot_config(cfg_tpl, uart_log="invalid")
+        with self.assertRaises(ValueError):
             layout.boot_config(cfg_tpl, uart_console="invalid")
+        with self.assertRaises(ValueError):
+            layout.boot_config(cfg_tpl, uart_log="off", uart_console="header")
         with self.assertRaises(ValueError):
             layout.boot_config(cfg_tpl, fan_curve="invalid")
 
@@ -443,7 +451,7 @@ class Tests(unittest.TestCase):
         for line in layout.QUIET_FAN_CURVE:
             self.assertIn(f"\n{line}\n", quiet_cfg)
 
-        combo_cfg = layout.boot_config(cfg_tpl, boot_log="uart", uart_console="header", fan_curve="quiet")
+        combo_cfg = layout.boot_config(cfg_tpl, uart_log="firmware", uart_console="header", fan_curve="quiet")
         self.assertIn("\nuart_2ndstage=1\n", combo_cfg)
         self.assertEqual(combo_cfg.count("\ndtparam=uart0_console=on\n"), 3)
         self.assertIn("\ndtparam=fan_temp0=55000\n", combo_cfg)

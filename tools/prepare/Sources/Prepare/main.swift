@@ -15,7 +15,8 @@ Usage: ./pectin-prepare [options]
   --auto-login                  Automatically sign in the --account user at startup
   --ssh                         Enable Remote Login on the Pi
   --ssh-key PATH                Install an SSH public key for --account (requires --ssh)
-  --boot-log MODE               Startup output: default, hdmi (-v), or uart (verbose + firmware)
+  --hdmi-boot MODE              HDMI startup display: logo (default) or verbose (-v)
+  --uart-log MODE               UART logging: brief (default), verbose, firmware, or off
   --uart-console PORT           UART connector: debug (UART10) or header (40-pin GPIO14/15)
   --fan-curve MODE              Fan curve: default (firmware) or quiet (55/65/72/78 °C)
   --disk diskN                  Select a whole drive or SD card
@@ -108,7 +109,7 @@ func run(_ args: [String]) throws {
     case "remove-installer-volumes": allowed = ["--disk"]
     case "build", "prepare":
         allowed = ["--build", "--ipsw", "--downloads", "--runtime"]
-            + (action == "prepare" ? ["--account", "--ssh-key", "--boot-log", "--uart-console", "--fan-curve", "--disk"] : [])
+            + (action == "prepare" ? ["--account", "--ssh-key", "--hdmi-boot", "--uart-log", "--uart-console", "--fan-curve", "--disk"] : [])
     default: throw SetupError(usage)
     }
     var verify = true
@@ -137,11 +138,20 @@ func run(_ args: [String]) throws {
     if options["--ssh-key"] != nil && (options["--account"] == nil || !ssh) {
         throw SetupError("--ssh-key requires --account NAME and --ssh.")
     }
-    if let mode = options["--boot-log"], !["default", "hdmi", "uart"].contains(mode) {
-        throw SetupError("Invalid --boot-log value \(mode). Use default, hdmi, or uart.")
+    if let hdmi = options["--hdmi-boot"], !["logo", "verbose"].contains(hdmi) {
+        throw SetupError("Invalid --hdmi-boot value \(hdmi). Use logo or verbose.")
+    }
+    if let uart = options["--uart-log"], !["brief", "verbose", "firmware", "off"].contains(uart) {
+        throw SetupError("Invalid --uart-log value \(uart). Use brief, verbose, firmware, or off.")
     }
     if let port = options["--uart-console"], !["debug", "header"].contains(port) {
         throw SetupError("Invalid --uart-console value \(port). Use debug or header.")
+    }
+    if options["--hdmi-boot"] == "verbose" && options["--uart-log"] == "verbose" {
+        throw SetupError("--hdmi-boot verbose cannot be combined with --uart-log verbose. Use firmware, brief, or off.")
+    }
+    if options["--uart-log"] == "off" && options["--uart-console"] == "header" {
+        throw SetupError("--uart-console header requires UART logging to be enabled.")
     }
     if let curve = options["--fan-curve"], !["default", "quiet"].contains(curve) {
         throw SetupError("Invalid --fan-curve value \(curve). Use default or quiet.")
@@ -239,24 +249,49 @@ func run(_ args: [String]) throws {
             sshKey = try validatedSSHPublicKey(keys[choice - 1])
         }
     }
-    var bootLog = options["--boot-log"] ?? "default"
-    var uartConsole = options["--uart-console"] ?? "debug"
-    if options["--boot-log"] == nil && isatty(STDIN_FILENO) == 1 {
-        let logModes = ["default", "hdmi", "uart"]
-        let choice = try pick("Startup output", [
-            "Normal (quiet, brief UART errors)",
-            "Verbose text on HDMI (-v)",
-            "Verbose kernel and firmware logs on UART"
+    var hdmiBoot = options["--hdmi-boot"] ?? "logo"
+    if options["--hdmi-boot"] == nil && isatty(STDIN_FILENO) == 1 {
+        let modes = ["logo", "verbose"]
+        let choice = try pick("HDMI startup display", [
+            "pectin logo (default)",
+            "Verbose kernel text (-v)"
         ])
-        bootLog = logModes[choice]
+        hdmiBoot = modes[choice]
     }
-    if bootLog == "uart" && options["--uart-console"] == nil && isatty(STDIN_FILENO) == 1 {
+    var uartLog = options["--uart-log"] ?? "brief"
+    if options["--uart-log"] == nil && isatty(STDIN_FILENO) == 1 {
+        if hdmiBoot == "verbose" {
+            let modes = ["brief", "firmware", "off"]
+            let choice = try pick("UART logging (macOS kernel text is on HDMI)", [
+                "Brief startup errors (default)",
+                "Brief errors + Pi firmware logs",
+                "Off"
+            ])
+            uartLog = modes[choice]
+        } else {
+            let modes = ["brief", "verbose", "off"]
+            let choice = try pick("UART logging", [
+                "Brief startup errors (default)",
+                "Full kernel and firmware logs",
+                "Off"
+            ])
+            uartLog = modes[choice]
+        }
+    }
+    if hdmiBoot == "verbose" && uartLog == "verbose" {
+        throw SetupError("--hdmi-boot verbose cannot be combined with --uart-log verbose. Use firmware, brief, or off.")
+    }
+    var uartConsole = options["--uart-console"] ?? "debug"
+    if (uartLog == "verbose" || uartLog == "firmware") && options["--uart-console"] == nil && isatty(STDIN_FILENO) == 1 {
         let ports = ["debug", "header"]
         let choice = try pick("UART connector", [
             "Dedicated debug connector (UART10)",
             "40-pin GPIO header (pins 6/8/10, disables UART0 for apps)"
         ])
         uartConsole = ports[choice]
+    }
+    if uartLog == "off" && uartConsole == "header" {
+        throw SetupError("--uart-console header requires UART logging to be enabled.")
     }
     var fanCurve = options["--fan-curve"] ?? "default"
     if options["--fan-curve"] == nil && isatty(STDIN_FILENO) == 1 {
@@ -270,13 +305,15 @@ func run(_ args: [String]) throws {
     if autoLogin { print("Automatic login stores a recoverable password on the drive. Use a unique password.") }
     if ssh { print("Remote Login will accept SSH connections on the Pi.") }
     if let sshKey { print("SSH authorized_keys: \(sshKey.path)") }
-    if bootLog == "hdmi" { print("Startup output: verbose text on HDMI (-v).") }
-    if bootLog == "uart" { print("Startup output: verbose kernel and firmware logs on UART.") }
-    if uartConsole == "header" { print("UART console: 40-pin GPIO header (GPIO14/15; UART0 disabled for apps).") }
+    if hdmiBoot == "verbose" { print("HDMI startup display: verbose kernel text (-v).") }
+    if uartLog == "verbose" { print("UART logging: full kernel and firmware logs.") }
+    else if uartLog == "firmware" { print("UART logging: brief errors + Pi firmware logs.") }
+    else if uartLog == "off" { print("UART logging: off.") }
+    if uartConsole == "header" { print("UART connector: 40-pin GPIO header (GPIO14/15; UART0 disabled for apps).") }
     if fanCurve == "quiet" { print("Fan curve: quieter curve (55/65/72/78 °C).") }
     print("Preparing \(release.label) for Raspberry Pi. The drive hasn't been changed.")
     try request.assemble(for: drive, account: account, autoLogin: autoLogin, ssh: ssh, sshKey: sshKey,
-                         bootLog: bootLog, uartConsole: uartConsole, fanCurve: fanCurve) { plan in
+                         hdmiBoot: hdmiBoot, uartLog: uartLog, uartConsole: uartConsole, fanCurve: fanCurve) { plan in
         guard try Drive.list(protecting: sources + [file(".")]).contains(drive) else {
             throw SetupError("The destination changed. Start over.")
         }

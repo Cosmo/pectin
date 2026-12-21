@@ -143,7 +143,8 @@ def volume(source, image, name, filesystem, size):
         raise ValueError(f"Unexpected {name} volume size")
 
 
-BOOT_LOGS = ("default", "hdmi", "uart")
+HDMI_BOOTS = ("logo", "verbose")
+UART_LOGS = ("brief", "verbose", "firmware", "off")
 UART_CONSOLES = ("debug", "header")
 FAN_CURVES = ("default", "quiet")
 QUIET_FAN_CURVE = (
@@ -163,39 +164,46 @@ QUIET_FAN_CURVE = (
 )
 
 
-def boot_command(template, root, *, boot_log="default"):
+def boot_command(template, root, *, hdmi_boot="logo", uart_log="brief"):
     """Bind the installer command line to the new system partition."""
-    if boot_log not in BOOT_LOGS:
-        raise ValueError(f"Unsupported boot log mode: {boot_log}")
+    if hdmi_boot not in HDMI_BOOTS:
+        raise ValueError(f"Unsupported HDMI boot mode: {hdmi_boot}")
+    if uart_log not in UART_LOGS:
+        raise ValueError(f"Unsupported UART log mode: {uart_log}")
+    if hdmi_boot == "verbose" and uart_log == "verbose":
+        raise ValueError("Verbose HDMI (-v) and verbose macOS UART logging cannot be enabled together")
     roots = [word for word in template.split() if word.startswith("root=")]
     if (len(template.splitlines()) != 1 or "\0" in template or
             roots != ["root=PARTUUID={root_uuid}"] or template.count("{root_uuid}") != 1):
         raise ValueError("Expected one line with a single root=PARTUUID={root_uuid} in config/cmdline.txt")
     bound = template.replace("{root_uuid}", str(root).upper())
-    if boot_log == "default":
+    if hdmi_boot == "logo" and uart_log == "brief":
         return bound
-    words = bound.split()
+    words = [word for word in bound.split() if word not in ("console=serial0,115200", "quiet", "-v")]
     root_idx = next(i for i, word in enumerate(words) if word.startswith("root="))
-    if boot_log == "hdmi":
-        if "quiet" not in words:
-            words.insert(root_idx, "quiet")
-            root_idx += 1
-        if "-v" not in words:
-            words.insert(root_idx, "-v")
-    elif boot_log == "uart":
-        words = [word for word in words if word not in ("quiet", "-v")]
+    prefix = []
+    if uart_log != "off":
+        prefix.append("console=serial0,115200")
+    if uart_log in ("brief", "firmware"):
+        prefix.append("quiet")
+    if hdmi_boot == "verbose":
+        prefix.append("-v")
+    words[root_idx:root_idx] = prefix
     return " ".join(words) + ("\n" if template.endswith("\n") else "")
 
 
-def boot_config(template, *, boot_log="default", uart_console="debug", fan_curve="default"):
+def boot_config(template, *, uart_log="brief", uart_console="debug", fan_curve="default"):
     """Apply optional per-drive firmware UART and fan settings to BOOT/config.txt."""
-    if boot_log not in BOOT_LOGS:
-        raise ValueError(f"Unsupported boot log mode: {boot_log}")
+    if uart_log not in UART_LOGS:
+        raise ValueError(f"Unsupported UART log mode: {uart_log}")
     if uart_console not in UART_CONSOLES:
         raise ValueError(f"Unsupported UART console connector: {uart_console}")
     if fan_curve not in FAN_CURVES:
         raise ValueError(f"Unsupported fan curve: {fan_curve}")
-    if boot_log != "uart" and uart_console == "debug" and fan_curve == "default":
+    if uart_log == "off" and uart_console == "header":
+        raise ValueError("--uart-console header requires UART logging to be enabled")
+    want_firmware_log = uart_log in ("verbose", "firmware")
+    if not want_firmware_log and uart_console == "debug" and fan_curve == "default":
         return template
 
     lines = template.splitlines(keepends=True)
@@ -211,7 +219,7 @@ def boot_config(template, *, boot_log="default", uart_console="debug", fan_curve
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
             section = stripped
-        elif boot_log == "uart" and stripped == "uart_2ndstage=0":
+        elif want_firmware_log and stripped == "uart_2ndstage=0":
             line = "uart_2ndstage=1"
             second_stage += 1
         elif uart_console == "header":
@@ -227,7 +235,7 @@ def boot_config(template, *, boot_log="default", uart_console="debug", fan_curve
                     console_enabled += 1
         out.append(line + nl)
 
-    if boot_log == "uart" and second_stage != 1:
+    if want_firmware_log and second_stage != 1:
         raise ValueError("Expected a single uart_2ndstage=0 line in config/config.txt")
     if uart_console == "header" and (uart0_disabled != 1 or rp1_enabled != 3 or console_enabled != 3):
         raise ValueError("Expected board UART console lines in config/config.txt")
@@ -241,7 +249,8 @@ def boot_config(template, *, boot_log="default", uart_console="debug", fan_curve
 
 
 def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
-             ssh_key=None, boot_log="default", uart_console="debug", fan_curve="default"):
+             ssh_key=None, hdmi_boot="logo", uart_log="brief", uart_console="debug",
+             fan_curve="default"):
     if ssh_key and (not user or not ssh):
         raise ValueError("--ssh-key requires --account and --ssh")
     root = uuid4()
@@ -249,9 +258,10 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
     boot = work / "boot"
     shutil.copytree(runtime / "BOOT", boot)
     template = Path(__file__).resolve().parents[2] / "config/cmdline.txt"
-    (boot / "cmdline.txt").write_text(boot_command(template.read_text(), root, boot_log=boot_log))
+    (boot / "cmdline.txt").write_text(boot_command(template.read_text(), root,
+                                                   hdmi_boot=hdmi_boot, uart_log=uart_log))
     config_path = boot / "config.txt"
-    config_path.write_text(boot_config(config_path.read_text(), boot_log=boot_log,
+    config_path.write_text(boot_config(config_path.read_text(), uart_log=uart_log,
                                        uart_console=uart_console, fan_curve=fan_curve))
     fat = work / "boot.cdr"
     volume(boot, fat, "BOOT", "MS-DOS FAT32", BOOT)

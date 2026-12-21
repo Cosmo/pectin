@@ -117,7 +117,8 @@ def main():
     parser.add_argument("--auto-login", action="store_true")
     parser.add_argument("--ssh", action="store_true")
     parser.add_argument("--ssh-key", type=Path)
-    parser.add_argument("--boot-log", choices=layout.BOOT_LOGS, default="default")
+    parser.add_argument("--hdmi-boot", choices=layout.HDMI_BOOTS, default="logo")
+    parser.add_argument("--uart-log", choices=layout.UART_LOGS, default="brief")
     parser.add_argument("--uart-console", choices=layout.UART_CONSOLES, default="debug")
     parser.add_argument("--fan-curve", choices=layout.FAN_CURVES, default="default")
     parser.add_argument("--runtime", type=Path)
@@ -126,6 +127,10 @@ def main():
         parser.error("--auto-login requires --account NAME")
     if args.ssh_key and (not args.account or not args.ssh):
         parser.error("--ssh-key requires --account NAME and --ssh")
+    if args.hdmi_boot == "verbose" and args.uart_log == "verbose":
+        parser.error("--hdmi-boot verbose cannot be combined with --uart-log verbose (use firmware, brief, or off)")
+    if args.uart_log == "off" and args.uart_console == "header":
+        parser.error("--uart-console header requires UART logging to be enabled")
     if args.build != "26B131" or os.geteuid() == 0:
         raise ValueError("Expected a supported release and an unprivileged user")
     if sys.version_info < (3, 11):
@@ -148,8 +153,8 @@ def main():
             sources.helper(directory)
             layout.assemble(args.work, directory, runtime, args.size, args.account,
                             auto_login=args.auto_login, ssh=args.ssh, ssh_key=args.ssh_key,
-                            boot_log=args.boot_log, uart_console=args.uart_console,
-                            fan_curve=args.fan_curve)
+                            hdmi_boot=args.hdmi_boot, uart_log=args.uart_log,
+                            uart_console=args.uart_console, fan_curve=args.fan_curve)
 
 
 if __name__ == "__main__":

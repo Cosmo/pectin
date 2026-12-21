@@ -12,9 +12,9 @@ public struct Preparation {
     }
 
     public func assemble(for drive: Drive?, account: String?, autoLogin: Bool = false,
-                         ssh: Bool = false, sshKey: URL? = nil, bootLog: String = "default",
-                         uartConsole: String = "debug", fanCurve: String = "default",
-                         use: (URL) throws -> Void) throws {
+                         ssh: Bool = false, sshKey: URL? = nil, hdmiBoot: String = "logo",
+                         uartLog: String = "brief", uartConsole: String = "debug",
+                         fanCurve: String = "default", use: (URL) throws -> Void) throws {
         let fm = FileManager.default
         let base = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("build/prepare")
         let scratch = base.appendingPathComponent(UUID().uuidString)
@@ -28,7 +28,8 @@ public struct Preparation {
         if autoLogin { arguments.append("--auto-login") }
         if ssh { arguments.append("--ssh") }
         if let sshKey { arguments += ["--ssh-key", sshKey.path] }
-        if bootLog != "default" { arguments += ["--boot-log", bootLog] }
+        if hdmiBoot != "logo" { arguments += ["--hdmi-boot", hdmiBoot] }
+        if uartLog != "brief" { arguments += ["--uart-log", uartLog] }
         if uartConsole != "debug" { arguments += ["--uart-console", uartConsole] }
         if fanCurve != "default" { arguments += ["--fan-curve", fanCurve] }
         try Command.run("/opt/homebrew/bin/python3", arguments)
