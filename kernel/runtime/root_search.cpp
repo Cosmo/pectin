@@ -8,6 +8,7 @@
 #include "header.hpp"
 #include "rp1.hpp"
 #include "freeze_probe.hpp"
+#include "nvram_controller.hpp"
 #include "hdmi_audio_bcm2712.hpp"
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
@@ -46,6 +47,7 @@ void discover_board() {
     // Before the SD driver, which shares the LED's GPIO bank.
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
+    nvram::register_controller();
     sdhci::register_service();
     nvme::register_nvme();
 }

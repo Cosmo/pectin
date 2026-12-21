@@ -329,7 +329,10 @@ def main():
     dt.nodes.get("/device-tree/defaults", {}).pop("force-sep-nonce", None)
     dt.nodes.get("/device-tree/filesystems-props", {}).pop("isc_size", None)
     nv_spec = NVRAMBootSpec(format="chrp-v2", bank_size=0x4000, bank_count=1, common_end=0x2000)
-    dt.put("/device-tree/chosen", "nvram-proxy-data", empty_bank(nv_spec))
+    bank = empty_bank(nv_spec)
+    dt.put("/device-tree/chosen", "nvram-proxy-data", bank)
+    # macOS removes nvram-proxy-data once read; pectin's NVRAM controller starts from this copy.
+    dt.put("/device-tree/chosen", "pectin-nvram-bank", bank)
     dt.put("/device-tree/chosen", "nvram-bank-size", struct.pack("<I", 0x4000))
     dt.put("/device-tree/chosen", "nvram-bank-count", struct.pack("<I", 1))
     dt.put("/device-tree/chosen", "nvram-current-bank", struct.pack("<I", 0))

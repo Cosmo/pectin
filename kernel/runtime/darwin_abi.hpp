@@ -419,6 +419,8 @@ bool kpi_IOService_start(pectin::IOService *self, pectin::IOService *provider);
 void kpi_IOService_registerService(pectin::IOService *self, pectin::IOOptionBits options);
 void kpi_IOService_publishResource(const char *key, pectin::OSObject *value);
 void kpi_IORTC_ctor(pectin::IOService *self, const pectin::OSMetaClass *mc);
+void kpi_IONVRAMController_ctor(pectin::IOService *self, const pectin::OSMetaClass *mc);
+void kpi_IONVRAMController_registerService(pectin::IOService *self, pectin::IOOptionBits options);
 void kpi_IOPolledInterface_ctor(void *self, const pectin::OSMetaClass *mc);
 bool kpi_OSObject_init(void *self);
 bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits options);
@@ -601,6 +603,7 @@ extern const uint64_t kpi_vtable_IOMobileFramebuffer[];
 extern const uint64_t kpi_vtable_IOMobileFramebufferLegacy[];
 extern const uint64_t kpi_vtable_IOEthernetInterface[];
 extern const uint64_t kpi_vtable_IORTC[];
+extern const uint64_t kpi_vtable_IONVRAMController[];
 extern const uint64_t kpi_vtable_IOPolledInterface[];
 extern const pectin::OSMetaClass kpi_gMetaClass_IOService;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
@@ -612,6 +615,7 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebufferLegacy;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOEthernetInterface;
 extern const pectin::OSMetaClass kpi_gMetaClass_IORTC;
+extern const pectin::OSMetaClass kpi_gMetaClass_IONVRAMController;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOPolledInterface;
 
 /* Registry planes and USB camera interfaces */

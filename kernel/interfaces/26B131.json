@@ -222,6 +222,16 @@
         "kSlotPolledSetEncryptionKey": [44, "__ZN17IOPolledInterface16setEncryptionKeyEPKhm"]
       }
     },
+    "__ZTV17IONVRAMController": {
+      "count": 277,
+      "constant": "kVtableSlotsIONVRAMController",
+      "methods": {
+        "kSlotNvramRegisterService": [188, "__ZN17IONVRAMController15registerServiceEj"],
+        "kSlotNvramSync": [272, "__ZN17IONVRAMController4syncEv"],
+        "kSlotNvramRead": [275, "___cxa_pure_virtual"],
+        "kSlotNvramWrite": [276, "___cxa_pure_virtual"]
+      }
+    },
     "__ZTV5IORTC": {
       "count": 288,
       "constant": "kVtableSlotsIORTC",
