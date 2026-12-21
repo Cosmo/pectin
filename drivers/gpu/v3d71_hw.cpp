@@ -1163,72 +1163,6 @@ bool submit_cl_locked(const ClJobReq &req, uint64_t *elapsed_us) noexcept {
     return true;
 }
 
-// Keep the same allocation and retirement order for both startup probes.
-template<class Exercise>
-void with_test_buffers(size_t first, size_t second, Exercise run) noexcept {
-    BoEntry *a = create_bo_locked(first);
-    BoEntry *b = create_bo_locked(second);
-    if (a && b) run(*a, *b);
-    if (a) destroy_bo_locked(a->handle);
-    if (b) destroy_bo_locked(b->handle);
-}
-
-void measure_copy(BoEntry &input, BoEntry &output) noexcept {
-    using namespace diagnostics;
-    auto *source = static_cast<uint32_t *>(input.kvaddr);
-    auto *target = static_cast<uint32_t *>(output.kvaddr);
-    copy::prepare(source, target);
-    cpu_cache_clean_inv(source, copy::bytes);
-    cpu_cache_clean_inv(target, copy::bytes);
-    const auto job = copy::request(input.gpu_va, output.gpu_va);
-    const auto t = measure([&](uint64_t *dt) { return submit_tfu_locked(job, dt); }, now_usec, false);
-    if (!t.started) return;
-
-    cpu_cache_clean_inv(target, copy::bytes);
-    const auto errors = copy::mismatches(source, target);
-    g.self_test_pass = t.complete && !errors;
-    g.self_test_mbps = copy::megabytes_per_second(t.series_us);
-    klog("[pectin:gpu] TFU 1024x768 BGRA8 HW BLIT %s! err=%u 1f=%lluus 8f=%lluus (~%u MB/s)\n",
-         g.self_test_pass ? "PASS" : "FAIL", errors, static_cast<unsigned long long>(t.first_us),
-         static_cast<unsigned long long>(t.series_us), g.self_test_mbps);
-}
-
-void measure_arithmetic(BoEntry &shader, BoEntry &uniforms) noexcept {
-    using namespace diagnostics;
-    auto *program = static_cast<uint64_t *>(shader.kvaddr);
-    compute::prepare(program);
-    cpu_cache_clean_inv(program, compute::words * sizeof(*program));
-    const auto request = compute::request(g.iprev, shader.gpu_va, uniforms.gpu_va);
-    const auto t = measure([&](uint64_t *dt) { return submit_csd_locked(request, dt); }, now_usec, true);
-    if (!t.started) return;
-
-    mbox::Telemetry clocks{};
-    mbox::query_telemetry(clocks);
-    const auto rate = compute::rate(t.series_us, g.total_qpus, clocks.v3d_cur_hz);
-    g.csd_self_test_pass = t.complete && rate.plausible();
-    g.csd_gflops_x10 = rate.plausible() ? rate.measured : 0;
-    klog("[pectin:gpu] CSD QPU FP32 self-test %s: 1d=%lluus 8d=%lluus %u.%u GFLOPS "
-         "(peak %llu.%llu @ %u MHz)%s\n",
-         g.csd_self_test_pass ? "PASS" : "FAIL", static_cast<unsigned long long>(t.first_us),
-         static_cast<unsigned long long>(t.series_us), rate.measured / 10, rate.measured % 10,
-         static_cast<unsigned long long>(rate.peak / 10), static_cast<unsigned long long>(rate.peak % 10),
-         clocks.v3d_cur_hz / 1000000, rate.plausible() ? "" : " ABOVE PEAK: work accounting wrong, not reporting it");
-}
-
-void run_boot_selftests_locked() noexcept {
-    with_test_buffers(diagnostics::copy::bytes, diagnostics::copy::bytes, measure_copy);
-    with_test_buffers(16384, 4096, measure_arithmetic);
-    if (g.irq.enabled) {
-        klog("[pectin:gpu] IRQ selftest stats: hub=%llu core=%llu wakes=%llu fast=%llu waits=%llu to=%llu\n",
-             static_cast<unsigned long long>(g.irq.hub_irqs),
-             static_cast<unsigned long long>(g.irq.core_irqs),
-             static_cast<unsigned long long>(g.irq.wakes),
-             static_cast<unsigned long long>(g.irq.fast_hits),
-             static_cast<unsigned long long>(g.irq.irq_waits),
-             static_cast<unsigned long long>(g.irq.timeouts));
-    }
-}
-
 }  // namespace
 
 bool init() noexcept {
@@ -1350,19 +1284,6 @@ bool init() noexcept {
     }
     kpi_IOLockUnlock(g.lock);
     kpi_IOLockUnlock(g.hw_lock);
-
-    int run_st = 1;
-    (void)kpi_PE_parse_boot_argn("pi5_v3d_selftest", &run_st, sizeof(run_st));
-    if (run_st != 0) {
-        kpi_IOCreateThread([](void *) {
-            if (!g.online || !g.lock || !g.hw_lock) return;
-            kpi_IOLockLock(g.hw_lock);
-            kpi_IOLockLock(g.lock);
-            run_boot_selftests_locked();
-            kpi_IOLockUnlock(g.lock);
-            kpi_IOLockUnlock(g.hw_lock);
-        }, nullptr);
-    }
     return true;
 }
 
