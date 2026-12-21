@@ -20,21 +20,23 @@ IOLock *write_lock{};
 Clock<Firmware> clock{};
 unsigned rejected{};
 
-// kern.monotonicclock_usecs comes from Apple's clock driver, which counts
-// mach_absolute_time from its own base. One sample pins that base.
+// timed reads the calendar as kern.monotonicclock_usecs plus the offset in
+// kern.monotoniclock_offset_usecs, and takes a monotonic clock that went back
+// for a reset. Apple's PL031 driver counts from zero at every boot, so this
+// clock starts at the DA9091 time instead, like a Mac's clock that keeps
+// counting across restarts. Both count mach_continuous_time.
 struct Monotonic {
-    uint64_t usecs{};
-    uint64_t uptime{};
+    uint64_t base_usecs{};
+    uint64_t start{};
 } monotonic{};
 bool has_monotonic{};
 int64_t calendar_offset{};
-SysctlOid offset_oid{};
+SysctlOid seconds_oid{}, usecs_oid{}, offset_oid{};
 
 uint64_t monotonic_usecs() noexcept {
-    uint64_t now = 0, ns = 0;
-    kpi_clock_get_uptime(&now);
-    kpi_absolutetime_to_nanoseconds(now - monotonic.uptime, &ns);
-    return monotonic.usecs + ns / 1000u;
+    uint64_t ns = 0;
+    kpi_absolutetime_to_nanoseconds(kpi_mach_continuous_time() - monotonic.start, &ns);
+    return monotonic.base_usecs + ns / 1000u;
 }
 
 void publish_time(IOService *target, Sample value) noexcept {
@@ -125,32 +127,58 @@ int offset_handler(SysctlOid *oid, void *, int, SysctlReq *req) noexcept {
     return 0;
 }
 
-// Apple's driver lets any user write it, as timed does not run as root.
-void register_offset(const Sample &time) noexcept {
-    int64_t existing = 0;
-    size_t size = sizeof existing;
-    if (!kpi_kernel_sysctlbyname("kern.monotoniclock_offset_usecs", &existing, &size, nullptr, 0))
+int seconds_handler(SysctlOid *oid, void *, int, SysctlReq *req) noexcept {
+    uint64_t seconds = monotonic_usecs() / offset::kUsecPerSec;
+    return kpi_sysctl_handle_opaque(oid, &seconds, sizeof seconds, req);
+}
+
+// A caller with room for both also gets the mach_absolute_time of the reading.
+int usecs_handler(SysctlOid *oid, void *, int, SysctlReq *req) noexcept {
+    uint64_t sample[2] = {monotonic_usecs(), kpi_mach_absolute_time()};
+    const size_t size = req->oldlen > sizeof sample[0] ? sizeof sample : sizeof sample[0];
+    return kpi_sysctl_handle_opaque(oid, sample, static_cast<int>(size), req);
+}
+
+void define(SysctlOid &oid, const char *name, int kind, SysctlHandler handler, const char *format,
+            const char *description) noexcept {
+    oid.parent = kpi_sysctl__kern_children;
+    oid.number = kSysctlAutoNumber;
+    oid.kind = kind | kSysctlKernel | kSysctlVersion2;
+    oid.name = name;
+    oid.handler = handler;
+    oid.format = format;
+    oid.description = description;
+    oid.version = kSysctlOidVersion;
+}
+
+// Takes the monotonic clock over from Apple's PL031 driver. Apple's virtual
+// platform clock offers the offset itself, and then it stays in charge. Like
+// in Apple's driver any user may write the offset: timed does not run as root.
+void register_calendar(const Sample &time) noexcept {
+    uint64_t current = 0;
+    size_t size = sizeof current;
+    if (!kpi_kernel_sysctlbyname("kern.monotoniclock_offset_usecs", &current, &size, nullptr, 0))
         return;
-    uint64_t pair[2]{};
-    size = sizeof pair;
-    if (kpi_kernel_sysctlbyname("kern.monotonicclock_usecs", pair, &size, nullptr, 0) ||
-        size != sizeof pair) {
-        klog("[pectin:rtc] no monotonic clock, calendar offset not offered\n");
+    size = sizeof current;
+    if (kpi_kernel_sysctlbyname("kern.monotonicclock_usecs", &current, &size, nullptr, 0)) {
+        klog("[pectin:rtc] no PL031 monotonic clock, calendar offset not offered\n");
         return;
     }
-    monotonic = {pair[0], pair[1]};
+    monotonic.start = kpi_mach_continuous_time();
+    monotonic.base_usecs = time.valid() ? time.seconds() * offset::kUsecPerSec : current;
     has_monotonic = true;
-    if (time.valid()) calendar_offset = offset::from_calendar(time.seconds(), 0, monotonic_usecs());
 
-    offset_oid.parent = kpi_sysctl__kern_children;
-    offset_oid.number = kSysctlAutoNumber;
-    offset_oid.kind = kSysctlTypeQuad | kSysctlRead | kSysctlWrite | kSysctlAnybody |
-                      kSysctlKernel | kSysctlVersion2;
-    offset_oid.name = "monotoniclock_offset_usecs";
-    offset_oid.handler = offset_handler;
-    offset_oid.format = "Q";
-    offset_oid.description = "calendar time offset";
-    offset_oid.version = kSysctlOidVersion;
+    kpi_sysctl_unregister_oid(&kpi_pl031_sysctl_monotonicclock);
+    kpi_sysctl_unregister_oid(&kpi_pl031_sysctl_monotonicclock_usecs);
+    define(seconds_oid, "monotonicclock", kSysctlTypeInt | kSysctlRead, seconds_handler, "IU",
+           "elapsed time");
+    define(usecs_oid, "monotonicclock_usecs", kSysctlTypeQuad | kSysctlRead, usecs_handler, "Q",
+           "elapsed time");
+    define(offset_oid, "monotoniclock_offset_usecs",
+           kSysctlTypeQuad | kSysctlRead | kSysctlWrite | kSysctlAnybody, offset_handler, "Q",
+           "calendar time offset");
+    kpi_sysctl_register_oid(&seconds_oid);
+    kpi_sysctl_register_oid(&usecs_oid);
     kpi_sysctl_register_oid(&offset_oid);
 }
 
@@ -242,7 +270,7 @@ bool register_rtc() noexcept {
     char status[64]{};
     format_battery_summary(initial.battery, status, sizeof status);
     klog("[pectin:rtc] DA9091 clock %u seconds, %s\n", initial.time.seconds(), status);
-    register_offset(initial.time);
+    register_calendar(initial.time);
     if (initial.time.valid()) kpi_clock_initialize_calendar();
     return true;
 }

@@ -5,6 +5,12 @@
     "kpi_clock_initialize_calendar": ["__TEXT_EXEC", "0xfffffe0009f1e070"],
     "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"]
   },
+  "sysctls": {
+    "kpi_pl031_sysctl_monotonicclock": ["0xfffffe000ad14950", "monotonicclock",
+      "__ZN13ApplePL031RTC21_sysctlSecondsHandlerEP10sysctl_oidPviP10sysctl_req"],
+    "kpi_pl031_sysctl_monotonicclock_usecs": ["0xfffffe000ad149a0", "monotonicclock_usecs",
+      "__ZN13ApplePL031RTC26_sysctlMicrosecondsHandlerEP10sysctl_oidPviP10sysctl_req"]
+  },
   "tables": {
     "__ZTV25IOGeneralMemoryDescriptor": {
       "count": 77,

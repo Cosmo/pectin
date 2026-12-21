@@ -297,6 +297,7 @@ struct SysctlOid {
 static_assert(sizeof(SysctlOid) == 80 && offsetof(SysctlReq, newptr) == 0x30);
 
 inline constexpr int kSysctlAutoNumber = -1;
+inline constexpr int kSysctlTypeInt    = 2;
 inline constexpr int kSysctlTypeQuad   = 4;
 inline constexpr int kSysctlRead       = static_cast<int>(0x80000000u);
 inline constexpr int kSysctlWrite      = 0x40000000;
@@ -315,8 +316,15 @@ void kpi_IODelay(unsigned int microseconds);
 void kpi_IOSleep(unsigned int milliseconds);
 int kpi_kernel_sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp, size_t newlen);
 void kpi_sysctl_register_oid(pectin::SysctlOid *oid);
+void kpi_sysctl_unregister_oid(pectin::SysctlOid *oid);
 int kpi_sysctl_handle_quad(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+int kpi_sysctl_handle_opaque(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
 extern char kpi_sysctl__kern_children[];
+/* Apple's PL031 clock driver: kern.monotonicclock and kern.monotonicclock_usecs. */
+extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock;
+extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock_usecs;
+uint64_t kpi_mach_absolute_time(void);
+uint64_t kpi_mach_continuous_time(void);
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);

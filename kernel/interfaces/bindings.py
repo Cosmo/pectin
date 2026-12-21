@@ -20,6 +20,10 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_kernel_sysctlbyname", "_kernel_sysctlbyname"),
     ("kpi_sysctl_register_oid", "_sysctl_register_oid"),
     ("kpi_sysctl_handle_quad", "_sysctl_handle_quad"),
+    ("kpi_sysctl_handle_opaque", "_sysctl_handle_opaque"),
+    ("kpi_sysctl_unregister_oid", "_sysctl_unregister_oid"),
+    ("kpi_mach_absolute_time", "_mach_absolute_time"),
+    ("kpi_mach_continuous_time", "_mach_continuous_time"),
     ("kpi_sysctl__kern_children", "_sysctl__kern_children"),
     ("kpi_ml_io_map", "_ml_io_map"),
     ("kpi_IOMallocData", "_IOMallocData"),
@@ -457,8 +461,7 @@ def vtable_slots(raw: bytes, base_addr: int, max_slots: int | None = None) -> li
         word, = struct.unpack_from("<Q", raw, offset + va - start)
         if not word:
             return entries
-        # Kernel-cache chained pointers store a 30-bit image-relative target.
-        entries.append(word if word >= 0xfffffe0000000000 else VIRT_BASE + (word & 0x3fffffff))
+        entries.append(chained_target(word))
     if len(entries) != max_slots:
         raise ValueError(f"No terminator in segment for vtable {base_addr:#x}")
     return entries
@@ -491,10 +494,39 @@ def check_tables(raw, symbols, tables):
                 raise ValueError(f"{owner}[{index}] ({name}) does not resolve to {method}")
 
 
+def chained_target(word: int) -> int:
+    # Kernel-cache chained pointers store a 30-bit image-relative target.
+    return word if word >= 0xfffffe0000000000 else VIRT_BASE + (word & 0x3fffffff)
+
+
+def c_string(raw, spans, address):
+    offset = file_offset_for(spans, address)
+    if offset is None:
+        raise ValueError(f"Unmapped string {address:#x}")
+    return raw[offset:raw.index(b"\0", offset)].decode("ascii")
+
+
+def check_sysctls(raw, symbols, spans, sysctls):
+    """Each entry is a static sysctl_oid in a kext: its name and handler must match."""
+    addresses = {}
+    for name, (value, oid_name, handler) in sysctls.items():
+        address = int(value, 16)
+        offset = file_offset_for(spans, address)
+        if offset is None or offset + 80 > len(raw):
+            raise ValueError(f"{name}: unmapped sysctl at {address:#x}")
+        name_ptr, handler_ptr = struct.unpack_from("<QQ", raw, offset + 0x28)
+        if c_string(raw, spans, chained_target(name_ptr)) != oid_name:
+            raise ValueError(f"{name}: sysctl at {address:#x} is not {oid_name}")
+        if chained_target(handler_ptr) != symbols[handler]:
+            raise ValueError(f"{name}: sysctl at {address:#x} is not handled by {handler}")
+        addresses[name] = address
+    return addresses
+
+
 def link_addresses(path):
     if path is None:
         # Distinct dummy addresses keep the compile-only link useful.
-        keys = [name for name, _ in REQUIRED_KPIS] + list(PROFILE["private"])
+        keys = [name for name, _ in REQUIRED_KPIS] + list(PROFILE["private"]) + list(PROFILE["sysctls"])
         return {key: 0xfffffe0007100000 + n * 256 for n, key in enumerate(keys)}
 
     raw = verified_image(path)
@@ -507,6 +539,7 @@ def link_addresses(path):
         if not any(label == segment and begin <= address < end for label, begin, end, _ in spans):
             raise ValueError(f"{name} outside {segment}")
         addresses[name] = address
+    addresses.update(check_sysctls(raw, symbols, spans, PROFILE["sysctls"]))
     return addresses
 
 
