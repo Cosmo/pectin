@@ -68,6 +68,8 @@ BRANCH_PATCHES = (
     BranchPatch("__ZN12IODMACommand7prepareEyybb", (PACIBSP,), "pectin_apple_usb_prepare_hook"),
     BranchPatch("__ZN12IODMACommand8completeEbb", (LDR_W8_X0_104,), "pectin_apple_usb_complete_hook"),
     BranchPatch("__ZN15AppleUSBXHCIPCI5startEP9IOService", (BTI_C, PACIBSP), "pectin_apple_usb_xhcipci_start_hook"),
+    BranchPatch("__ZN12AppleUSBXHCI17interruptOccurredEP22IOInterruptEventSourcei", (BTI_C, PACIBSP),
+                "pectin_apple_usb_interrupt_hook"),
     BranchPatch(PERFORM_OPERATION, (PACIBSP,), "pectin_apple_usb_perfop_hook"),
     # AppleUSBXHCITDPool::getTD obtains TRB addresses through this virtual method.
     BranchPatch("__ZN37AppleUSBHostDMABufferMemoryDescriptor18getPhysicalSegmentEyPyj", (BTI_C,),

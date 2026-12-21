@@ -1,6 +1,6 @@
 # Apple USB on RP1
 
-Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each controller appears as a PCI device. The [interrupt router](../platform/bcm2712/rp1_msi.cpp) combines [all event ring signals](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/include/dt-bindings/mfd/rp1.h#L131-L140) for each controller into one interrupt for the driver.
+Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each controller appears as a PCI device. The [interrupt router](../platform/bcm2712/rp1_msi.cpp) combines [all event ring signals](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/include/dt-bindings/mfd/rp1.h#L131-L140) for each controller into one level-triggered MSI-X vector and re-arms RP1 `IACK` after `AppleUSBXHCI::interruptOccurred` drains the event rings.
 
 ## USB startup
 

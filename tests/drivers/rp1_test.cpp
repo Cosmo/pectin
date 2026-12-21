@@ -99,6 +99,16 @@ static void check_interrupts() {
     assert(mip.rd32(0x20) == 0x80000021 && mip.rd32(0x30) == 0x10);
     assert(mip.rd32(0x40) == ~0x80000021u && mip.rd32(0x50) == ~0x10u);
     assert(mip.rd32(0x60) == 0x80000021 && mip.rd32(0x70) == 0x10);
+    // Multi-line level routing (DWC3 xHCI interrupters) enables IACK on every line.
+    Registers ltable, lapbs, lmip;
+    for (unsigned i = 0; i < 64; ++i) ltable.wr32(i * 16 + 12, 1);
+    lmip.wr32(0x40, ~0u);
+    lmip.wr32(0x50, ~0u);
+    assert(program(ltable, lapbs, lmip, 64, usb0, usb0, Trigger::level, usbLines));
+    for (unsigned line = usb0; line < usb0 + usbLines; ++line) {
+        assert(ltable.rd32(16 * line + 8) == usb0 && ltable.rd32(16 * line + 12) == 0);
+        assert(lapbs.rd32(0xc08 + 4 * line) == 0 && lapbs.rd32(0x808 + 4 * line) == 9);
+    }
     assert(!program(table, apbs, mip, 64, usb0, 1, Trigger::edge));
     assert(!program(table, apbs, mip, 36, 36, 36, Trigger::edge));
     assert(!program(table, apbs, mip, 64, 1, 64, Trigger::edge));
