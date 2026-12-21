@@ -43,9 +43,10 @@ bool get_port_info(uint32_t port, CamPortStatus &out) noexcept;
 bool start_capture(uint32_t port, uint32_t mode_idx = 0u, bool test_pattern = false) noexcept;
 bool stop_capture(uint32_t port) noexcept;
 
-/* Poll CSI-2 status once, advance ping-pong ring if FE occurred, and return
- * pointer + byte size of the latest completed raw CSI-2 frame buffer. */
-bool poll_completed_frame(uint32_t port, const uint8_t *&out_va, uint32_t &out_stride,
+/* Wait until a new raw CSI-2 frame completes (seq != prev_seq) or deadline_us expires.
+ * Driven by the RP1 CSI-2 MSI-X frame-end interrupt when available. */
+bool wait_completed_frame(uint32_t port, uint64_t prev_seq, uint64_t deadline_us,
+                          const uint8_t *&out_va, uint32_t &out_stride,
                           uint32_t &out_w, uint32_t &out_h, uint64_t &out_seq) noexcept;
 
 /* Sensor exposure (coarse lines) and analog gain (8.8 fixed point, 256 = 1.0x). */

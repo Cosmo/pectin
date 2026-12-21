@@ -400,16 +400,12 @@ void produce_next_yuy2_frame(UvcCamSlot &slot) noexcept {
     bool got_live = false;
 
     const uint64_t deadline_us = (last_us > 0ULL) ? (last_us + 33333ULL) : (now_usec() + 10000ULL);
-    while (true) {
-        if (csi_on && pectin::cam::poll_completed_frame(cam_port, raw_va, raw_stride, raw_w, raw_h, raw_seq)) {
-            if (raw_va && raw_seq != prev_seq && raw_w >= 640u && raw_h >= 360u) {
-                got_live = true;
-                break;
-            }
-        }
+    if (csi_on && pectin::cam::wait_completed_frame(cam_port, prev_seq, deadline_us,
+                                                    raw_va, raw_stride, raw_w, raw_h, raw_seq)) {
+        if (raw_va && raw_seq != prev_seq && raw_w >= 640u && raw_h >= 360u) got_live = true;
+    } else if (!csi_on) {
         const uint64_t now = now_usec();
-        if (now >= deadline_us) break;
-        kpi_IOSleep(2u);
+        if (now < deadline_us) kpi_IOSleep(static_cast<uint32_t>((deadline_us - now + 999ULL) / 1000ULL));
     }
 
     IspStats stats{};
