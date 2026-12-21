@@ -454,22 +454,18 @@ void uvc_stream_pump_thread(void *arg) noexcept {
         bool need_new_frame = false;
         {
             platform::ScopedIoLock guard(slot->lock);
+            // Sleep until a Bulk IN request is queued or the controller stops.
+            while (!slot->pump_stop && slot->q_count == 0u)
+                kpi_IOLockSleep(slot->lock, &slot->q_count, kThreadUnint);
             if (slot->pump_stop) {
                 slot->pump_running = false;
                 return;
             }
-            if (slot->q_count > 0u) {
-                req = slot->bulk_q[slot->q_head];
-                slot->bulk_q[slot->q_head] = nullptr;
-                slot->q_head = (slot->q_head + 1u) % kMaxBulkQueue;
-                --slot->q_count;
-                need_new_frame = (slot->framer.frame_offset == 0u);
-            }
-        }
-
-        if (!req) {
-            kpi_IOSleep(2u);
-            continue;
+            req = slot->bulk_q[slot->q_head];
+            slot->bulk_q[slot->q_head] = nullptr;
+            slot->q_head = (slot->q_head + 1u) % kMaxBulkQueue;
+            --slot->q_count;
+            need_new_frame = (slot->framer.frame_offset == 0u);
         }
 
         if (need_new_frame) {
@@ -703,6 +699,7 @@ IOReturn hc_io_gated(AppleUSBHostController *, AppleUSBHostRequest *req) noexcep
             slot->bulk_q[slot->q_tail] = req;
             slot->q_tail = (slot->q_tail + 1u) % kMaxBulkQueue;
             ++slot->q_count;
+            kpi_IOLockWakeup(slot->lock, &slot->q_count, true);
             if (!slot->pump_running) {
                 slot->pump_running = true;
                 slot->pump_stop = false;
@@ -940,6 +937,7 @@ void hc_free(AppleUSBHostController *self) noexcept {
         for (uint32_t i = 0; i < g_uvc->slot_count; ++i) {
             platform::ScopedIoLock guard(g_uvc->slots[i].lock);
             g_uvc->slots[i].pump_stop = true;
+            kpi_IOLockWakeup(g_uvc->slots[i].lock, &g_uvc->slots[i].q_count, true);
             stop_slot_stream_locked(g_uvc->slots[i]);
         }
     }
