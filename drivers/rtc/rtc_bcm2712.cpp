@@ -21,10 +21,11 @@ Clock<Firmware> clock{};
 unsigned rejected{};
 
 // timed reads the calendar as kern.monotonicclock_usecs plus the offset in
-// kern.monotoniclock_offset_usecs, and takes a monotonic clock that went back
-// for a reset. Apple's PL031 driver counts from zero at every boot, so this
-// clock starts at the DA9091 time instead, like a Mac's clock that keeps
-// counting across restarts. Both count mach_continuous_time.
+// kern.monotoniclock_offset_usecs. It takes a monotonic clock that went back,
+// or a zero offset, for a reset. Apple's PL031 driver counts from zero at every
+// boot, so this clock counts from 2024 by the DA9091 instead, like a Mac's clock
+// that keeps counting across restarts. Both count mach_continuous_time.
+constexpr uint64_t clock_epoch_usecs = uint64_t{kMinValidEpoch} * offset::kUsecPerSec;
 struct Monotonic {
     uint64_t base_usecs{};
     uint64_t start{};
@@ -165,7 +166,12 @@ void register_calendar(const Sample &time) noexcept {
         return;
     }
     monotonic.start = kpi_mach_continuous_time();
-    monotonic.base_usecs = time.valid() ? time.seconds() * offset::kUsecPerSec : current;
+    if (time.valid()) {
+        monotonic.base_usecs = time.seconds() * offset::kUsecPerSec - clock_epoch_usecs;
+        calendar_offset = static_cast<int64_t>(clock_epoch_usecs);
+    } else {
+        monotonic.base_usecs = current;
+    }
     has_monotonic = true;
 
     kpi_sysctl_unregister_oid(&kpi_pl031_sysctl_monotonicclock);
