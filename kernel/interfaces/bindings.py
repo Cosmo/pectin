@@ -84,6 +84,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_alloc", "__ZNK9IOService9MetaClass5allocEv"),
     ("kpi_IOStateReporter_with", "__ZN15IOStateReporter4withEP9IOServicetiy"),
     ("kpi_IOStateReporter_setChannelState", "__ZN15IOStateReporter15setChannelStateEyy"),
+    ("kpi_IOSimpleReporter_with", "__ZN16IOSimpleReporter4withEP9IOServicety"),
+    ("kpi_IOSimpleReporter_setValue", "__ZN16IOSimpleReporter8setValueEyx"),
     ("kpi_IOReporter_addChannel", "__ZN10IOReporter10addChannelEyPKc"),
     ("kpi_IOReporter_configureReport", "__ZN10IOReporter15configureReportEP19IOReportChannelListjPvS2_"),
     ("kpi_IOReporter_updateReport", "__ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_"),

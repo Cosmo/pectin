@@ -51,6 +51,121 @@ inline task_t &client_task(void *self) noexcept {
 using DtorFn = void (*)(void *);
 DtorFn g_uc_base_dtor = nullptr;
 
+struct SimpleReporter;
+extern "C" {
+SimpleReporter *kpi_IOSimpleReporter_with(IOService *, uint16_t, uint64_t);
+IOReturn kpi_IOSimpleReporter_setValue(SimpleReporter *, uint64_t, int64_t);
+IOReturn kpi_IOReporter_addChannel(SimpleReporter *, uint64_t, const char *);
+IOReturn kpi_IOReportLegend_addReporterLegend(IOService *, SimpleReporter *, const char *, const char *);
+IOReturn kpi_IOReporter_configureReport(SimpleReporter *, void *, uint32_t, void *, void *);
+IOReturn kpi_IOReporter_updateReport(SimpleReporter *, void *, uint32_t, void *, void *);
+}
+
+inline constexpr uint64_t kSwapChannelId = 0x494f4d4642553030ULL; // IOMFBU00
+inline constexpr uint16_t kSwapCategory  = 0x0002u;               // kIOReportCategoryPeripheral
+inline constexpr uint64_t kSwapUnit      = 0x6400000000000000ULL; // kIOReportUnitEvents
+SimpleReporter *g_swap_reporter = nullptr;
+
+IOReturn svc_configureReport(IOService *, void *list, uint32_t action, void *result,
+                             void *destination) noexcept {
+    auto *r = __atomic_load_n(&g_swap_reporter, __ATOMIC_ACQUIRE);
+    return r ? kpi_IOReporter_configureReport(r, list, action, result, destination)
+             : kIOReturnUnsupported;
+}
+
+IOReturn svc_updateReport(IOService *, void *list, uint32_t action, void *result,
+                          void *destination) noexcept {
+    auto *r = __atomic_load_n(&g_swap_reporter, __ATOMIC_ACQUIRE);
+    if (!r) return kIOReturnUnsupported;
+    const auto stats = display::primary_scanout_stats();
+    kpi_IOSimpleReporter_setValue(r, kSwapChannelId, static_cast<int64_t>(stats.confirmed));
+    return kpi_IOReporter_updateReport(r, list, action, result, destination);
+}
+
+inline constexpr uint32_t kMaxTrackedClients = 64u;
+struct ClientUsage {
+    IOService *svc;
+    uintptr_t owner;
+    uint64_t gpu_ns;
+    uint64_t last_ns;
+    bool dirty;
+};
+IOLock *g_client_lock = nullptr;
+ClientUsage *g_client_usage = nullptr;
+
+void track_client_add(void *self) noexcept {
+    if (!g_client_lock || !g_client_usage) return;
+    const uintptr_t owner = reinterpret_cast<uintptr_t>(self);
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        if (!g_client_usage[i].owner) {
+            g_client_usage[i] = {static_cast<IOService *>(self), owner, 0ULL, 0ULL, true};
+            break;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
+}
+
+void track_client_remove(void *self) noexcept {
+    if (!g_client_lock || !g_client_usage) return;
+    const uintptr_t owner = reinterpret_cast<uintptr_t>(self);
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        if (g_client_usage[i].owner == owner) {
+            g_client_usage[i] = {};
+            break;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
+}
+
+void publish_client_usage() noexcept {
+    if (!g_client_lock || !g_client_usage) return;
+    struct Snapshot {
+        IOService *svc;
+        uint64_t gpu_ns;
+        uint64_t last_ns;
+    };
+    Snapshot batch[kMaxTrackedClients];
+    uint32_t count = 0u;
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        auto &e = g_client_usage[i];
+        if (e.owner && e.dirty) {
+            kpi_OSObject_retain(reinterpret_cast<const OSObject *>(e.svc));
+            batch[count++] = {e.svc, e.gpu_ns, e.last_ns};
+            e.dirty = false;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (OSArray *arr = kpi_OSArray_withCapacity(1u)) {
+            if (batch[i].gpu_ns > 0ULL) {
+                if (OSDictionary *entry = kpi_OSDictionary_withCapacity(3u)) {
+                    if (OSObject *api = kpi_OSString_withCString("Metal")) {
+                        kpi_OSDictionary_setObject(entry, "API", api);
+                        kpi_OSObject_release(api);
+                    }
+                    if (OSObject *n = kpi_OSNumber_withNumber(batch[i].last_ns, 64u)) {
+                        kpi_OSDictionary_setObject(entry, "lastSubmittedTime", n);
+                        kpi_OSObject_release(n);
+                    }
+                    if (OSObject *n = kpi_OSNumber_withNumber(batch[i].gpu_ns, 64u)) {
+                        kpi_OSDictionary_setObject(entry, "accumulatedGPUTime", n);
+                        kpi_OSObject_release(n);
+                    }
+                    kpi_OSArray_setObject(arr, reinterpret_cast<OSObject *>(entry));
+                    kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+                }
+            }
+            kpi_IORegistryEntry_setPropObj(batch[i].svc, "AppUsage",
+                                           reinterpret_cast<OSObject *>(arr));
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(arr));
+        }
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(batch[i].svc));
+    }
+}
+
 const OSMetaClass *sgx_getMetaClass(const void *) noexcept { return profilerNode.type.as_meta(); }
 
 /* =========================================================================
@@ -74,6 +189,7 @@ void uc_release_bos(void *self, const char *why) noexcept {
 }
 
 void uc_dtor_d1(void *self) noexcept {
+    track_client_remove(self);
     uc_release_bos(self, "dtor");
     if (g_uc_base_dtor) g_uc_base_dtor(self);
 }
@@ -87,10 +203,12 @@ bool uc_initWithTask4(void *self, task_t task, void *security, uint32_t type,
                       OSDictionary *props) noexcept {
     if (!kpi_IOUserClient_initWithTask4(self, task, security, type, props)) return false;
     client_task(self) = task;
+    track_client_add(self);
     return true;
 }
 
 IOReturn uc_clientClose(void *self) noexcept {
+    track_client_remove(self);
     uc_release_bos(self, "clientClose");
     kpi_IOService_terminate(static_cast<IOService *>(self), 0u);
     return kIOReturnSuccess;
@@ -513,6 +631,12 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
 
 IOService *publish_accelerator() noexcept {
     (void)hevc::service::init();
+    if (!g_client_lock) g_client_lock = kpi_IOLockAlloc();
+    if (!g_client_usage) {
+        constexpr size_t bytes = sizeof(ClientUsage) * kMaxTrackedClients;
+        g_client_usage = static_cast<ClientUsage *>(kpi_IOMallocData(bytes));
+        if (g_client_usage) mem_zero(g_client_usage, bytes);
+    }
     const auto base = accelerator_base();
     bool hasNode = false;
     if (!define_classes(base.meta, hasNode)) return nullptr;
@@ -520,6 +644,8 @@ IOService *publish_accelerator() noexcept {
         permanent_methods(m, svc_getMetaClass);
         set_vslot(m, kpi::kSlotNewUserClient4, svc_newUserClient4);
         set_vslot(m, kpi::kSlotNewUserClient5, svc_newUserClient5);
+        set_vslot(m, kpi::kSlotConfigureReport, svc_configureReport);
+        set_vslot(m, kpi::kSlotUpdateReport, svc_updateReport);
     })) return nullptr;
     auto *svc = accelerator.create(base.construct);
     if (!svc || !kpi_IOService_init(svc, nullptr)) return nullptr;
@@ -529,7 +655,19 @@ IOService *publish_accelerator() noexcept {
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
-    return publish_node(svc, parent) ? svc : nullptr;
+    if (!kpi_IOService_attach(svc, parent)) return nullptr;
+    if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
+    if (SimpleReporter *r = kpi_IOSimpleReporter_with(svc, kSwapCategory, kSwapUnit)) {
+        if (kpi_IOReporter_addChannel(r, kSwapChannelId, "subframes(0)") == kIOReturnSuccess &&
+            kpi_IOSimpleReporter_setValue(r, kSwapChannelId, 0) == kIOReturnSuccess &&
+            kpi_IOReportLegend_addReporterLegend(svc, r, "DCP", "swap") == kIOReturnSuccess) {
+            __atomic_store_n(&g_swap_reporter, r, __ATOMIC_RELEASE);
+        } else {
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(r));
+        }
+    }
+    kpi_IOService_registerService(svc, 0);
+    return svc;
 }
 
 } // namespace
@@ -620,7 +758,7 @@ void update_perf_stats() noexcept {
     const uint64_t til_pct = pct(d_cl + d_tfu);
 
     const auto display_stats = display::primary_scanout_stats();
-    OSDictionary *dict = kpi_OSDictionary_withCapacity(33u);
+    OSDictionary *dict = kpi_OSDictionary_withCapacity(36u);
     if (!dict) return;
     auto put_u64 = [dict](const char *key, uint64_t val) noexcept {
         if (OSObject *n = kpi_OSNumber_withNumber(val, 64u)) {
@@ -631,6 +769,10 @@ void update_perf_stats() noexcept {
     put_u64("Device Utilization %", dev_pct);
     put_u64("Renderer Utilization %", ren_pct);
     put_u64("Tiler Utilization %", til_pct);
+    mbox::Telemetry tel{};
+    mbox::query_telemetry(tel);
+    if (tel.temp_millic) put_u64("Temperature(C)", tel.temp_millic / 1000u);
+    if (tel.v3d_cur_hz) put_u64("Core Clock(MHz)", tel.v3d_cur_hz / 1000000u);
     put_u64("In use system memory", cur.alloc_bytes);
     put_u64("Alloc system memory", cur.alloc_bytes);
     put_u64("In use system memory (driver)", cur.alloc_bytes);
@@ -669,6 +811,24 @@ void update_perf_stats() noexcept {
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));
+    publish_client_usage();
+}
+
+void account_gpu_time(uintptr_t owner, uint64_t busy_us) noexcept {
+    if (!owner || !busy_us || !g_client_lock || !g_client_usage) return;
+    const uint64_t now_ns = now_usec() * 1000ULL;
+    const uint64_t busy_ns = busy_us * 1000ULL;
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        auto &e = g_client_usage[i];
+        if (e.owner == owner) {
+            e.gpu_ns += busy_ns;
+            e.last_ns = now_ns;
+            e.dirty = true;
+            break;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
 }
 
 }  // namespace pectin::v3d_svc

@@ -15,6 +15,9 @@ namespace pectin::display {
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 bool owns_dual_presentation(uintptr_t owner) noexcept;
 }
+namespace pectin::v3d_svc {
+void account_gpu_time(uintptr_t owner, uint64_t busy_us) noexcept;
+}
 
 namespace pectin::v3d {
 
@@ -1708,7 +1711,12 @@ bool submit_tfu(const TfuJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noe
                        job_buffer(owner, req.ioa, 16, true);
     if (valid) direct_begin_locked(owner);
     kpi_IOLockUnlock(g.lock);
-    const bool ok = valid && submit_tfu_locked(req, elapsed_us);
+    uint64_t dt = 0;
+    const bool ok = valid && submit_tfu_locked(req, &dt);
+    if (ok) {
+        if (elapsed_us) *elapsed_us = dt;
+        v3d_svc::account_gpu_time(owner, dt);
+    }
     if (valid) direct_end();
     bool to_fb = false;
     uint64_t presents = 0ULL, gap_us = 0ULL;
@@ -1760,7 +1768,12 @@ bool submit_cl(const ClJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noexc
     const bool valid = validate_cl_job_locked(req, owner);
     if (valid) direct_begin_locked(owner);
     kpi_IOLockUnlock(g.lock);
-    const bool ok = valid && submit_cl_locked(req, elapsed_us);
+    uint64_t dt = 0;
+    const bool ok = valid && submit_cl_locked(req, &dt);
+    if (ok) {
+        if (elapsed_us) *elapsed_us = dt;
+        v3d_svc::account_gpu_time(owner, dt);
+    }
     if (valid) direct_end();
     kpi_IOLockUnlock(g.hw_lock);
     /* One line per failed job (first 64), with the job's addresses, so a user-space
@@ -1811,7 +1824,12 @@ bool submit_cl_batch(const ClBatchReq &req, uintptr_t owner, uint64_t *elapsed_u
     }
     direct_begin_locked(owner);
     kpi_IOLockUnlock(g.lock);
-    const bool ok = submit_cl_locked(req.cl, elapsed_us);
+    uint64_t dt = 0;
+    const bool ok = submit_cl_locked(req.cl, &dt);
+    if (ok) {
+        if (elapsed_us) *elapsed_us = dt;
+        v3d_svc::account_gpu_time(owner, dt);
+    }
     direct_end();
     if (ok && req.post_sync_count) {
         kpi_IOLockLock(g.lock);
@@ -1843,7 +1861,12 @@ bool submit_csd(const CsdJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noe
     if (ok) direct_begin_locked(owner);
     kpi_IOLockUnlock(g.lock);
     if (ok) {
-        ok = submit_csd_locked(req, elapsed_us);
+        uint64_t dt = 0;
+        ok = submit_csd_locked(req, &dt);
+        if (ok) {
+            if (elapsed_us) *elapsed_us = dt;
+            v3d_svc::account_gpu_time(owner, dt);
+        }
         direct_end();
     }
     kpi_IOLockUnlock(g.hw_lock);
@@ -2122,6 +2145,7 @@ void worker_thread(void *) noexcept {
             if (job.type == kJobTfu || job.type == kJobCsd) {
                 uint64_t dt = 0;
                 ok = job.type == kJobTfu ? submit_tfu_locked(job.tfu, &dt) : submit_csd_locked(job.csd, &dt);
+                if (ok) v3d_svc::account_gpu_time(job.owner, dt);
             } else {
                 /* a binning that ran ahead and failed was followed by a reset already */
                 bool did_reset = !cur_bcl.ok;
@@ -2309,7 +2333,9 @@ void worker_thread(void *) noexcept {
                 retire_tiles(cur_bcl, idle);
                 if (ok) {
                     g.cl_jobs++;
-                    __atomic_add_fetch(&g.busy_cl_us, cur_bcl.busy_us + render_us, __ATOMIC_RELAXED);
+                    const uint64_t cl_busy = cur_bcl.busy_us + render_us;
+                    __atomic_add_fetch(&g.busy_cl_us, cl_busy, __ATOMIC_RELAXED);
+                    v3d_svc::account_gpu_time(job.owner, cl_busy);
                     if (stats_logs < 8u && (g.cl_jobs == 512ULL || (g.cl_jobs % 4096ULL) == 0ULL)) {
                         ++stats_logs;
                         klog("[pectin:gpu] stats cl=%llu pipe=%llu fast=%llu waits=%llu core_irq=%llu hub_irq=%llu to=%llu\n",
