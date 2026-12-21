@@ -15,6 +15,7 @@ public:
     bool start() noexcept;
     bool rearm_after_drain() noexcept;
     bool wait(uint64_t deadline_abs) noexcept;
+    void wake() noexcept;
     unsigned count() const noexcept { return __atomic_load_n(&count_, __ATOMIC_RELAXED); }
 
 private:

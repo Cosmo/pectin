@@ -115,4 +115,14 @@ bool Dat1Interrupt::wait(uint64_t deadline_abs) noexcept {
     return received;
 }
 
+void Dat1Interrupt::wake() noexcept {
+    if (!lock_) return;
+    const bool interrupts = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(lock_);
+    pending_ = true;
+    (void)kpi_thread_wakeup_prim(&pending_, true, 0);
+    kpi_IOSimpleLockUnlock(lock_);
+    kpi_ml_set_interrupts_enabled(interrupts);
+}
+
 } // namespace pectin::sdio

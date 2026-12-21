@@ -483,7 +483,7 @@ def main():
         dt.children["/device-tree/arm-io"].append(hevc_path)
         dt.children[hevc_path] = []
 
-    if wifi_irq:
+    if wifi_irq or wifi_radio:
         # Dedicated BCM2712 WLAN SDHCI. Both Pi 5 DTBs specify SPI 274, level high.
         wifi_path = "/device-tree/arm-io/sdio2"
         dt.nodes[wifi_path] = {

@@ -163,6 +163,7 @@ unsigned submit_tx_packets(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPa
         }
     }
     kpi_IOLockUnlock(station.lock);
+    if (accepted) station.wake();
     return accepted;
 }
 
@@ -316,6 +317,7 @@ IOReturn set_regulatory_country(void *, void *, const uint8_t *data) noexcept {
         rc = kIOReturnSuccess;
     }
     kpi_IOLockUnlock(station.lock);
+    if (rc == kIOReturnSuccess) station.wake();
     return rc;
 }
 
@@ -348,6 +350,7 @@ IOReturn power_requested(void *, void *, const uint8_t *power) noexcept {
         station.scan_pending = false;
     }
     kpi_IOLockUnlock(station.lock);
+    station.wake();
     klog("[pectin:wifi] native setPOWER requested=%u was_up=%u\n", enable, was_up);
     return kIOReturnSuccess;
 }
@@ -367,6 +370,7 @@ IOReturn station_set_mac_address(void *self, const uint8_t *mlo_addrs) noexcept 
     mem_copy(station.pending_address, mlo_addrs, sizeof(station.pending_address));
     station.mac_pending = true;
     kpi_IOLockUnlock(station.lock);
+    station.wake();
     if (registry.queues_enabled) set_link_layer_address(self, mlo_addrs);
     klog("[pectin:wifi] native setMacAddress mac=%012llx\n",
          static_cast<unsigned long long>(mac_number(mlo_addrs)));
@@ -524,6 +528,7 @@ IOReturn queue_scan(void *, void *data) noexcept {
         }
     }
     kpi_IOLockUnlock(station.lock);
+    if (result == kIOReturnSuccess) station.wake();
     return result;
 }
 
@@ -566,6 +571,7 @@ IOReturn set_cipher_key(void *, const uint8_t *data) noexcept {
         }
     }
     kpi_IOLockUnlock(station.lock);
+    if (result == kIOReturnSuccess) station.wake();
     return result;
 }
 
@@ -599,6 +605,7 @@ IOReturn queue_associate(void *, const void *data) noexcept {
         result = kIOReturnSuccess;
     }
     kpi_IOLockUnlock(station.lock);
+    if (result == kIOReturnSuccess) station.wake();
     return result;
 }
 
@@ -609,6 +616,7 @@ IOReturn queue_leave_network(void *, const void *) noexcept {
     station.leave_pending = true;
     station.join_pending = false;
     kpi_IOLockUnlock(station.lock);
+    station.wake();
     return kIOReturnSuccess;
 }
 
@@ -619,6 +627,7 @@ IOReturn queue_join_abort(void *, const void *) noexcept {
     station.join_abort_pending = true;
     station.join_pending = false;
     kpi_IOLockUnlock(station.lock);
+    station.wake();
     return kIOReturnSuccess;
 }
 
