@@ -368,7 +368,7 @@ def main():
             dt.detach(cpu)
     for index in range(4):
         cpu = f"/device-tree/cpus/cpu{index}"
-        for prop, hz in (("timebase-frequency", PI5_FREQ), ("clock-frequency", 2700000000),
+        for prop, hz in (("timebase-frequency", PI5_FREQ), ("clock-frequency", 2400000000),
                          ("fixed-frequency", PI5_FREQ)):
             dt.set_u64(cpu, prop, hz)
         dt.set(cpu, "state", (b"waiting" if index else b"running") + bytes(1))
