@@ -235,22 +235,14 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         AT_PAR("s1e1w", par_w, kva_page);
         if ((par_w & 1ULL) == 0ULL) {
             volatile uint32_t *p = (volatile uint32_t *)kva_page;
-            uint32_t cnt = 0;
             for (uint32_t i = 0; i < 4096u; ++i) {
                 uint32_t iw = p[i];
                 const uint32_t ir = a76_instruction(iw, application);
                 if (ir != iw) {
                     p[i] = ir;
-                    cnt++;
                 }
             }
             flush_code_page(kva_page, pc & ~0x3fffULL);
-            /* Optional boot trace of first few translated EL0 pages (capped in EL2) */
-            register uint64_t r0 __asm__("x0") = 0x77770002ULL;
-            register uint64_t r1 __asm__("x1") = pc;
-            register uint64_t r2 __asm__("x2") = (uint64_t)w;
-            register uint64_t r3 __asm__("x3") = (uint64_t)cnt;
-            __asm__ volatile("hvc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3));
             /* Re-execute PC directly as native ARMv8.2-A! */
             return 0;
         }
