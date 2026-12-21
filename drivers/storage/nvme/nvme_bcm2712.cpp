@@ -139,6 +139,14 @@ struct NvmeDriver {
     platform::UncachedDmaRegion scratch_dma;
     platform::UncachedDmaRegion slot_pages; // one page per I/O slot: its PRP list, DSM range or bounce buffer
     protocol::Slots<kIoSlots> io;
+    uint64_t io_progress_us; // when a completion was last reaped, or the queue last went from idle to busy
+    /* One waiter polls the CQ, so a 4-core Pi keeps one core busy however
+     * many threads wait; the others sleep on their slot's entry here until a
+     * reap finds their command done. Threads waiting for a free slot sleep on
+     * io_free_waiters. All under the lock. */
+    bool io_poller;
+    uint8_t io_sleeping[kIoSlots];
+    uint32_t io_free_waiters;
     HostMemory hmb;
     ControllerInfo info;
     // Keep Identify responses from initial discovery. The DMA buffer is
@@ -366,12 +374,23 @@ bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
     return true;
 }
 
+// Wakes every sleeping waiter whose command is done.
+void wake_done_locked(NvmeDriver &d) noexcept {
+    for (unsigned j = 0; j < kIoSlots; ++j) {
+        if (d.io_sleeping[j] && d.io.done(int(j))) {
+            d.io_sleeping[j] = 0;
+            kpi_thread_wakeup_prim(&d.io_sleeping[j], true, kThreadAwakened);
+        }
+    }
+}
+
 bool nvme_recover_controller_locked(NvmeDriver &d) noexcept {
     ++d.resets;
     klog("[pectin:nvme] Controller timeout/CFS detected; executing reset recovery #%u\n", d.resets);
     // A controller reset disables the host memory buffer. Return the same one.
     const bool ok = enable_controller_and_create_ioq(d) && (!d.hmb.count || enable_host_memory(d, true));
     d.io.abort(); // CC.EN was cleared: nothing in flight will complete
+    wake_done_locked(d);
     if (!ok) {
         d.online = false;
         d.info.online = false;
@@ -381,9 +400,9 @@ bool nvme_recover_controller_locked(NvmeDriver &d) noexcept {
 }
 
 /* I/O commands, several in flight. The lock covers slot state, the SQ tail and
- * the CQ head, never a wait: each caller polls for its own command and reaps
- * every completion it finds, so the drive sees up to kIoSlots commands at
- * once without an interrupt. */
+ * the CQ head, never a wait: one waiter polls and reaps every completion it
+ * finds, so the drive sees up to kIoSlots commands at once without an
+ * interrupt, and wakes the waiters whose commands are done. */
 void reap_io_locked(NvmeDriver &d) noexcept {
     QueuePair &q = d.io_q;
     unsigned strays = 0;
@@ -393,7 +412,11 @@ void reap_io_locked(NvmeDriver &d) noexcept {
         d.io_errors += strays;
         d.needs_reset = true; // a completion for no command in flight: the queues are out of sync
     }
-    if (n) QueuePort{d, q, 0}.ring(protocol::Queue::completion, q.cursor.head);
+    if (n) {
+        QueuePort{d, q, 0}.ring(protocol::Queue::completion, q.cursor.head);
+        __atomic_store_n(&d.io_progress_us, now_usec(), __ATOMIC_RELAXED);
+        wake_done_locked(d);
+    }
     if (d.needs_reset && d.online) nvme_recover_controller_locked(d);
 }
 
@@ -417,19 +440,39 @@ int try_acquire_slot(NvmeDriver &d) noexcept {
     return d.io.take();
 }
 
+/* Called with the lock held; drops it and sleeps on chan for at most 1 ms,
+ * so a lost wakeup costs no more. The wait is queued before the lock is
+ * dropped, so a wakeup sent under the lock is never lost, and the woken
+ * thread doesn't take the lock again, as IOLockSleep would. */
+void unlock_and_sleep(NvmeDriver &d, void *chan) noexcept {
+    uint64_t now_abs = 0, delta_abs = 0;
+    kpi_clock_get_uptime(&now_abs);
+    kpi_nanoseconds_to_absolutetime(1000000ULL, &delta_abs);
+    const int w = kpi_assert_wait_deadline(chan, kThreadUnint, now_abs + delta_abs);
+    kpi_IOLockUnlock(d.lock);
+    if (w == kThreadWaiting) kpi_thread_block(nullptr);
+}
+
 // Only for a caller that holds no other slot, so the ones it waits for are released by others.
 int acquire_slot(NvmeDriver &d) noexcept {
     for (;;) {
-        const int i = try_acquire_slot(d);
-        if (i != -1) return i < 0 ? -1 : i;
-        poll_io(d);
-        pause_io();
+        kpi_IOLockLock(d.lock);
+        const int i = d.online ? d.io.take() : -2;
+        if (i != -1) {
+            kpi_IOLockUnlock(d.lock);
+            return i < 0 ? -1 : i;
+        }
+        __atomic_add_fetch(&d.io_free_waiters, 1u, __ATOMIC_RELAXED);
+        unlock_and_sleep(d, &d.io_free_waiters);
+        __atomic_sub_fetch(&d.io_free_waiters, 1u, __ATOMIC_RELAXED);
     }
 }
 
 void release_slot(NvmeDriver &d, int i) noexcept {
     platform::ScopedIoLock guard(d.lock);
     d.io.release(i);
+    if (__atomic_load_n(&d.io_free_waiters, __ATOMIC_RELAXED))
+        kpi_thread_wakeup_prim(&d.io_free_waiters, true, kThreadAwakened);
 }
 
 volatile uint64_t *slot_page(NvmeDriver &d, int i) noexcept {
@@ -447,6 +490,7 @@ bool issue_io(NvmeDriver &d, int i, protocol::Command cmd) noexcept {
     if (!d.online) return false;
     QueuePair &q = d.io_q;
     QueuePort port{d, q, 0};
+    if (!d.io.in_flight()) __atomic_store_n(&d.io_progress_us, now_usec(), __ATOMIC_RELAXED);
     d.io.issue(i, cmd);
     port.store(q.cursor.tail, cmd);
     q.cursor.tail = q.cursor.tail + 1u == q.depth ? 0 : uint16_t(q.cursor.tail + 1);
@@ -454,22 +498,67 @@ bool issue_io(NvmeDriver &d, int i, protocol::Command cmd) noexcept {
     return true;
 }
 
-// Waits for slot i's command. A timeout or a fatal controller resets it, which ends every command in flight.
+/* Waits for slot i's command. It times out only after timeout_us with no
+ * completion at all, so time queued behind other commands doesn't count, or
+ * after kIoMaxWaitUs in total. A timeout or a fatal controller resets it,
+ * which ends every command in flight. */
+inline constexpr uint64_t kIoMaxWaitUs = 30000000ULL;
+
+bool stalled(const NvmeDriver &d, uint64_t start, uint64_t timeout_us) noexcept {
+    const uint64_t now = now_usec();
+    const uint64_t progress = __atomic_load_n(&d.io_progress_us, __ATOMIC_RELAXED);
+    const uint64_t since = progress > start ? progress : start;
+    if (since >= now) return false; // another waiter reaped after this one read the clock
+    return now - since >= timeout_us || now - start >= kIoMaxWaitUs;
+}
+
 protocol::Outcome await_io(NvmeDriver &d, int i, uint64_t timeout_us) noexcept {
-    const uint64_t deadline = now_usec() + timeout_us;
+    const uint64_t start = now_usec();
+    bool polling = false; // this thread is the one that polls the CQ
     while (!d.io.done(i)) {
-        poll_io(d);
-        if (d.io.done(i)) break;
-        if (now_usec() > deadline || protocol::fatal(d.bar0.rd32(protocol::status))) {
+        if (polling) {
+            poll_io(d);
+            if (d.io.done(i)) break;
+        } else {
+            kpi_IOLockLock(d.lock);
+            reap_io_locked(d);
+            if (d.io.done(i)) {
+                kpi_IOLockUnlock(d.lock);
+                break;
+            }
+            if (!d.io_poller) {
+                d.io_poller = polling = true;
+                kpi_IOLockUnlock(d.lock);
+            } else {
+                d.io_sleeping[i] = 1;
+                unlock_and_sleep(d, &d.io_sleeping[i]);
+                __atomic_store_n(&d.io_sleeping[i], uint8_t(0), __ATOMIC_RELAXED);
+                if (d.io.done(i)) break;
+            }
+        }
+        if (stalled(d, start, timeout_us) || protocol::fatal(d.bar0.rd32(protocol::status))) {
             platform::ScopedIoLock guard(d.lock);
             reap_io_locked(d);
             if (d.io.done(i)) break;
+            if (!stalled(d, start, timeout_us) && !protocol::fatal(d.bar0.rd32(protocol::status)))
+                continue; // another waiter reaped some just now
             d.needs_reset = true;
             if (d.online) nvme_recover_controller_locked(d);
             d.io.abort(); // also when recovery failed and the drive is offline
+            wake_done_locked(d);
             break;
         }
-        pause_io();
+        if (polling) pause_io();
+    }
+    if (polling) { // hand the CQ to a waiter whose command is still in flight
+        platform::ScopedIoLock guard(d.lock);
+        d.io_poller = false;
+        for (unsigned j = 0; j < kIoSlots; ++j) {
+            if (d.io_sleeping[j] && !d.io.done(int(j))) {
+                kpi_thread_wakeup_prim(&d.io_sleeping[j], true, kThreadAwakened);
+                break;
+            }
+        }
     }
     const auto result = d.io.outcome(i);
     if (result != protocol::Outcome::success) {
@@ -479,22 +568,26 @@ protocol::Outcome await_io(NvmeDriver &d, int i, uint64_t timeout_us) noexcept {
     return result;
 }
 
+// A command a reset ended never completed, so issuing it again is safe, writes included.
+bool reset_aborted(const NvmeDriver &d, int i) noexcept {
+    return d.online && d.io.aborted_by_reset(i);
+}
+
 /* One command in a slot of its own: fill(page, page_dma, cmd) may use the
- * slot's page. Only a Read (opcode 02h) is repeated, once, and never after a
- * do-not-retry status. A mutation is never replayed. */
+ * slot's page. It is repeated once: a Read (opcode 02h) after any error but a
+ * do-not-retry status, anything else only when a reset ended it. */
 template<class Fill>
 bool run_io(NvmeDriver &d, protocol::Command cmd, Fill fill) noexcept {
     const int i = acquire_slot(d);
     if (i < 0) return false;
     fill(slot_page(d, i), slot_page_dma(d, i), cmd);
-    bool may_repeat = (cmd.word[0] & 0xff) == 2;
+    const bool is_read = (cmd.word[0] & 0xff) == 2;
     bool ok = false;
-    for (;;) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
         if (!issue_io(d, i, cmd)) break;
         const auto result = await_io(d, i, 5000000ULL);
-        if ((ok = result == protocol::Outcome::success) || !may_repeat || result == protocol::Outcome::no_retry)
-            break;
-        may_repeat = false;
+        if ((ok = result == protocol::Outcome::success) || result == protocol::Outcome::no_retry) break;
+        if (!is_read && !reset_aborted(d, i)) break;
     }
     release_slot(d, i);
     return ok;
@@ -777,9 +870,10 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
         head = (head + 1) % kWindow;
         --used;
         auto result = await_io(d, win_slot[k], 5000000ULL);
-        // A Read alone is repeated, once, in the same slot. A mutation is never replayed.
-        if (result != protocol::Outcome::success && result != protocol::Outcome::no_retry && !is_write &&
-            start_rw(d, win_slot[k], buffer, win_blk[k] * sb, block + win_blk[k], win_cnt[k], false))
+        // Repeated once in the same slot: a Read after any error, a Write only when a reset ended it.
+        if (result != protocol::Outcome::success && result != protocol::Outcome::no_retry &&
+            (!is_write || reset_aborted(d, win_slot[k])) &&
+            start_rw(d, win_slot[k], buffer, win_blk[k] * sb, block + win_blk[k], win_cnt[k], is_write))
             result = await_io(d, win_slot[k], 5000000ULL);
         release_slot(d, win_slot[k]);
         if (result == protocol::Outcome::success) {

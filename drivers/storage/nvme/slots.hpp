@@ -67,6 +67,9 @@ struct Slots {
     void release(int i) noexcept { entry[i].state = Slot::free; }
     bool done(int i) const noexcept { return __atomic_load_n(&entry[i].done, __ATOMIC_ACQUIRE); }
 
+    // A reset ended slot i's command before it completed.
+    bool aborted_by_reset(int i) const noexcept { return entry[i].status == aborted; }
+
     Outcome outcome(int i) const noexcept {
         return entry[i].status == aborted ? Outcome::timeout : decode_status(entry[i].status);
     }
