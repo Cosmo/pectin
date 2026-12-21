@@ -53,6 +53,19 @@ extern void *memset(void *dst, int c, size_t n);
 extern int memcmp(const void *a, const void *b, size_t n);
 extern int printf(const char *fmt, ...);
 
+typedef uint32_t pectin_unfair_lock;
+#define PECTIN_UNFAIR_LOCK_INIT 0u
+extern void os_unfair_lock_lock(void *lock);
+extern void os_unfair_lock_unlock(void *lock);
+extern int os_sync_wait_on_address(void *addr, uint64_t value, size_t size, uint32_t flags);
+extern int os_sync_wait_on_address_with_timeout(void *addr, uint64_t value, size_t size, uint32_t flags, uint32_t clockid, uint64_t timeout_ns);
+extern int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
+#define PECTIN_SYNC_WAIT_NONE   0u
+#define PECTIN_SYNC_WAIT_SHARED 1u
+#define PECTIN_SYNC_WAKE_NONE   0u
+#define PECTIN_SYNC_WAKE_SHARED 1u
+#define PECTIN_CLOCK_MACH_ABS   32u
+
 extern kern_return_t IOServiceOpen(mach_port_t svc, mach_port_t task, uint32_t type, mach_port_t *conn);
 extern kern_return_t IOServiceClose(mach_port_t conn);
 extern void *IOServiceMatching(const char *name);
@@ -915,7 +928,7 @@ struct RvFcVal { char name[64]; int index; unsigned dt; unsigned size; uint8_t b
     /* the heap's memory, made with its first buffer (applications) */
     PectinV3DBuffer *_back;
     BOOL _backTried;
-    int _lock;
+    pectin_unfair_lock _lock;
     struct rv_span { NSUInteger off, len; } *_used;   /* automatic heaps: ranges in use, by offset */
     NSUInteger _nUsed, _capUsed;
     struct rv_heap_cache _kept;       /* WindowServer: memory of released textures */
@@ -959,6 +972,7 @@ struct RvFcVal { char name[64]; int index; unsigned dt; unsigned size; uint8_t b
     void *_page;
     mach_port_t _entry;
     BOOL _shared;
+    BOOL _watching;
 }
 - (id)device;
 - (uint64_t)signaledValue;
@@ -1182,7 +1196,7 @@ struct rv_mirror_set;
     /* deferred execution: committed command buffers that recorded their work, in commit order */
     PectinV3DCommandBuffer *_rvHead, *_rvTail;
     int _rvDeferring;          /* command buffers of this queue that defer and have not run yet */
-    volatile int _rvLock;
+    pectin_unfair_lock _rvLock;
     int _rvRunning, _rvKick, _rvPosted;
     void *_rvSlots;
     NSUInteger _rvLimit;
@@ -1662,13 +1676,13 @@ static BOOL v3d_hw_rcl_clear_bgra(mach_port_t conn, PectinV3DTexture *tex, uint3
  * Metal 3 Texture ResourceID Table + Multi-Format Pixel Helpers
  * ========================================================================= */
 static PectinTextureTable textures;
-static volatile int gTexLock = 0;
+static pectin_unfair_lock gTexLock = PECTIN_UNFAIR_LOCK_INIT;
 
 static inline void pectin_tex_lock(void) {
-    while (__sync_lock_test_and_set(&gTexLock, 1)) { }
+    os_unfair_lock_lock(&gTexLock);
 }
 static inline void pectin_tex_unlock(void) {
-    __sync_lock_release(&gTexLock);
+    os_unfair_lock_unlock(&gTexLock);
 }
 
 static inline BOOL pectin_is_cls(id obj, const char *clsName) {
@@ -3894,10 +3908,9 @@ static void rv_unmap_owned_bo(mach_port_t conn, uint32_t handle, mach_vm_address
 }
 /* currentAllocatedSize: up when a buffer gets its memory, down when it gives it back */
 static void rv_note_alloc(int64_t bytes) { __atomic_add_fetch(&gDev.allocatedBytes, (uint64_t)bytes, __ATOMIC_RELAXED); }
-extern int sched_yield(void);
-static inline void rv_heap_lock(int *l) { while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
-static inline void rv_heap_unlock(int *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
-static int gRvMapLock;
+static inline void rv_heap_lock(pectin_unfair_lock *l) { os_unfair_lock_lock(l); }
+static inline void rv_heap_unlock(pectin_unfair_lock *l) { os_unfair_lock_unlock(l); }
+static pectin_unfair_lock gRvMapLock = PECTIN_UNFAIR_LOCK_INIT;
 static void rv_heap_release_range(PectinV3DHeap *h, NSUInteger off);
 static BOOL rv_heap_keep_texture(PectinV3DHeap *h, PectinV3DTexture *t);
 static BOOL rv_owned_buffer(PectinV3DBuffer *b);
@@ -4137,9 +4150,9 @@ static int rv_gpu_cs_run_blur(const char *fn, PectinV3DTexture *src, PectinV3DTe
  * host allocation when no BO could be made) gets a mirror BO: the contents are copied into it
  * before every GPU job that uses the buffer (rv_buf_upload) and what the job changed is copied
  * back after it (rv_buf_writeback). Returns NO when the buffer has no GPU memory. */
-static volatile int gMirLock = 0;
-static inline void rv_mir_lock(void) { while (__sync_lock_test_and_set(&gMirLock, 1)) { } }
-static inline void rv_mir_unlock(void) { __sync_lock_release(&gMirLock); }
+static pectin_unfair_lock gMirLock = PECTIN_UNFAIR_LOCK_INIT;
+static inline void rv_mir_lock(void) { os_unfair_lock_lock(&gMirLock); }
+static inline void rv_mir_unlock(void) { os_unfair_lock_unlock(&gMirLock); }
 // Shared GPU reads need one stable allocation identity. Imported
 // surfaces can have multiple handles and a mirror upload is a CPU write.
 static BOOL rv_owned_buffer(PectinV3DBuffer *b) {
@@ -5113,10 +5126,9 @@ struct rv_ev_listen {
 };
 struct rv_ev_note { PectinV3DEvent *ev; id block; id queue; uint64_t value; void (*fn)(void *, uint64_t); void *ctx; };
 static struct rv_ev_listen *gEvListen = NULL;
-static volatile int gEvLock = 0;
-static int gEvPollRunning = 0;
-static inline void rv_ev_lock(void) { while (__sync_lock_test_and_set(&gEvLock, 1)) { } }
-static inline void rv_ev_unlock(void) { __sync_lock_release(&gEvLock); }
+static pectin_unfair_lock gEvLock = PECTIN_UNFAIR_LOCK_INIT;
+static inline void rv_ev_lock(void) { os_unfair_lock_lock(&gEvLock); }
+static inline void rv_ev_unlock(void) { os_unfair_lock_unlock(&gEvLock); }
 static void rv_ev_note_work(void *ctx) {
     struct rv_ev_note *n = (struct rv_ev_note *)ctx;
     if (n->fn) {
@@ -5163,18 +5175,24 @@ static int rv_ev_fire(PectinV3DEvent *ev) {
     }
     return sharedLeft;
 }
-static void rv_ev_poll_work(void *ctx) {
-    (void)ctx;
+static void rv_ev_watch_shared(void *ctx) {
+    PectinV3DEvent *e = (PectinV3DEvent *)ctx;
     for (;;) {
-        usleep(500u);
-        if (rv_ev_fire(NULL) == 0) {
-            rv_ev_lock();
-            int left = 0;
-            for (struct rv_ev_listen *l = gEvListen; l; l = l->next) if (l->ev->_shared) ++left;
-            if (!left) gEvPollRunning = 0;
-            rv_ev_unlock();
-            if (!left) return;
+        rv_ev_fire(e);
+        uint64_t cur = rv_event_value(e);
+        rv_ev_lock();
+        int left = 0, due = 0;
+        for (struct rv_ev_listen *l = gEvListen; l; l = l->next) {
+            if (l->ev == e) {
+                left = 1;
+                if (cur >= l->at) { due = 1; break; }
+            }
         }
+        if (!left) e->_watching = NO;
+        rv_ev_unlock();
+        if (!left) { [e release]; return; }
+        if (due) continue;
+        os_sync_wait_on_address((void *)e->_val, cur, sizeof(uint64_t), PECTIN_SYNC_WAIT_SHARED);
     }
 }
 static void rv_event_signal(PectinV3DEvent *e, uint64_t v, BOOL onlyRaise) {
@@ -5186,6 +5204,7 @@ static void rv_event_signal(PectinV3DEvent *e, uint64_t v, BOOL onlyRaise) {
     } else {
         __atomic_store_n(p, v, __ATOMIC_RELEASE);
     }
+    os_sync_wake_by_address_all((void *)p, sizeof(uint64_t), e->_shared ? PECTIN_SYNC_WAKE_SHARED : PECTIN_SYNC_WAKE_NONE);
     if (gEvListen) rv_ev_fire(e);
 }
 /* A shared event over a page: a new one (port 0) or the page of another process's event */
@@ -5223,13 +5242,13 @@ static void rv_event_when(PectinV3DEvent *e, uint64_t at, void (*fn)(void *, uin
     l->fn = fn;
     l->ctx = ctx;
     if (rv_event_value(e) >= at) { rv_ev_post(l, rv_event_value(e)); return; }
-    BOOL poll = NO;
+    BOOL watch = NO;
     rv_ev_lock();
     l->next = gEvListen;
     gEvListen = l;
-    if (e->_shared && !gEvPollRunning) { gEvPollRunning = 1; poll = YES; }
+    if (e->_shared && !e->_watching) { e->_watching = YES; [e retain]; watch = YES; }
     rv_ev_unlock();
-    if (poll) dispatch_async_f(dispatch_get_global_queue(0, 0), NULL, rv_ev_poll_work);
+    if (watch) dispatch_async_f(dispatch_get_global_queue(0, 0), e, rv_ev_watch_shared);
     rv_ev_fire(e); /* signalled between the check and the insert */
 }
 
@@ -5268,22 +5287,31 @@ PECTIN_RESOLVE_FALLBACK
     l->queue = q ? [q retain] : nil;
     l->block = [block copy];
     if (rv_event_value(self) >= value) { rv_ev_post(l, rv_event_value(self)); return; }
-    BOOL poll = NO;
+    BOOL watch = NO;
     rv_ev_lock();
     l->next = gEvListen;
     gEvListen = l;
-    if (_shared && !gEvPollRunning) { gEvPollRunning = 1; poll = YES; }
+    if (_shared && !_watching) { _watching = YES; [self retain]; watch = YES; }
     rv_ev_unlock();
-    if (poll) dispatch_async_f(dispatch_get_global_queue(0, 0), NULL, rv_ev_poll_work);
+    if (watch) dispatch_async_f(dispatch_get_global_queue(0, 0), self, rv_ev_watch_shared);
     rv_ev_fire(self); /* signalled between the check and the insert */
 }
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)ms {
-    if (rv_event_value(self) >= value) return YES;
+    volatile uint64_t *p = _val ? _val : &_signaledValue;
+    const uint32_t flags = _shared ? PECTIN_SYNC_WAIT_SHARED : PECTIN_SYNC_WAIT_NONE;
     const double end = ms == ~0ull ? 0.0 : rv_host_seconds() + (double)ms * 1e-3;
     for (;;) {
-        usleep(100u);
-        if (rv_event_value(self) >= value) return YES;
-        if (ms != ~0ull && rv_host_seconds() >= end) return NO;
+        uint64_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if (cur >= value) return YES;
+        if (ms == ~0ull) {
+            os_sync_wait_on_address((void *)p, cur, sizeof(uint64_t), flags);
+        } else {
+            double rem = end - rv_host_seconds();
+            if (rem <= 0.0) return NO;
+            uint64_t ns = (uint64_t)(rem * 1e9);
+            if (!ns) ns = 1u;
+            os_sync_wait_on_address_with_timeout((void *)p, cur, sizeof(uint64_t), flags, PECTIN_CLOCK_MACH_ABS, ns);
+        }
     }
 }
 @end
@@ -6302,12 +6330,12 @@ static const struct { const unsigned char *air; size_t size; const char *name; }
     { kMfcsCopyAir, sizeof(kMfcsCopyAir), MFCS_COPY_KERNEL },
     { kMfcsMip3DAir, sizeof(kMfcsMip3DAir), MFCS_MIP3D_KERNEL },
 };
-static volatile int gRvBuiltinLock;
+static pectin_unfair_lock gRvBuiltinLock = PECTIN_UNFAIR_LOCK_INIT;
 static PectinV3DComputePipelineState *gRvBuiltinPso[RV_BUILTIN_COUNT];
 static char gRvBuiltinErr[RV_BUILTIN_COUNT][256];   /* the translation failed: why (the AIR does not change) */
 static PectinV3DSamplerState *gRvMipSampler;      /* linear, clamp to edge, normalised (the mip kernels') */
 static PectinV3DComputePipelineState *rv_builtin_pipeline(int k, PectinV3DDevice *dev, char *why, size_t whyLen) {
-    while (__sync_lock_test_and_set(&gRvBuiltinLock, 1)) { }
+    os_unfair_lock_lock(&gRvBuiltinLock);
     if (!gRvBuiltinPso[k] && !gRvBuiltinErr[k][0]) {
         char emsg[320];
         emsg[0] = 0;
@@ -6345,7 +6373,7 @@ static PectinV3DComputePipelineState *rv_builtin_pipeline(int k, PectinV3DDevice
     }
     PectinV3DComputePipelineState *pso = gRvBuiltinPso[k];
     if (!pso) snprintf(why, whyLen, "kernel %s: %s", kRvBuiltin[k].name, gRvBuiltinErr[k]);
-    __sync_lock_release(&gRvBuiltinLock);
+    os_unfair_lock_unlock(&gRvBuiltinLock);
     return pso;
 }
 
@@ -9616,8 +9644,8 @@ static void rv_rec_replay(PectinV3DRecEncoder *r, PectinV3DCommandBuffer *cb) {
     [real release];
 }
 
-static inline void rv_q_lock(PectinV3DCommandQueue *q) { while (__sync_lock_test_and_set(&q->_rvLock, 1)) { } }
-static inline void rv_q_unlock(PectinV3DCommandQueue *q) { __sync_lock_release(&q->_rvLock); }
+static inline void rv_q_lock(PectinV3DCommandQueue *q) { os_unfair_lock_lock(&q->_rvLock); }
+static inline void rv_q_unlock(PectinV3DCommandQueue *q) { os_unfair_lock_unlock(&q->_rvLock); }
 static int gRvDeferLogs = 0;
 /* From now on cb records its work (it runs after -commit, in queue order) */
 static void rv_cb_set_defer(PectinV3DCommandBuffer *cb) {
@@ -9688,7 +9716,7 @@ static id rv_rec_make(PectinV3DCommandBuffer *cb, int kind, id desc) {
     PectinV3DRecEncoder **_subs;   /* retained, in creation order */
     NSUInteger _nsub, _capSub;
     PectinV3DRecEncoder *_tail;    /* the parallel encoder's store actions */
-    volatile int _lock;
+    pectin_unfair_lock _lock;
     NSString *_label;
     char _err[240];
     BOOL _ended;
@@ -9721,10 +9749,10 @@ static id rv_rec_make(PectinV3DCommandBuffer *cb, int kind, id desc) {
     PectinV3DRecEncoder *r = [[PectinV3DRecEncoder alloc] init];
     r->_cb = _cb;
     r->_kind = 2;
-    while (__sync_lock_test_and_set(&_lock, 1)) { }
+    os_unfair_lock_lock(&_lock);
     BOOL ok = !_ended && rv_rec_grow((void ***)&_subs, &_nsub, &_capSub);
     if (ok) _subs[_nsub++] = r;
-    __sync_lock_release(&_lock);
+    os_unfair_lock_unlock(&_lock);
     if (!ok) {
         [self rvFail:_ended ? "parallel render encoder: -renderCommandEncoder after -endEncoding"
                             : "parallel render encoder: out of memory"];
@@ -9778,10 +9806,10 @@ static id rv_rec_make(PectinV3DCommandBuffer *cb, int kind, id desc) {
     [self rvFail:m];
 }
 - (void)endEncoding {
-    while (__sync_lock_test_and_set(&_lock, 1)) { }
+    os_unfair_lock_lock(&_lock);
     const BOOL again = _ended;
     _ended = YES;
-    __sync_lock_release(&_lock);
+    os_unfair_lock_unlock(&_lock);
     if (again) return;
     /* one recorded render encoder for the whole pass: the sub-encoders' calls in order */
     PectinV3DRecEncoder *m = [[PectinV3DRecEncoder alloc] init];
@@ -10586,7 +10614,8 @@ static int gPectinCommitLog = 0;
 - (void)addCompletedHandler:(void (^)(id))block {
     PECTIN_TRACE("cb addDone blk=%p st=%lu", block, (unsigned long)_status);
     if (!block) return;
-    while (__atomic_load_n(&_rvOverlap, __ATOMIC_ACQUIRE)) usleep(100u);   /* committed, its GPU job still runs */
+    while (__atomic_load_n(&_rvOverlap, __ATOMIC_ACQUIRE))
+        os_sync_wait_on_address(&_rvOverlap, 1, sizeof(_rvOverlap), PECTIN_SYNC_WAIT_NONE);   /* committed, its GPU job still runs */
     if (_status >= 4) { pectin_invoke_block1((id)block, self); return; }
     rv_handlers_add(&_completed, (id)block);
 }
@@ -10829,7 +10858,9 @@ static void rv_overlap_finish(void *ctx) {
             if (sBad < 8) { ++sBad; PECTIN_PRESENT_LOG("overlap: GPU job %llu failed", (unsigned long long)o->seq); }
         }
         __atomic_store_n(&cb->_status, (NSUInteger)(cb->_rvErr[0] ? 5 : 4), __ATOMIC_RELEASE);
+        os_sync_wake_by_address_all(&cb->_status, sizeof(cb->_status), PECTIN_SYNC_WAKE_NONE);
         __atomic_store_n(&cb->_rvOverlap, 0, __ATOMIC_RELEASE);
+        os_sync_wake_by_address_all(&cb->_rvOverlap, sizeof(cb->_rvOverlap), PECTIN_SYNC_WAKE_NONE);
         rv_cb_release_held(cb);
         rv_handlers_run(o->done, cb);
         [cb release];
@@ -11528,7 +11559,8 @@ static int pectin_present_timing_fd(void) {
         }
     }
     _sigCount = 0;
-    _status = 3;
+    __atomic_store_n(&_status, (NSUInteger)3, __ATOMIC_RELEASE);
+    os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     if (_rvDrawableCount) {
         /* applications' presentDrawable: (the work has run: see rv_cb_add_drawable) */
         const int nd = _rvDrawableCount;
@@ -11569,9 +11601,11 @@ static int pectin_present_timing_fd(void) {
         rv_cb_release_held(self);
         for (int i = 0; i < completed.n; ++i) pectin_defer_done(self, completed.list[i]);
         free(completed.list);
-        _status = 4;
+        __atomic_store_n(&_status, (NSUInteger)4, __ATOMIC_RELEASE);
+        os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     } else {
-    _status = _rvErr[0] ? 5 /* MTLCommandBufferStatusError */ : 4;
+    __atomic_store_n(&_status, (NSUInteger)(_rvErr[0] ? 5 /* MTLCommandBufferStatusError */ : 4), __ATOMIC_RELEASE);
+    os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     rv_cb_release_held(self);
     rv_handlers_run(completed, self);
     }
@@ -11585,14 +11619,15 @@ static int pectin_present_timing_fd(void) {
 /* MTLCommandBufferStatusCommitted (2) until a recorded command buffer has run */
 - (void)waitUntilScheduled {
     if (_rvScheduledGroup) { dispatch_group_wait(_rvScheduledGroup, ~(uint64_t)0); return; }
-    while (_rvDefer && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) usleep(100u);
+    while (_rvDefer && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2)
+        os_sync_wait_on_address(&_status, 2, sizeof(_status), PECTIN_SYNC_WAIT_NONE);
 }
 - (void)waitUntilCompleted {
     if (_rvCompletedGroup) { dispatch_group_wait(_rvCompletedGroup, ~(uint64_t)0); return; }
-    while (__atomic_load_n(&_rvOverlap, __ATOMIC_ACQUIRE)) usleep(100u);
-    while (_rvDefer && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) >= 2 &&
-           __atomic_load_n(&_status, __ATOMIC_ACQUIRE) < 4)
-        usleep(100u);
+    while (__atomic_load_n(&_rvOverlap, __ATOMIC_ACQUIRE))
+        os_sync_wait_on_address(&_rvOverlap, 1, sizeof(_rvOverlap), PECTIN_SYNC_WAIT_NONE);
+    for (NSUInteger st; _rvDefer && (st = __atomic_load_n(&_status, __ATOMIC_ACQUIRE)) >= 2 && st < 4;)
+        os_sync_wait_on_address(&_status, st, sizeof(_status), PECTIN_SYNC_WAIT_NONE);
     pectin_flush_deferred_done();
 }
 /* -commit of a command buffer that recorded its work: Committed now (committed handlers, and the
@@ -11638,6 +11673,7 @@ static int pectin_present_timing_fd(void) {
     rv_cb_undefer_count(self);
     if (_gpuStart == 0.0) _gpuStart = _gpuEnd = rv_host_seconds();
     __atomic_store_n(&_status, (NSUInteger)3, __ATOMIC_RELEASE);
+    os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     if (_rvScheduledGroup) dispatch_group_leave(_rvScheduledGroup);
     const int nd = _rvDrawableCount;
     _rvDrawableCount = 0;
@@ -11650,6 +11686,7 @@ static int pectin_present_timing_fd(void) {
     rv_handlers_run(rv_handlers_take(&_scheduled), self);
     const struct rv_handlers completed = rv_handlers_take(&_completed);
     __atomic_store_n(&_status, (NSUInteger)(_rvErr[0] ? 5 : 4), __ATOMIC_RELEASE);
+    os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     if (_rvCompletedGroup) dispatch_semaphore_signal(((PectinV3DCommandQueue *)_queue)->_rvSlots);
     rv_handlers_run(completed, self);
     if (_rvCompletedGroup) dispatch_group_leave(_rvCompletedGroup);
