@@ -209,7 +209,7 @@ IOLock *store_lock() noexcept {
 
 inline Mode mode_now() noexcept { return static_cast<Mode>(__atomic_load_n(&g_st.mode, __ATOMIC_ACQUIRE)); }
 
-/* Forward declaration: updated when the store mode is decided. */
+/* Forward declaration: updated when the store mode is decided or the store fails. */
 void publish_mode_property(Mode m) noexcept;
 
 /* Caller holds the store lock. Only the first decision counts. */
@@ -219,6 +219,12 @@ void decide_locked(Mode m, const char *why) noexcept {
     publish_mode_property(m);
     if (IOLock *lk = store_lock()) kpi_IOLockWakeup(lk, &g_st.mode, false);
     klog("[pectin:nv] store mode: %s (%s)\n", m == Mode::Persistent ? "PERSISTENT" : "VOLATILE (RAM only)", why);
+}
+
+/* Caller holds the store lock. Later commits fail up front; user space sees persistent-readonly. */
+void fail_store_locked() noexcept {
+    g_st.failed = true;
+    publish_mode_property(mode_now());
 }
 
 void free_images(ImageSet &set) noexcept {
@@ -313,7 +319,7 @@ IOReturn commit_locked(const ImageSet &next, int new_data_index) noexcept {
         const Image &im = next.img[new_data_index];
         if (!write_pages(slot_first_page(im.slot), im.length / kPageSize, im.data) ||
             !g_st.disk.sync(g_st.disk)) {
-            g_st.failed = true;
+            fail_store_locked();
             klog("[pectin:nv] ERROR: data write to slot %u failed; store is read-only for this boot\n", im.slot);
             return kIOReturnIOError;
         }
@@ -329,7 +335,7 @@ IOReturn commit_locked(const ImageSet &next, int new_data_index) noexcept {
     const bool ok = write_pages(target, 1u, meta) && g_st.disk.sync(g_st.disk);
     kpi_IOFreeData(meta, sizeof(MetaPage));
     if (!ok) {
-        g_st.failed = true;
+        fail_store_locked();
         klog("[pectin:nv] ERROR: metadata write (copy %u, gen %llu) failed; store is read-only for this boot\n",
              target, newest + 1u);
         return kIOReturnIOError;
@@ -776,7 +782,7 @@ bool ensure_ean_meta() noexcept {
 
 const char *mode_prop_str(Mode m) noexcept {
     switch (m) {
-    case Mode::Persistent: return "persistent";
+    case Mode::Persistent: return g_st.failed ? "persistent-readonly" : "persistent";
     case Mode::Volatile:   return "volatile";
     case Mode::Undecided:  return "pending";
     }
