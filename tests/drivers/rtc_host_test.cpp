@@ -359,6 +359,26 @@ void test_clock() {
     F::fail = false;
 }
 
+// The values timed wrote on a Mac: the offset plus kern.monotonicclock_usecs is the calendar.
+void test_calendar_offset() {
+    constexpr uint64_t monotonic = 24658550877227u;
+    constexpr int64_t mac = 1773151932419403;
+    static_assert(offset::from_calendar(1797810483, 296630000, monotonic) == mac);
+
+    uint64_t seconds = 0;
+    uint32_t ns = 1;
+    assert(offset::to_calendar(mac, monotonic, seconds, ns));
+    assert(seconds == 1797810483 && ns == 296630000);
+
+    // A monotonic clock that restarted at boot gives a larger offset for the same time.
+    const int64_t pi = offset::from_calendar(1797810015, 0, 127205230);
+    assert(pi == 1797809887794770);
+    assert(offset::to_calendar(pi, 127205230 + 2500000, seconds, ns) && seconds == 1797810017 && ns == 500000000);
+
+    assert(!offset::to_calendar(-2, 1, seconds, ns));
+    assert(offset::to_calendar(-1, 1, seconds, ns) && seconds == 0 && ns == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -367,6 +387,7 @@ int main() {
     test_battery_telemetry_formatting();
     test_write_limiter();
     test_clock();
+    test_calendar_offset();
     printf("[RTC-TEST] PASS: all Pi 5 hardware RTC framing, epoch/Y2038, battery, and write-back tests passed!\n");
     return 0;
 }

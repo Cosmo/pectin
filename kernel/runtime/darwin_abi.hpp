@@ -262,6 +262,49 @@ struct IOExternalMethodDispatch;
 
 using IOThreadFunc = void (*)(void *arg);
 
+/* XNU <sys/sysctl.h>. */
+struct SysctlReq {
+    void *proc;
+    int lock;
+    uint64_t oldptr;
+    size_t oldlen;
+    size_t oldidx;
+    void *oldfunc;
+    uint64_t newptr;
+    size_t newlen;
+    size_t newidx;
+    void *newfunc;
+};
+
+struct SysctlOid;
+using SysctlHandler = int (*)(SysctlOid *oid, void *arg1, int arg2, SysctlReq *req);
+
+struct SysctlOid {
+    void *parent;
+    void *link;
+    int number;
+    int kind;
+    void *arg1;
+    int arg2;
+    const char *name;
+    SysctlHandler handler;
+    const char *format;
+    const char *description;
+    int version;
+    int refcount;
+};
+
+static_assert(sizeof(SysctlOid) == 80 && offsetof(SysctlReq, newptr) == 0x30);
+
+inline constexpr int kSysctlAutoNumber = -1;
+inline constexpr int kSysctlTypeQuad   = 4;
+inline constexpr int kSysctlRead       = static_cast<int>(0x80000000u);
+inline constexpr int kSysctlWrite      = 0x40000000;
+inline constexpr int kSysctlAnybody    = 0x10000000;
+inline constexpr int kSysctlKernel     = 0x01000000;
+inline constexpr int kSysctlVersion2   = 0x00400000;
+inline constexpr int kSysctlOidVersion = 1;
+
 }  // namespace pectin
 
 /* Kernel KPI symbols provided by vma2_kpi_addrs.ld */
@@ -271,6 +314,9 @@ void kpi_IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void kpi_IODelay(unsigned int microseconds);
 void kpi_IOSleep(unsigned int milliseconds);
 int kpi_kernel_sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp, size_t newlen);
+void kpi_sysctl_register_oid(pectin::SysctlOid *oid);
+int kpi_sysctl_handle_quad(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+extern char kpi_sysctl__kern_children[];
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);

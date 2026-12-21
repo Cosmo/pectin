@@ -20,6 +20,23 @@ IOLock *write_lock{};
 Clock<Firmware> clock{};
 unsigned rejected{};
 
+// kern.monotonicclock_usecs comes from Apple's clock driver, which counts
+// mach_absolute_time from its own base. One sample pins that base.
+struct Monotonic {
+    uint64_t usecs{};
+    uint64_t uptime{};
+} monotonic{};
+bool has_monotonic{};
+int64_t calendar_offset{};
+SysctlOid offset_oid{};
+
+uint64_t monotonic_usecs() noexcept {
+    uint64_t now = 0, ns = 0;
+    kpi_clock_get_uptime(&now);
+    kpi_absolutetime_to_nanoseconds(now - monotonic.uptime, &ns);
+    return monotonic.usecs + ns / 1000u;
+}
+
 void publish_time(IOService *target, Sample value) noexcept {
     if (!target || !value.readable) return;
     kpi_IORegistryEntry_setPropU64(target, "RTCEpochSeconds", value.raw, 64);
@@ -60,11 +77,13 @@ void read_utc(void *self, unsigned long *seconds, unsigned int *ns) noexcept {
     if (ns) *ns = 0;
 }
 
-void store(uint64_t seconds, uint32_t ns) noexcept {
+void store(uint64_t seconds, uint32_t ns, bool keep_offset = false) noexcept {
     Change result;
     uint32_t written = 0;
     {
         platform::ScopedIoLock guard(write_lock);
+        if (has_monotonic && !keep_offset)
+            calendar_offset = offset::from_calendar(seconds, ns, monotonic_usecs());
         result = clock.update(seconds, ns, now_usec(), written);
         if (result == Change::stored) publish_time(service, {written, true});
         if (result == Change::invalid) {
@@ -84,6 +103,55 @@ void write_seconds(void *, long seconds) noexcept {
 
 void write_utc(void *, unsigned long seconds, unsigned int ns) noexcept {
     store(seconds, ns);
+}
+
+// timed adjusts the offset as it learns the time, and the clock follows it.
+int offset_handler(SysctlOid *oid, void *, int, SysctlReq *req) noexcept {
+    int64_t value;
+    {
+        platform::ScopedIoLock guard(write_lock);
+        value = calendar_offset;
+    }
+    const int error = kpi_sysctl_handle_quad(oid, &value, 0, req);
+    if (error || !req->newptr) return error;
+    uint64_t seconds = 0;
+    uint32_t ns = 0;
+    {
+        platform::ScopedIoLock guard(write_lock);
+        calendar_offset = value;
+        if (!offset::to_calendar(value, monotonic_usecs(), seconds, ns)) return 0;
+    }
+    store(seconds, ns, true);
+    return 0;
+}
+
+// Apple's driver lets any user write it, as timed does not run as root.
+void register_offset(const Sample &time) noexcept {
+    int64_t existing = 0;
+    size_t size = sizeof existing;
+    if (!kpi_kernel_sysctlbyname("kern.monotoniclock_offset_usecs", &existing, &size, nullptr, 0))
+        return;
+    uint64_t pair[2]{};
+    size = sizeof pair;
+    if (kpi_kernel_sysctlbyname("kern.monotonicclock_usecs", pair, &size, nullptr, 0) ||
+        size != sizeof pair) {
+        klog("[pectin:rtc] no monotonic clock, calendar offset not offered\n");
+        return;
+    }
+    monotonic = {pair[0], pair[1]};
+    has_monotonic = true;
+    if (time.valid()) calendar_offset = offset::from_calendar(time.seconds(), 0, monotonic_usecs());
+
+    offset_oid.parent = kpi_sysctl__kern_children;
+    offset_oid.number = kSysctlAutoNumber;
+    offset_oid.kind = kSysctlTypeQuad | kSysctlRead | kSysctlWrite | kSysctlAnybody |
+                      kSysctlKernel | kSysctlVersion2;
+    offset_oid.name = "monotoniclock_offset_usecs";
+    offset_oid.handler = offset_handler;
+    offset_oid.format = "Q";
+    offset_oid.description = "calendar time offset";
+    offset_oid.version = kSysctlOidVersion;
+    kpi_sysctl_register_oid(&offset_oid);
 }
 
 void alarm(void *, IOOptionBits enabled) noexcept {
@@ -174,6 +242,7 @@ bool register_rtc() noexcept {
     char status[64]{};
     format_battery_summary(initial.battery, status, sizeof status);
     klog("[pectin:rtc] DA9091 clock %u seconds, %s\n", initial.time.seconds(), status);
+    register_offset(initial.time);
     if (initial.time.valid()) kpi_clock_initialize_calendar();
     return true;
 }
