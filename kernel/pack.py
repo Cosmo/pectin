@@ -468,8 +468,8 @@ def main():
     dt.children["/device-tree/arm-io"].append(nvme_msi_path)
     dt.children[nvme_msi_path] = []
 
-    # Opt-in provider only. No interrupt is enabled by publishing this node.
-    if "pi5_hevc_irq=1" in radio_args:
+    # BCM2712 HEVC decoder interrupt provider (GIC SPI 98 = INTID 130). Default-on unless pi5_hevc_irq=0.
+    if "pi5_hevc_irq=0" not in radio_args:
         hevc_path = "/device-tree/arm-io/hevc"
         if hevc_path in dt.nodes:
             raise SystemExit("duplicate HEVC interrupt provider")

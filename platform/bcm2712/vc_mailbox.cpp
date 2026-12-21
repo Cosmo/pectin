@@ -777,7 +777,8 @@ bool init() noexcept {
 bool is_ready() noexcept { return g.ready; }
 
 bool hevc_clock_owned() noexcept {
-    return g.ready && g.hevc_claimed && g.board_rev==0xd04170u &&
+    const bool is_bcm2712 = ((g.board_rev & (1u << 23)) != 0u) && (((g.board_rev >> 12) & 0xfu) == 4u);
+    return g.ready && g.hevc_claimed && is_bcm2712 &&
         __atomic_load_n(&bracket_on,__ATOMIC_ACQUIRE)==3u &&
         __atomic_load_n(&isp_history,__ATOMIC_ACQUIRE)==3u;
 }

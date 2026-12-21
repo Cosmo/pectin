@@ -21,7 +21,10 @@ constexpr uint32_t c0_disabled=0x80000000u, c0_enabled=0x80000001u;
 constexpr uint32_t single=1u<<31, cap=0x8000000fu;
 constexpr uint32_t debug_c0=0x20804774u, misc_c0=0x80003ffcu;
 constexpr uint32_t enabled_hevc=0x44u, latch=0x11u;
-constexpr uint64_t ram_end=8ull<<30;
+constexpr uint64_t ram_end=16ull<<30;
+constexpr bool is_bcm2712_board(uint32_t rev) noexcept {
+    return ((rev & (1u << 23)) != 0u) && (((rev >> 12) & 0xfu) == 4u);
+}
 constexpr uint64_t phase_limit=500000000ull;    // ns. A picture needs a few ms
 
 enum : uint32_t { cold, running, dead_state };
@@ -224,20 +227,21 @@ uint32_t micros(uint64_t from,uint64_t to) noexcept {
 
 uint32_t reason() noexcept { return __atomic_load_n(&why,__ATOMIC_ACQUIRE); }
 bool usable() noexcept {
-    uint32_t on=0;
+    uint32_t on=1;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_irq",&on,sizeof(on));
     return __atomic_load_n(&life,__ATOMIC_ACQUIRE)!=dead_state &&
         __atomic_load_n(&pectin::hevc::identity_valid,__ATOMIC_ACQUIRE)==2u &&
-        kpi_PE_parse_boot_argn("pi5_hevc_irq",&on,sizeof(on)) && on==1u;
+        on!=0u;
 }
 bool suitable() noexcept {
     mbox::Telemetry t;
     mbox::query_telemetry(t);
-    return t.board_rev==0xd04170u;
+    return is_bcm2712_board(t.board_rev);
 }
 bool healthy() noexcept {
     mbox::Telemetry t;
     mbox::query_telemetry(t);
-    return t.board_rev==0xd04170u && t.temp_millic && t.temp_millic<75000u && !(t.throttled&0xffffu);
+    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u && !(t.throttled&0xffffu);
 }
 bool start() noexcept {
     if (!usable()) return false;

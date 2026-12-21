@@ -121,7 +121,7 @@ struct Plan {
         for (uint64_t end=offset+bytes;offset<end;) {
             IOByteCount n=0;
             const uint64_t pa=kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md,offset,&n,0x800u);
-            if (!pa || pa%leaf || n<leaf || pa>=(8ull<<30) || n>(8ull<<30)-pa) return false;
+            if (!pa || pa%leaf || n<leaf || pa>=(16ull<<30) || n>(16ull<<30)-pa) return false;
             for (uint64_t k=0;k+leaf<=n && offset<end;k+=leaf,offset+=leaf,iova+=leaf)
                 pte[iova/leaf]=pte_valid|flags|uint32_t((pa+k)/leaf);
         }
@@ -164,7 +164,7 @@ bool tables(Session &s,uint64_t end) noexcept {
     for (uint32_t i=0;i<s.space.count;++i) {
         IOByteCount n=0;
         const uint64_t pa=kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(s.tables.md,uint64_t(i)*leaf,&n,0x800u);
-        if (!pa || pa%leaf || n<leaf || pa>=(8ull<<30)) return false;
+        if (!pa || pa%leaf || n<leaf || pa>=(16ull<<30)) return false;
         s.space.l1[i]=pte_valid|uint32_t(pa/leaf);
     }
     return true;
