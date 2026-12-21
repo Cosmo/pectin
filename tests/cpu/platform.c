@@ -28,7 +28,7 @@ static void interrupts(void) {
         assert(bank[0] == 3 && bank[Group] == 0x55555555);
         for (unsigned line = 32; line < 1024; ++line) {
             assert(bank[Group + line/32] == (line < count ? UINT32_MAX : 0x55555555));
-            assert(bank[Priority + line/4] == (line < count ? 0 : 0x55555555));
+            assert(bank[Priority + line/4] == (line < count ? DefaultPriority : 0x55555555));
             assert(bank[Targets + line/4] == (line < count ? 0x01010101 : 0x55555555));
         }
     }
@@ -36,7 +36,7 @@ static void interrupts(void) {
     assert(bank[Enable] == 0x55555555 && bank[Targets + 256] == 0x55555555);
     gic_local(bank, cpu);
     assert(bank[Group] == UINT32_MAX && bank[Enable] == 0x800ffff);
-    assert(cpu[0] == 7 && cpu[PriorityMask] == 255 && cpu[BinaryPoint] == 3);
+    assert(cpu[0] == 1 && cpu[PriorityMask] == 0xf0 && cpu[BinaryPoint] == 0);
     assert(claim_locally(0, 40) && owner_of(0, 40) == Early);
     assert(!claim_locally(1, 40) && claim_locally(1, 27));
     assert(owner_of(1, 27) == Clock && owner_of(0, 27) == Clock);

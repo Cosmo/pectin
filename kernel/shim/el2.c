@@ -102,6 +102,7 @@ static volatile uint64_t g_entries[MAX_CPUS];
 static volatile uint64_t g_isr_seen[MAX_CPUS];
 static volatile uint32_t g_wd_on;
 static volatile uint32_t g_nirq_test;
+static volatile uint32_t g_native_nirq;
 static volatile uint64_t g_wd_loops;
 static volatile uint64_t g_wd_sil_max[MAX_CPUS];
 
@@ -1181,11 +1182,63 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
     uint64_t hcr = HCR_RW | HCR_TIDCP | HCR_TSC;
 #ifdef TARGET_PI5
-    /* Trap WFI & WFE so machine_idle() WFE relays GIC-400 IRQs, while el2_handle_wfx()
-     * fast-paths EL0/IRQ-enabled WFE (0 us) and caps EL1 IRQ-masked WFE to 5 us! */
-    hcr |= HCR_TWI | HCR_TWE; /* HCR_EL2.VM remains 0 ALWAYS */
-#endif
-#ifdef TARGET_PI5
+    /* Configure GIC-400 NS Group-1 distributor & CPU interface with Linux-equivalent
+     * priorities (0xa0, PMR=0xf0, BPR=0, GICC_CTLR=1, GICD_CTLR=EnableGrp1) before
+     * probing whether physical nIRQ (ISR_EL1.I) reaches this core natively. */
+    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
+    gicd[0x000 / 4] = 3u;
+    gicd[0x080 / 4] = 0xffffffffu;
+    for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD;
+    gicd[0x100 / 4] = 0x0800ffffu;
+    gicc[0x008 / 4] = 0u;
+    gicc[0x004 / 4] = 0xf0u;
+    __asm__ volatile("dsb sy\nisb" ::: "memory");
+    if ((gicc[0x004 / 4] & 0xffu) < 0xf0u) {
+        gicc[0x004 / 4] = 0xffu;
+        __asm__ volatile("dsb sy\nisb" ::: "memory");
+    }
+    gicc[0x000 / 4] = 1u;
+    __asm__ volatile("dsb sy\nisb" ::: "memory");
+    if (cpu_id == 0ULL && !el2_cmdline_has("pi5_native_wfi=0")) {
+        __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(hcr));
+        uint64_t freq = read_cntfrq();
+        if (freq == 0ULL) freq = 54000000ULL;
+        const uint64_t start = read_cntpct();
+        __asm__ volatile("msr cntv_cval_el0, %0\nmsr cntv_ctl_el0, %1\nisb" :: "r"(start), "r"(1ULL));
+        uint32_t hp27 = 0u, isr_ok = 0u;
+        while ((read_cntpct() - start) < (freq / 1000ULL)) {
+            if ((gicc[0x018 / 4] & 0x3ffu) == 27u) hp27 = 1u;
+            if ((read_isr_el1() & 0x80ULL) != 0ULL) {
+                isr_ok = 1u;
+                if (hp27) break;
+            }
+        }
+        __asm__ volatile("msr cntv_ctl_el0, %0\nisb" :: "r"(0ULL));
+        const uint64_t clr_start = read_cntpct();
+        while ((read_isr_el1() & 0x80ULL) != 0ULL && (read_cntpct() - clr_start) < (freq / 10000ULL)) {
+            __asm__ volatile("yield");
+        }
+        uart_puts("[pectin:el2] nIRQ probe: hp27="); uart_dec(hp27);
+        uart_puts(" isrI="); uart_dec(isr_ok);
+        uart_puts(" ctlr="); uart_hexs(gicc[0x000 / 4]);
+        uart_puts(" pmr="); uart_hexs(gicc[0x004 / 4]);
+        uart_puts(" dctlr="); uart_hexs(gicd[0x000 / 4]);
+        if (hp27 && isr_ok) {
+            g_native_nirq = 1u;
+            g_kick_on = 0u;
+            g_sgitrap_on = 0u;
+            g_prio_on = 0u;
+            g_idle_wfe = 0u;
+            uart_puts(" -> native-wfi\n");
+        } else {
+            uart_puts(" -> relay-fallback\n");
+        }
+    }
+    if (!g_native_nirq) {
+        /* Fallback when physical nIRQ is not asserted: trap WFI/WFE and relay via IMO|VI. */
+        hcr |= HCR_TWI | HCR_TWE;
+    }
     if (g_kick_on && cpu_id < MAX_CPUS) {
         volatile uint64_t *tbl = g_s2_table[cpu_id];
         for (uint32_t i = 0; i < S2_ENTRIES; ++i) tbl[i] = ((uint64_t)i << 30) | S2_BLOCK_ATTR;
@@ -1203,21 +1256,22 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     }
     __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(hcr));
 #ifdef TARGET_PI5
-    if (g_kick_on && cpu_id < MAX_CPUS) {
-        __asm__ volatile("tlbi alle1\ndsb sy\nisb" ::: "memory");
-        g_seen[cpu_id] = read_cntpct();
-        g_kick_at[cpu_id] = g_seen[cpu_id];
-        g_in_el2[cpu_id] = 1u; /* fix5: cleared by el2_mark_el1_entry */
-        g_gic_if[cpu_id] = ((volatile uint32_t *)GICD_BASE)[0x800 / 4] & 0xffu; /* ipi-bound */
+    if (cpu_id < MAX_CPUS) {
+        g_gic_if[cpu_id] = gicd[0x800 / 4] & 0xffu;
+        if (g_kick_on) {
+            __asm__ volatile("tlbi alle1\ndsb sy\nisb" ::: "memory");
+            g_seen[cpu_id] = read_cntpct();
+            g_kick_at[cpu_id] = g_seen[cpu_id];
+            g_in_el2[cpu_id] = 1u;
+        }
         __asm__ volatile("dmb ish" ::: "memory");
         g_online[cpu_id] = 1u;
     }
 #endif
 #ifdef TARGET_PI5
-    /* EL1PCEN|EL1PCTEN as before, plus the EL2 event stream that bounds
-     * the WFE wait in el2_handle_wfx(). */
+    /* EL1PCEN|EL1PCTEN; enable EL2 event stream only when idling in relay WFE fallback. */
     __asm__ volatile("msr cnthctl_el2, %0"
-                     :: "r"(3ULL | (g_idle_wfe ? ((1ULL << 2) | (g_idle_evnti << 4)) : 0ULL)));
+                     :: "r"(3ULL | ((!g_native_nirq && g_idle_wfe) ? ((1ULL << 2) | (g_idle_evnti << 4)) : 0ULL)));
 #else
     __asm__ volatile("msr cnthctl_el2, %0" :: "r"(3ULL));
 #endif
@@ -1226,17 +1280,6 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     __asm__ volatile("msr vpidr_el2, %0" :: "r"(midr));
     __asm__ volatile("msr vmpidr_el2, %0" :: "r"(0x80000000ULL | cpu_id));
 #ifdef TARGET_PI5
-    /* Enable this core's banked GIC-400 Distributor PPI 27 (vtimer) + SGIs 0..15 & CPU interface
-     * so ALL 4 Cortex-A76 cores receive live 54 MHz timer IRQs and IPIs immediately! */
-    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
-    volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
-    gicd[0x080 / 4] = 0xffffffffu;   /* GICD_IGROUPR0 = Group 1 (NS) */
-    for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = 0u;
-    gicd[0x100 / 4] = 0x0800ffffu;   /* GICD_ISENABLER0 = SGIs 0..15 + PPI 27 */
-    gicc[0x008 / 4] = 3u;            /* GICC_BPR */
-    gicc[0x004 / 4] = 0xffu;         /* GICC_PMR */
-    gicc[0x000 / 4] = 7u;            /* GICC_CTLR = EnableGrp0 | EnableGrp1 (FIQEn=0) */
-    __asm__ volatile("dsb sy\nisb" ::: "memory");
     if (cpu_id < MAX_CPUS) el2_nirq_selftest(cpu_id);
 #endif
     uint64_t pfr0 = 0;
@@ -1429,7 +1472,7 @@ static uint32_t el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
             else g_ack_native[el2_current_cpu()]++;
 #endif
             el2_relay_clear(el2_current_cpu());
-            tf->x[0] = 0ULL;
+            tf->x[0] = g_native_nirq ? 1ULL : 0ULL;
             was_relay_ack = 1u;
 #ifdef TARGET_PI5
         } else if (ec == 0x16u && (fid == PECTIN_HVC_LATENCY_COUNTS ||
