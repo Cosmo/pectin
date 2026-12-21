@@ -12433,22 +12433,12 @@ static BOOL rv_x420_layout(uintptr_t root, uintptr_t base, size_t alloc, size_t 
     tex->_bytesLen = (pCnt > 1) ? (tex->_pitch * sh) : (slen ? slen : tex->_pitch * sh);
     {
         /* A Metal texture over an IOSurface has the descriptor's size, which may be smaller
-         * than the surface: CoreImage renders a 60x44 intermediate into a pooled 64x64 surface
-         * and relies on clamp-to-edge at 60x44. Applications get the descriptor's size;
-         * WindowServer keeps the surface size for now and logs any mismatch. */
+         * than the surface: CoreImage and WebKit render into pooled IOSurfaces and rely on
+         * normalized UVs and clamp-to-edge matching the descriptor's dimensions while keeping
+         * the backing IOSurface row stride (_pitch). */
         NSUInteger dw = desc ? [desc width] : 0, dh = desc ? [desc height] : 0;
         if (dw && dh && dw <= sw && dh <= sh && (dw != sw || dh != sh)) {
-            if (!gDev.isWindowServer) {
-                tex->_width = dw; tex->_height = dh;
-            } else {
-                static int sMis = 0;
-                if (sMis < 40) {
-                    ++sMis;
-                    PECTIN_TRACE("newTexIO sid=%u desc %lux%lu < surface %lux%lu pf=%lu (surface size kept)",
-                                sid, (unsigned long)dw, (unsigned long)dh, (unsigned long)sw, (unsigned long)sh,
-                                (unsigned long)tex->_pixelFormat);
-                }
-            }
+            tex->_width = dw; tex->_height = dh;
         }
     }
     /* 2-plane Y'CbCr (pf 500/502/503, '420v'/'420f'/'422v'/'444v'): the Cb Cr plane, 2 bytes per
