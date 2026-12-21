@@ -1277,11 +1277,11 @@ static void el2_flush_xnu_smp_handoff(void) {
     el2_clean_poc_range(cpu_ttep_pa,   0x100ULL);
 
     uint64_t entries_pa = *(volatile uint64_t *)(reset_data_pa + 8ULL);
-    if (entries_pa >= 0x40000000ULL && entries_pa < 0x200000000ULL) {
+    if (entries_pa >= 0x40000000ULL && entries_pa < 0x400000000ULL) {
         el2_clean_poc_range(entries_pa, 0x200ULL);
         for (uint32_t i = 0; i < 32u; ++i) {
             uint64_t cd_pa = *(volatile uint64_t *)(entries_pa + (uint64_t)i * 16ULL);
-            if (cd_pa >= 0x40000000ULL && cd_pa < 0x200000000ULL) {
+            if (cd_pa >= 0x40000000ULL && cd_pa < 0x400000000ULL) {
                 el2_clean_poc_range(cd_pa, 0x1000ULL);
             }
         }

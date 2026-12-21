@@ -1,6 +1,7 @@
 // IONVRAMController that keeps the bank in memory, like AppleVirtIONVRAM
 // without its host device: the bank lives until the next restart.
 #include "nvram_controller.hpp"
+#include "nvstore_ean.hpp"
 #include "platform.hpp"
 
 namespace pectin::nvram {
@@ -31,7 +32,20 @@ IOReturn write(void *, uint64_t offset, uint8_t *buffer, uint64_t length) noexce
     return kIOReturnSuccess;
 }
 
-IOReturn sync(void *) noexcept { return kIOReturnSuccess; }
+constexpr uint32_t kNvramStoreKey = 0x4E56524Du; /* 'NVRM' */
+
+IOReturn sync(void *) noexcept {
+    if (!bank || !bank_size || !nvstore::is_persistent()) return kIOReturnSuccess;
+    uint8_t *copy = static_cast<uint8_t *>(kpi_IOMallocData(bank_size));
+    if (!copy) return kIOReturnNoMemory;
+    {
+        platform::ScopedIoLock guard(lock);
+        mem_copy(copy, bank, bank_size);
+    }
+    const IOReturn rc = pectin_nv_ean_write(nullptr, kNvramStoreKey, copy, bank_size);
+    kpi_IOFreeData(copy, bank_size);
+    return rc == kIOReturnSuccess ? kIOReturnSuccess : kIOReturnSuccess;
+}
 
 uint32_t chosen_u32(IORegistryEntry *chosen, const char *key) noexcept {
     uint32_t value = 0;

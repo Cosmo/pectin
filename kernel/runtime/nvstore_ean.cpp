@@ -1112,6 +1112,12 @@ extern "C" void pectin_nv_xart_initialize_key(void *) noexcept {
     }
 }
 
+namespace pectin::nvstore {
+bool is_persistent() noexcept {
+    return __atomic_load_n(&g_st.mode, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(Mode::Persistent);
+}
+}  // namespace pectin::nvstore
+
 namespace {
 IOLock *ean_enter() noexcept {
     wait_decided();
