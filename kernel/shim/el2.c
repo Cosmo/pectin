@@ -1534,22 +1534,16 @@ static uint32_t el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
                 const uint32_t bit = 1u << (intid & 31u);
                 if (en) {
                     uint32_t ifmask = 0u;
-                    if (g_native_nirq) {
-                        /* Native physical nIRQ delivers directly to one CPU, avoiding
-                         * 4-CPU thundering-herd spurious IAR=1023 wakeups on every SPI. */
-                        ifmask = g_gic_if[0] ? g_gic_if[0] : 0x01u;
-                    } else {
-                        if ((g_spi_relay_mask[w] & bit) == 0u) {
-                            g_spi_relay_mask[w] |= bit;
-                            g_spi_relay_count++;
-                        }
-                        /* Route this SPI to all online XNU CPUs (GIC-400 1-N model) so any
-                         * idle core in WFI/EL2 delivers it immediately without waiting for CPU0. */
-                        for (uint64_t t = 0; t < MAX_CPUS; ++t) {
-                            if (g_online[t]) ifmask |= g_gic_if[t];
-                        }
-                        if (ifmask == 0u) ifmask = 0x01u;
+                    if (!g_native_nirq && (g_spi_relay_mask[w] & bit) == 0u) {
+                        g_spi_relay_mask[w] |= bit;
+                        g_spi_relay_count++;
                     }
+                    /* Route this SPI to all online XNU CPUs (GIC-400 1-N model) so any
+                     * idle core delivers it immediately without waiting for CPU0. */
+                    for (uint64_t t = 0; t < MAX_CPUS; ++t) {
+                        if (g_online[t]) ifmask |= g_gic_if[t];
+                    }
+                    if (ifmask == 0u) ifmask = 0x01u;
                     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
                     const uint32_t reg = (0x800u / 4u) + (intid >> 2);
                     const uint32_t shift = (intid & 3u) * 8u;
