@@ -159,7 +159,7 @@ static inline void pl011_putc(uintptr_t base, uint32_t *stopped, char c) {
     if (__atomic_load_n(stopped, __ATOMIC_RELAXED)) return;
     volatile uint32_t *fr = (volatile uint32_t *)(base + 0x18);
     if (*fr & (1u << 5)) {
-        const uint64_t start = read_cntpct(), budget = read_cntfrq() >> 9;
+        const uint64_t start = read_cntpct(), budget = read_cntfrq() >> 5;
         while (*fr & (1u << 5)) {
             if (read_cntpct() - start >= budget) {
                 __atomic_store_n(stopped, 1u, __ATOMIC_RELAXED);
@@ -251,6 +251,9 @@ static inline int el2_gic_needs_relay(void) {
         return 0;
     }
     volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
+    if ((gicc[0x014 / 4] & 0xffu) != 0xffu) {
+        return 0; /* Running priority active; do not relay over an in-flight IRQ. */
+    }
     uint32_t hppir = gicc[0x018 / 4] & 0x3ffu;
     if (hppir == 27u) {
         return ((read_cntv_ctl() & 7ULL) == 5ULL) ? 1 : 0;
@@ -268,6 +271,7 @@ static inline void el2_spi_relay_check(uint64_t cpu) {
     if (g_spi_relay_count == 0u || g_relay_active[cpu]) return;
     if ((read_isr_el1() & 0x80ULL) != 0ULL) return;
     volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
+    if ((gicc[0x014 / 4] & 0xffu) != 0xffu) return;
     const uint32_t hppir = gicc[0x018 / 4] & 0x3ffu;
     if (el2_spi_relay_enabled(hppir)) {
         g_relay_active[cpu] = 1u;
@@ -760,13 +764,13 @@ static void el2_nirq_selftest(uint64_t cpu) {
     for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD;
     gicc[0x004 / 4] = 0xf0u;
     gicc[0x008 / 4] = 0u;
-    gicc[0x000 / 4] = 1u;
+    gicc[0x000 / 4] = (gicc[0x000 / 4] & 0x60u) | 1u;
     __asm__ volatile("dsb sy\nisb" ::: "memory");
     el2_nirq_probe(cpu, 1u, freq);
-    for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = 0u;
-    gicc[0x008 / 4] = 3u;
-    gicc[0x004 / 4] = 0xffu;
-    gicc[0x000 / 4] = 7u;
+    for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD;
+    gicc[0x008 / 4] = 0u;
+    gicc[0x004 / 4] = 0xf0u;
+    gicc[0x000 / 4] = (gicc[0x000 / 4] & 0x60u) | 1u;
     __asm__ volatile("dsb sy\nisb" ::: "memory");
 }
 
@@ -1190,6 +1194,9 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     gicd[0x000 / 4] = 3u;
     gicd[0x080 / 4] = 0xffffffffu;
     for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD;
+    if (cpu_id == 0ULL) {
+        for (uint32_t i = 8u; i < 80u; ++i) gicd[(0x400 / 4) + i] = GIC_PRIO_WORD;
+    }
     gicd[0x100 / 4] = 0x0800ffffu;
     gicc[0x008 / 4] = 0u;
     gicc[0x004 / 4] = 0xf0u;
@@ -1198,33 +1205,67 @@ static void el2_setup_cpu(uint64_t cpu_id) {
         gicc[0x004 / 4] = 0xffu;
         __asm__ volatile("dsb sy\nisb" ::: "memory");
     }
-    gicc[0x000 / 4] = 1u;
+    gicc[0x000 / 4] = (gicc[0x000 / 4] & 0x60u) | 1u;
     __asm__ volatile("dsb sy\nisb" ::: "memory");
+    /* Diagnostic: must be packed into the image, BOOT/cmdline.txt does not reach these arguments. */
     if (cpu_id == 0ULL && el2_cmdline_has("pi5_native_wfi=1")) {
+        /* Verify physical nIRQ (ISR_EL1.I) across PPI 27, SGI #1, and SPI 32. */
         __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(hcr));
         uint64_t freq = read_cntfrq();
         if (freq == 0ULL) freq = 54000000ULL;
-        const uint64_t start = read_cntpct();
-        __asm__ volatile("msr cntv_cval_el0, %0\nmsr cntv_ctl_el0, %1\nisb" :: "r"(start), "r"(1ULL));
-        uint32_t hp27 = 0u, isr_ok = 0u;
-        while ((read_cntpct() - start) < (freq / 1000ULL)) {
-            if ((gicc[0x018 / 4] & 0x3ffu) == 27u) hp27 = 1u;
-            if ((read_isr_el1() & 0x80ULL) != 0ULL) {
-                isr_ok = 1u;
-                if (hp27) break;
+        const uint32_t self_if = gicd[0x800 / 4] & 0xffu;
+        uint32_t hp27 = 0u, isr27 = 0u;
+        {
+            const uint64_t start = read_cntpct();
+            __asm__ volatile("msr cntv_cval_el0, %0\nmsr cntv_ctl_el0, %1\nisb" :: "r"(start), "r"(1ULL));
+            while ((read_cntpct() - start) < (freq / 1000ULL)) {
+                if ((gicc[0x018 / 4] & 0x3ffu) == 27u) hp27 = 1u;
+                if ((read_isr_el1() & 0x80ULL) != 0ULL) { isr27 = 1u; if (hp27) break; }
+            }
+            __asm__ volatile("msr cntv_ctl_el0, %0\nisb" :: "r"(0ULL));
+            const uint64_t cs = read_cntpct();
+            while ((read_isr_el1() & 0x80ULL) != 0ULL && (read_cntpct() - cs) < (freq / 10000ULL))
+                __asm__ volatile("yield");
+        }
+        uint32_t hp1 = 0u, isr1 = 0u;
+        {
+            gicd[0xf00 / 4] = ((self_if ? self_if : 1u) << 16) | 0x8001u;
+            __asm__ volatile("dsb sy\nisb" ::: "memory");
+            const uint64_t start = read_cntpct();
+            while ((read_cntpct() - start) < (freq / 2000ULL)) {
+                if ((gicc[0x018 / 4] & 0x3ffu) == 1u) hp1 = 1u;
+                if ((read_isr_el1() & 0x80ULL) != 0ULL) { isr1 = 1u; if (hp1) break; }
+            }
+            uint32_t iar = gicc[0x00c / 4];
+            if ((iar & 0x3ffu) < 1020u) {
+                gicc[0x010 / 4] = iar;
+                __asm__ volatile("dsb sy\nisb" ::: "memory");
             }
         }
-        __asm__ volatile("msr cntv_ctl_el0, %0\nisb" :: "r"(0ULL));
-        const uint64_t clr_start = read_cntpct();
-        while ((read_isr_el1() & 0x80ULL) != 0ULL && (read_cntpct() - clr_start) < (freq / 10000ULL)) {
-            __asm__ volatile("yield");
+        uint32_t hp32 = 0u, isr32 = 0u;
+        {
+            const uint32_t old_tgt = gicd[0x820 / 4];
+            gicd[0x820 / 4] = (old_tgt & ~0xffu) | (self_if ? self_if : 1u);
+            gicd[0x104 / 4] = 1u;
+            gicd[0x204 / 4] = 1u;
+            __asm__ volatile("dsb sy\nisb" ::: "memory");
+            const uint64_t start = read_cntpct();
+            while ((read_cntpct() - start) < (freq / 2000ULL)) {
+                if ((gicc[0x018 / 4] & 0x3ffu) == 32u) hp32 = 1u;
+                if ((read_isr_el1() & 0x80ULL) != 0ULL) { isr32 = 1u; if (hp32) break; }
+            }
+            gicd[0x284 / 4] = 1u;
+            gicd[0x184 / 4] = 1u;
+            gicd[0x820 / 4] = old_tgt;
+            __asm__ volatile("dsb sy\nisb" ::: "memory");
         }
-        uart_puts("[pectin:el2] nIRQ probe: hp27="); uart_dec(hp27);
-        uart_puts(" isrI="); uart_dec(isr_ok);
+        uart_puts("[pectin:el2] nIRQ probe: ppi27="); uart_dec(hp27); uart_putc('/'); uart_dec(isr27);
+        uart_puts(" sgi1="); uart_dec(hp1); uart_putc('/'); uart_dec(isr1);
+        uart_puts(" spi32="); uart_dec(hp32); uart_putc('/'); uart_dec(isr32);
         uart_puts(" ctlr="); uart_hexs(gicc[0x000 / 4]);
         uart_puts(" pmr="); uart_hexs(gicc[0x004 / 4]);
         uart_puts(" dctlr="); uart_hexs(gicd[0x000 / 4]);
-        if (hp27 && isr_ok) {
+        if (hp27 && isr27 && hp1 && isr1 && hp32 && isr32) {
             g_native_nirq = 1u;
             g_kick_on = 0u;
             g_sgitrap_on = 0u;
@@ -1269,9 +1310,11 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     }
 #endif
 #ifdef TARGET_PI5
-    /* EL1PCEN|EL1PCTEN; enable EL2 event stream only when idling in relay WFE fallback. */
+    /* EL1PCEN|EL1PCTEN plus the EL2 WFE event stream (EVNTEN|EVNTI).
+     * The event stream wakes early-boot IRQ-masked WFE loops (before XNU sets
+     * CNTKCTL_EL1) without waking native WFI idle cores. */
     __asm__ volatile("msr cnthctl_el2, %0"
-                     :: "r"(3ULL | ((!g_native_nirq && g_idle_wfe) ? ((1ULL << 2) | (g_idle_evnti << 4)) : 0ULL)));
+                     :: "r"(3ULL | ((g_native_nirq || g_idle_wfe) ? ((1ULL << 2) | (g_idle_evnti << 4)) : 0ULL)));
 #else
     __asm__ volatile("msr cnthctl_el2, %0" :: "r"(3ULL));
 #endif
@@ -1490,17 +1533,23 @@ static uint32_t el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
                 const uint32_t w = intid >> 5;
                 const uint32_t bit = 1u << (intid & 31u);
                 if (en) {
-                    if ((g_spi_relay_mask[w] & bit) == 0u) {
-                        g_spi_relay_mask[w] |= bit;
-                        g_spi_relay_count++;
-                    }
-                    /* Route this SPI to all online XNU CPUs (GIC-400 1-N model) so any
-                     * idle core in WFI/EL2 delivers it immediately without waiting for CPU0. */
                     uint32_t ifmask = 0u;
-                    for (uint64_t t = 0; t < MAX_CPUS; ++t) {
-                        if (g_online[t]) ifmask |= g_gic_if[t];
+                    if (g_native_nirq) {
+                        /* Native physical nIRQ delivers directly to one CPU, avoiding
+                         * 4-CPU thundering-herd spurious IAR=1023 wakeups on every SPI. */
+                        ifmask = g_gic_if[0] ? g_gic_if[0] : 0x01u;
+                    } else {
+                        if ((g_spi_relay_mask[w] & bit) == 0u) {
+                            g_spi_relay_mask[w] |= bit;
+                            g_spi_relay_count++;
+                        }
+                        /* Route this SPI to all online XNU CPUs (GIC-400 1-N model) so any
+                         * idle core in WFI/EL2 delivers it immediately without waiting for CPU0. */
+                        for (uint64_t t = 0; t < MAX_CPUS; ++t) {
+                            if (g_online[t]) ifmask |= g_gic_if[t];
+                        }
+                        if (ifmask == 0u) ifmask = 0x01u;
                     }
-                    if (ifmask == 0u) ifmask = 0x01u;
                     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
                     const uint32_t reg = (0x800u / 4u) + (intid >> 2);
                     const uint32_t shift = (intid & 3u) * 8u;

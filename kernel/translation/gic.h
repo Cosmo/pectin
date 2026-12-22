@@ -34,7 +34,7 @@ static inline void gic_local(RegisterBank distributor, RegisterBank cpu) {
     if (cpu) {
         cpu[BinaryPoint] = 0;
         cpu[PriorityMask] = 0xf0;
-        cpu[0] = 1;
+        cpu[0] = (cpu[0] & 0x60u) | 1u;
     }
 }
 
