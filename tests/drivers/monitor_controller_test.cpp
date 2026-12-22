@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "monitor_controller.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <vector>
@@ -75,6 +76,33 @@ void combined_read() {
     assert(bus.trace == expected);
 }
 
+// Blocks after the second one: a segment first, all in one transfer.
+void segment_read() {
+    Bus bus;
+    bus.samples = {0x43, 0x43, 0x03};
+    uint8_t bytes[32] = {};
+    assert(read(bus, 256 + 96, bytes, clock_word, nullptr, bus.now(), bus.delay()));
+    const std::vector<Access> expected{
+        {'w', 0x2c, 0}, {'w', 0x50, 0x40},
+        {'w', 0, 0x60}, {'w', 4, 1}, {'w', 0x24, 1}, {'w', 0x28, clock_word},
+        {'w', 0x2c, 0x51}, {'r', 0x2c, 0x43}, {'w', 0x2c, 0x50},
+        {'w', 0, 0xa0}, {'w', 4, 96}, {'w', 0x24, 1}, {'w', 0x28, clock_word},
+        {'w', 0x2c, 0x51}, {'r', 0x2c, 0x43}, {'w', 0x2c, 0x50},
+        {'w', 0, 0xa1}, {'w', 0x24, 32}, {'w', 0x28, clock_word | 1},
+        {'w', 0x2c, 1}, {'r', 0x2c, 3},
+    };
+    assert(bus.trace.size() == expected.size() + 9);
+    assert(std::equal(expected.begin(), expected.end(), bus.trace.begin()));
+
+    // A display without segments refuses the first byte.
+    Bus old;
+    old.samples = {0x47};
+    uint32_t last = 0;
+    assert(!read(old, 256, bytes, clock_word, &last, old.now(), old.delay()));
+    assert(last == 0x47 && old.polls == 1);
+    assert((old.trace.back() == Access{'w', 0x2c, 0}));
+}
+
 void boundaries() {
     uint8_t out[32];
     for (uint32_t offset : {0u, 1u, 96u, 128u}) {
@@ -84,7 +112,7 @@ void boundaries() {
     }
     Bus bus;
     uint32_t last = 123;
-    for (uint32_t offset : {97u, 127u, 225u, 255u, 256u, UINT32_MAX})
+    for (uint32_t offset : {97u, 127u, 225u, 255u, 353u, 512u, UINT32_MAX})
         assert(!read(bus, offset, out, clock_word, &last, bus.now(), bus.delay()));
     assert(!read(bus, 0, nullptr, clock_word, &last, bus.now(), bus.delay()));
     assert(!read(bus, 0, out, clock_word | 1, &last, bus.now(), bus.delay()));
@@ -163,6 +191,7 @@ void scdc_write() {
 
 int main() {
     combined_read();
+    segment_read();
     boundaries();
     failures();
     poll_limits();

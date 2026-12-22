@@ -1315,8 +1315,9 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
 [[gnu::cold, clang::minsize]] void publish_iomfb_display_attributes(DisplayState &d, IOService *mfb) noexcept {
     if (!mfb) return;
 
-    const uint32_t nat_w = (d.has_edid && d.edid_mode.width >= 640u) ? d.edid_mode.width : d.fb.width;
-    const uint32_t nat_h = (d.has_edid && d.edid_mode.height >= 480u) ? d.edid_mode.height : d.fb.height;
+    const bool panel = d.has_edid && d.edid_mode.native_w >= 640u && d.edid_mode.native_h >= 480u;
+    const uint32_t nat_w = panel ? d.edid_mode.native_w : (d.has_edid && d.edid_mode.width >= 640u) ? d.edid_mode.width : d.fb.width;
+    const uint32_t nat_h = panel ? d.edid_mode.native_h : (d.has_edid && d.edid_mode.height >= 480u) ? d.edid_mode.height : d.fb.height;
     const uint32_t w_cm  = (d.has_edid && d.edid_mode.width_cm > 0u) ? d.edid_mode.width_cm : 53u;
     const uint32_t h_cm  = (d.has_edid && d.edid_mode.height_cm > 0u) ? d.edid_mode.height_cm : 30u;
 
@@ -1500,7 +1501,7 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
 
 /* Geometry, EDID and mode properties of the IOMFB node (at registration and after a hot-plug
  * reconfiguration; WindowServer re-reads them when it gets the hot-plug callout). */
-void publish_mode_properties(DisplayState &d, IOService *mfb) noexcept {
+[[gnu::cold, clang::minsize]] void publish_mode_properties(DisplayState &d, IOService *mfb) noexcept {
     if (!mfb) return;
     /* IOMobileFramebufferLegacy cached width/height fields at +0x1bf0/+0x1bf4 */
     *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(mfb) + 0x1bf0u) = d.logical_w;
@@ -1517,8 +1518,8 @@ void publish_mode_properties(DisplayState &d, IOService *mfb) noexcept {
         kpi_IORegistryEntry_setPropU64(mfb, "DisplayNativeWidth", d.edid_mode.width, 32u);
         kpi_IORegistryEntry_setPropU64(mfb, "DisplayNativeHeight", d.edid_mode.height, 32u);
         kpi_IORegistryEntry_setPropU64(mfb, "DisplayRefreshMHz", d.edid_mode.refresh_mhz, 32u);
-        const uint32_t edid_bytes = (d.edid_len >= 256u) ? 256u : 128u;
-        if (OSData *edid_data = kpi_OSData_withBytes(d.edid_raw, edid_bytes)) {
+        const uint32_t edid_bytes = d.edid_mode.blocks ? d.edid_mode.blocks * 128u : (d.edid_len >= 256u) ? 256u : 128u;
+        if (OSData *edid_data = kpi_OSData_withBytes(d.edid_mode.blocks ? mbox::full_edid(d.port) : d.edid_raw, edid_bytes)) {
             kpi_IORegistryEntry_setPropObj(mfb, "IODisplayEDID", reinterpret_cast<OSObject *>(edid_data));
             kpi_OSObject_release(reinterpret_cast<const OSObject *>(edid_data));
         }
@@ -2522,7 +2523,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
         : mbox::read_ddc_edid(g_primary.edid_raw, &g_primary.edid_len, &ddc_port, &ddc_attempts);
     const char *edid_src = "none";
     if (ddc_read &&
-        mbox::parse_edid_full(g_primary.edid_raw, g_primary.edid_len, g_primary.edid_mode)) {
+        mbox::parse_edid_full(g_primary.edid_raw, g_primary.edid_len, g_primary.edid_mode, ddc_port)) {
         g_primary.has_edid = true;
         edid_src = (ddc_port == 0u) ? "ddc0" : "ddc1";
     } else if (mbox::get_edid_block(0u, g_primary.edid_raw) &&
@@ -2689,7 +2690,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
         d.fb = secondary.fb;
         d.fb_frame_bytes = d.fb.size;
         d.has_edid = mbox::read_ddc_edid_on_port(d.port, d.edid_raw, &d.edid_len) &&
-                     mbox::parse_edid_full(d.edid_raw, d.edid_len, d.edid_mode);
+                     mbox::parse_edid_full(d.edid_raw, d.edid_len, d.edid_mode, d.port);
         g_secondary_prepared = d.has_edid;
     } else if (hdmi_kms::is_supported()) {
         uint32_t dual_en = 1u;
@@ -2702,7 +2703,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
             d.secondary = true;
             d.fixed_timing = false;
             if (mbox::read_ddc_edid_on_port(sec_port, d.edid_raw, &d.edid_len) &&
-                mbox::parse_edid_full(d.edid_raw, d.edid_len, d.edid_mode) &&
+                mbox::parse_edid_full(d.edid_raw, d.edid_len, d.edid_mode, sec_port) &&
                 d.edid_mode.timing_count > 0u) {
                 d.has_edid = true;
                 d.digital_out_state = 1u;
@@ -3900,7 +3901,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     if (!workspace) return false;
     auto &mode = *workspace; // parse_edid_full clears its destination
 
-    if (!mbox::read_ddc_edid_on_port(port, raw, &len) || !mbox::parse_edid_full(raw, len, mode)) {
+    if (!mbox::read_ddc_edid_on_port(port, raw, &len) || !mbox::parse_edid_full(raw, len, mode, port)) {
         klog("[pectin:hotplug] DDC%u full EDID read failed: monitor not driven yet\n", port);
         out_id = hotplug::EdidId{};
         return false;
@@ -4098,7 +4099,7 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
     mbox::EdidMode mode;
     const auto read = [&]() noexcept {
         return mbox::read_ddc_edid_on_port(d.port, raw, &len) &&
-               mbox::parse_edid_full(raw, len, mode);
+               mbox::parse_edid_full(raw, len, mode, d.port);
     };
     if (confirm_base) {
         // A mailbox base alone can hide a directly readable extension.

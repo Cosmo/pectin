@@ -3,6 +3,7 @@
 #include "vc_mailbox.hpp"
 #include "sink_caps.hpp"
 #include "detailed_timing.hpp"
+#include "edid_extension.hpp"
 #include "bus_contract.hpp"
 #include "monitor_controller.hpp"
 #include "record_pair.hpp"
@@ -1097,7 +1098,7 @@ bool bsc_ddc_read_block(const MmioRegion &bsc, uint32_t base_off, uint8_t block[
     return true;
 }
 
-void edid_add_timing_full(EdidMode &out, const EdidTiming &t) noexcept {
+[[gnu::cold, clang::minsize]] void edid_add_timing_full(EdidMode &out, const EdidTiming &t) noexcept {
     if (t.width < 640u || t.width > 4096u || t.height < 480u || t.height > 2160u ||
         t.refresh_mhz < 23000u || t.refresh_mhz > 240000u) {
         return;
@@ -1130,7 +1131,7 @@ void edid_add_timing_full(EdidMode &out, const EdidTiming &t) noexcept {
     out.timings[out.timing_count++] = t;
 }
 
-void fill_cvt_rb(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &t) noexcept {
+[[gnu::cold, clang::minsize]] void fill_cvt_rb(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &t) noexcept {
     mem_zero(&t, sizeof(t));
     if (hz < 24u) hz = 60u;
     const uint32_t h_fp = 48u;
@@ -1343,6 +1344,57 @@ bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
     }
 }
 
+uint8_t *g_full_edid[2];
+
+/* edid holds the first two blocks. */
+[[gnu::cold, clang::minsize]] void edid_read_more(const uint8_t *edid, uint32_t port, unsigned count, EdidMode &out) noexcept {
+    MmioRegion bsc{};
+    if (count <= 2u || port >= 2u || !ddc_region(port, bsc)) return;
+    uint8_t *&full = g_full_edid[port];
+    if (!full) full = static_cast<uint8_t *>(kpi_IOMallocData(::edid::max_blocks * ::edid::block_size));
+    if (!full) return;
+    mem_copy(full, edid, 2u * ::edid::block_size);
+    const uint32_t clk_bits = ddc_clock_bits(bsc.rd32(kBscRegCtl));
+    for (unsigned n = 2u; n < count; ++n) {
+        uint8_t *const block = full + n * ::edid::block_size;
+        uint32_t st = 0u;
+        bool ok = false;
+        for (unsigned attempt = 0u; !ok && attempt < 2u; ++attempt) {
+            /* Type 0 is the first block again, from a display that ignored the segment. */
+            ok = bsc_ddc_read_block(bsc, n * ::edid::block_size, block, clk_bits, &st) && block[0] &&
+                 edid_block_checksum_ok(block);
+        }
+        klog("[pectin:disp] DDC%u EDID block %u: %s type 0x%x st=0x%x\n", port, n, ok ? "ok" : "unreadable", ok ? block[0] : 0u, st);
+        if (!ok) return;
+        out.blocks = static_cast<uint8_t>(n + 1u);
+        const auto scan = out.scan;
+        edid_parse_cea_block(block, out);
+        out.scan = scan;
+        ::edid::NativeSize native{out.native_w, out.native_h};
+        ::edid::read_display_id(block, native, [&](const ::edid::ExtensionTiming &t) {
+            if (t.preferred && !native.width) native = {t.width, t.height};
+            if (t.clock_khz > 600000u) return;
+            EdidTiming e{};
+            e.width = t.width;
+            e.height = t.height;
+            e.h_blank = t.h_blank;
+            e.h_fp = t.h_front;
+            e.h_sw = t.h_sync;
+            e.v_blank = t.v_blank;
+            e.v_fp = t.v_front;
+            e.v_sw = t.v_sync;
+            e.pclk_hz = t.clock_khz * 1000u;
+            e.refresh_mhz = static_cast<uint32_t>(uint64_t{e.pclk_hz} * 1000u /
+                (uint64_t{uint32_t{t.width} + t.h_blank} * (uint32_t{t.height} + t.v_blank)));
+            e.flags = static_cast<uint8_t>(kEdidFlagHasDtd | (t.h_positive ? kEdidFlagHPos : 0u) |
+                                           (t.v_positive ? kEdidFlagVPos : 0u));
+            edid_add_timing_full(out, e);
+        });
+        out.native_w = native.width;
+        out.native_h = native.height;
+    }
+}
+
 bool aspect_consistent(uint32_t aw, uint32_t ah, uint32_t bw, uint32_t bh) noexcept {
     if (!aw || !ah || !bw || !bh) return false;
     const uint64_t lhs = static_cast<uint64_t>(aw) * bh;
@@ -1351,7 +1403,7 @@ bool aspect_consistent(uint32_t aw, uint32_t ah, uint32_t bw, uint32_t bh) noexc
     return diff * 100ULL <= rhs * 15ULL; /* within 15% */
 }
 
-bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out_len,
+[[gnu::cold, clang::minsize]] bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out_len,
                         uint32_t *out_port, uint32_t *out_attempts) noexcept {
     if (!out_edid || !out_len) return false;
     *out_len = 0u;
@@ -1522,7 +1574,9 @@ DdcProbe probe_ddc(uint32_t port, uint8_t out_head[32], uint32_t *out_st) noexce
     return DdcProbe::kEdid;
 }
 
-bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out) noexcept {
+const uint8_t *full_edid(uint32_t port) noexcept { return g_full_edid[port]; }
+
+[[gnu::cold, clang::minsize]] bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out, uint32_t ddc_port) noexcept {
     mem_zero(&out, sizeof(out));
     if (!edid || edid_len < 128u || !edid_block0_header_ok(edid)) return false;
 
@@ -1600,6 +1654,7 @@ bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out) noex
     /* Optional Block-1 CEA-861 extension (Video Data Block VICs + HDMI 4K VSDB + HF-VSDB + DTDs) */
     if (edid_len >= 256u) {
         edid_parse_cea_block(edid + 128u, out);
+        edid_read_more(edid, ddc_port, ::edid::block_count(edid, edid + 128u), out);
     }
 
     /* High-refresh CVT-RB synthesis for >60 Hz monitors (e.g. 120 Hz / 100 Hz / 75 Hz panels

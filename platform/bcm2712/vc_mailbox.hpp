@@ -64,6 +64,8 @@ struct EdidMode {
     bool valid;
     char manufacturer[4];
     char monitor_name[14];
+    uint8_t blocks;               /* in full_edid(), zero if it holds nothing for this display */
+    uint16_t native_w, native_h;  /* the panel, also when no mode of that size can be shown */
     uint16_t product_id;
     uint32_t serial_number;
     uint8_t week_of_manufacture;
@@ -148,7 +150,12 @@ struct FbAllocDiag {
 };
 const FbAllocDiag &last_fb_alloc_diag() noexcept;
 bool parse_edid_preferred_mode(const uint8_t edid[128], EdidMode &out) noexcept;
-bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out) noexcept;
+/* With a DDC port, blocks after the first two are read from the display as well. */
+inline constexpr uint32_t kNoDdcPort = ~0u;
+bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out,
+                     uint32_t ddc_port = kNoDdcPort) noexcept;
+/* The whole record of a display with more than two blocks, as last read on this port. */
+const uint8_t *full_edid(uint32_t port) noexcept;
 
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept;
 bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
