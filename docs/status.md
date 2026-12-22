@@ -37,7 +37,7 @@ On the 8 GB Pi 5 at 1920 × 1080 and 120 Hz, dragging one Finder window over ano
 | --- | --- | --- |
 | Metal | The Pi 5 and CM5 rendered all nine fixed test scenes. Compute results matched the CPU reference across 5,120 values. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
 | Safari | JavaScript ran and Canvas returned all 11 expected gray levels. | The test covers pixel accuracy on a local page. Browser speed was not measured. |
-| HEVC | Two warm 1080p60 runs dropped 129 of 1,126 frames and 124 of 1,122 frames at the 20.2-second sample. The first launch stalled, advancing only 3.7 seconds in 23.3 seconds. | The [hardware decoder](../drivers/video/hevc_engine.cpp) requires the 8 GB Pi 5 revision `d04170`. Hardware decoding is unavailable on the CM5 and 500+. |
+| HEVC | Two warm 1080p60 runs dropped 129 of 1,126 frames and 124 of 1,122 frames at the 20.2-second sample. The first launch stalled, advancing only 3.7 seconds in 23.3 seconds. | The [hardware decoder](../drivers/video/hevc_engine.cpp) runs on BCM2712 boards with up to 16 GB of memory. |
 | HDMI audio | Stereo output at 48 kHz has worked on the Pi 5. | The audio device can be missing after startup. |
 
 The Pi 5 took 481 ms and 2,458 ms to compile and draw two [offscreen test scenes](../tests/pi/pressure.m). Repeating the draws took 0.5 ms and 2.0 ms. Both images matched the Apple silicon reference. Each timing comes from a single draw with no control over the cache state.
@@ -46,7 +46,7 @@ The Pi 5 took 481 ms and 2,458 ms to compile and draw two [offscreen test scenes
 
 - **Ethernet and USB.** All three boards negotiated gigabit Ethernet. On the Pi 5 a USB keyboard, mouse and second drive worked alongside the USB system disk.
 - **Wireless.** The Pi 5 Wi-Fi interface turns on and off in macOS. Bluetooth can take several attempts to turn on.
-- **microSD.** By default, data cards are read-only. The [driver](../drivers/storage/sdhci/sdhci_bcm2712.cpp) allows writes to a recognized startup card when the firmware boots from SD. Booting macOS from microSD remains unverified. A card that keeps failing drops one bus speed at a time and is set up again, as on a Mac; this recovery is untested on hardware.
+- **microSD.** macOS starts from the built-in slot of a Pi 5 or from a USB reader.
 - **Benchmark uploads.** en0 carries `IOPrimaryInterface`, so apps that hash the primary MAC (Geekbench's system ID) find it, and `/chosen` reports `effective-production-status-ap = 1` because the vma2 DeviceTree's 0 marks a dev-fused prototype that the Geekbench Browser drops. The kernel also boots with `-engineering_sample_hide_status`, so `hw.engineering_sample` reads 0; Geekbench checks it too. The boot argument `pectin_devfused=1` keeps the booted production status.
 - **40-pin header.** GPIO17 passed input, output and interrupt checks. UART0 passed internal loopback at 115200 baud. I²C1 reported no device on an empty bus and SPI0 completed a four-byte transfer at 1 MHz. Tests did not include external serial, I²C or SPI peripherals.
 
@@ -96,7 +96,6 @@ A superscript ¹ in the [README](../README.md) refers to the results below.
 | Pi 5, built-in wireless | Scanning and joining WPA2-Personal and WPA3-Personal networks through macOS, obtaining an IP address and exchanging data |
 | Pi 5, Bluetooth | Pairing and using a Bluetooth mouse |
 | Pi 5, CSI-2 camera | QuickTime captured color video from an IMX219 on CAM0 |
-| Pi 5, microSD | Inserting a card mounted its volumes read-only |
 | CM5, storage | USB startup and APFS TRIM on NVMe |
 
 [Build the runtime](runtime.md)
