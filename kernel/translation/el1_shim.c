@@ -322,8 +322,7 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
             res = 0u;
             zflag = (bits == 0ULL) ? 1u : 0u; /* +0.0 exact; -0.0 and |x| < 1 are not */
             if (exp == -1023 && frac != 0ULL && (*ctx_u32(ss, CTX_NEON_FPCR_OFF) & FPCR_FZ)) {
-                fpexc = FPSR_IDC;  /* flushed to a zero of its sign: exact for a positive one, as +0.0 */
-                zflag = sign ? 0u : 1u;
+                fpexc = FPSR_IDC;  /* flushed to zero, but only an encoded +0.0 sets Z */
             } else if ((bits << 1) != 0ULL) {
                 fpexc = FPSR_IXC;  /* non-zero magnitude below 1 truncates to 0 */
             }
