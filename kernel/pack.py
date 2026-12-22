@@ -388,8 +388,12 @@ def main():
     for device, regions in devices.items():
         registers = b"".join(struct.pack("<QQ", pa - base, size) for pa, size in regions)
         dt.set(f"{bus}/{device}", "reg", registers)
+    # Detach Apple Virtualization devices absent on Pi 5. In particular,
+    # iosurface-mapper (reg 0x20210000 -> PA 0x10_2021_0000) writes into
+    # unowned BCM2712 SoC address space during boot and silences GIC-400 nIRQ
+    # across all four cores.
     for device in ("pcie", "aes", "avp-ctrr", "avp-rtc", "avp-sealed-registers",
-                   "gfx", "pl061-buttons", "pvpanic"):
+                   "gfx", "iosurface-mapper", "pl061-buttons", "pvpanic"):
         dt.detach(f"{bus}/{device}")
     frame = int((WORK / "objects/apple_usb_frame").read_text(), 0)
     frame_pa = frame - VIRT_BASE + PHYS_BASE
