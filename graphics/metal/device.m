@@ -1865,24 +1865,6 @@ enum {
  * RV_OP_ADD "add" (10): in1 + in0 */
 enum { RV_OP_IMG = 1, RV_OP_MUA = 2, RV_OP_M1A = 3, RV_OP_VCM = 4 /* vibrant colour matrix of the destination */,
        RV_OP_PNC = 5, RV_OP_BDS = 6, RV_OP_BVC = 7, RV_OP_LRP = 8, RV_OP_ADD = 9 };
-enum { RV_IN_NONE = 0, RV_IN_SRC = 1, RV_IN_XRG = 2, RV_IN_ALP = 3, RV_IN_RED = 4, RV_IN_CIR = 5, RV_IN_SQR = 6,
-       RV_IN_BLK = 7, RV_IN_WHT = 8, RV_IN_SXR = 9 /* (.gra, 1) (image function 3) */,
-       RV_IN_DST = 10 /* current destination pixel ("_Idst", image function 42) */,
-       RV_IN_AAAA = 11 /* texture .aaaa (image function 25) */, RV_IN_RRRG = 12 /* .rrrg (35) */,
-       RV_IN_ZERO = 13 /* transparent (23, "_Iclr") */,
-       RV_IN_RRG = 14 /* rr_gaussian_image: analytic rounded-rect shadow coverage (image function 14) */,
-       RV_IN_RSD = 15 /* rect_sdf_image (image function 20): float (distance, normal.xy, 1) */,
-       RV_IN_REF = 18 /* rect_field_image (19): max(|x|,|y|) - 1, broadcast */,
-       RV_IN_DFR = 19 /* sdf_rgba_image (46): texture-encoded SDF -> (A.x r + A.y, A.z g + A.w, A.z b + A.w, 1) */,
-       RV_IN_DFA = 20 /* (47): (A.x a + A.y, g, b, 1) */,
-       RV_IN_GRN = 21 /* texture .gggg (image function 38, "_Igrn") */,
-       RV_IN_BLU = 22 /* texture .bbbb (image function 39, "_Iblu") */,
-       RV_IN_INV = 23 /* 1 - texture (image function 32) */,
-       RV_IN_AAA1 = 24 /* (.aaa, 1) (image function 33) */,
-       RV_IN_RRR1 = 25 /* (.rrr, 1) (image function 34) */ };
-#define RV_IN_TEXTURED(x) ((x) == RV_IN_SRC || (x) == RV_IN_XRG || (x) == RV_IN_SXR || (x) == RV_IN_ALP || (x) == RV_IN_RED || \
-                           (x) == RV_IN_AAAA || (x) == RV_IN_RRRG || (x) == RV_IN_DFR || (x) == RV_IN_DFA || \
-                           (x) == RV_IN_GRN || (x) == RV_IN_BLU || (x) == RV_IN_INV || (x) == RV_IN_AAA1 || (x) == RV_IN_RRR1)
 /* ops whose second input is a real stage (not only a mask alpha) */
 #define RV_OP_TWO_IN(op) ((op) == RV_OP_MUA || (op) == RV_OP_M1A || (op) == RV_OP_PNC || (op) == RV_OP_BDS || \
                           (op) == RV_OP_BVC || (op) == RV_OP_LRP || (op) == RV_OP_ADD)
@@ -1901,6 +1883,7 @@ enum { RV_TF_NONE = 0, RV_TF_LUMC = 1 /* luminance_curve ("crv", 57) */, RV_TF_C
        RV_TF_DFF = 12 /* "dff" (generic 60): ShaderUtils::sdf_fill - antialiased SDF solid fill */ };
 #include "fragment_blend.h"
 #include "fragment_inputs.h"
+#include "image_inputs.h"
 /* QuartzCore blur/downsample fragment shaders (DownsampleBlurUniforms {float2 off[8]; half4 w[2]} /
  * NarrowBlurUniforms {float2 off[8]; half4 w[2]; half divide_alpha}), tap layouts read from their AIR:
  *   DS4    sum_k w[k] S(uv + off[k]), k < 4
@@ -2740,10 +2723,6 @@ static inline uint32_t rv_qc_input(const RvRaster *R, int in, const RvTex *t, in
         case RV_IN_DFR:
         case RV_IN_DFA: return t && hasT ? rv_sample(t, u, v) : 0u;
         case RV_IN_RSD: { float o[4]; rv_sdf_image(u, v, R->stArg[stage & 1], o); return rv_cov_bgra(rv_satf(0.5f - o[0])); }
-        case RV_IN_AAAA: {
-            uint32_t a = hasT ? (rv_sample(t, u, v) >> 24) : 255u;
-            return (a << 24) | (a << 16) | (a << 8) | a;
-        }
         case RV_IN_RRRG: {
             /* two-channel (luminance, alpha) texture: .rrrg */
             uint32_t c = hasT ? rv_sample(t, u, v) : 0xffffffffu;
@@ -2755,6 +2734,16 @@ static inline uint32_t rv_qc_input(const RvRaster *R, int in, const RvTex *t, in
         case RV_IN_XRG: {
             uint32_t c = hasT ? rv_sample(t, u, v) : 0xffffffffu;
             return c | 0xff000000u;
+        }
+        case RV_IN_SAR: {
+            uint32_t c = hasT ? rv_sample(t, u, v) : 0xffffffffu;
+            return (c << 24) | (rv_green(t, hasT, c) << 16) | ((c >> 8) & 0xff00u) | (c >> 24);
+        }
+        case RV_IN_ARA:
+        case RV_IN_ARX: {
+            uint32_t c = hasT ? rv_sample(t, u, v) : 0xffffffffu;
+            uint32_t a = in == RV_IN_ARX ? 0xff000000u : (c << 8) & 0xff000000u;
+            return a | ((c >> 8) & 0xff0000u) | ((c & 0xffu) << 8) | rv_green(t, hasT, c);
         }
         case RV_IN_SXR: {
             uint32_t c = hasT ? rv_sample(t, u, v) : 0xffffffffu;
@@ -2811,7 +2800,7 @@ static void fragment_input(const RvRaster *r, int slot, float u, float v,
     if (input == RV_IN_DST) {
         for (int i = 0; i < 4; ++i) out[i] = dst[i];
     } else if (present && t->pf == 115u &&
-               (input == RV_IN_SRC || input == RV_IN_ALP || input == RV_IN_AAAA)) {
+               (input == RV_IN_SRC || input == RV_IN_ALP)) {
         rv_sample_h4(t, u, v, out);
         if (input != RV_IN_SRC) out[0] = out[1] = out[2] = out[3];
     } else {
@@ -3594,28 +3583,7 @@ static void pectin_rv_classify(PectinV3DRenderPipelineState *pso) {
                      * modifiers start upper-case; most only refine sampling and are ignored. "N3O..." is the
                      * image's colour program: _rvDraw takes it from the function constants (videocolor) */
                     int modOk = (k >= 3) && (k == 3 || (r[3] >= 'A' && r[3] <= 'Z'));
-                    if (modOk) {
-                        char c3[4] = { r[0], r[1], r[2], 0 };
-                        if (!strcmp(c3, "src") || !strcmp(c3, "srg") || !strcmp(c3, "sar") || !strcmp(c3, "sr1") ||
-                            !strcmp(c3, "sa1")) code = RV_IN_SRC;
-                        else if (!strcmp(c3, "xrg")) code = RV_IN_XRG;
-                        else if (!strcmp(c3, "sxr")) code = RV_IN_SXR;
-                        else if (!strcmp(c3, "alp")) code = RV_IN_ALP;
-                        else if (!strcmp(c3, "red")) code = RV_IN_RED;
-                        else if (!strcmp(c3, "grn")) code = RV_IN_GRN;
-                        else if (!strcmp(c3, "blu")) code = RV_IN_BLU;
-                        else if (!strcmp(c3, "clr")) code = RV_IN_ZERO;
-                        else if (!strcmp(c3, "cir")) code = RV_IN_CIR;
-                        else if (!strcmp(c3, "sqr")) code = RV_IN_SQR;
-                        else if (!strcmp(c3, "blk")) code = RV_IN_BLK;
-                        else if (!strcmp(c3, "wht")) code = RV_IN_WHT;
-                        else if (!strcmp(c3, "dst")) code = RV_IN_DST;
-                        else if (!strcmp(c3, "rrg")) code = RV_IN_RRG;
-                        else if (!strcmp(c3, "rsd")) code = RV_IN_RSD;
-                        else if (!strcmp(c3, "ref")) code = RV_IN_REF;
-                        else if (!strcmp(c3, "dfr")) code = RV_IN_DFR;
-                        else if (!strcmp(c3, "dfa")) code = RV_IN_DFA;
-                    }
+                    if (modOk) code = rv_input_for_name(r);
                     if (code == RV_IN_NONE) bad = 1;
                     if (nIn < 2) ins[nIn] = code;
                     ++nIn;
@@ -7205,7 +7173,7 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
         /* Only unpack Uniform fields needed by this pipeline (saves ~44 half->float unpacks per draw on plain Timg/Tcim). */
         int isGen = (pso->_rvFs == RV_FS_GENERIC);
         int needStArg = isGen ||
-            (pso->_rvFs == RV_FS_QC && (pso->_rvQcIn0 >= RV_IN_DST || pso->_rvQcIn1 >= RV_IN_DST));
+            (pso->_rvFs == RV_FS_QC && (RV_IN_HAS_ARG(pso->_rvQcIn0) || RV_IN_HAS_ARG(pso->_rvQcIn1)));
         int needVcm = isGen || (pso->_rvQcOp == RV_OP_VCM || pso->_rvQcOp == RV_OP_BVC);
         int needBvcm = isGen || (pso->_rvBlendFn == RV_BF_VCM);
         int needTf = isGen || (pso->_rvTexFn != RV_TF_NONE);
@@ -7365,32 +7333,7 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
             R.blendFn = R.plusD ? RV_BF_NONE : blend;
             int in0 = -1, in1 = -1;
             for (int k = 0; k < 2; ++k) {
-                int code = fc[k * 16], m = -1;
-                switch (code) {
-                    case 0: m = RV_IN_SRC; break;
-                    case 1: m = RV_IN_XRG; break;
-                    case 3: m = RV_IN_SXR; break;
-                    case 8: m = RV_IN_ALP; break;
-                    case 9: m = RV_IN_SQR; break;
-                    case 10: m = RV_IN_CIR; break;
-                    case 14: m = RV_IN_RRG; break;
-                    case 19: m = RV_IN_REF; break;
-                    case 46: m = RV_IN_DFR; break;
-                    case 47: m = RV_IN_DFA; break;
-                    case 20: m = RV_IN_RSD; break;
-                    case 23: m = RV_IN_ZERO; break;
-                    case 24: m = RV_IN_RED; break;
-                    case 25: m = RV_IN_AAAA; break;
-                    case 32: m = RV_IN_INV; break;
-                    case 33: m = RV_IN_AAA1; break;
-                    case 34: m = RV_IN_RRR1; break;
-                    case 35: m = RV_IN_RRRG; break;
-                    case 37: m = RV_IN_WHT; break;
-                    case 38: m = RV_IN_GRN; break;
-                    case 39: m = RV_IN_BLU; break;
-                    case 42: m = RV_IN_DST; break;
-                    default: m = -1; break;
-                }
+                const int input = rv_input_for_function(fc[k * 16]), m = input == RV_IN_NONE ? -1 : input;
                 if (k == 0) in0 = m; else in1 = m;
             }
             if (sRvDbgAll) RV_LOG("  gcfg tfn=%d bfn=%d n=%d i0=%d i1=%d pbl=%d", tfn, bfn, nimg, fc[0], fc[16], pso->_rvBlend);
