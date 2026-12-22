@@ -116,6 +116,7 @@ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 #include "renderer/display.h"
 #include "texture_choice.h"
 #include "desktop.h"
+#include "../../kernel/runtime/addon_slot.h"
 #include "raster.h"
 #include "arguments.h"
 #include "transfer.h"
@@ -307,6 +308,7 @@ static id pectin_stub_signature(SEL sel) {
 /* Unsupported application selectors fail the command buffer. Use the Metal protocol
  * signature to preserve the calling convention for structure arguments and results.
  * WindowServer retains the default selector handling. */
+extern void *dlopen(const char *path, int mode);
 extern void *dlsym(void *handle, const char *sym);
 static id rv_app_signature(SEL sel) {
     /* libobjc's protocol lookups, found at run time (the plug-in links against a fixed export list) */
@@ -11890,6 +11892,13 @@ extern id dispatch_data_create(const void *buffer, size_t size, id queue, id des
 }
 @end
 
+/* An add-on's device for WindowServer (kernel hook: addon_slot.h). Nil without one, or when it declines. */
+static id rv_addon_desktop_device(mach_port_t port) {
+    void *bundle = dlopen(ADDON_DESKTOP_BUNDLE, 5 /* RTLD_LAZY | RTLD_LOCAL */);
+    id (*make)(uint32_t) = bundle ? (id (*)(uint32_t))dlsym(bundle, ADDON_DESKTOP_SYMBOL) : NULL;
+    return make ? make(port) : nil;
+}
+
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
@@ -11898,6 +11907,8 @@ PECTIN_RESOLVE_FALLBACK
     const char *prog = getprogname();
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
+        id addon = rv_addon_desktop_device(port);
+        if (addon) return addon;
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */

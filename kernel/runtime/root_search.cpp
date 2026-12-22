@@ -1,3 +1,4 @@
+#include "addon_slot.h"
 #include "aes_accel.hpp"
 #include "keystore_identity.hpp"
 #include "bluetooth_cyw43455.hpp"
@@ -24,8 +25,27 @@
 #include "vma2_kpi.hpp"
 #include "wifi_cyw43455.hpp"
 
+// Volatile: an installer fills the slot in the finished image.
+extern "C" const volatile addon_slot pectin_addon_slot;
+
 namespace pectin {
 namespace {
+
+const addon_host kAddonHost = {
+    .bytes = sizeof(addon_host),
+    .reserved = 0,
+    .name = "pectin",
+    .kext_lock = reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock),
+    .scanout_view = nullptr,
+    .scanout_target = nullptr,
+    .scanout_flip = nullptr,
+    .scanout_release = nullptr,
+};
+
+void start_addon() {
+    const uint32_t entry = pectin_addon_slot.entry;
+    if (entry) reinterpret_cast<addon_entry_t>(reinterpret_cast<uintptr_t>(&pectin_addon_slot) + entry)(&kAddonHost);
+}
 
 // Matching can block before the rest of the board is ready. Get en0 into
 // TimeSync's discovery window and satisfy the AES service wait first.
@@ -51,6 +71,7 @@ void discover_board() {
     nvram::register_controller();
     sdhci::register_service();
     nvme::register_nvme();
+    start_addon();
 }
 
 void connect_peripherals() {

@@ -181,6 +181,16 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 - **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Native delivery then [passed on the reference Pi 5](status.md#interrupts-under-load), so the relay was removed. A board that loses interrupts has no fallback.
 - **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
 
+### Add-on drivers
+
+macOS 26B131 loads no kernel extensions here, so a driver for external PCIe hardware would need its own pectin build. An empty add-on slot avoids that. An installer fills the slot in an installed `kernel_2712.img`, and can empty it again. [addon_slot.h](../kernel/runtime/addon_slot.h) defines the interface.
+
+- **Driver slot.** The last 64 KiB of the driver data region, which pectin did not use. When an installer has set its entry point, pectin calls it once after PCIe starts and before the display does. As built, nothing runs.
+- **Trust cache entries.** 32 spare entries match no program. An installer swaps them for the hashes of its own programs. AMFI enforcement stays as it is. Writing to BOOT already requires administrator rights and already decides what the kernel trusts, so this grants nothing new.
+- **Desktop.** WindowServer’s Metal driver asks `/Library/GPUBundles/AddonDesktop.bundle` for a device first, if that bundle is installed.
+
+Loading a driver from a separate file on BOOT was the alternative. It needs memory, mappings and a loader before the root volume is available. The slot costs 64 KiB of an unused region and limits an add-on to that size. A new `kernel_2712.img` has an empty slot, so install the add-on again after each update.
+
 ## Common build problems
 
 | Symptom | Check |

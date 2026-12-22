@@ -26,7 +26,7 @@ from kernel.interfaces import apple_usb, bindings, gen_pwrbtn_kpi
 from kernel.translation.el1 import VIRT_BASE, branch
 
 KEXT_RO_VA = 0xfffffe0008d00000
-KEXT_RO_MAX = 0x7f000
+KEXT_RO_MAX = 0x6f000
 KEXT_RX_VA = 0xfffffe0008d88000
 KEXT_RX_MAX = 0x6f000
 KEXT_RW_VA = 0xfffffe000ad1e000
@@ -35,6 +35,16 @@ HOOK_BL_VA = 0xfffffe000a474e8c
 HOOK_EXPECTED_INSN = 0x940d1847  # bl 0xfffffe000a7bafa8 (_IOFindBSDRoot)
 VMM_HOOK_VA = 0xfffffe000a58961c
 VMM_HOOK_EXPECTED_INSN = 0xd503237f  # pacibsp at sysctl_hv_vmm_present
+
+# The end of the driver data region holds the add-on slot (addon_slot.h), empty as built.
+ADDON_SLOT_BYTES = 0x10000
+ADDON_SLOT_VA = KEXT_RO_VA + KEXT_RO_MAX
+
+
+def empty_addon_slot() -> bytes:
+    """struct addon_slot with no entry; the zeros replace Apple's unused code."""
+    return struct.pack("<16sII", b"PI5 ADDON SLOT 1", ADDON_SLOT_BYTES, 0).ljust(ADDON_SLOT_BYTES, b"\0")
+
 
 SOURCES = [
     "vc_mailbox.cpp",
@@ -379,6 +389,7 @@ INCLUDE "{build / 'pwrbtn_kpi_addrs.ld'}"
 {native_link}
 EXTERN({" ".join(sorted(usb_hooks))})
 ENTRY(pectin_find_bsd_root)
+pectin_addon_slot = {ADDON_SLOT_VA:#x};
 SECTIONS {{
   . = {KEXT_RO_VA:#x};
   .rodata : ALIGN(16) {{
@@ -480,6 +491,8 @@ SECTIONS {{
     ro_off = KEXT_RO_VA - VIRT_BASE
     if ro_bytes:
         kc[ro_off : ro_off + len(ro_bytes)] = ro_bytes
+    slot_off = ADDON_SLOT_VA - VIRT_BASE
+    kc[slot_off : slot_off + ADDON_SLOT_BYTES] = empty_addon_slot()
 
     rx_off = KEXT_RX_VA - VIRT_BASE
     kc[rx_off : rx_off + len(rx_bytes)] = rx_bytes
