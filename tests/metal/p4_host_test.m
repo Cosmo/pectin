@@ -1,14 +1,4 @@
-// Host test of 2z2 (sweep P4: what pipeline and pass descriptors ask for). Functions are compiled by
-// this Mac's Metal (their AIR is what the plug-in translates); objects only Apple's device makes (a
-// rasterization rate map, a counter sample buffer) come from it too. Checked:
-//  - render pipelines with a post-tessellation vertex function, maxVertexAmplificationCount 2, or
-//    preloaded dynamic libraries, and mesh render pipelines, are refused with the reason;
-//  - compute pipeline descriptors: their linkedFunctions are read (a linked function without AIR is
-//    named), binary linked functions and dynamic libraries refused; label and
-//    maxTotalThreadsPerThreadgroup kept by the pipeline state;
-//  - render passes with a rasterization rate map, custom sample positions or a counter sample
-//    buffer fail the command buffer with the reason.
-// (On this Mac there is no V3D: pipelines that pass these checks stop at "back end unavailable".)
+// Use Metal-compiled functions to check pipeline and pass descriptor validation without V3D.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>

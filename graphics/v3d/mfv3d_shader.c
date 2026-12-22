@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -346,6 +347,7 @@ struct mf_shader_cache {
    uint64_t written_since_trim;
    bool trimmed;
    bool trimming;
+   dispatch_queue_t writer;
 };
 
 struct mf_cache_header {
@@ -403,6 +405,8 @@ shader_cache(struct mf_device *dev)
       if (sc) {
          pthread_mutex_init(&sc->lock, NULL);
          pthread_cond_init(&sc->done, NULL);
+         sc->writer = dispatch_queue_create("pectin.shader-cache", dispatch_queue_attr_make_with_qos_class(
+                                               DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
          sc->have_build_id = image_uuid(sc->build_id);
          sc->max_bytes = cache_max_bytes();
          __atomic_store_n(&dev->shader_cache, sc, __ATOMIC_RELEASE);
@@ -421,12 +425,22 @@ entry_free(struct mf_cache_entry *e)
    free(e);
 }
 
+static void
+no_write(void *unused)
+{
+   (void)unused;
+}
+
 void
 mf_shader_cache_free(struct mf_device *dev)
 {
    struct mf_shader_cache *sc = dev->shader_cache;
    if (!sc)
       return;
+   if (sc->writer) {
+      dispatch_sync_f(sc->writer, NULL, no_write);
+      dispatch_release(sc->writer);
+   }
    for (struct mf_cache_entry *e = sc->mem, *n; e; e = n) {
       n = e->next;
       entry_free(e);
@@ -649,44 +663,21 @@ out:
 }
 
 static uint64_t
-disk_store(const char *dir, mesa_shader_stage stage, const blake3_hash key,
-           const uint64_t *code, uint32_t size, const struct v3d_prog_data *pd)
+file_write(const char *path, const struct mf_cache_header *h, const void *data, size_t n)
 {
    static uint32_t counter;
-   size_t len;
-   uint64_t stored = 0;
-   uint8_t *payload = payload_build(stage, code, size, pd, &len);
-   if (!payload)
-      return 0;
-   struct mf_cache_header h;
-   memset(&h, 0, sizeof(h));
-   memcpy(h.magic, MF_CACHE_MAGIC, 8);
-   memcpy(h.key, key, sizeof(blake3_hash));
-   h.stage = stage;
-   h.code_size = size;
-   h.pd_size = v3d_prog_data_size(stage);
-   h.uniform_count = pd->uniforms.count;
-   struct mesa_blake3 bh;
-   _mesa_blake3_init(&bh);
-   _mesa_blake3_update(&bh, payload, len);
-   _mesa_blake3_final(&bh, h.sum);
-
-   char path[1024], tmp[1100];
-   entry_path(dir, key, path, sizeof(path));
+   char tmp[1100];
    snprintf(tmp, sizeof(tmp), "%s.%d.%u.tmp", path, (int)getpid(),
             __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED));
-   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-   if (fd >= 0) {
-      const bool ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) &&
-                      write(fd, payload, len) == (ssize_t)len;
-      close(fd);
-      if (!ok || rename(tmp, path) != 0)
-         unlink(tmp);
-      else
-         stored = sizeof(h) + len;
+   const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+   if (fd < 0)
+      return 0;
+   const bool ok = write(fd, h, sizeof(*h)) == (ssize_t)sizeof(*h) && write(fd, data, n) == (ssize_t)n;
+   if (close(fd) || !ok || rename(tmp, path) != 0) {
+      unlink(tmp);
+      return 0;
    }
-   free(payload);
-   return stored;
+   return sizeof(*h) + n;
 }
 
 /* ---- disk size limit ------------------------------------------------------ */
@@ -812,6 +803,80 @@ cache_note_store(struct mf_shader_cache *sc, uint64_t bytes, FILE *log)
    pthread_mutex_unlock(&sc->lock);
 }
 
+/* A file on its way to the directory. */
+struct cache_file {
+   struct mf_shader_cache *sc;
+   struct mf_cache_header h;
+   char path[1024];
+   size_t n;
+   uint8_t data[];
+};
+
+static bool g_write_behind;
+
+void
+mf_shader_cache_write_behind(void)
+{
+   __atomic_store_n(&g_write_behind, true, __ATOMIC_RELAXED);
+}
+
+static void
+cache_file_write(void *arg)
+{
+   struct cache_file *f = arg;
+   cache_note_store(f->sc, file_write(f->path, &f->h, f->data, f->n), NULL);
+   free(f);
+}
+
+/* Writes an entry, or hands it to the writer (mf_shader_cache_write_behind); false if it was not written. */
+static bool
+cache_write(struct mf_shader_cache *sc, const char *path, struct mf_cache_header *h, const void *data, size_t n,
+            FILE *log)
+{
+   struct mesa_blake3 b;
+   _mesa_blake3_init(&b);
+   _mesa_blake3_update(&b, data, n);
+   _mesa_blake3_final(&b, h->sum);
+   struct cache_file *f = NULL;
+   if (sc->writer && __atomic_load_n(&g_write_behind, __ATOMIC_RELAXED))
+      f = malloc(sizeof(*f) + n);
+   if (f) {
+      f->sc = sc;
+      f->h = *h;
+      snprintf(f->path, sizeof(f->path), "%s", path);
+      f->n = n;
+      memcpy(f->data, data, n);
+      dispatch_async_f(sc->writer, f, cache_file_write);
+      return true;
+   }
+   const uint64_t stored = file_write(path, h, data, n);
+   cache_note_store(sc, stored, log);
+   return stored != 0;
+}
+
+static bool
+disk_store(struct mf_shader_cache *sc, const char *dir, mesa_shader_stage stage, const blake3_hash key,
+           const uint64_t *code, uint32_t size, const struct v3d_prog_data *pd, FILE *log)
+{
+   size_t len;
+   uint8_t *payload = payload_build(stage, code, size, pd, &len);
+   if (!payload)
+      return false;
+   struct mf_cache_header h;
+   memset(&h, 0, sizeof(h));
+   memcpy(h.magic, MF_CACHE_MAGIC, 8);
+   memcpy(h.key, key, sizeof(blake3_hash));
+   h.stage = stage;
+   h.code_size = size;
+   h.pd_size = v3d_prog_data_size(stage);
+   h.uniform_count = pd->uniforms.count;
+   char path[1024];
+   entry_path(dir, key, path, sizeof(path));
+   const bool stored = cache_write(sc, path, &h, payload, len, log);
+   free(payload);
+   return stored;
+}
+
 /* Private shader cache with a separate digest domain for serialized AIR
  * translations. The image UUID versions the entire internal representation. */
 static struct mf_shader_cache *
@@ -883,27 +948,14 @@ out:
 void
 mf_air_cache_write(struct mf_device *dev, const uint8_t digest[32], const void *data, size_t n)
 {
-   char path[1024], tmp[1100];
+   char path[1024];
    struct mf_cache_header h = {0};
    struct mf_shader_cache *sc = air_path(dev, digest, path, h.key);
    if (!sc || !n || n > (9u << 20))
       return;
    memcpy(h.magic, "WS-NIR-1", 8);
    h.code_size = n;
-   struct mesa_blake3 b;
-   _mesa_blake3_init(&b);
-   _mesa_blake3_update(&b, data, n);
-   _mesa_blake3_final(&b, h.sum);
-   static uint32_t seq;
-   snprintf(tmp, sizeof(tmp), "%s.%d.%u.tmp", path, (int)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
-   int fd = open(tmp, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
-   if (fd < 0)
-      return;
-   bool ok = write(fd, &h, sizeof(h)) == sizeof(h) && write(fd, data, n) == (ssize_t)n;
-   if (close(fd) || !ok || rename(tmp, path))
-      unlink(tmp);
-   else
-      cache_note_store(sc, n + sizeof(h), NULL);
+   cache_write(sc, path, &h, data, n, NULL);
 }
 
 /* A compiled program for (nir, key), from memory or disk. The caller owns the
@@ -1019,9 +1071,8 @@ cache_insert(struct mf_shader_cache *sc, mesa_shader_stage stage, const blake3_h
    char *dir = to_disk && sc->dir ? strdup(sc->dir) : NULL;
    pthread_mutex_unlock(&sc->lock);
    if (dir) {
-      const uint64_t stored = disk_store(dir, stage, key, code, size, pd);
+      const bool stored = disk_store(sc, dir, stage, key, code, size, pd, log);
       free(dir);
-      cache_note_store(sc, stored, log);
       return stored ? STORED : WRITE_FAILED;
    }
    return NO_DIRECTORY;
@@ -1374,15 +1425,8 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
             fk.color_fmt[i].swizzle[c] = c;
          if (fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA0 + i))
             fk.cbufs |= 1u << i;
-         /* 8-bit UNorm targets take the colour as 32-bit floats too (2z10). With the 16-bit
-          * float writes Mesa uses, the TLB converted an fp16 value: 0.1f is 0.09998 in fp16,
-          * stored as 25 where Apple's GPUs store 26 (0.1 x 255 = 25.5 rounds up), 0.3f became
-          * 77 only by luck. A value within 0.06 of a half step went either way, so on the Pi
-          * (cand-2z9) ms_fs_read, which weighs the 4 samples a fragment function reads, saw
-          * 1/255 in 3089-3625 of 7680 pixels of 6 cases. With 32-bit writes the TLB converts
-          * the float itself and every covered sample matches Apple's (hw-2z10). Targets that
-          * the tile buffer holds as fp16 (16F, sRGB, 10-bit) keep the 16-bit writes: their
-          * values pass through fp16 there anyway. */
+         /* Write UNorm8 colors as float32 to avoid rounding twice through fp16.
+          * Targets stored as fp16 in the tile buffer can use half-precision writes. */
          if (f32 || uint_ || rt_formats[i] == MF_FORMAT_RGBA8_UNORM || rt_formats[i] == MF_FORMAT_BGRA8_UNORM ||
              rt_formats[i] == MF_FORMAT_R8_UNORM || rt_formats[i] == MF_FORMAT_RG8_UNORM)
             fk.f32_color_rb |= 1u << i;
@@ -1476,7 +1520,7 @@ cs_compile(struct mf_device *dev, nir_shader *vs_bin, uint32_t tex_32bit_mask, s
    ck.base.sampler_is_32b = tex_32bit_mask;
    ck.base.is_last_geometry_stage = true;
    ck.is_coord = true;
-   /* [[point_size]] (2t): into the VPM, where the record's "point size in shaded vertex data"
+   /* [[point_size]]: into the VPM, where the record's "point size in shaded vertex data"
     * makes V3D take it (v3dv_pipeline.c pipeline_populate_v3d_vs_key) */
    ck.per_vertex_point_size = vs_writes_psiz(vs_bin);
    const bool ok = compile_one(dev, vs_bin, &ck.base, cs, 2, "cs", log);
@@ -1566,7 +1610,7 @@ mf_pipeline_compile_fs_targets_cb(struct mf_device *dev, struct nir_shader *fs,
                    nrt ? rt_formats : &none, nrt, ms, inputs_cb, cb_ctx, out, log);
 }
 
-/* ---- layered rendering (2r2) --------------------------------------------------------------
+/* ---- layered rendering --------------------------------------------------------------
  * V3D takes a primitive's layer only from a geometry shader (the GS vertex header, which
  * v3d_nir_lower_io fills from VARYING_SLOT_LAYER, clamping layers past the framebuffer's to 0 -
  * where Apple's GPU puts them too, lay_capture). The vertex function's layer output moves to a
@@ -1688,7 +1732,7 @@ mf_pipeline_compile_layered_vertex(struct mf_device *dev, struct nir_shader *vs,
    lv->data.location = slot;
    lv->data.interpolation = INTERP_MODE_FLAT;
    nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
-   /* [[point_size]] (2t): the GS passes it on (layer_gs_build copies every VS output) */
+   /* [[point_size]]: the GS passes it on (layer_gs_build copies every VS output) */
    const bool psiz = vs_writes_psiz(vs);
 
    nir_shader *gs = layer_gs_build(dev, vs, gs_prim, (unsigned)slot);

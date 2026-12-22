@@ -1,3 +1,4 @@
+#include "sdio_bcm2712_dat1.hpp"
 #include "wifi_native_registry.hpp"
 
 #include "aes_accel.hpp"
@@ -12,13 +13,16 @@ inline void *operator new(size_t, void *memory) noexcept { return memory; }
 namespace pectin::wifi::native {
 namespace {
 
+// A copy of the supplicant's result while the reply waits for the radio. The
+// key fields have its sizes, the counter the six bytes CCMP uses.
 struct PendingEapolReply {
+    using Result = Wpa2Supplicant::Result;
     bool active;
-    uint8_t frame[192];
+    uint8_t frame[Wpa2Supplicant::kMaxReplyBytes];
     size_t frame_len;
     Wpa2Supplicant::Action action;
-    uint8_t tk[16];
-    uint8_t gtk[32];
+    uint8_t tk[sizeof(Result::tk)];
+    uint8_t gtk[sizeof(Result::gtk)];
     uint8_t rsc[6];
     uint8_t gtk_index;
     bool have_gtk;
@@ -27,6 +31,7 @@ struct PendingEapolReply {
 
 struct NativeStation {
     sdio::Bcm2712Host host;
+    sdio::Dat1Interrupt irq{host};
     Backplane bus{host};
     ControlLink radio{bus};
     Wpa2Supplicant wpa2;
@@ -630,9 +635,11 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
     prev_state = cur;
 }
 
-bool service_tx_ring(NativeStation &station) noexcept {
+enum class TxRingState { Idle, More, Retry };
+
+TxRingState service_tx_ring(NativeStation &station) noexcept {
     auto &endpoint = station.endpoint;
-    if (!endpoint.tx) return false;
+    if (!endpoint.tx) return TxRingState::Idle;
     bool more = false;
     for (unsigned n = 0; n < 16; ++n) {
         IOSkywalkPacket *packet = nullptr;
@@ -641,10 +648,7 @@ bool service_tx_ring(NativeStation &station) noexcept {
         kpi_IOLockUnlock(endpoint.lock);
         if (!packet) break;
         const auto tx = transmit_skywalk_packet(station.radio, *endpoint.tx, *packet);
-        if (tx == PacketTransmission::Retry) {
-            more = true;
-            break;
-        }
+        if (tx == PacketTransmission::Retry) return TxRingState::Retry;
         if (tx == PacketTransmission::Sent) {
             ++station.tx_ok;
             endpoint.tx_packets = station.tx_ok;
@@ -657,7 +661,17 @@ bool service_tx_ring(NativeStation &station) noexcept {
         more = (endpoint.tx_head != endpoint.tx_tail);
         kpi_IOLockUnlock(endpoint.lock);
     }
-    return more;
+    return more ? TxRingState::More : TxRingState::Idle;
+}
+
+void wake_native_station(void *context) noexcept {
+    if (context) static_cast<sdio::Dat1Interrupt *>(context)->wake();
+}
+
+uint64_t make_deadline_ms(uint64_t ms) noexcept {
+    uint64_t delta = 0;
+    kpi_nanoseconds_to_absolutetime(ms * 1000000ULL, &delta);
+    return kpi_mach_absolute_time() + delta;
 }
 
 void worker(void *context) noexcept {
@@ -666,6 +680,11 @@ void worker(void *context) noexcept {
         dispose(station);
         kpi_IOExitThread();
         return;
+    }
+    const bool irq_ok = station->irq.start();
+    if (irq_ok) {
+        station->endpoint.wake_context = &station->irq;
+        station->endpoint.wake_worker = wake_native_station;
     }
     auto prev_state = ControlLink::Station::Idle;
     uint64_t last_telemetry_us = 0;
@@ -685,12 +704,13 @@ void worker(void *context) noexcept {
         flush_pending_eapol(*station);
         service_roam(*station, prev_state);
         service_station_state(*station, prev_state);
-        const bool tx_busy = service_tx_ring(*station);
+        const auto tx_state = service_tx_ring(*station);
+        const bool tx_busy = (tx_state != TxRingState::Idle);
         const auto cur_st = station->radio.station();
         if (cur_st != ControlLink::Station::Joining && cur_st != ControlLink::Station::Associated &&
             !station->pending_eapol.active) {
             service_country(*station);
-            service_mac80211_scan(station->endpoint);
+            service_mac80211_scan(station->endpoint, irq_ok ? &station->irq : nullptr);
         }
 
         const auto st = station->radio.station();
@@ -712,6 +732,16 @@ void worker(void *context) noexcept {
                 }
             }
         }
+        if (irq_ok) {
+            if (tx_state == TxRingState::More) continue;
+            if (station->irq.rearm_after_drain()) {
+                const uint64_t wait_ms = (tx_state == TxRingState::Retry) ? 1u
+                    : ((st == ControlLink::Station::Joining || st == ControlLink::Station::Associated) ? 50u
+                       : (st == ControlLink::Station::Connected ? 1000u : 60000u));
+                (void)station->irq.wait(make_deadline_ms(wait_ms));
+                continue;
+            }
+        }
         const bool active = tx_busy || st == ControlLink::Station::Joining ||
                             st == ControlLink::Station::Associated || st == ControlLink::Station::Connected;
         kpi_IOSleep(active ? 1 : (station->endpoint.radio_up ? 10 : 20));
@@ -721,7 +751,7 @@ void worker(void *context) noexcept {
 
 } // namespace
 
-void service_mac80211_scan(StationEndpoint &station) noexcept {
+void service_mac80211_scan(StationEndpoint &station, sdio::Dat1Interrupt *dat1) noexcept {
     kpi_IOLockLock(station.lock);
     const bool pending = station.scan_pending;
     if (pending) {
@@ -766,7 +796,7 @@ void service_mac80211_scan(StationEndpoint &station) noexcept {
             }
         };
         ControlLink::ScanCompletion completion{};
-        const bool ok = station.radio->scan(nullptr, report, &delivery, &completion, &target);
+        const bool ok = station.radio->scan(dat1, report, &delivery, &completion, &target);
         if (station.radio->read_noise(live_noise)) {
             kpi_IOLockLock(station.lock);
             station.cached_noise = live_noise;

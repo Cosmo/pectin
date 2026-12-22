@@ -39,6 +39,10 @@ Every build uses all five device trees. For a manual build, place them in `firmw
 
 The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Add `dtparam=pciex1_gen=3` to `config.txt` to allow Gen 3. Raspberry Pi does not certify Gen 3, and some adapters and cables fail to train at that speed. When pectin brings up the link itself, it uses the `max-link-speed` that this setting writes into the firmware device tree. When the firmware leaves the link up at startup, pectin keeps the speed the firmware trained.
 
+To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.
+
+The green ACT LED follows `dtparam=act_led_trigger=` as on Raspberry Pi OS: `mmc0` (the default) lights it while the microSD card is in use, and `heartbeat`, `timer`, `default-on` and `none` work too. `dtparam=act_led_activelow=` is honoured. For any other trigger the LED stays in its `default-state`.
+
 ## Build and verify
 
 Run these commands from the repository root.
@@ -107,6 +111,37 @@ macOS normally leaves the Pi’s FAT32 `BOOT` partition unmounted. It may be hid
 
 After startup, check that Finder loads, the intended system disk is active and the expected graphics driver is in use.
 
+### Verbose startup on HDMI
+
+The default startup shows the pectin wordmark followed by the macOS progress screen.
+To request the native macOS text console, add a separate lowercase `-v` to the
+single line in the installed `BOOT/cmdline.txt`. Keep the drive’s existing
+`root=PARTUUID=…` and the default `quiet`. Unmount BOOT before restarting.
+Remove `-v` to restore graphical startup. No rebuild is needed once this kernel
+is installed.
+
+| Options alongside the existing root selector | Startup output requested |
+| --- | --- |
+| `console=serial0,115200 quiet` | Graphics and brief UART messages (default) |
+| `console=serial0,115200 quiet -v` | HDMI text and brief UART messages |
+| `-v` | HDMI text with UART disabled |
+| `console=serial0,115200` | Graphics and [full UART logging](uart.md) |
+
+With `-v`, HDMI takes priority even if you omit `quiet`. An enabled UART
+still carries brief startup messages. Stage 1 omits `serial=3` because
+[ARM XNU](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm/arm_init.c)
+would switch the active console to serial.
+
+Stage 1 still draws the first logo. The firmware option changes the display
+flag passed to [XNU’s console initialization](https://github.com/apple-oss-distributions/xnu/blob/main/pexpert/arm/pe_init.c).
+The kernel image already contains its own `-v`. When the display driver
+replaces the framebuffer, the text starts again on an empty screen. It stops
+with WindowServer’s first picture, so the desktop stays clean. Messages from
+after that are in the system log. Firmware and early
+loader messages remain on UART. On hardware, check for text before and after
+the HDMI mode change, then verify the login screen and desktop. Repeat
+without `-v` to check the normal progress screen.
+
 ### Checking the boot display
 
 When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `framebuffer_ignore_alpha=1` from [config.txt](../config/config.txt). These [firmware settings](https://www.raspberrypi.com/documentation/computers/legacy_config_txt.html#framebuffer_depth) double the framebuffer size compared with 16-bit pixels. On a Pi 500+ at 1920×1080, the [mailbox](https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface) reported 32-bit pixels with only 3840 bytes per row. Stage 1 and the driver check the pitch and allocation before writing.
@@ -114,6 +149,37 @@ When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `fram
 The first native HDMI mode can change the framebuffer even at the same resolution. The driver copies the live Stage 1 frame once, centered at its original size, so the boot image survives until macOS draws. The [XNU console](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/console/video_console.c) receives a kernel mapping. [IOBootFramebuffer](https://github.com/apple-oss-distributions/IOGraphics/blob/main/IOGraphicsFamily/IOBootFramebuffer.cpp) uses the physical boot record.
 
 Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md) with the display. HDMI may briefly lose sync. On the Pi 500+ at 1080p60 (26B131), macOS took about 30 seconds to present its first frame after the switch. During that interval the monitor previously showed black. With `copied=1`, it showed the pectin logo until the Apple logo appeared.
+
+### Desktop compositing
+
+macOS 26B131 runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
+
+This identity changes how the desktop is drawn.
+
+- **Compression.** QuartzCore would allocate surfaces in Apple’s GPU compression format, which V3D cannot read. `CAEnableIOSurfaceCompression` must be false in `/Library/Preferences/com.apple.WindowServer.plist`. The installer sets it on new drives. `PectinMetal` cannot answer this itself, because QuartzCore decides while it sets up the display, before it loads the Metal driver.
+- **Framebuffer format.** QuartzCore asks the display driver whether it applies ICC color profiles. Without an answer it assumes so and draws in the 64-bit `w40a` format, which the display driver rejects. The driver applies no profiles and publishes `IOMFBSupportsICC` as false, which keeps the desktop in BGRA.
+- **Surface reuse.** QuartzCore takes blur and shadow surfaces from a Metal heap and destroys them after each use. In WindowServer, `PectinMetal` gives every heap texture memory of its own, and a new allocation is cleared and mapped by the kernel. The heap therefore keeps the memory of a released texture and gives it to a later one of similar size. Kept and used memory together stay within the heap's size or the most its textures have used at one time, and it keeps at most 128 textures. The memory is freed with the heap or when the heap is marked volatile or empty.
+- **Job order.** The compositor and the passes that run QuartzCore's own shaders submit to one kernel queue, which runs renders and texture copies in order. A job that uses the result of an earlier one is submitted without waiting. The CPU waits only before it reads, writes or syncs the memory itself, and before a pass whose geometry step may read it, because the kernel can start that step while the previous job still renders.
+- **Shared buffers.** QuartzCore writes the vertices and constants of successive passes into different parts of the same buffer. WindowServer's buffers are GPU memory, so a pass reads them in place, and the CPU fills the free part while earlier passes are still queued. A buffer that wraps memory the driver did not allocate is copied before each pass that uses it, which has to wait for the earlier ones. Render targets are GPU memory at any size.
+- **Scaled modes.** A desktop smaller than the output is drawn straight into the display's back buffer, as one at full size is. The display hardware scales it. A surface larger than the output is still copied.
+- **Cursor.** The display driver publishes a dedicated cursor plane, as Apple silicon does, and one layer for the desktop.
+- **Color.** The desktop is composited with 8 bits per channel instead of half-float. The HDMI output was already limited to 8 bits. Extended-range content is clipped when drawn instead of when converted.
+
+**Set the compression preference on an existing drive before its first start with a kernel that includes this change.** Run this on the Pi while the old kernel is active. It has no effect there.
+
+```sh
+sudo defaults write /Library/Preferences/com.apple.WindowServer CAEnableIOSurfaceCompression -bool false
+sudo chmod 644 /Library/Preferences/com.apple.WindowServer.plist
+```
+
+Update the kernel and `PectinMetal.bundle` together, as for every build. The old pair also works with the preference set.
+
+### Interrupt delivery
+
+The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes them without help from the [EL2 code](../kernel/shim/el2.c). EL2 only configures the interrupt controller and routes peripheral interrupts when a driver registers one.
+
+- **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Native delivery then [passed on the reference Pi 5](status.md#interrupts-under-load), so the relay was removed. A board that loses interrupts has no fallback.
+- **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
 
 ## Common build problems
 

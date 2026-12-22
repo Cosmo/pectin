@@ -3,7 +3,8 @@
 # Firmware logs (0 = off, 1 = on)
 uart_2ndstage=0
 
-# For verbose macOS logs, remove only "quiet" from cmdline.txt.
+# For HDMI boot text, keep "quiet" and add "-v" in cmdline.txt.
+# For verbose UART instead, remove "quiet" and omit "-v".
 # Unmount BOOT before restarting. See docs/uart.md.
 
 # Raspberry Pi 5 only (excludes Compute Module 5, 500 and 500+)

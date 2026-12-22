@@ -4,7 +4,7 @@
  *
  * Works with 100% stock unmodified macOS userspace (/usr/sbin/bluetoothd, /usr/sbin/BlueTool,
  * IOSerialFamily.kext) with zero Macintosh HD disk modifications:
- *   - Per-process kern.hv_vmm_present hook returning 0 only for bluetoothd
+ *   - kern.hv_vmm_present reads 0 in bluetoothd (kernel/runtime/vmm_identity.hpp)
  *   - BCM2712 pinctrl (C0 & D0 stepping auto-detect), gio BT_ON power sequencing, uarta (16550A)
  *   - Embedded BCM4345C0.hcd firmware download, unique BD_ADDR programming, 3 Mbps H4 link
  *   - Native IORS232SerialStreamSync ("BLTH" -> /dev/cu.BLTH) with BlueTool version-probe shim

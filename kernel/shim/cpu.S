@@ -90,8 +90,7 @@ el2_vectors:
     slot \index
 .endr
 slot 8, el2_handle_sync
-slot 9, el2_handle_irq
-.irp index,10,11,12,13,14,15
+.irp index,9,10,11,12,13,14,15
     slot \index
 .endr
 .org 2048

@@ -1,11 +1,14 @@
 /* Startup drive selection for Raspberry Pi 5. See boot_device.hpp for the design. */
 
 #include "boot_device.hpp"
+#include "hdmi_dma_route.hpp"
 #include "partition_map.hpp"
 #include "identity_guard.hpp"
 #include "cooling.hpp"
+#include "led_tree.hpp"
 #include "header_config.hpp"
 #include "rp1_interrupts.hpp"
+#include "dwc3_tree.hpp"
 #include "console.hpp"
 #include "pcie.hpp"
 namespace pectin::hevc { uint32_t identity_valid=0u; }
@@ -50,6 +53,7 @@ struct HdmiAudioNode {
 struct State {
     bool fdt_ok;
     fan::Config fan_config;
+    led::Config act_led;
     header::Config ports;
     bool have_boot_mode;
     bool have_partition;
@@ -74,6 +78,8 @@ struct State {
     bool have_eth_mac;
     uint8_t eth_mac[6];
     uint32_t pcie1_speed;   /* max-link-speed on pcie@1000110000, 0 until the FDT is read */
+    bool have_rtc_charge;
+    uint32_t rtc_charge_uv;
 };
 State g{};
 
@@ -370,17 +376,31 @@ const char *copy_firmware_fdt(uint8_t *&copy, uint32_t &length) noexcept {
     const uint64_t page_base = pa & ~(static_cast<uint64_t>(kHostPageSize) - 1u);
     const uint64_t offset = pa - page_base;
     const uint64_t map_len = (offset + size + kHostPageSize - 1u) & ~(static_cast<uint64_t>(kHostPageSize) - 1u);
-    const uintptr_t va = kpi_ml_io_map(page_base, map_len);
-    if (!va) return "could not map the firmware FDT";
+    // A temporary IOKit mapping of the firmware's pages, gone again once the copy is taken.
+    auto *memory = kpi_IOMemoryDescriptor_withPhysicalAddress(page_base, map_len, kIODirectionIn);
+    auto *map = memory ? kpi_IOMemoryDescriptor_map(memory, 0u) : nullptr;
+    const uintptr_t va = map ? kpi_IOMemoryMap_getVirtualAddress(map) : 0u;
+    const auto unmap = [&] {
+        if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        if (memory) kpi_OSObject_release(reinterpret_cast<const OSObject *>(memory));
+    };
+    if (!va) {
+        unmap();
+        return "could not map the firmware FDT";
+    }
     const uint32_t words = static_cast<uint32_t>((size + 3u) / 4u);
     copy = static_cast<uint8_t *>(kpi_IOMallocData(static_cast<size_t>(words) * 4u));
-    if (!copy) return "out of memory copying the firmware FDT";
+    if (!copy) {
+        unmap();
+        return "out of memory copying the firmware FDT";
+    }
     const auto *src = reinterpret_cast<const volatile uint32_t *>(va + offset);
     for (uint32_t i = 0; i < words; ++i) {
         const uint32_t w = src[i];
         mem_copy(copy + 4u * i, &w, 4u);
     }
     __asm__ volatile("dmb ld" ::: "memory");
+    unmap();
     length = static_cast<uint32_t>(size);
     return nullptr;
 }
@@ -399,8 +419,13 @@ const char *read_firmware_fdt() noexcept {
     if (!why) {
         const firmware::Tree tree{copy, static_cast<uint32_t>(size)};
         g.fan_config=fan::discover(tree);
+        g.act_led = led::discover(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
         g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
+        constexpr auto rtc = "/soc@107c000000/rpi_rtc";
+        const auto charge = tree.get(rtc, "trickle-charge-microvolt");
+        g.have_rtc_charge = charge.size == 4 && firmware::text(tree.get(rtc, "compatible"), "raspberrypi,rpi-rtc");
+        if (g.have_rtc_charge) g.rtc_charge_uv = firmware::load_be32(charge.bytes);
         g.ports=header::discover(tree,console::select(tree)==console::Route::header,targets);
     }
     if (!g.ports.valid) while (targets) {
@@ -408,8 +433,9 @@ const char *read_firmware_fdt() noexcept {
         targets=d->next;
         kpi_IOFreeData(d,sizeof(*d));
     }
-    uint32_t probe = 0;
-    if (!why && kpi_PE_parse_boot_argn("pi5_hevc_probe", &probe, sizeof(probe)) && probe == 1u) {
+    uint32_t probe = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &probe, sizeof(probe));
+    if (!why && probe != 0u) {
         const uint32_t mask = hevc::Tree{copy, static_cast<uint32_t>(size)}.observe();
         const hevc::Tree tree{copy, static_cast<uint32_t>(size)};
         uint32_t reason=0;
@@ -469,7 +495,7 @@ bool install_root_matching() noexcept {
 
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept {
     if (port >= 2 || !g.fdt_ok || !g.dma40_compatible || g.dma40_cells != 1 ||
-        (g.dma40_channel_mask & (1u << 10)) == 0) return nullptr;
+        !hdmi_dma::available(g.dma40_channel_mask)) return nullptr;
     const HdmiAudioNode &node = g.hdmi[port];
     if (!node.compatible[0] || !node.dma_parent || node.dma_parent != g.dma40_phandle ||
         (node.dma_request & 31u) == 0) return nullptr;
@@ -479,13 +505,33 @@ const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept {
 
 // PCI matching can precede bootdev::init. Read the bounded firmware copy
 // without touching the root selection state or waiting for BSD discovery.
-unsigned usb_interrupts() noexcept {
+unsigned usb_interrupts(xhci::host::Tuning (&tuning)[2]) noexcept {
     uint8_t *copy;
     uint32_t size;
     if (copy_firmware_fdt(copy, size)) return 0;
-    const auto mask = rp1::usbInterrupts({copy, size});
+    const firmware::Tree tree{copy, size};
+    const auto mask = rp1::usbInterrupts(tree);
+    for (unsigned i = 0; i < 2; ++i) tuning[i] = xhci::tuning(tree, rp1::usbNodes[i]);
     release_firmware_fdt(copy, size);
     return mask;
+}
+
+bool pcie1_msi() noexcept {
+    uint8_t *copy;
+    uint32_t size;
+    if (copy_firmware_fdt(copy, size)) return false;
+    const bool wired = rp1::pcie1Msi({copy, size});
+    release_firmware_fdt(copy, size);
+    return wired;
+}
+
+bool ethernet_interrupt() noexcept {
+    uint8_t *copy;
+    uint32_t size;
+    if (copy_firmware_fdt(copy, size)) return false;
+    const bool wired = rp1::ethInterrupt({copy, size});
+    release_firmware_fdt(copy, size);
+    return wired;
 }
 
 const header::Config &ports() noexcept { return g.ports; }
@@ -495,6 +541,14 @@ uint32_t pcie1_link_speed() noexcept {
 }
 
 const fan::Config &cooling() noexcept { return g.fan_config; }
+
+const led::Config &activity_led() noexcept { return g.act_led; }
+
+bool rtc_charge_microvolts(uint32_t &microvolts) noexcept {
+    if (!g.have_rtc_charge) return false;
+    microvolts = g.rtc_charge_uv;
+    return true;
+}
 
 bool ethernet_mac(uint8_t out_mac[6]) noexcept {
     if (!out_mac || !g.fdt_ok || !g.have_eth_mac) return false;
@@ -539,6 +593,7 @@ void init() noexcept {
 
 bool has_recorded_root() noexcept { return g.recorded; }
 bool booted_from_sd() noexcept { return g.have_boot_mode && g.boot_mode == kBootModeSd; }
+bool booted_from_usb() noexcept { return g.have_boot_mode && g.boot_mode == kBootModeUsbMsd; }
 
 bool entry_is_recorded_root(const uint8_t *e) noexcept {
     return g.recorded && storage::gpt::apfs(e) && bytes_eq(e + 16, g.gpt, 16u);

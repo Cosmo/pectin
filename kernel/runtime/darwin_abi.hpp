@@ -114,6 +114,68 @@ struct ifnet_init_params {
     const void *broadcast_addr;
     uint32_t broadcast_len;
 };
+// XNU's version 2 ifnet_init_eparams (bsd/net/kpi_interface.h). The offsets
+// are the ones ifnet_allocate_extended reads in the 26B131 kernel.
+struct ifnet_init_eparams {
+    uint32_t ver, len, flags;
+    const void *uniqueid;
+    uint32_t uniqueid_len;
+    const char *name;
+    uint32_t unit;
+    ifnet_family_t family;
+    uint32_t type;
+    uint32_t sndq_maxlen;
+    errno_t (*output)(ifnet_t, mbuf_t);
+    errno_t (*pre_enqueue)(ifnet_t, mbuf_t);
+    void (*start)(ifnet_t);
+    void *output_ctl;
+    uint32_t output_sched_model, output_target_qdelay;
+    uint64_t output_bw, output_bw_max, output_lt, output_lt_max;
+    uint16_t start_delay_qlen, start_delay_timeout;
+    uint32_t reserved_output[3];
+    void (*input_poll)(ifnet_t, uint32_t flags, uint32_t max_count, mbuf_t *first, mbuf_t *last,
+                       uint32_t *count, uint32_t *bytes);
+    errno_t (*input_ctl)(ifnet_t, uint32_t command, uint32_t length, void *argument);
+    uint32_t rcvq_maxlen, reserved_input;
+    uint64_t input_bw, input_bw_max, input_lt, input_lt_max;
+    uint64_t reserved_rates[2];
+    errno_t (*demux)(ifnet_t, mbuf_t, char *, protocol_family_t *);
+    errno_t (*add_proto)(ifnet_t, protocol_family_t, const void *, uint32_t);
+    errno_t (*del_proto)(ifnet_t, protocol_family_t);
+    errno_t (*check_multi)(ifnet_t, const sockaddr *);
+    errno_t (*framer)(ifnet_t, mbuf_t *, const sockaddr *, const char *, const char *, uint32_t *, uint32_t *);
+    void *softc;
+    errno_t (*ioctl)(ifnet_t, unsigned long, void *);
+    errno_t (*set_bpf_tap)(ifnet_t, uint32_t, void *);
+    void (*detach)(ifnet_t);
+    void (*event)(ifnet_t, const void *);
+    const void *broadcast_addr;
+    uint32_t broadcast_len;
+    void *framer_extended;
+    uint32_t subfamily;
+    uint16_t tx_headroom, tx_trailer;
+    uint32_t rx_mit_ival;
+    uint64_t reserved_tail;
+};
+static_assert(sizeof(ifnet_init_eparams) == 344);
+static_assert(__builtin_offsetof(ifnet_init_eparams, sndq_maxlen) == 52);
+static_assert(__builtin_offsetof(ifnet_init_eparams, start) == 72);
+static_assert(__builtin_offsetof(ifnet_init_eparams, output_sched_model) == 88);
+static_assert(__builtin_offsetof(ifnet_init_eparams, input_poll) == 144);
+static_assert(__builtin_offsetof(ifnet_init_eparams, demux) == 216);
+static_assert(__builtin_offsetof(ifnet_init_eparams, softc) == 256);
+static_assert(__builtin_offsetof(ifnet_init_eparams, broadcast_len) == 304);
+static_assert(__builtin_offsetof(ifnet_init_eparams, framer_extended) == 312);
+static_assert(__builtin_offsetof(ifnet_init_eparams, rx_mit_ival) == 328);
+inline constexpr uint32_t kIfnetInitVersion2 = 2;
+inline constexpr uint32_t kIfnetInitInputPoll = 0x2;
+// input_ctl commands and models, as IONetworkInterface::actionInputCtl handles them.
+inline constexpr uint32_t kIfnetCtlSetInputModel = 1, kIfnetCtlGetInputModel = 2;
+inline constexpr uint32_t kIfnetModelInputPollOff = 0, kIfnetModelInputPollOn = 1;
+struct ifnet_model_params {
+    uint32_t model, reserved[3];
+};
+static_assert(sizeof(ifnet_model_params) == 16);
 struct OSObject;
 struct OSMetaClass;
 struct OSDictionary;
@@ -200,6 +262,50 @@ struct IOExternalMethodDispatch;
 
 using IOThreadFunc = void (*)(void *arg);
 
+/* XNU <sys/sysctl.h>. */
+struct SysctlReq {
+    void *proc;
+    int lock;
+    uint64_t oldptr;
+    size_t oldlen;
+    size_t oldidx;
+    void *oldfunc;
+    uint64_t newptr;
+    size_t newlen;
+    size_t newidx;
+    void *newfunc;
+};
+
+struct SysctlOid;
+using SysctlHandler = int (*)(SysctlOid *oid, void *arg1, int arg2, SysctlReq *req);
+
+struct SysctlOid {
+    void *parent;
+    void *link;
+    int number;
+    int kind;
+    void *arg1;
+    int arg2;
+    const char *name;
+    SysctlHandler handler;
+    const char *format;
+    const char *description;
+    int version;
+    int refcount;
+};
+
+static_assert(sizeof(SysctlOid) == 80 && offsetof(SysctlReq, newptr) == 0x30);
+
+inline constexpr int kSysctlAutoNumber = -1;
+inline constexpr int kSysctlTypeInt    = 2;
+inline constexpr int kSysctlTypeQuad   = 4;
+inline constexpr int kSysctlRead       = static_cast<int>(0x80000000u);
+inline constexpr int kSysctlWrite      = 0x40000000;
+inline constexpr int kSysctlAnybody    = 0x10000000;
+inline constexpr int kSysctlKernel     = 0x01000000;
+inline constexpr int kSysctlVersion2   = 0x00400000;
+inline constexpr int kSysctlOidVersion = 1;
+
 }  // namespace pectin
 
 /* Kernel KPI symbols provided by vma2_kpi_addrs.ld */
@@ -208,6 +314,17 @@ extern "C" {
 void kpi_IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void kpi_IODelay(unsigned int microseconds);
 void kpi_IOSleep(unsigned int milliseconds);
+int kpi_kernel_sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp, size_t newlen);
+void kpi_sysctl_register_oid(pectin::SysctlOid *oid);
+void kpi_sysctl_unregister_oid(pectin::SysctlOid *oid);
+int kpi_sysctl_handle_quad(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+int kpi_sysctl_handle_opaque(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+extern char kpi_sysctl__kern_children[];
+/* Apple's PL031 clock driver: kern.monotonicclock and kern.monotonicclock_usecs. */
+extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock;
+extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock_usecs;
+uint64_t kpi_mach_absolute_time(void);
+uint64_t kpi_mach_continuous_time(void);
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);
@@ -302,6 +419,10 @@ bool kpi_IOService_start(pectin::IOService *self, pectin::IOService *provider);
 void kpi_IOService_registerService(pectin::IOService *self, pectin::IOOptionBits options);
 void kpi_IOService_publishResource(const char *key, pectin::OSObject *value);
 void kpi_IORTC_ctor(pectin::IOService *self, const pectin::OSMetaClass *mc);
+void kpi_IONVRAMController_ctor(pectin::IOService *self, const pectin::OSMetaClass *mc);
+void kpi_IONVRAMController_registerService(pectin::IOService *self, pectin::IOOptionBits options);
+void kpi_IOPolledInterface_ctor(void *self, const pectin::OSMetaClass *mc);
+bool kpi_OSObject_init(void *self);
 bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits options);
 void kpi_clock_initialize_calendar(void);
 bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits options);
@@ -332,6 +453,14 @@ int kpi_uuid_parse(const char *input, uint8_t out[16]);
 /* IOBlockStorageDevice */
 void kpi_IOBlockStorageDevice_ctor(void *self, const pectin::OSMetaClass *mc);
 bool kpi_IOBlockStorageDevice_init(void *self, pectin::OSDictionary *props);
+pectin::IOReturn kpi_IOStorage_read(void *self, void *client, uint64_t byteStart, pectin::IOMemoryDescriptor *buffer,
+                                    pectin::IOStorageAttributes *attributes, uint64_t *actualByteCount);
+pectin::IOReturn kpi_IOStorage_write(void *self, void *client, uint64_t byteStart, pectin::IOMemoryDescriptor *buffer,
+                                     pectin::IOStorageAttributes *attributes, uint64_t *actualByteCount);
+pectin::IOReturn kpi_IOBlockStorageDriver_synchronize(void *self, void *client, uint64_t byteStart,
+                                                      uint64_t byteCount, uint32_t options);
+bool kpi_IOService_isInactive(const void *self);
+uint64_t kpi_OSNumber_unsigned64BitValue(const void *self);
 
 /* IOUserClient, IOAccelerator, IOGPU, IOMobileFramebuffer, IOEthernetInterface */
 void kpi_IOUserClient_ctor(void *self, const pectin::OSMetaClass *mc);
@@ -406,6 +535,9 @@ pectin::addr64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(pectin::IOMemo
 uint32_t kpi_kauth_getuid(void);
 pectin::errno_t kpi_ifnet_release(pectin::ifnet_t interface);
 pectin::errno_t kpi_ifnet_allocate(const pectin::ifnet_init_params *init, pectin::ifnet_t *interface);
+pectin::errno_t kpi_ifnet_allocate_extended(const pectin::ifnet_init_eparams *init, pectin::ifnet_t *interface);
+void kpi_ifnet_start(pectin::ifnet_t interface);
+pectin::errno_t kpi_ifnet_dequeue(pectin::ifnet_t interface, pectin::mbuf_t *packet);
 pectin::errno_t kpi_ifnet_attach(pectin::ifnet_t interface, const pectin::sockaddr_dl *ll_addr);
 pectin::errno_t kpi_ifnet_input_extended(pectin::ifnet_t interface, pectin::mbuf_t first_packet,
                                         pectin::mbuf_t last_packet,
@@ -471,6 +603,8 @@ extern const uint64_t kpi_vtable_IOMobileFramebuffer[];
 extern const uint64_t kpi_vtable_IOMobileFramebufferLegacy[];
 extern const uint64_t kpi_vtable_IOEthernetInterface[];
 extern const uint64_t kpi_vtable_IORTC[];
+extern const uint64_t kpi_vtable_IONVRAMController[];
+extern const uint64_t kpi_vtable_IOPolledInterface[];
 extern const pectin::OSMetaClass kpi_gMetaClass_IOService;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOUserClient;
@@ -481,6 +615,8 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebufferLegacy;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOEthernetInterface;
 extern const pectin::OSMetaClass kpi_gMetaClass_IORTC;
+extern const pectin::OSMetaClass kpi_gMetaClass_IONVRAMController;
+extern const pectin::OSMetaClass kpi_gMetaClass_IOPolledInterface;
 
 /* Registry planes and USB camera interfaces */
 const pectin::IORegistryPlane *kpi_IORegistryEntry_getPlane(const char *name);
@@ -497,7 +633,7 @@ extern const pectin::OSMetaClass kpi_gMetaClass_AppleSMC;
 pectin::IOService *kpi_IORegistryEntry_fromPath(const char *path, const pectin::IORegistryPlane *plane,
                                                char *residual_path, int *residual_length, void *from_entry);
 
-/* Bluetooth CYW43455 UART (IORS232SerialStreamSync + kern.hv_vmm_present per-process override) */
+/* Per-process kern.hv_vmm_present and the Bluetooth CYW43455 UART (IORS232SerialStreamSync) */
 int kpi_sysctl_handle_int(void *oidp, void *arg1, int arg2, void *req);
 void kpi_proc_selfname(char *buf, int size);
 const void *kpi_kauth_cred_get();

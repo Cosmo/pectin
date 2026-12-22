@@ -1,4 +1,4 @@
-// Host test of 2v (sampler LOD clamps and anisotropy): a sampler state keeps lodMinClamp,
+// Host test of sampler LOD clamps and anisotropy: a sampler state keeps lodMinClamp,
 // lodMaxClamp and maxAnisotropy and the app render encoder hands them to mfrp; the encoders'
 // lodMinClamp:lodMaxClamp: setters replace the sampler's clamps (as on Apple's GPU, r2u/lod.m) and
 // the ...SamplerStates:lodMinClamps:lodMaxClamps:withRange: arrays are answered, render and compute.

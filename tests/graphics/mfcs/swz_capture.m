@@ -1,6 +1,6 @@
 // swz_capture: what texture channel swizzles (MTLTextureDescriptor.swizzle, the swizzle of a texture
-// view) make reads and samples return on this Mac's GPU - the reference for the Metal plug-in's
-// swizzle support (METAL-GAPS C5; test_mfcs test_swizzle runs the same functions on V3D).
+// view) make reads and samples return on the host Mac's GPU - the reference for the Metal plug-in's
+// swizzle support (test_mfcs test_swizzle runs the same functions on V3D).
 // For pixel formats on V3D's TMU path (RGBA8, BGRA8, A8, R8, RG8, RGBA16F, RGBA32F nearest) and on
 // its memory path (RGBA16Unorm, RGBA32F linear), five swizzles, a compute kernel that reads, a
 // compute kernel that samples (4 samplers: nearest / clamp to zero, linear / clamp to edge,

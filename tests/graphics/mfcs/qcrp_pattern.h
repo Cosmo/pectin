@@ -82,7 +82,7 @@ qcrp_uniforms(void *dst, unsigned bytes, unsigned slot)
 }
 
 /* Blend functions of fixed_frag_lph_cpf that unpremultiply the destination they read through
- * framebuffer fetch: dst.rgb / max(dst.a, 1e-4) in the specialised AIR (2z15: 43 = Bvcm, 56 =
+ * framebuffer fetch: dst.rgb / max(dst.a, 1e-4) in the specialised AIR (43 = Bvcm, 56 =
  * Bcol; checked and not dividing by the destination's alpha: 26 28 29 30 32 50 51 58 61 63). */
 static inline int
 qcrp_blend_unpremultiplies_dst(int blend_function)

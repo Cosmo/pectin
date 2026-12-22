@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "overscan.hpp"
+
 namespace pectin::mbox {
 
 /* Clock IDs defined by Raspberry Pi firmware Property Mailbox protocol */
@@ -79,6 +81,7 @@ struct EdidMode {
     uint16_t max_tmds_mhz;
     bool is_hdmi;
     bool scdc_supported;
+    display::overscan::Sink scan;
     /* 16.16 fixed-point CIE 1931 chromaticity coordinates (0..65535) */
     uint32_t red_x, red_y;
     uint32_t green_x, green_y;
@@ -158,6 +161,11 @@ bool get_rtc_reg(uint32_t reg_id, uint32_t *out_val) noexcept;
 bool set_rtc_reg(uint32_t reg_id, uint32_t val) noexcept;
 bool get_board_mac(uint8_t out_mac[6]) noexcept;
 bool get_board_mac(uint8_t out_mac[6], uint32_t *tag_response) noexcept;
+bool get_board_rev(uint32_t *out_rev) noexcept;
+bool get_board_serial(uint64_t *out_serial) noexcept;
+/* Read-only probe of the 256-bit device private OTP key (tag 0x00030081). Never writes OTP.
+ * Returns true only when the firmware answers and the 8 words are not all zero. */
+bool get_otp_private_key(uint8_t out_key[32]) noexcept;
 /* Run a firmware "vcgencmd" command (e.g. "readmr 5", "version"). out receives the
  * NUL-terminated response; out_status the firmware's gencmd return code (0 = ok). */
 bool gencmd(const char *cmd, char *out, uint32_t out_len, uint32_t *out_status = nullptr) noexcept;

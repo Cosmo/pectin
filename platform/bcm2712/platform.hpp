@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dma.hpp"
+#include "io_sync.hpp"
 #include "pcie.hpp"
 
 namespace pectin::platform {
@@ -19,7 +20,6 @@ constexpr bool is_bcm2712_d0(uint32_t revision) noexcept {
 
 inline void dsb_ld() noexcept { asm volatile("dsb ld" ::: "memory"); }
 inline void dsb_st() noexcept { asm volatile("dsb st" ::: "memory"); }
-inline void dsb_sy() noexcept { asm volatile("dsb sy" ::: "memory"); }
 
 inline void configure_bcm2712_inbound_dma(MmioRegion &controller) noexcept {
     pcie::inbound(controller);
@@ -51,18 +51,5 @@ bool wait_us_until(uint64_t budget, uint32_t interval, Ready &&ready) noexcept {
     }
     return true;
 }
-
-class ScopedIoLock final {
-    IOLock *const held;
-public:
-    explicit ScopedIoLock(IOLock *value) noexcept : held(value) {
-        if (held) kpi_IOLockLock(held);
-    }
-    ScopedIoLock(const ScopedIoLock &) = delete;
-    ScopedIoLock &operator=(const ScopedIoLock &) = delete;
-    ~ScopedIoLock() {
-        if (held) kpi_IOLockUnlock(held);
-    }
-};
 
 } // namespace pectin::platform

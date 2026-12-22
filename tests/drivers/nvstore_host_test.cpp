@@ -9,7 +9,9 @@
 #include <unistd.h>
 #include <uuid/uuid.h>
 
+#include "apple_block_raw.hpp"
 #include "boot_device.hpp"
+#include "keystore_identity.hpp"
 #include "nvstore_ean.hpp"
 #include "nvme_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
@@ -39,7 +41,6 @@ static char g_queried_name[128];
 static unsigned g_match_index;
 
 extern "C" {
-uint8_t kpi_nv_xart_entropy[32];
 extern const uint8_t kpi_nv_gMetaClass_AppleNVMeEAN[64] = {};
 const uint64_t kpi_vtable_OSMetaClass[64] = {};
 const uint64_t kpi_vtable_IOService[400] = {};
@@ -65,6 +66,7 @@ void pectin_darwin_iolog_tramp(const char *fmt, const uint64_t *args, size_t cou
 void kpi_IOSleep(unsigned int ms) { usleep(ms * 1000u); }
 void *kpi_IOMallocData(size_t size) { return calloc(1, size); }
 void kpi_IOFreeData(void *a, size_t) { free(a); }
+static pthread_cond_t g_wait_cond = PTHREAD_COND_INITIALIZER;
 IOLock *kpi_IOLockAlloc(void) {
     auto *m = static_cast<pthread_mutex_t *>(malloc(sizeof(pthread_mutex_t)));
     pthread_mutex_init(m, nullptr);
@@ -73,6 +75,22 @@ IOLock *kpi_IOLockAlloc(void) {
 void kpi_IOLockLock(IOLock *l) { pthread_mutex_lock(reinterpret_cast<pthread_mutex_t *>(l)); }
 void kpi_IOLockUnlock(IOLock *l) { pthread_mutex_unlock(reinterpret_cast<pthread_mutex_t *>(l)); }
 void kpi_IOLockFree(IOLock *l) { free(l); }
+uint64_t kpi_mach_absolute_time(void) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+void kpi_nanoseconds_to_absolutetime(uint64_t ns, uint64_t *result) { *result = ns; }
+int kpi_IOLockSleepDeadline(IOLock *l, void *, uint64_t deadline, uint32_t) {
+    struct timespec ts{};
+    ts.tv_sec = static_cast<time_t>(deadline / 1000000000ULL);
+    ts.tv_nsec = static_cast<long>(deadline % 1000000000ULL);
+    return pthread_cond_timedwait(&g_wait_cond, reinterpret_cast<pthread_mutex_t *>(l), &ts);
+}
+void kpi_IOLockWakeup(IOLock *, void *, bool oneThread) {
+    if (oneThread) pthread_cond_signal(&g_wait_cond);
+    else pthread_cond_broadcast(&g_wait_cond);
+}
 int kpi_PE_parse_boot_argn(const char *name, void *out, int max_len) {
     char env[64];
     snprintf(env, sizeof env, "BA_%s", name);
@@ -177,18 +195,46 @@ OSDictionary *copy_root_media_matching(char *label, size_t len) noexcept {
     snprintf(label, len, "PARTUUID=%s", id);
     return reinterpret_cast<OSDictionary *>(&g_uuid_matching);
 }
+bool booted_from_usb() noexcept { return getenv("BOOTED_FROM_USB") != nullptr; }
 }  // namespace pectin::bootdev
 
 namespace pectin::mbox {
-bool is_ready() noexcept { return true; }
+bool prepare() noexcept { return getenv("NO_MBOX") == nullptr; }
+bool is_ready() noexcept { return getenv("NO_MBOX") == nullptr; }
 bool get_board_mac(uint8_t out[6]) noexcept {
+    if (!is_ready()) return false;
     const char *m = getenv("MAC");
     unsigned v[6] = {0x2c, 0xcf, 0x67, 0x6e, 0x16, 0xc1};
     if (m) sscanf(m, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
     for (int i = 0; i < 6; ++i) out[i] = (uint8_t)v[i];
     return true;
 }
-void query_telemetry(Telemetry &t) noexcept { t.board_rev = 0xd04170; }
+bool get_board_rev(uint32_t *out_rev) noexcept {
+    if (!is_ready() || !out_rev) return false;
+    *out_rev = 0xd04170u;
+    return true;
+}
+bool get_board_serial(uint64_t *out_serial) noexcept {
+    if (!is_ready() || !out_serial) return false;
+    const char *s = getenv("SERIAL");
+    *out_serial = s ? strtoull(s, nullptr, 16) : 0x10000000fb95848full;
+    return *out_serial != 0u;
+}
+bool get_otp_private_key(uint8_t out_key[32]) noexcept {
+    memset(out_key, 0, 32);
+    if (!is_ready()) return false;
+    const char *h = getenv("OTP_KEY");
+    if (!h || strlen(h) != 64) return false;
+    uint8_t acc = 0;
+    for (int i = 0; i < 32; ++i) {
+        unsigned b = 0;
+        if (sscanf(h + 2 * i, "%2x", &b) != 1) return false;
+        out_key[i] = static_cast<uint8_t>(b);
+        acc |= out_key[i];
+    }
+    return acc != 0u;
+}
+void query_telemetry(Telemetry &t) noexcept { t.board_rev = 0xd04170u; }
 }  // namespace pectin::mbox
 
 static int g_fd = -1;
@@ -258,6 +304,22 @@ bool raw_write(const RawDiskRef &r, uint64_t lba, uint32_t n, const void *b) noe
 bool raw_sync_cache(const RawDiskRef &r) noexcept { return fixture::raw_sync_cache(r); }
 }  // namespace pectin::sdhci
 
+// Apple's USB storage: the keystore binds the IOBlockStorageDriver and its whole-disk IOMedia.
+namespace pectin::apple_block {
+bool raw_disk_for_driver(IORegistryEntry *driver, const IORegistryEntry *whole, RawDiskRef &ref) noexcept {
+    if (reinterpret_cast<const RegistryFixture *>(driver) != &g_driver ||
+        reinterpret_cast<const RegistryFixture *>(whole) != &g_whole) return false;
+    return match_disk("USB", reinterpret_cast<const IORegistryEntry *>(&g_provider), ref);
+}
+bool raw_read(const RawDiskRef &r, uint64_t lba, uint32_t n, void *b) noexcept {
+    return fixture::raw_read(r, lba, n, b);
+}
+bool raw_write(const RawDiskRef &r, uint64_t lba, uint32_t n, const void *b) noexcept {
+    return fixture::raw_write(r, lba, n, b);
+}
+bool raw_sync_cache(const RawDiskRef &r) noexcept { return fixture::raw_sync_cache(r); }
+}  // namespace pectin::apple_block
+
 namespace pectin::eth {
 bool get_mac_address(uint8_t[6]) noexcept { return false; }
 }  // namespace pectin::eth
@@ -295,10 +357,8 @@ int main(int argc, char **argv) {
     if (argc < 2) return 2;
     g_fd = open(argv[1], O_RDWR);
     if (g_fd < 0) { perror("open"); return 2; }
-    memset(kpi_nv_xart_entropy, 0xff, 32);
     nvstore::init();
     if (!getenv("NO_DISK")) nvstore::on_startup_disk_attached();
-    pectin_nv_xart_initialize_key(nullptr);
     if (const char *root = getenv("ROOT_RESOLVED")) {
         // IOFindBSDRoot returned: ROOT_RESOLVED=<bsd name>:<registry id of that IOMedia>
         char name[32] = {};
@@ -306,8 +366,9 @@ int main(int argc, char **argv) {
         sscanf(root, "%31[^:]:%llx", name, &id);
         nvstore::verify_root(id, name);
     }
-    printf("entropy[0..3]=%02x%02x%02x%02x\n", kpi_nv_xart_entropy[0], kpi_nv_xart_entropy[1],
-           kpi_nv_xart_entropy[2], kpi_nv_xart_entropy[3]);
+    const auto &keys = keystore::current();
+    printf("uid[0..3]=%02x%02x%02x%02x source=%s\n", keys.uid_key[0], keys.uid_key[1],
+           keys.uid_key[2], keys.uid_key[3], keystore::uid_source_name(keys.source));
     for (int i = 2; i < argc; ++i) {
         int a = 0, b = 0;
         if (sscanf(argv[i], "save:%d:%x", &a, &b) == 2) do_save(a, b);

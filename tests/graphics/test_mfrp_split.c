@@ -10,7 +10,7 @@
  *   the first job must clear and store depth/stencil, later ones load it, and
  *   every job but the first loads the colour target.
  *
- * Usage: test_mfrp_split --layered LAYDIR OUTDIR   (2r2)
+ * Usage: test_mfrp_split --layered LAYDIR OUTDIR
  *   LAYDIR: lay_capture's output (lay_vs.bc, lay_fs.bc); 96 draws of 3 instances
  *   into the 3 layers of a 64x64 RGBA8 2D array with a Depth32Float attachment,
  *   every draw with its own vertex buffer. Every job renders each layer from its

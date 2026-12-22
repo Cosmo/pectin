@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import struct
 import subprocess
@@ -48,6 +47,9 @@ SOURCES = [
     "hevc_regs.c",
     "hevc_layout.c",
     "rtc_bcm2712.cpp",
+    "nvram_controller.cpp",
+    "aon_gpio.cpp",
+    "act_led.cpp",
     "sdhci_bcm2712.cpp",
     "nvme_bcm2712.cpp",
     "v3d71_hw.cpp",
@@ -68,8 +70,9 @@ SOURCES = [
     "header.cpp",
     "rp1_msi.cpp",
     "pl011.cpp",
+    "apple_block_raw.cpp",
+    "keystore_identity.cpp",
     "nvstore_ean.cpp",
-    "freeze_probe.cpp",
     "apple_usb.cpp",
     "apple_usb_dma.cpp",
     "bluetooth_cyw43455.cpp",
@@ -83,6 +86,7 @@ SOURCES = [
     "sysinfo_pi5.cpp",
     "iokit.cpp",
     "root_search.cpp",
+    "vmm_identity.cpp",
 ]
 
 NATIVE_WIFI_SOURCES = (
@@ -99,8 +103,9 @@ NATIVE_WIFI_SOURCES = (
 )
 
 
-# Persistent xART/EAN store (nvstore_ean.cpp): kernelcache functions whose body is replaced by a
-# `b <kext function>` at +4 (after `bti c`, in place of `pacibsp`), and data symbols the kext needs.
+# Persistent xART/EAN store (nvstore_ean.cpp): non-virtual AppleNVMeEAN::ean* kernelcache
+# functions whose body is replaced by a `b <kext function>` at +4 (after `bti c`, in place of
+# `pacibsp`), and data symbols the kext needs.
 NVSTORE_REDIRECTS = [
     ("__ZN12AppleNVMeEAN10eanGetSizeEj", "pectin_nv_ean_get_size"),
     ("__ZN12AppleNVMeEAN17eanGetUpdateCountEj", "pectin_nv_ean_get_update_count"),
@@ -110,10 +115,8 @@ NVSTORE_REDIRECTS = [
     ("__ZN12AppleNVMeEAN8eanWriteEjP18IOMemoryDescriptorj", "pectin_nv_ean_write_md"),
     ("__ZN12AppleNVMeEAN7eanSwapEjj", "pectin_nv_ean_swap"),
     ("__ZN12AppleNVMeEAN8eanEraseEj", "pectin_nv_ean_erase"),
-    ("__ZN24AppleVirtualPlatformXART14initialize_keyEv", "pectin_nv_xart_initialize_key"),
 ]
 NVSTORE_DATA = [
-    ("kpi_nv_xart_entropy", "__ZL8_entropy"),
     ("kpi_nv_gMetaClass_AppleNVMeEAN", "__ZN12AppleNVMeEAN10gMetaClassE"),
 ]
 BTI_C = 0xd503245f
@@ -141,14 +144,18 @@ def resolve_nvstore_symbols(kc_ref: Path, synthetic: bool) -> dict[str, int]:
 
 
 # Software IOAESAccelerator (aes_accel.cpp): IOCryptoAcceleratorFamily symbols the subclass links
-# against, the base vtable slots it overrides (each verified to hold the base method), the special-key
-# seed table AppleS8000AESAccelerator::start hands to IOAESAccelerator, and the Pectin UID key.
+# against, the base vtable slots it overrides (each verified to hold the base method), and the
+# special-key seed table AppleS8000AESAccelerator::start hands to IOAESAccelerator.
 AES_SYMS = [
     ("kpi_aes_ctor", "__ZN16IOAESAcceleratorC2EPK11OSMetaClass"),
     ("kpi_aes_vtable", "__ZTV16IOAESAccelerator"),
     ("kpi_aes_gMetaClass", "__ZN16IOAESAccelerator10gMetaClassE"),
     ("kpi_aes_start", "__ZN16IOAESAccelerator5startEP9IOService"),
     ("kpi_aes_completeAESQuantum", "__ZN16IOAESAccelerator18completeAESQuantumEP23IOAESAcceleratorCommand"),
+    ("kpi_aes_encrypt_key", "_aes_encrypt_key"),
+    ("kpi_aes_decrypt_key", "_aes_decrypt_key"),
+    ("kpi_aes_encrypt_cbc", "_aes_encrypt_cbc"),
+    ("kpi_aes_decrypt_cbc", "_aes_decrypt_cbc"),
 ]
 AES_SLOTS = [
     ("kSlotDtorD1_check", "__ZN16IOAESAcceleratorD1Ev", 0),
@@ -162,7 +169,6 @@ AES_SLOTS = [
 ]
 AES_LAST_SLOT = "__ZN16IOAESAccelerator12_completeAESEP23IOAESAcceleratorCommand"
 AES_S8000_START = "__ZN24AppleS8000AESAccelerator5startEP9IOService"
-AES_UID_RE = re.compile(r'uid_key:\s*\n\s*\.ascii\s+"([^"\\]{32})"')
 
 
 def _decode_adrp(insn: int, pc: int) -> int:
@@ -172,13 +178,8 @@ def _decode_adrp(insn: int, pc: int) -> int:
     return (pc & ~0xFFF) + (imm << 12)
 
 
-def gen_aes_kpi(here: Path, build: Path, kc_ref: Path, synthetic: bool) -> None:
+def gen_aes_kpi(build: Path, kc_ref: Path, synthetic: bool) -> None:
     """Writes aes_kpi_addrs.ld and aes_kpi_slots.hpp for aes_accel.cpp (fails the build on any mismatch)."""
-    b26 = (here.parent / "patch.py").read_text()
-    m = AES_UID_RE.search(b26)
-    if not m:
-        raise SystemExit("ERROR: AES: UID key (uid_key .ascii, 32 bytes) not found in patch.py")
-    uid = m.group(1).encode()
     if synthetic:
         addrs = {k: 0xfffffe0007200000 + i * 0x100 for i, (k, _) in enumerate(AES_SYMS)}
         addrs["kpi_aes_seed_table"] = 0xfffffe0007300000
@@ -238,8 +239,6 @@ def gen_aes_kpi(here: Path, build: Path, kc_ref: Path, synthetic: bool) -> None:
         f"inline constexpr uint32_t kVtableSlotsIOAESAccelerator = {nslots}u;\n"
         + "".join(f"inline constexpr uint32_t {k} = {v}u;\n" for k, v in slots.items())
         + f"inline constexpr uint32_t kAesSeedCount = {seeds}u;\n"
-        "/* Pectin's device UID key: the AES-256 key of patch_boot26's AppleVPKeyStore _hw_crypt. */\n"
-        "inline constexpr uint8_t kAesUidKey[32] = {" + ", ".join(f"0x{b:02x}" for b in uid) + "};\n"
         "}  // namespace pectin::kpi\n")
 
 
@@ -289,7 +288,7 @@ def main() -> None:
         + "".join(f"EXTERN({fn})\n" for _, fn in NVSTORE_REDIRECTS)
     )
 
-    gen_aes_kpi(here, build, args.kc_ref, args.synthetic_kpi)
+    gen_aes_kpi(build, args.kc_ref, args.synthetic_kpi)
     gen_pwrbtn_kpi.generate(here, build, args.kc_ref, args.synthetic_kpi)
     if native_wifi:
         subprocess.run(["python3", str(here / "gen_wifi_native_boot.py"),
@@ -345,6 +344,8 @@ def main() -> None:
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp",
+        "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
+        "keystore_identity.cpp", "nvstore_ean.cpp",
     }
     size_opt_sources = {
         "v3d_service.cpp", "v3d71_hw.cpp",
@@ -488,8 +489,8 @@ SECTIONS {{
     if rw_bytes:
         kc[rw_off : rw_off + len(rw_bytes)] = rw_bytes
 
-    # Persistent xART/EAN store: AppleNVMeEAN::ean* and AppleVirtualPlatformXART::initialize_key
-    # -> nvstore_ean.cpp. patch_boot26 must no longer `ret` initialize_key (persistent-keystore.patch).
+    # Persistent xART/EAN store: AppleNVMeEAN::ean* -> nvstore_ean.cpp.
+    # Stock AppleVirtualPlatformXART::initialize_key/load/save stay intact.
     for kc_name, kext_fn in NVSTORE_REDIRECTS:
         fn_va = nv_syms[kc_name]
         target = syms[kext_fn]

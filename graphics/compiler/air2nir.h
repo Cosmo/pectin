@@ -117,11 +117,11 @@ struct mf_air_info {
    uint32_t tile_rt_mask;          /* tile function: render targets of its implicit imageblock */
    uint32_t tg_buffer_mask;        /* [[threadgroup(n)]] buffer arguments (MF_AIR_TG_PARAM_OFF) */
    uint32_t tg_buffer_size[MF_AIR_MAX_TG_BUFFERS]; /* bytes its type needs (air.buffer_size; 0 = any) */
-   /* [[render_target_array_index]] (2r2): a vertex function's output (VARYING_SLOT_LAYER: the
+   /* [[render_target_array_index]]: a vertex function's output (VARYING_SLOT_LAYER: the
     * layer of a layered render pass; V3D takes it from a geometry shader, mfv3d adds one), a
     * fragment function's input (flat, the primitive's layer) */
    bool writes_layer, reads_layer;
-   /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] (2t) */
+   /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] */
    bool writes_point_size, reads_point_coord;
 };
 

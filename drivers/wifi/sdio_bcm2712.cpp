@@ -11,6 +11,9 @@ constexpr uint32_t kClock = 0x2c;
 constexpr uint32_t kIntStatus = 0x30;
 constexpr uint32_t kStatusEnable = 0x34;
 constexpr uint32_t kSignalEnable = 0x38;
+constexpr uint32_t kAdmaAddrLo = 0x58;
+constexpr uint32_t kAdmaAddrHi = 0x5c;
+constexpr size_t kDmaBufBytes = 65536u;
 constexpr uint32_t kCfgCtrl = 0x400;
 constexpr uint32_t kCfgPinSelect = 0x444;
 constexpr uint32_t kCfgCqCapability = 0x44c;
@@ -61,6 +64,9 @@ Bcm2712Host::~Bcm2712Host() {
         host_.wr32(kCfgPinSelect, original_pin_select_);
         host_.wr32(kCfgCqCapability, original_cq_capability_);
     }
+    dma_buf_.release();
+    dma_desc_.release();
+    dma_ready_ = false;
     if (pins_configured_) {
         // WLAN can be running after a failed firmware transaction. Drop its enable
         // before restoring the boot pin state. Bluetooth has yet to start.
@@ -197,6 +203,35 @@ bool Bcm2712Host::transfer(Direction direction, unsigned function, uint32_t addr
 
     host_.wr32(0x04, (blocks << 16) | block_size);
     const bool reading = direction == Direction::Read;
+    const bool use_dma = dma_ready_ && size >= 64u && size <= kDmaBufBytes && (size & 3u) == 0u;
+    const uint16_t hc1 = host_.rd16(0x28);
+    if (use_dma) {
+        if (!reading) {
+            mem_copy(dma_buf_.as<void>(), data, size);
+            platform::dsb_st();
+        }
+        auto *desc = dma_desc_.as<volatile uint32_t>();
+        desc[0] = ((static_cast<uint32_t>(size) & 0xffffu) << 16) | 0x23u; /* VALID | END | TRAN */
+        desc[1] = static_cast<uint32_t>(dma_buf_.phys);
+        desc[2] = static_cast<uint32_t>(dma_buf_.phys >> 32);
+        platform::dsb_st();
+        host_.wr16(0x28, (hc1 & ~0x18u) | 0x18u); /* 64-bit ADMA2 */
+        host_.wr32(kAdmaAddrLo, static_cast<uint32_t>(dma_desc_.phys));
+        host_.wr32(kAdmaAddrHi, static_cast<uint32_t>(dma_desc_.phys >> 32));
+        const uint16_t mode = 0x01u | (reading ? 0x10u : 0u) | (blocks > 1 ? 0x22u : 0u);
+        if (!command(53, arg, kRespShort | 0x20u, r5, mode)) return false;
+        if (!wait_irq(kTransferDone, kCommandTimeoutUs)) {
+            klog("[pectin:wifi] CMD53 ADMA2 timeout/error (size=%zu INT=%08x)\n", size, last_irq_);
+            return false;
+        }
+        if (reading) {
+            platform::dsb_ld();
+            mem_copy(data, dma_buf_.as<const void>(), size);
+        }
+        return true;
+    }
+
+    host_.wr16(0x28, hc1 & ~0x18u);
     const uint16_t mode = (reading ? 0x10u : 0u) | (blocks > 1 ? 0x22u : 0u);
     if (!command(53, arg, kRespShort | 0x20u, r5, mode)) return false;
     for (unsigned block = 0; block < blocks; ++block) {
@@ -354,7 +389,13 @@ bool Bcm2712Host::initialize(bool is_d0) noexcept {
     }
     wlan_device_id_ = (info[2].has_identity ? info[2] : info[0]).device;
     if (!block_size(1, 64) || !block_size(2, 512) || !enable_function(1)) return false;
-    klog("[pectin:wifi] F1 ready; F2 block size configured\n");
+    if ((cap & ((1u << 19) | (1u << 28))) == ((1u << 19) | (1u << 28)) &&
+        dma_buf_.alloc(kDmaBufBytes, 4096u) && dma_desc_.alloc(4096u, 4096u)) {
+        dma_ready_ = true;
+        klog("[pectin:wifi] F1 ready; F2 block size configured (64-bit ADMA2 DMA enabled)\n");
+    } else {
+        klog("[pectin:wifi] F1 ready; F2 block size configured (PIO)\n");
+    }
     return true;
 }
 

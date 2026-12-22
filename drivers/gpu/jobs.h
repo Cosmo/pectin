@@ -37,7 +37,17 @@ enum PectinDisplayMemory {
 // its own pending job. Active jobs must finish before scratch is reusable.
 enum { PECTIN_WAIT_RELEASE = 1 };
 
-enum { PECTIN_JOB_BUFFERS = 64, PECTIN_JOB_CACHE_SYNC = 1 };
+// CACHE_SYNC: the kernel syncs every CPU-mapped buffer around the job.
+// SYNC_WRITTEN: it only syncs what sync_bytes names, before the job is queued.
+enum { PECTIN_JOB_BUFFERS = 64, PECTIN_JOB_CACHE_SYNC = 1, PECTIN_JOB_SYNC_WRITTEN = 2 };
+
+// Slots in the queue. One desktop update can submit about 200 jobs. The
+// desktop and all other clients each have their own, so neither can fill the
+// queue for the other.
+enum { PECTIN_DESKTOP_JOBS = 256, PECTIN_CLIENT_JOBS = 64, PECTIN_QUEUE_JOBS = PECTIN_DESKTOP_JOBS + PECTIN_CLIENT_JOBS };
+static inline int pectin_queue_room(uint32_t queued, uint32_t clients, int desktop) {
+    return desktop ? queued - clients < PECTIN_DESKTOP_JOBS : clients < PECTIN_CLIENT_JOBS;
+}
 
 // Handles uniquely identify driver allocations. Imported surfaces must first
 // be excluded by the kernel, since two handles can refer to the same storage.
@@ -86,6 +96,7 @@ typedef struct {
 typedef struct {
     PectinClJob cl;
     uint32_t flags, bo_count, bo_handles[PECTIN_JOB_BUFFERS];
+    uint32_t sync_bytes[PECTIN_JOB_BUFFERS];  // from the start of each buffer, 0: none, UINT32_MAX: all of it
 } PectinQueuedCl;
 
 typedef struct {
@@ -99,7 +110,12 @@ typedef struct {
 } PectinQueuedCsd;
 
 // The optional sixth queue statistic counts completed render/compute pairs.
-enum { PECTIN_QUEUE_PAIRED = 5, PECTIN_QUEUE_WORDS = 6 };
+/* PECTIN_QUEUE_FAULT: why the job named by last_failed (word 2) failed on the GPU. */
+enum PectinJobFault {
+    PECTIN_FAULT_NONE = 0, PECTIN_FAULT_TIMEOUT = 1, PECTIN_FAULT_PAGE = 2, PECTIN_FAULT_MEMORY = 3,
+    PECTIN_FAULT_OTHER = 4,
+};
+enum { PECTIN_QUEUE_PAIRED = 5, PECTIN_QUEUE_FAULT = 6, PECTIN_QUEUE_WORDS = 7 };
 
 #ifdef __cplusplus
 #define PECTIN_JOB_CHECK static_assert
@@ -117,7 +133,8 @@ PECTIN_JOB_LAYOUT(PectinClJob, 28, qma, 16);
 PECTIN_JOB_LAYOUT(PectinCsdJob, 32, cfg7, 28);
 PECTIN_JOB_LAYOUT(PectinClBatch, 180, pre_sync_handles, 36);
 PECTIN_JOB_LAYOUT(PectinClBatch, 180, post_sync_handles, 164);
-PECTIN_JOB_LAYOUT(PectinQueuedCl, 292, bo_handles, 36);
+PECTIN_JOB_LAYOUT(PectinQueuedCl, 548, bo_handles, 36);
+PECTIN_JOB_LAYOUT(PectinQueuedCl, 548, sync_bytes, 292);
 PECTIN_JOB_LAYOUT(PectinQueuedTfu, 312, bo_handles, 56);
 PECTIN_JOB_LAYOUT(PectinQueuedCsd, 292, bo_handles, 36);
 #undef PECTIN_JOB_LAYOUT

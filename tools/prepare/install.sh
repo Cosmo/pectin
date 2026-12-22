@@ -103,6 +103,14 @@ if [ -f account.plist ]; then
     cp -Rp "$data/Library/User Template/Non_localized/." "$home/"
     chown -R 501:20 "$home"
     chmod 750 "$home"
+    if [ -f authorized_keys ]; then
+        notice "Installing SSH public key"
+        mkdir "$home/.ssh"
+        (umask 077; cp authorized_keys "$home/.ssh/authorized_keys")
+        chown -R 501:20 "$home/.ssh"
+        chmod 700 "$home/.ssh"
+        chmod 600 "$home/.ssh/authorized_keys"
+    fi
     touch "$data/private/var/db/.AppleSetupDone"
     if [ -f kcpassword ]; then
         notice "Setting up automatic login"
@@ -117,6 +125,15 @@ fi
 chown 0:0 "$login"
 chmod 644 "$login"
 [ "$(plutil -extract SHOWFULLNAME raw "$login")" = true ]
+
+# QuartzCore would allocate AGX-compressed surfaces, which V3D cannot read.
+notice "Configuring WindowServer"
+compositor=$data/Library/Preferences/com.apple.WindowServer.plist
+[ -f "$compositor" ] || plutil -create binary1 "$compositor"
+plutil -replace CAEnableIOSurfaceCompression -bool false "$compositor"
+chown 0:0 "$compositor"
+chmod 644 "$compositor"
+[ "$(plutil -extract CAEnableIOSurfaceCompression raw "$compositor")" = false ]
 
 if [ -f enable-ssh ]; then
     notice "Enabling Remote Login"

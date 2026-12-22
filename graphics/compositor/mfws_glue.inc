@@ -61,11 +61,10 @@ static int rv_gpu_fmt(NSUInteger pf, int isDst) {
 /* Describe a stand-in texture for mfws; 0 if the GPU cannot use it as is.
  * For source textures (!isDst), buffer-backed BOs bind zero-copy via bo_offset
  * and CPU-only textures pass cpu != NULL for staging upload in mfws.c. */
-static int rv_gpu_surface(struct mfws_surface *s, PectinV3DTexture *t, int isDst, uint32_t *why) {
+static int rv_gpu_describe(struct mfws_surface *s, PectinV3DTexture *t, int isDst, uint32_t *why) {
     memset(s, 0, sizeof(*s));
     if (!t || !t->_contents) { if (why) *why = 1u; return 0; }
     if (!t->_width || !t->_height || !t->_pitch || !t->_bytesLen) { if (why) *why = 3u; return 0; }
-    mfrp_wait_resource(t->_boHandle);
     int fmt = rv_gpu_fmt(t->_pixelFormat, isDst);
     if (fmt < 0) { if (why) *why = 4u; return 0; }
     if (mfws_fmt_ycc_planes(fmt)) {
@@ -186,6 +185,33 @@ static int rv_gpu_surface(struct mfws_surface *s, PectinV3DTexture *t, int isDst
     }
     if (why) *why = 7u;
     return 0;
+}
+
+/* The GPU runs this draw after the AIR passes queued before it. Memory that the CPU reads (staging)
+ * or syncs first must be finished. An IOSurface can be imported under a second handle. */
+static int rv_gpu_surface(struct mfws_surface *s, PectinV3DTexture *t, int isDst, uint32_t *why) {
+    const int ok = rv_gpu_describe(s, t, isDst, why);
+    if (t && !(ok && s->handle && s->gpu_clean)) {
+        mfrp_wait_surface(t->_boHandle, rv_ws_surface_id(t));
+    }
+    return ok;
+}
+
+/* Point a described texture at the mip levels that rv_tex_filter chose. */
+static void rv_gpu_levels(struct mfws_surface *s, PectinV3DTexture *t, const RvTex *rt) {
+    uint8_t *p = NULL, *q = NULL;
+    NSUInteger pitch = 0, w = 0, h = 0;
+    if (!pectin_tex_level(t, (NSUInteger)rt->level, &p, &pitch, &w, &h)) return;
+    s->bo_offset += (uint32_t)(p - (uint8_t *)t->_contents);
+    s->width = (uint32_t)w;
+    s->height = (uint32_t)h;
+    s->pitch = (uint32_t)pitch;
+    if (!(rt->nextLevel > 0.0f) || !pectin_tex_level(t, (NSUInteger)rt->level + 1, &q, &pitch, &w, &h)) return;
+    s->next_offset = (uint32_t)(q - p);
+    s->next_width = (uint32_t)w;
+    s->next_height = (uint32_t)h;
+    s->next_pitch = (uint32_t)pitch;
+    s->next_mix = rt->nextLevel;
 }
 
 /* QuartzCore stage input (RV_IN_*) -> MFWS_IN_*; -1 = CPU only */
@@ -548,6 +574,7 @@ static BOOL rv_gpu_try(PectinV3DTexture *dstTex, const RvRaster *R, const RvVert
             d.tex[s].fmt = MFWS_FMT_RGBA16F_RAW;
         d.tex[s].normalized = rt->normalized > 0;
         d.tex[s].linear = rt->linear != 0;
+        if ((rt->level || rt->nextLevel > 0.0f) && d.tex[s].handle) rv_gpu_levels(&d.tex[s], t, rt);
         if (t->_rvYccOrder) {
             d.tex[s].cprog = R->cprog[s];
             d.tex[s].cparams = R->cparams[s];
@@ -596,6 +623,14 @@ static BOOL rv_gpu_clear(PectinV3DTexture *dstTex, float r, float g, float b, fl
         return YES;
     }
     return NO;
+}
+
+/* A shader pass on a whole private texture starts with the compositor's unsubmitted clear, which then
+ * needs no job of its own. */
+static BOOL rv_gpu_take_clear(PectinV3DTexture *t) {
+    struct mfws_surface dst;
+    return mfws_enabled() && !t->_viewOf && !t->_parentBuf && !t->_iosurface &&
+           rv_gpu_surface(&dst, t, 1, NULL) && mfws_take_clear(&dst);
 }
 
 static int rv_gpu_copy_quad_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
@@ -683,6 +718,15 @@ static int rv_gpu_onepass(PectinV3DTexture *src, PectinV3DTexture *dst, int rect
     if (!rv_gpu_surface(&s, src, 1, NULL)) return 0;
     int all[1][4] = { { 0, 0, (int)src->_width, (int)src->_height } };
     if (!mfws_onepass(&s, dst->_boHandle, n < 0 ? all : rects, n < 0 ? 1 : n)) return 0;
+    rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
+    return 1;
+}
+
+/* Copy the tiles around the changed rectangles as a job of its own, without a shader. 0: not done. */
+static int rv_gpu_copy_tiles(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n) {
+    struct mfws_surface s, t;
+    if (!mfws_enabled() || !rv_gpu_surface(&s, src, 1, NULL) || !rv_gpu_surface(&t, dst, 1, NULL) ||
+        !mfws_copy_tiles(&s, &t, rects, n)) return 0;
     rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
     return 1;
 }

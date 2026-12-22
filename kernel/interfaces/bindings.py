@@ -17,6 +17,14 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOLog", "_IOLog"),
     ("kpi_IODelay", "_IODelay"),
     ("kpi_IOSleep", "_IOSleep"),
+    ("kpi_kernel_sysctlbyname", "_kernel_sysctlbyname"),
+    ("kpi_sysctl_register_oid", "_sysctl_register_oid"),
+    ("kpi_sysctl_handle_quad", "_sysctl_handle_quad"),
+    ("kpi_sysctl_handle_opaque", "_sysctl_handle_opaque"),
+    ("kpi_sysctl_unregister_oid", "_sysctl_unregister_oid"),
+    ("kpi_mach_absolute_time", "_mach_absolute_time"),
+    ("kpi_mach_continuous_time", "_mach_continuous_time"),
+    ("kpi_sysctl__kern_children", "_sysctl__kern_children"),
     ("kpi_ml_io_map", "_ml_io_map"),
     ("kpi_IOMallocData", "_IOMallocData"),
     ("kpi_IOFreeData", "_IOFreeData"),
@@ -76,6 +84,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_alloc", "__ZNK9IOService9MetaClass5allocEv"),
     ("kpi_IOStateReporter_with", "__ZN15IOStateReporter4withEP9IOServicetiy"),
     ("kpi_IOStateReporter_setChannelState", "__ZN15IOStateReporter15setChannelStateEyy"),
+    ("kpi_IOSimpleReporter_with", "__ZN16IOSimpleReporter4withEP9IOServicety"),
+    ("kpi_IOSimpleReporter_setValue", "__ZN16IOSimpleReporter8setValueEyx"),
     ("kpi_IOReporter_addChannel", "__ZN10IOReporter10addChannelEyPKc"),
     ("kpi_IOReporter_configureReport", "__ZN10IOReporter15configureReportEP19IOReportChannelListjPvS2_"),
     ("kpi_IOReporter_updateReport", "__ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_"),
@@ -86,8 +96,16 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_registerService", "__ZN9IOService15registerServiceEj"),
     ("kpi_IOService_publishResource", "__ZN9IOService15publishResourceEPKcP8OSObject"),
     ("kpi_IORTC_ctor", "__ZN5IORTCC2EPK11OSMetaClass"),
+    ("kpi_IONVRAMController_ctor", "__ZN17IONVRAMControllerC2EPK11OSMetaClass"),
+    ("kpi_IONVRAMController_registerService", "__ZN17IONVRAMController15registerServiceEj"),
+    ("kpi_IOPolledInterface_ctor", "__ZN17IOPolledInterfaceC2EPK11OSMetaClass"),
+    ("kpi_gMetaClass_IOPolledInterface", "__ZN17IOPolledInterface10gMetaClassE"),
+    ("kpi_vtable_IOPolledInterface", "__ZTV17IOPolledInterface"),
+    ("kpi_OSObject_init", "__ZN8OSObject4initEv"),
     ("kpi_gMetaClass_IORTC", "__ZN5IORTC10gMetaClassE"),
     ("kpi_vtable_IORTC", "__ZTV5IORTC"),
+    ("kpi_gMetaClass_IONVRAMController", "__ZN17IONVRAMController10gMetaClassE"),
+    ("kpi_vtable_IONVRAMController", "__ZTV17IONVRAMController"),
     ("kpi_IOService_terminate", "__ZN9IOService9terminateEj"),
     ("kpi_IORegistryEntry_setName", "__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane"),
     ("kpi_IORegistryEntry_alloc", "__ZNK15IORegistryEntry9MetaClass5allocEv"),
@@ -113,6 +131,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     # IOBlockStorageDevice
     ("kpi_IOBlockStorageDevice_ctor", "__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass"),
     ("kpi_IOBlockStorageDevice_init", "__ZN20IOBlockStorageDevice4initEP12OSDictionary"),
+    # IOBlockStorageDriver below a USB startup disk (startup keystore)
+    ("kpi_IOStorage_read", "__ZN9IOStorage4readEP9IOServiceyP18IOMemoryDescriptorP19IOStorageAttributesPy"),
+    ("kpi_IOStorage_write", "__ZN9IOStorage5writeEP9IOServiceyP18IOMemoryDescriptorP19IOStorageAttributesPy"),
+    ("kpi_IOBlockStorageDriver_synchronize", "__ZN20IOBlockStorageDriver11synchronizeEP9IOServiceyyj"),
+    ("kpi_IOService_isInactive", "__ZNK9IOService10isInactiveEv"),
+    ("kpi_OSNumber_unsigned64BitValue", "__ZNK8OSNumber18unsigned64BitValueEv"),
     # IOUserClient, IOAccelerator, IOGPU, IOMobileFramebuffer, IOEthernetInterface
     ("kpi_IOUserClient_ctor", "__ZN12IOUserClientC2EPK11OSMetaClass"),
     ("kpi_IOUserClient_initWithTask4", "__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary"),
@@ -151,6 +175,9 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_ifnet_release", "_ifnet_release"),
     ("kpi_IOExitThread", "_IOExitThread"),
     ("kpi_ifnet_allocate", "_ifnet_allocate"),
+    ("kpi_ifnet_allocate_extended", "_ifnet_allocate_extended"),
+    ("kpi_ifnet_start", "_ifnet_start"),
+    ("kpi_ifnet_dequeue", "_ifnet_dequeue"),
     ("kpi_ifnet_attach", "_ifnet_attach"),
     ("kpi_ifnet_input_extended", "_ifnet_input_extended"),
     ("kpi_ifnet_softc", "_ifnet_softc"),
@@ -199,6 +226,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_AppleUSBHostDMABufferMemoryDescriptor_inTaskWithOptions",
      "__ZN37AppleUSBHostDMABufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjP8IOMapper"),
     ("kpi_AppleUSBXHCIPCI_start", "__ZN15AppleUSBXHCIPCI5startEP9IOService"),
+    ("kpi_AppleUSBXHCI_interruptOccurred",
+     "__ZN12AppleUSBXHCI17interruptOccurredEP22IOInterruptEventSourcei"),
     ("kpi_AppleUSBHostDMABufferMemoryDescriptor_getPhysicalSegment",
      "__ZN37AppleUSBHostDMABufferMemoryDescriptor18getPhysicalSegmentEyPyj"),
     ("kpi_AppleVirtualPlatformPCIEInterruptResolver_setDeviceInterrupts",
@@ -259,7 +288,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
      "__ZN21IOAVVideoColorElement16withCapabilitiesE16IOAVStandardTypej22IOAVVideoPixelEncoding26IOAVVideoColorDynamicRange18IOAVVideoColorEOTF20IOAVVideoColorimetrybPK12OSDictionaryS7_S7_PK5OSSet"),
     ("kpi_gMetaClass_IOAVVideoTimingElement", "__ZN22IOAVVideoTimingElement10gMetaClassE"),
     ("kpi_gMetaClass_IOAVVideoColorElement", "__ZN21IOAVVideoColorElement10gMetaClassE"),
-    # Bluetooth CYW43455 UART (IORS232SerialStreamSync + kern.hv_vmm_present per-process override)
+    # Per-process kern.hv_vmm_present and the Bluetooth CYW43455 UART (IORS232SerialStreamSync)
     ("kpi_sysctl_handle_int", "_sysctl_handle_int"),
     ("kpi_proc_selfname", "_proc_selfname"),
     ("kpi_kauth_cred_get", "_kauth_cred_get"),
@@ -326,6 +355,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_registerPowerDriver", "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem"),
     ("kpi_IOService_makeUsable", "__ZN9IOService10makeUsableEv"),
     ("kpi_IOService_changePowerStateTo", "__ZN9IOService18changePowerStateToEm"),
+    ("kpi_IOService_systemWillShutdown", "__ZN9IOService18systemWillShutdownEj"),
     ("kpi_vtable_AppleUSBHostController", "__ZTV22AppleUSBHostController"),
     ("kpi_vtable_AppleUSBHostPort", "__ZTV16AppleUSBHostPort"),
     ("kpi_gMetaClass_AppleUSBHostPort", "__ZN16AppleUSBHostPort10gMetaClassE"),
@@ -439,8 +469,7 @@ def vtable_slots(raw: bytes, base_addr: int, max_slots: int | None = None) -> li
         word, = struct.unpack_from("<Q", raw, offset + va - start)
         if not word:
             return entries
-        # Kernel-cache chained pointers store a 30-bit image-relative target.
-        entries.append(word if word >= 0xfffffe0000000000 else VIRT_BASE + (word & 0x3fffffff))
+        entries.append(chained_target(word))
     if len(entries) != max_slots:
         raise ValueError(f"No terminator in segment for vtable {base_addr:#x}")
     return entries
@@ -473,10 +502,39 @@ def check_tables(raw, symbols, tables):
                 raise ValueError(f"{owner}[{index}] ({name}) does not resolve to {method}")
 
 
+def chained_target(word: int) -> int:
+    # Kernel-cache chained pointers store a 30-bit image-relative target.
+    return word if word >= 0xfffffe0000000000 else VIRT_BASE + (word & 0x3fffffff)
+
+
+def c_string(raw, spans, address):
+    offset = file_offset_for(spans, address)
+    if offset is None:
+        raise ValueError(f"Unmapped string {address:#x}")
+    return raw[offset:raw.index(b"\0", offset)].decode("ascii")
+
+
+def check_sysctls(raw, symbols, spans, sysctls):
+    """Each entry is a static sysctl_oid in a kext: its name and handler must match."""
+    addresses = {}
+    for name, (value, oid_name, handler) in sysctls.items():
+        address = int(value, 16)
+        offset = file_offset_for(spans, address)
+        if offset is None or offset + 80 > len(raw):
+            raise ValueError(f"{name}: unmapped sysctl at {address:#x}")
+        name_ptr, handler_ptr = struct.unpack_from("<QQ", raw, offset + 0x28)
+        if c_string(raw, spans, chained_target(name_ptr)) != oid_name:
+            raise ValueError(f"{name}: sysctl at {address:#x} is not {oid_name}")
+        if chained_target(handler_ptr) != symbols[handler]:
+            raise ValueError(f"{name}: sysctl at {address:#x} is not handled by {handler}")
+        addresses[name] = address
+    return addresses
+
+
 def link_addresses(path):
     if path is None:
         # Distinct dummy addresses keep the compile-only link useful.
-        keys = [name for name, _ in REQUIRED_KPIS] + list(PROFILE["private"])
+        keys = [name for name, _ in REQUIRED_KPIS] + list(PROFILE["private"]) + list(PROFILE["sysctls"])
         return {key: 0xfffffe0007100000 + n * 256 for n, key in enumerate(keys)}
 
     raw = verified_image(path)
@@ -489,6 +547,7 @@ def link_addresses(path):
         if not any(label == segment and begin <= address < end for label, begin, end, _ in spans):
             raise ValueError(f"{name} outside {segment}")
         addresses[name] = address
+    addresses.update(check_sysctls(raw, symbols, spans, PROFILE["sysctls"]))
     return addresses
 
 

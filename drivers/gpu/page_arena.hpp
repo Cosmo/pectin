@@ -21,10 +21,12 @@ struct PageArena {
 
     PageRange *holes;
     uint32_t used, frontier;
+    uint32_t lost; // pages released while the hole table was full
 
     void reset(PageRange *storage) {
         holes = storage;
         used = 0;
+        lost = 0;
         frontier = base;
     }
 
@@ -54,6 +56,7 @@ struct PageArena {
         while (join(returned)) {}
         if (returned.end == frontier) frontier = returned.first;
         else if (used < Capacity) holes[used++] = returned;
+        else lost += returned.count();
     }
 
 private:

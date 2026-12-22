@@ -56,17 +56,47 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
           "render target writes reach only the requested mip");
     [enc endEncoding];
   }
+  /* MetalPerformanceShaders makes a new heap and tries again for as long as a heap gives no texture. */
+  MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+  hd.size = 1u << 20; hd.storageMode = MTLStorageModePrivate;
+  id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+  MTLTextureDescriptor *hs = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+      width:64 height:64 mipmapped:NO];
+  hs.storageMode = MTLStorageModePrivate;
+  CHECK(heap && [heap newBufferWithLength:256 options:MTLResourceStorageModePrivate], "heap gives a buffer");
+  int made = 0;
+  for (int i = 0; i < 64; ++i) @autoreleasepool {
+    id<MTLTexture> ht = [heap newTextureWithDescriptor:hs];
+    made += ht && ht.width == 64 && ht.height == 64 && ht.pixelFormat == MTLPixelFormatBGRA8Unorm;
+  }
+  CHECK(made == 64, "a heap gives a texture every time");
+  hs.width = hs.height = 2048;
+  CHECK([heap newTextureWithDescriptor:hs] != nil, "a heap gives a texture larger than itself");
+  [heap setPurgeableState:MTLPurgeableStateEmpty];
+  [heap setPurgeableState:MTLPurgeableStateNonVolatile];
+  hs.width = hs.height = 64;
+  CHECK([heap newTextureWithDescriptor:hs] != nil, "a purged heap gives a texture");
+  /* QuartzCore adds a completed handler for every surface of a frame. */
+  id<MTLCommandBuffer> many = [[dev newCommandQueue] commandBuffer];
+  __block int scheduledRuns = 0, completedRuns = 0, inOrder = 1;
+  for (int i = 0; i < 100; ++i) {
+    [many addScheduledHandler:^(id<MTLCommandBuffer> b) { (void)b; ++scheduledRuns; }];
+    [many addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; inOrder &= completedRuns++ == i; }];
+  }
+  [many commit]; [many waitUntilCompleted];
+  CHECK(scheduledRuns == 100 && completedRuns == 100 && inOrder, "every command buffer handler runs once, in order (%d, %d)",
+        scheduledRuns, completedRuns);
   CHECK(![dev supportsFamily:MTLGPUFamilyApple1], "Apple1 unavailable");
   CHECK(![dev supportsFamily:MTLGPUFamilyMac2] && ![dev supportsFamily:MTLGPUFamilyCommon3] &&
         [dev supportsFamily:MTLGPUFamilyCommon1], "Common1 only");
   CHECK(![dev supportsFeatureSet:10000], "macOS_GPUFamily1_v1 unavailable");
   CHECK([dev argumentBuffersSupport] == 0, "argument buffers tier 1");
-  CHECK([dev supportsTextureSampleCount:4], "sample count 4 YES (2q: V3D's 4x tile buffer)");
+  CHECK([dev supportsTextureSampleCount:4], "sample count 4 YES");
   /* textures */
   MTLTextureDescriptor *bc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA width:64 height:64 mipmapped:NO];
   CHECK(([dev newTextureWithDescriptor:bc] == nil), "BC1 descriptor refused");
   CHECK(([dev newSharedTextureWithHandle:nil] == nil), "shared texture handle nil");
-  /* limits (G4) */
+  /* Device limits */
   CHECK([dev maxTextureWidth2D] == 7680 && [dev maxTextureHeight2D] == 7680 &&
         [dev maxTextureDimensionCube] == 4096, "2D/cube texture size %lu", (unsigned long)[dev maxTextureWidth2D]);
   CHECK([dev maxColorAttachments] == 4, "colour attachments %lu", (unsigned long)[dev maxColorAttachments]);
@@ -87,7 +117,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   /* always */
   CHECK([dev maxThreadgroupMemoryLength] == 32768 && [dev maxComputeThreadgroupMemory] == 32768, "threadgroup memory 32768");
   CHECK([dev featureProfile] == 10001, "featureProfile 10001 (a frozen, non-Apple profile to Metal)");
-  /* arch (G3) */
+  /* GPU architecture */
   NSString *an = [[dev architecture] name];
   CHECK([an isEqualToString:@"broadcom_v3d71"], "architecture.name %s", an.UTF8String);
   /* setThreadgroupMemoryLength:atIndex: is kept for the dispatch */

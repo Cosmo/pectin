@@ -1,6 +1,6 @@
 // tg_capture: what kernels with threadgroup buffer arguments ([[threadgroup(n)]], their lengths set
-// with -[MTLComputeCommandEncoder setThreadgroupMemoryLength:atIndex:]) compute on this Mac's GPU -
-// the reference for mfcs's dispatch-time threadgroup memory (METAL-GAPS G4; test_mfcs
+// with -[MTLComputeCommandEncoder setThreadgroupMemoryLength:atIndex:]) compute on the host Mac's GPU -
+// the reference for mfcs's dispatch-time threadgroup memory (test_mfcs
 // test_threadgroup_memory runs the same kernels on V3D):
 //   tg_rev   one buffer argument, lengths 1 KB .. 32 KB (the device's maxThreadgroupMemoryLength):
 //            each thread stores k floats, then reads the threadgroup's values reversed

@@ -134,11 +134,12 @@ static inline uint64_t translate_el0_write(uint64_t va) {
  * commpage reports no APRR/SPRR on the Pi): AT S1E0R fails there, yet the CPU just fetched the
  * trapping instruction from it. AT S1E1R ignores PAN and XNU keeps EL1 read access on user
  * execute-only PTEs, so translate with the EL1 read check instead. */
-static inline uint64_t translate_el0_fetch(uint64_t va) {
+static inline uint64_t translate_el0_fetch(uint64_t va, uint64_t *failure) {
     uint64_t pa = translate_el0_read(va);
     if (pa != 0ULL) return pa;
     uint64_t par = 1;
     AT_PAR("s1e1r", par, va);
+    *failure = par;
     if (par & 1ULL) return 0ULL;
     return (par & 0x0000fffffffff000ULL) | (va & 0xfffULL);
 }
@@ -206,13 +207,19 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
 
     /* The CPU has just fetched this instruction, so a failed lookup is passing. Accept an address
      * only when two lookups in a row agree; bounded, so a real fault still ends in SIGILL. */
-    uint64_t pa = translate_el0_fetch(pc);
+    uint64_t failure = 0;
+    uint64_t pa = translate_el0_fetch(pc, &failure);
     for (uint32_t i = 0; i < 4096u; ++i) {
-        uint64_t again = translate_el0_fetch(pc);
+        uint64_t again = translate_el0_fetch(pc, &failure);
         if (pa != 0ULL && pa == again) break;
         pa = again;
     }
-    if (pa == 0ULL) return 1;
+    if (pa == 0ULL) {
+        /* Another core unmapped the page or cleared its access flag after the fetch. Running
+         * the instruction again faults the page back in, and that fault is handled as usual. */
+        const uint64_t status = (failure >> 1) & 0x3fu;   /* PAR_EL1.FST */
+        return (status >> 2) == 1u || (status >> 2) == 2u ? SHIM_HANDLED : SHIM_UNHANDLED;
+    }
 
     uint64_t kva = call_phystokv(pa);
     if (kva == 0ULL) return 1;
@@ -228,22 +235,14 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         AT_PAR("s1e1w", par_w, kva_page);
         if ((par_w & 1ULL) == 0ULL) {
             volatile uint32_t *p = (volatile uint32_t *)kva_page;
-            uint32_t cnt = 0;
             for (uint32_t i = 0; i < 4096u; ++i) {
                 uint32_t iw = p[i];
                 const uint32_t ir = a76_instruction(iw, application);
                 if (ir != iw) {
                     p[i] = ir;
-                    cnt++;
                 }
             }
             flush_code_page(kva_page, pc & ~0x3fffULL);
-            /* Optional boot trace of first few translated EL0 pages (capped in EL2) */
-            register uint64_t r0 __asm__("x0") = 0x77770002ULL;
-            register uint64_t r1 __asm__("x1") = pc;
-            register uint64_t r2 __asm__("x2") = (uint64_t)w;
-            register uint64_t r3 __asm__("x3") = (uint64_t)cnt;
-            __asm__ volatile("hvc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3));
             /* Re-execute PC directly as native ARMv8.2-A! */
             return 0;
         }
@@ -391,8 +390,13 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         read_qreg(ss, (w >> 5) & 31, n);
         read_qreg(ss, (w >> 16) & 31, m);
         if (op == XorThree || op == BitClearXor) read_qreg(ss, (w >> 10) & 31, a);
-        for (unsigned i = 0; i != 2; ++i)
-            result[i] = lane_result(op, n[i], m[i], a[i], (w >> 10) & 63);
+        if (whole_register(op)) {
+            read_qreg(ss, w & 31, a);
+            sha512_result(op, a, n, m, result);
+        } else {
+            for (unsigned i = 0; i != 2; ++i)
+                result[i] = lane_result(op, n[i], m[i], a[i], (w >> 10) & 63);
+        }
         write_qreg(ss, w & 31, result);
         ss->pc += 4;
         return SHIM_HANDLED;

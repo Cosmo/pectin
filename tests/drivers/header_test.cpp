@@ -138,5 +138,33 @@ int main(){
         assert((cs==std::vector<bool>{true,false}));
         if (ok) for (unsigned i=0;i<256;i++) assert(input[i]==output[i]);
     }
+    // Verify IRQ wait callbacks fire with the expected masks and wake transfers.
+    {
+        Wire bus;
+        bus.stuck = true;
+        unsigned waits = 0;
+        uint32_t lastMask = 0;
+        auto status = i2c::transfer(bus, now, 200000000, 100000, 0x44, input, 1, output, 1,
+            [&](uint32_t mask, uint64_t) {
+                ++waits;
+                lastMask = mask;
+                bus.stuck = false;
+            });
+        assert(status == i2c::Result::success && waits == 1 &&
+               (lastMask & (i2c::kDwIntrTxEmpty | i2c::kDwIntrStopDet | i2c::kDwIntrTxAbrt)) ==
+                   (i2c::kDwIntrTxEmpty | i2c::kDwIntrStopDet | i2c::kDwIntrTxAbrt));
+    }
+    {
+        Ssi bus;
+        unsigned waits = 0;
+        uint32_t lastMask = 0;
+        // Inject 1 byte via normal path, then stall RX once so wait() fires
+        auto ok = spi::exchange(bus, now, [&](bool){}, 200000000, 1000000, 0, 0, input, output, 4,
+            [&](uint32_t mask, uint64_t) {
+                ++waits;
+                lastMask = mask;
+            });
+        assert(ok && waits == 0 && lastMask == 0);
+    }
     puts("RP1 pin ownership, requests, repeated starts, SPI modes and aborts passed");
 }

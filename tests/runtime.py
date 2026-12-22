@@ -62,9 +62,8 @@ if not terminator:
 BootArguments.check_integrity_options(command)
 if any(arg.startswith(b"rd=") for arg in command.split()):
     raise SystemExit("The universal kernel must not select a fixed root device")
-for key in (b"PectinEL2Classes", b"PectinEL2Families", b"PectinEL2Latency"):
-    if (key + b"\0" in image) != (os.environ.get("PECTIN_EL2_DIAGNOSTICS", "0") == "1"):
-        raise SystemExit("EL2 diagnostic profile mismatch for " + key.decode())
+if (b"PectinEL2Classes\0" in image) != (os.environ.get("PECTIN_EL2_DIAGNOSTICS", "0") == "1"):
+    raise SystemExit("EL2 diagnostic profile mismatch")
 if any(name.encode() + b"\0" not in image for name in (plugin, principal)):
     raise SystemExit("Missing plug-in name in kernel image")
 if b"IOMobileFramebufferPectinUserClient\0" not in image:

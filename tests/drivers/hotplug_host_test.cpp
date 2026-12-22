@@ -220,6 +220,38 @@ static void test_firmware_display_without_ddc() {
     CHECK("then removable: disconnect", probe(m, false) == Event::kDisconnect);
 }
 
+static void test_failed_first_edid() {
+    for (uint32_t port = 0; port < 2; ++port) {
+        const auto mon = id_of(123, 456, port);
+        const auto replacement = id_of(123, 457, port);
+        Monitor m;
+        m.boot(true, false, kNone);
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            CHECK("known boot port remains selected", m.awaiting_first_edid());
+            CHECK("one answer cannot retrigger a full read", probe(m, true, mon) == Event::kNone);
+            CHECK("two answers retry the full read", probe(m, true, mon) == Event::kChanged);
+            m.first_edid_failed();
+            CHECK("firmware scanout stays connected", m.state == State::kConnected && m.ddc_seen);
+        }
+        CHECK("a single missed poll is tolerated", probe(m, false) == Event::kNone);
+        CHECK("first pending identity", probe(m, true, mon) == Event::kNone);
+        CHECK("a different identity restarts confirmation", probe(m, true, replacement) == Event::kNone);
+        CHECK("the replacement can succeed", probe(m, true, replacement) == Event::kChanged);
+        m.connected(replacement);
+        CHECK("no more full reads after success", !m.awaiting_first_edid() &&
+              probe(m, true, replacement) == Event::kNone);
+
+        m.boot(true, false, kNone);
+        CHECK("second boot first probe", probe(m, true, mon) == Event::kNone);
+        CHECK("second boot confirmed", probe(m, true, mon) == Event::kChanged);
+        m.first_edid_failed();
+        CHECK("two misses keep scanout", probe(m, false) == Event::kNone && probe(m, false) == Event::kNone);
+        CHECK("third miss disconnects", probe(m, false) == Event::kDisconnect && !m.awaiting_first_edid());
+        CHECK("can reconnect on other port", probe(m, true, id_of(123, 456, port ^ 1)) == Event::kNone &&
+              probe(m, true, id_of(123, 456, port ^ 1)) == Event::kConnect);
+    }
+}
+
 static void test_monitor_swap() {
     Monitor m;
     const EdidId a = id_of(1, 1), b = id_of(2, 2);
@@ -313,8 +345,11 @@ static void test_notify_table() {
     CHECK("bad SetNotify type rejected", t.set_notify(&u1, 0x1000, 7, 12, mk) == kRetBadArgument);
     CHECK("register type 0", t.register_port(&u1, 0, &p1, rel) == kRetSuccess && nrel == 0);
     CHECK("register type 1", t.register_port(&u1, 1, &p2, rel) == kRetSuccess);
-    CHECK("type 1 SetNotify accepted, not armed", t.set_notify(&u1, 0x2000, 8, 1, mk) == kRetSuccess && made == 0);
-    CHECK("arm hot-plug", t.set_notify(&u1, 0x1000, 7, 0, mk) == kRetSuccess && made == 1);
+    CHECK("type 2 SetNotify accepted, not armed", t.set_notify(&u1, 0x2000, 8, 2, mk) == kRetSuccess && made == 0);
+    CHECK("arm vsync (type 1)", t.set_notify(&u1, 0x2000, 8, 1, mk) == kRetSuccess && made == 1);
+    CHECK("one armed vsync callout", t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 1);
+    CHECK("disarm vsync (type 1)", t.set_notify(&u1, 0, 0, 1, mk) == kRetSuccess && t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 0);
+    CHECK("arm hot-plug", t.set_notify(&u1, 0x1000, 7, 0, mk) == kRetSuccess && made == 2);
     NotifyClient<FakePort> *e = t.find(&u1);
     CHECK("async ref built from port/cb/refcon", e && e->hotplug_ref[0] == 1u && e->hotplug_ref[1] == 0x1000 && e->hotplug_ref[2] == 7);
     uint32_t sent = t.for_each_hotplug([&](NotifyClient<FakePort> &) {});
@@ -359,6 +394,7 @@ int main() {
     test_alternating_ids_do_not_confirm();
     test_unplug_and_replug();
     test_firmware_display_without_ddc();
+    test_failed_first_edid();
     test_monitor_swap();
     test_monitor_port_change();
     test_no_scanout_retry();

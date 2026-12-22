@@ -1,4 +1,4 @@
-// Host test of 2d (stitchable-function reflection): loads the bundle's arm64 slice. For the
+// Host test of stitchable-function reflection: loads the bundle's arm64 slice. For the
 // stitchable functions of a Metal source (argv[2]) and of Photo Booth's fishEye CIKL kernel:
 //  1. PectinV3DDevice -compiler answers -reflectionWithFunction:options:0x20000000 with the
 //     same data as this Mac's GPU compiler (header + MTLPSBIN section);

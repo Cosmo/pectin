@@ -9,7 +9,7 @@
  * submission:
  *   - the offline backend (mfv3d_offline.c) allocates host memory with fake GPU
  *     addresses and "submits" by recording/decoding the job (used by the tests
- *     on this Mac);
+ *     on the host Mac);
  *   - the IOKit backend (stage 2) maps these calls onto IOAccelV3DUserClient
  *     selectors (see DESIGN.md "Command submission").
  */
@@ -43,9 +43,19 @@ struct mf_bo {
    bool no_post_sync; /* skip post-job cache sync (GPU->GPU handoff; pre-sync still runs if !no_sync) */
    bool client_mapped;/* wrapped client BO that is CPU-mapped in the kernel (for prefer_userspace_sync) */
    bool shared_read;  /* render wrapper only, all bindings proven read-only on an owned BO */
+   bool binning;      /* render wrapper only, the geometry step may access it */
+   uint32_t upload_bytes; /* the driver's own upload memory, which the GPU only reads: the CPU has written
+                           * this many bytes from its start. 0: any other buffer, synced as a whole */
    char name[32];
    uint32_t surface_id; /* IOSurface aliases can have distinct GPU handles. */
 };
+
+static inline void
+mf_bo_wrote(struct mf_bo *bo, uint32_t bytes)
+{
+   if (bo)
+      bo->upload_bytes = bytes ? bytes : 1;
+}
 
 /* Mirrors struct drm_v3d_submit_cl (Linux include/uapi/drm/v3d_drm.h) so the
  * kernel interface can follow the Linux uAPI one-to-one. */
@@ -58,6 +68,7 @@ struct mf_submit_cl {
    uint32_t bo_handles[MF_MAX_JOB_BOS];
    uint32_t bo_handle_count;
    uint64_t bo_nosync_mask;
+   uint32_t bo_upload_bytes[MF_MAX_JOB_BOS]; /* mf_bo.upload_bytes */
    bool prefer_userspace_sync;    /* v2: bypass K_V2_FLAG_CACHE_SYNC for large mapped no_sync BOs */
 };
 
@@ -140,6 +151,9 @@ void mf_device_finish(struct mf_device *dev);
  * Programs are only reused for the same input, compiler build and GPU. */
 bool mf_device_use_user_cache(struct mf_device *dev);
 bool mf_device_set_shader_cache_dir(struct mf_device *dev, const char *dir);
+/* From now on this process writes cache entries on a background queue, so that no caller waits for the disk. Entries
+ * still queued when the process ends are lost. */
+void mf_shader_cache_write_behind(void);
 void *mf_air_cache_read(struct mf_device *dev, const uint8_t digest[32], size_t *n);
 void mf_air_cache_write(struct mf_device *dev, const uint8_t digest[32], const void *data, size_t n);
 void mf_shader_cache_free(struct mf_device *dev);
@@ -179,7 +193,7 @@ struct mf_render_pipeline {
    bool msaa, sample_rate;
    uint32_t vpm_bin_As, vpm_bin_Vc, vpm_bin_Ve;
    uint32_t vpm_As, vpm_Vc, vpm_Ve;
-   /* layered rendering (2r2): the vertex function writes [[render_target_array_index]]. V3D's
+   /* layered rendering: the vertex function writes [[render_target_array_index]]. V3D's
     * binner sorts a primitive into a layer's tile lists only by a geometry shader's vertex
     * header, so a pass-through GS (as v3dv adds for multiview) hands every primitive on with the
     * layer of its first vertex (Apple's provoking vertex); gs_prim: MF_GS_PRIM_* it takes in.
@@ -191,13 +205,11 @@ struct mf_render_pipeline {
    uint32_t vpm_gs_width, vpm_Gd, vpm_Gv;
 };
 
-/* MF_GS_PRIM_TRIANGLE_STRIP: triangles of a strip. V3D hands a strip's odd triangle i to the GS
- * as (i + 1, i, i + 2) (GL's order), Apple takes triangle i's layer from vertex i (lay_capture
- * strip; 2z2 hardware run: 425 pixels in other layers), so this GS reads the layer from input
- * vertex 1 for odd primitive IDs. */
+/* On odd strip triangles, V3D presents vertices as (i + 1, i, i + 2).
+ * Read the layer from input 1 to select vertex i as Metal requires. */
 enum { MF_GS_PRIM_POINTS = 0, MF_GS_PRIM_LINES = 1, MF_GS_PRIM_TRIANGLES = 2, MF_GS_PRIM_TRIANGLE_STRIP = 3 };
 
-/* The vertex stage of a layered pipeline (2r2), after the FS of 'out' is compiled: 'vs' (gone
+/* The vertex stage of a layered pipeline, after the FS of 'out' is compiled: 'vs' (gone
  * through mf_vs_prepare, consumed) writes VARYING_SLOT_LAYER; a pass-through geometry shader
  * for 'gs_prim' primitives is made from its outputs and the coordinate, vertex, GS bin and GS
  * render programs compiled and linked; the pipeline is finished (VPM configuration). */
@@ -465,6 +477,9 @@ struct mf_job {
    /* onepass: RT1 is written by the job's last draw only. It is never loaded, and stored only with
     * color1_store - then every tile the job renders must get that draw. */
    bool color1_out, color1_store;
+   /* mf_job_copy: a surface of RT0's format that receives every tile RT0 stores */
+   struct mf_surface copy;
+   bool has_copy, copy_only;   /* copy_only: RT0 itself is only read */
    /* Depth (or packed D24S8) and optional separate stencil. */
    struct mf_zs_target zs[2];
    bool has_zs;
@@ -503,7 +518,7 @@ struct mf_job {
     * every sample of every target and of depth/stencil; loads and stores move all samples
     * (struct mf_rt_target), a depth/stencil surface is 2x as wide and tall as the pass */
    bool msaa;
-   /* layered pass (2r2): 'layers' layers rendered from per-layer tile lists (the binner sorts
+   /* layered pass: 'layers' layers rendered from per-layer tile lists (the binner sorts
     * primitives by their geometry shader's layer); each target's layer k at k * layer_stride,
     * depth/stencil's at k * zs[i].layer_stride. 0 or 1: one layer. */
    uint32_t layers;
@@ -514,7 +529,7 @@ struct mf_job {
 bool mf_job_begin_targets(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *pool,
                           const struct mf_rt_target *rts, uint32_t nrt, uint32_t width, uint32_t height,
                           uint32_t samples);
-/* Same, 'layers' layers (2r2: 1 .. MF_MAX_LAYERS; single-sampled): tile lists and tile state for
+/* Same, 'layers' layers (1 .. MF_MAX_LAYERS; single-sampled): tile lists and tile state for
  * each, every target's layer k at k * its layer_stride (mf_job.zs[i].layer_stride for depth/stencil) */
 #define MF_MAX_LAYERS 256
 bool mf_job_begin_targets_layers(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *pool,
@@ -523,6 +538,11 @@ bool mf_job_begin_targets_layers(struct mf_device *dev, struct mf_job *job, stru
 
 bool mf_job_begin(struct mf_device *dev, struct mf_job *job, const struct mf_surface *color,
                   enum mf_load_action load, const float clear_color[4]);
+/* After the last draw: store RT0 to 'copy' too, which has the same format and size. 'copy' receives the
+ * tiles the draws touch and those in 'rects'. False: not possible for this job, nothing has changed. */
+bool mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
+/* The same for a job without draws that loads RT0. It leaves RT0 as it is and writes only the copy. */
+bool mf_job_copy_only(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
 /* pixel rectangles (x1, y1 exclusive) of the draw just encoded. 'touch' holds every pixel the draw can
  * write; each 'full' rectangle is written completely, with every channel, whatever was there before. */
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
@@ -707,7 +727,7 @@ typedef void (*mf_fs_inputs_cb)(void *ctx, const struct mf_fs_inputs *in);
 struct mf_fs_ms {
    bool msaa;
    bool alpha_to_coverage, alpha_to_one;
-   /* the FS rasterises points (2t): [[point_coord]] comes from V3D's implicit point varyings
+   /* the FS rasterises points: [[point_coord]] comes from V3D's implicit point varyings
     * (v3d_fs_key.is_points) */
    bool points;
    uint8_t clip_distances;
@@ -794,14 +814,17 @@ struct mf_cl_stats {
    uint32_t bcl_packets, rcl_packets, gtl_packets;
    uint32_t draws, supertiles, shader_records, gs_records;
    uint32_t errors;
-   /* the last SAMPLER_STATE a shader's TMU config P1 points at (2v) */
+   /* the last SAMPLER_STATE a shader's TMU config P1 points at */
    uint32_t samplers;
    float sampler_min_lod, sampler_max_lod;
    bool sampler_aniso;
    uint32_t sampler_max_aniso;
-   /* draws binned with CFG_BITS' depth bounds test on, and the last DEPTH_BOUNDS_TEST_LIMITS (2z) */
+   /* draws binned with CFG_BITS' depth bounds test on, and the last DEPTH_BOUNDS_TEST_LIMITS */
    uint32_t depth_bounds_draws;
    float depth_bounds_min, depth_bounds_max;
+   /* addresses the generic tile lists load from and store to, in order */
+   uint32_t loads, stores;
+   uint32_t load_addr[8], store_addr[8];
 };
 uint32_t mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
                             struct mf_bo *const *bos, uint32_t bo_count,

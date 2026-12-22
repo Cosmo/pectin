@@ -1,8 +1,4 @@
-// Host test of 2n (METAL-GAPS C5): texture channel swizzles are supported, not refused. The
-// descriptor's swizzle is kept and reported, views made with one replace it and views made without
-// one keep the texture's (as on Apple's GPUs: tests/mfcs/swz_capture.m), an invalid value is
-// refused, and the device says it supports swizzles. What reads and samples return is checked on
-// V3D against Apple's output by test_mfcs test_swizzle.
+// Views inherit the texture swizzle unless they supply their own. Reject invalid swizzles.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>

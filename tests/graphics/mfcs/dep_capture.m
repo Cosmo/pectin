@@ -1,5 +1,5 @@
 // dep_capture: depth bias with its clamp (setDepthBias:slopeScale:clamp:) on this Mac's GPU - the
-// reference for the V3D render back end's DEPTH_OFFSET packet (2u: the clamp goes to its Limit
+// reference for the V3D render back end's DEPTH_OFFSET packet (the clamp goes to its Limit
 // field; before, it was dropped; test_mfcs test_depth_state draws the same on V3D).
 // Every case renders a 64x16 RGBA8 target with a Depth32Float attachment cleared to 1:
 //   draw 0: a full-target quad at depth 0.75 (compare always, depth written, no bias), black;

@@ -1,6 +1,6 @@
 # Hardware results and limitations
 
-All three boards reached the desktop with hardware acceleration on **macOS 27.2.1 (26B131)**. These results cover tests through 16 December 2026 and refer to the Pi 5 unless otherwise indicated.
+All three boards reached the desktop with hardware acceleration on **macOS 27.2.1 (26B131)**. These results cover tests through 16 December 2026 and refer to the Pi 5 unless otherwise indicated. Later results give their own date.
 
 ## Tested configurations
 
@@ -46,7 +46,8 @@ The Pi 5 took 481 ms and 2,458 ms to compile and draw two [offscreen test scenes
 
 - **Ethernet and USB.** All three boards negotiated gigabit Ethernet. On the Pi 5 a USB keyboard, mouse and second drive worked alongside the USB system disk.
 - **Wireless.** The Pi 5 Wi-Fi interface turns on and off in macOS. Bluetooth can take several attempts to turn on.
-- **microSD.** By default, data cards are read-only. The [driver](../drivers/storage/sdhci/sdhci_bcm2712.cpp) allows writes to a recognized startup card when the firmware boots from SD. Booting macOS from microSD remains unverified.
+- **microSD.** By default, data cards are read-only. The [driver](../drivers/storage/sdhci/sdhci_bcm2712.cpp) allows writes to a recognized startup card when the firmware boots from SD. Booting macOS from microSD remains unverified. A card that keeps failing drops one bus speed at a time and is set up again, as on a Mac; this recovery is untested on hardware.
+- **Benchmark uploads.** en0 carries `IOPrimaryInterface`, so apps that hash the primary MAC (Geekbench's system ID) find it, and `/chosen` reports `effective-production-status-ap = 1` because the vma2 DeviceTree's 0 marks a dev-fused prototype that the Geekbench Browser drops. The kernel also boots with `-engineering_sample_hide_status`, so `hw.engineering_sample` reads 0; Geekbench checks it too. The boot argument `pectin_devfused=1` keeps the booted production status.
 - **40-pin header.** GPIO17 passed input, output and interrupt checks. UART0 passed internal loopback at 115200 baud. I²C1 reported no device on an empty bus and SPI0 completed a four-byte transfer at 1 MHz. Tests did not include external serial, I²C or SPI peripherals.
 
 ## Compute Module 5 with NVMe
@@ -58,6 +59,19 @@ On a Pi 5 with a Phison E13 (PS5013) on a PCIe HAT, sequential 1 GiB writes ran 
 DRAM-less controllers keep part of their mapping tables in a host memory buffer (HMB). The driver offers the size the controller prefers, capped at 128 MiB as Linux does by default, in contiguous chunks of up to 4 MiB. It respects the controller's minimum size, minimum descriptor size and descriptor limit, and offers the same buffer again after a controller reset. `HMBPreferredPages` and `HMBAllocatedPages` on `IONVMeController` show the request and the allocation. The boot argument `pectin_nvme_hmb_mb=<MiB>` changes the cap, and `0` turns the buffer off. The HMB made no measurable difference to sequential `dd` throughput on the E13. Its effect on random I/O has not been measured.
 
 The USB SanDisk Extreme Pro DDE1 reported S.M.A.R.T. as unsupported on both a Pi 5 and a Mac. The two tests used different units. NVMe health reporting does not imply USB passthrough.
+
+## Interrupts under load
+
+On 22 December 2026, the 8 GB Pi 5 ran with [native interrupt delivery](runtime.md#interrupt-delivery) and all four cores busy for three minutes. After the first minute, the test added 3 GB of USB disk writes and 1.5 GB of incoming network traffic.
+
+| Measurement | Result |
+| --- | --- |
+| Interrupts relayed by EL2 | 0 |
+| USB interrupts lost | 0 |
+| Extra delay on a 5 ms sleep | 1.8 ms median, 11.6 ms at the 99th percentile, 58.7 ms at most |
+| Disk writes | 324 to 338 MB/s |
+
+The mouse pointer stayed smooth. A separate 20-second run with one busy core recorded a single 654 ms delay a few minutes after startup, with no known cause. The test build counted interrupts and could raise a lost USB interrupt again, which it never had to do. It still contained the interrupt relay, switched off. The build without the relay has not been load tested. Sustained disk reads were not tested. Native delivery is untested on the CM5 and Pi 500+.
 
 ## Monitoring and cooling
 

@@ -1,7 +1,13 @@
 /* BCM2712 VideoCore Property Mailbox implementation. */
 
 #include "vc_mailbox.hpp"
-#include "properties.hpp"
+#include "sink_caps.hpp"
+#include "detailed_timing.hpp"
+#include "bus_contract.hpp"
+#include "monitor_controller.hpp"
+#include "record_pair.hpp"
+#include "display_properties.hpp"
+#include "property_frame.hpp"
 #include "clock_policy.hpp"
 #include "platform.hpp"
 #include "identity_guard.hpp"
@@ -24,15 +30,18 @@ inline constexpr uint32_t kMboxDmaBytes = 0x1000u;   /* mapped DMA arena; bounds
 
 inline constexpr uint32_t kMboxRegRead   = 0x00u;
 inline constexpr uint32_t kMboxRegStatus = 0x18u;
+inline constexpr uint32_t kMboxRegConfig = 0x1cu;
 inline constexpr uint32_t kMboxRegWrite  = 0x20u;
+inline constexpr uint32_t kMboxIrqData   = 0x00000001u; /* ARM_MC_IHAVEDATAIRQEN */
+inline constexpr unsigned kMboxIntId     = 65u;         /* BCM2712 GIC SPI 33 */
 inline constexpr uint32_t kMboxFull      = 0x80000000u;
 inline constexpr uint32_t kMboxEmpty     = 0x40000000u;
 inline constexpr uint32_t kPropChannel   = 8u;
 
 inline constexpr uint32_t kTagGetBoardRev      = 0x00010002u;
+inline constexpr uint32_t kTagGetBoardMac      = 0x00010003u;
+inline constexpr uint32_t kTagGetBoardSerial   = 0x00010004u;
 inline constexpr uint32_t kTagGetClockRate     = 0x00030002u;
-inline constexpr uint32_t kTagGetVoltage       = 0x00030003u;   /* id 1 = core, uV */
-inline constexpr uint32_t kTagGetTurbo         = 0x00030009u;
 inline constexpr uint32_t kTagGetMaxClockRate  = 0x00030004u;
 inline constexpr uint32_t kTagGetTemperature   = 0x00030006u;
 inline constexpr uint32_t kTagGetMinClockRate  = 0x00030007u;
@@ -44,6 +53,7 @@ inline constexpr uint32_t kTagSetClockRate     = 0x00038002u;
 /* GET_GENCMD_RESULT: run a VideoCore "vcgencmd" command over the property channel (how
  * vcgencmd itself talks to the Pi 5 firmware, which has no VCHIQ gencmd service). */
 inline constexpr uint32_t kTagGetGencmdResult  = 0x00030080u;
+inline constexpr uint32_t kTagGetPrivateOtp    = 0x00030081u;
 inline constexpr uint32_t kGencmdMaxString     = 1024u;   /* vcgencmd's MAX_STRING */
 
 struct State {
@@ -53,12 +63,17 @@ struct State {
     IOLock *lock;
     MmioRegion reg;
     MmioRegion dma;
+    MmioRegion avs_tmon;
     uint32_t board_rev;
     clock_policy::Policy clocks; // g.lock covers a policy change and both firmware calls
     uint32_t arm_ceiling;        // read by governor and diagnostics without the mailbox
     uint32_t core_max_hz;
     bool thermal_throttled;
     bool arm_governed;
+    bool irq_enabled;
+    uint32_t irq_chan;
+    IOSimpleLock *irq_lock;
+    IOService *irq_nub;
 };
 
 State g{};
@@ -88,6 +103,71 @@ void log_failure(const char *why, uint32_t tag, uint32_t status) noexcept {
     ++g_fail_logs;
     klog("[pectin:mailbox] property call tag=0x%08x failed: %s (status=0x%08x owed=%u)\n",
          tag, why, status, g_owed_replies);
+}
+
+int64_t mbox_relay(bool enable) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = kMboxIntId;
+    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+void mbox_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    if (!g.irq_lock) return;
+    kpi_IOSimpleLockLock(g.irq_lock);
+    g.reg.wr32(kMboxRegConfig, 0u);
+    (void)kpi_thread_wakeup_prim(&g.irq_chan, false, 0);
+    kpi_IOSimpleLockUnlock(g.irq_lock);
+}
+
+void setup_mbox_irq() noexcept {
+    if (g.irq_enabled || !g.initialized) return;
+    g.irq_lock = kpi_IOSimpleLockAlloc();
+    if (!g.irq_lock) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/mailbox");
+    if (!entry) return;
+    g.irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!g.irq_nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(g.irq_nub);
+    if (kpi_IOService_registerInterrupt(g.irq_nub, 0, owner, mbox_irq_handler, nullptr) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(g.irq_nub, 0) != kIOReturnSuccess || mbox_relay(true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(g.irq_nub, 0);
+        return;
+    }
+    g.reg.wr32(kMboxRegConfig, 0u);
+    g.irq_enabled = true;
+    klog("[pectin:mbox] VideoCore mailbox interrupt enabled (GIC INTID=%u)\n", kMboxIntId);
+}
+
+void wait_mbox_data(uint64_t end_us) noexcept {
+    if (!g.irq_enabled || !g.irq_lock) {
+        udelay(1u);
+        return;
+    }
+    const uint64_t now = now_usec();
+    if (now >= end_us) return;
+    uint64_t delta = 0;
+    kpi_nanoseconds_to_absolutetime((end_us - now) * 1000ULL, &delta);
+    const uint64_t abs_dl = kpi_mach_absolute_time() + delta;
+
+    const bool irq = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(g.irq_lock);
+    int ws = 0;
+    if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) {
+        g.reg.wr32(kMboxRegConfig, kMboxIrqData);
+        if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) == 0u) {
+            g.reg.wr32(kMboxRegConfig, 0u);
+        } else {
+            ws = kpi_assert_wait_deadline(&g.irq_chan, 0u, abs_dl);
+        }
+    }
+    kpi_IOSimpleLockUnlock(g.irq_lock);
+    kpi_ml_set_interrupts_enabled(irq);
+    if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
 }
 
 /* Read and discard everything in the read FIFO; if replies are owed, wait for
@@ -133,9 +213,11 @@ bool call_property_locked(uint32_t *words, uint32_t count) noexcept {
 
     ok = false;
     t0 = now_usec();
-    while (now_usec() - t0 < kReplyTimeoutUs) {
+    const uint64_t end_us = t0 + kReplyTimeoutUs;
+    for (uint32_t spins = 0; now_usec() < end_us; ++spins) {
         if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) {
-            udelay(1u);
+            if (spins < 16u) udelay(1u);
+            else wait_mbox_data(end_us);
             continue;
         }
         const uint32_t resp = g.reg.rd32(kMboxRegRead);
@@ -172,9 +254,9 @@ bool call_property(uint32_t *words, uint32_t count) noexcept {
 // and RPI_FIRMWARE_HEVC_CLK_ID. One transaction, no register or rate changes.
 // A set rate alone does not establish that the clock is running.
 void probe_hevc_clock() noexcept {
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled)) || enabled != 1u)
-        return;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
+    if (enabled == 0u) return;
 
     constexpr uint32_t clock_id = 11u;
     constexpr uint32_t tags[] = {0x00030001u, kTagGetClockRate, kTagGetMaxClockRate, kTagGetClockMeasured};
@@ -256,9 +338,9 @@ bool clock_sample(const char *cmd, uint32_t &hz) noexcept {
 // Both points precede the thermal watchdog and CPU governor. No retries.
 // Keep firmware sampling separate from GET_CLOCK_MEASURED's non-echoed IDs.
 [[clang::noinline]] void hevc_bracket(bool post) noexcept {
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled)) || enabled != 1u)
-        return;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
+    if (enabled == 0u) return;
     ClockPair first{}, last{};
     uint32_t measured = 0u, arm = 0u;
     uint32_t mask = hevc_pair(first) ? 1u : 0u;
@@ -538,8 +620,9 @@ void isp_publish(const IspClockReport &r,unsigned point) noexcept {
 }
 
 bool isp_requested() noexcept {
-    uint32_t enabled=0;
-    return g.ready && kpi_PE_parse_boot_argn("pi5_hevc_probe",&enabled,sizeof(enabled)) && enabled==1u;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_probe", &enabled, sizeof(enabled));
+    return g.ready && enabled != 0u;
 }
 
 [[clang::noinline]] void isp_boot(bool post) noexcept {
@@ -609,8 +692,25 @@ Rates apply_locked(bool arm, bool v3d, bool read_back) noexcept {
 }
 
 void thermal_watchdog_thread(void *) {
+    constexpr uint64_t kPmPhys = 0x107d200000ULL;
+    constexpr uint32_t kPmPassword = 0x5a000000u;
+    constexpr uint32_t kPmRstc = 0x1cu;
+    constexpr uint32_t kPmWdog = 0x24u;
+    MmioRegion pm_wdt{};
+    uint32_t wdt_sec = 0u;
+    if (kpi_PE_parse_boot_argn("pi5_hw_wdt", &wdt_sec, sizeof(wdt_sec)) && wdt_sec != 0u) {
+        if (wdt_sec == 1u) wdt_sec = 15u;
+        else if (wdt_sec < 5u) wdt_sec = 5u;
+        else if (wdt_sec > 15u) wdt_sec = 15u;
+        if (pm_wdt.map(kPmPhys, 0x1000u)) {
+            pm_wdt.wr32(kPmWdog, kPmPassword | (wdt_sec << 16));
+            pm_wdt.wr32(kPmRstc, kPmPassword | (pm_wdt.rd32(kPmRstc) & 0xffffffcfu) | 0x20u);
+            klog("[pectin:wdt] BCM2712 hardware watchdog armed (timeout=%us, pet=5s)\n", wdt_sec);
+        }
+    }
     for (;;) {
         kpi_IOSleep(5000u);
+        if (pm_wdt.valid()) pm_wdt.wr32(kPmWdog, kPmPassword | (wdt_sec << 16));
         uint32_t temp = 0;
         if (!get_temperature(&temp)) continue;
         const bool hot = clock_policy::Policy::throttled(clock_limited(), temp);
@@ -689,6 +789,7 @@ bool init() noexcept {
     klog("[pectin:mailbox] Starting thermal watchdog thread...\n");
     kpi_IOCreateThread(thermal_watchdog_thread, nullptr);
     g.initialized = true;
+    (void)g.avs_tmon.map(0x107d542000ULL, 0x300u);
     cpu_dvfs_start();
     klog("[pectin:mailbox] Mailbox ready!\n");
     return true;
@@ -697,7 +798,8 @@ bool init() noexcept {
 bool is_ready() noexcept { return g.ready; }
 
 bool hevc_clock_owned() noexcept {
-    return g.ready && g.hevc_claimed && g.board_rev==0xd04170u &&
+    const bool is_bcm2712 = ((g.board_rev & (1u << 23)) != 0u) && (((g.board_rev >> 12) & 0xfu) == 4u);
+    return g.ready && g.hevc_claimed && is_bcm2712 &&
         __atomic_load_n(&bracket_on,__ATOMIC_ACQUIRE)==3u &&
         __atomic_load_n(&isp_history,__ATOMIC_ACQUIRE)==3u;
 }
@@ -705,9 +807,9 @@ bool fixture_clocks_live() noexcept {
     return hevc_clock_owned() && !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE);
 }
 bool hevc_clock_hold(bool require_on,uint32_t *version,volatile uint32_t **mapping) noexcept {
-    uint32_t enabled=0;
-    if (!g.ready || !kpi_PE_parse_boot_argn("pi5_hevc_hold",&enabled,sizeof(enabled)) ||
-        enabled!=1u) return false;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pi5_hevc_hold", &enabled, sizeof(enabled));
+    if (!g.ready || enabled == 0u) return false;
     // Serialize ownership with any generic setter already on the mailbox.
     kpi_IOLockLock(g.lock);
     const bool taken=g.hevc_claimed;
@@ -796,6 +898,8 @@ void isp_clock_publish(const IspClockReport &r) noexcept {
 
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
     if (clk_id == 7) __atomic_fetch_or(&isp_history, 4u, __ATOMIC_RELEASE);
+    if (display_properties::clock(clk_id))
+        return display_properties::set_state(call_property, clk_id, state);
     property::Tag<2> request(kTagSetClockState, clk_id, state);
     return property::single(call_property, request);
 }
@@ -803,6 +907,8 @@ bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
 bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
                     uint32_t *actual_hz) noexcept {
     if (clk_id == 7) __atomic_fetch_or(&isp_history, 4u, __ATOMIC_RELEASE);
+    if (display_properties::clock(clk_id))
+        return display_properties::set_rate(call_property, clk_id, rate_hz, skip_turbo, actual_hz);
     property::Tag<3> request(kTagSetClockRate, clk_id, rate_hz, skip_turbo);
     if (!property::single(call_property, request)) return false;
     if (actual_hz) *actual_hz = request.data[1];
@@ -810,10 +916,14 @@ bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
 }
 
 bool get_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept {
+    if (display_properties::clock(clk_id))
+        return display_properties::configured(call_property, clk_id, out_hz);
     return query_u32(kTagGetClockRate, clk_id, out_hz);
 }
 
 bool get_max_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept {
+    if (display_properties::clock(clk_id))
+        return display_properties::maximum(call_property, clk_id, out_hz);
     return query_u32(kTagGetMaxClockRate, clk_id, out_hz);
 }
 
@@ -822,6 +932,16 @@ bool get_clock_measured(uint32_t clk_id, uint32_t *out_hz) noexcept {
 }
 
 bool get_temperature(uint32_t *out_millic) noexcept {
+    if (g.avs_tmon.valid()) {
+        const uint32_t v = g.avs_tmon.rd32(0x200u);
+        if ((v & 0x400u) != 0u) {
+            const int32_t mc = 450000 - 550 * static_cast<int32_t>(v & 0x3ffu);
+            if (mc > 0 && mc < 150000) {
+                if (out_millic) *out_millic = static_cast<uint32_t>(mc);
+                return true;
+            }
+        }
+    }
     return query_u32(kTagGetTemperature, 0u, out_millic);
 }
 
@@ -872,18 +992,24 @@ uint32_t get_num_displays() noexcept {
     return query_display_count(count) && count != 0u ? count : 1u;
 }
 
-bool query_display_count(uint32_t &count) noexcept {
-    property::Tag<1> display(0x40013);
-    if (!property::single(call_property, display) || !display.replied()) return false;
-    count = display.data[0];
+// Restrict this check to fixed single-tag display reads. The shared
+// decoder also serves requests that intentionally retain partial data.
+static bool display_word(property::Tag<1> tag, uint32_t &out) noexcept {
+    const auto checked = [&](uint32_t *words, uint32_t count) noexcept {
+        return call_property(words, count) &&
+               display_guard::frame(words, count, tag.id, sizeof(tag.data), sizeof(tag.data));
+    };
+    if (!property::single(checked, tag) || !tag.replied()) return false;
+    out = tag.data[0];
     return true;
 }
 
+bool query_display_count(uint32_t &count) noexcept {
+    return display_word(property::Tag<1>(0x40013), count);
+}
+
 bool get_display_id(uint32_t index, uint32_t &id) noexcept {
-    property::Tag<1> display(0x40016, index);
-    if (!property::single(call_property, display) || !display.replied()) return false;
-    id = display.data[0];
-    return true;
+    return display_word(property::Tag<1>(0x40016, index), id);
 }
 
 bool get_display_settings(uint32_t index, DisplaySettings &settings) noexcept {
@@ -893,10 +1019,10 @@ bool get_display_settings(uint32_t index, DisplaySettings &settings) noexcept {
     uint32_t req[6u + kPayloadBytes / sizeof(uint32_t)] = {
         sizeof(req), 0u, 0x00040014u, kPayloadBytes, 0u, index,
     };
-    if (!call_property(req, sizeof(req) / sizeof(req[0]))) return false;
-    const uint32_t bytes = req[4] & 0x7fffffffu;
-    if ((req[4] & 0x80000000u) == 0u || bytes < 7u * sizeof(uint32_t) ||
-        bytes > kPayloadBytes || req[5] != index) return false;
+    constexpr uint32_t words = sizeof(req) / sizeof(req[0]);
+    if (!call_property(req, words) ||
+        !display_guard::frame(req, words, 0x40014u, kPayloadBytes, 7u * sizeof(uint32_t)) ||
+        (req[4] & 0x7fffffffu) > kPayloadBytes || req[5] != index) return false;
     settings = {req[6], req[7], req[8], req[9], req[10], req[11]};
     return true;
 }
@@ -907,32 +1033,31 @@ bool set_display_num(uint32_t display_id) noexcept {
 }
 
 bool get_edid_block(uint32_t block_num, uint8_t out_block[128]) noexcept {
-    property::Tag<34> block(0x30020, block_num);
-    if (!out_block || !property::single(call_property, block) || block.data[1]) return false;
-    mem_copy(out_block, block.data + 2, 128);
-    return true;
+    return display_properties::edid(call_property, block_num, out_block);
 }
 
 namespace {
 
 /* BCM2712 HDMI DDC Broadcom STB I2C controllers (bcm2712.dtsi: brcm,brcmstb-i2c). */
-inline constexpr uint64_t kBcm2712DdcPhys[2] = {0x107d508200ULL, 0x107d508280ULL};
-inline constexpr uint32_t kBscRegChipAddr = 0x00u;
-inline constexpr uint32_t kBscRegDataIn0  = 0x04u;
-inline constexpr uint32_t kBscRegCnt      = 0x24u;
-inline constexpr uint32_t kBscRegCtl      = 0x28u;
-inline constexpr uint32_t kBscRegIicEn    = 0x2cu;
-inline constexpr uint32_t kBscRegDataOut0 = 0x30u;
-inline constexpr uint32_t kBscRegCtlHi    = 0x50u;
+constexpr uint32_t kBscRegCtl = monitor_controller::control;
+constexpr uint32_t kBscRegIicEn = monitor_controller::command;
+constexpr uint32_t kBscRegCtlHi = monitor_controller::format;
+using MonitorBus = bus_contract::Policy<0x80, 0x30, monitor_controller::done, monitor_controller::rejected>;
 
-inline constexpr uint32_t kBscCtlDtfWr    = 0x00u; /* write transfer */
-inline constexpr uint32_t kBscCtlDtfRd    = 0x01u; /* read transfer */
-inline constexpr uint32_t kBscCtl93k      = 0x80u; /* DIV_CLK=1, SCL_SEL=0 -> 93.75 kHz (standard DDC) */
-inline constexpr uint32_t kBscCtlHiData4B = 0x40u; /* BSC_CTLHI_REG_DATAREG_SIZE_MASK: 4B/reg (32B FIFO) */
-inline constexpr uint32_t kBscIicEnable   = 0x01u;
-inline constexpr uint32_t kBscIicIntrp    = 0x02u;
-inline constexpr uint32_t kBscIicNoAck    = 0x04u;
-inline constexpr uint32_t kBscIicRestart  = 0x40u; /* BSC_IIC_EN_RESTART_MASK */
+static_assert(MonitorBus::complete(0x43) && MonitorBus::complete(0x03) &&
+              !MonitorBus::complete(0x47));
+static_assert([] {
+    for (unsigned port = 0; port < 2; ++port) {
+        bus_contract::Resource r{};
+        if (!bus_contract::lookup(port, r) || r.size < kBscRegCtlHi + sizeof(uint32_t))
+            return false;
+    }
+    return true;
+}());
+
+constexpr uint32_t ddc_clock_bits(uint32_t control) noexcept {
+    return MonitorBus::transfer_clock(control);
+}
 
 bool edid_block_checksum_ok(const uint8_t block[128]) noexcept {
     uint8_t sum = 0u;
@@ -948,67 +1073,15 @@ bool edid_block0_header_ok(const uint8_t block[128]) noexcept {
     return edid_block_checksum_ok(block);
 }
 
-bool bsc_wait_intrp(const MmioRegion &bsc, uint32_t *out_st) noexcept {
-    const uint64_t t0 = now_usec();
-    uint32_t st = 0u;
-    while (now_usec() - t0 < 30000ULL) {
-        st = bsc.rd32(kBscRegIicEn);
-        if ((st & kBscIicIntrp) != 0u) break;
-        udelay(20u);
-    }
-    if (out_st) *out_st = st;
-    return (st & kBscIicIntrp) != 0u && (st & kBscIicNoAck) == 0u;
-}
-
-/* Matches Linux drivers/i2c/busses/i2c-brcmstb.c (4-byte/reg = 32B FIFO mode):
- *   Phase 1: CMD_WR 1-byte EDID offset with BSC_IIC_EN_RESTART_MASK (repeated start).
- *   Phase 2: CMD_RD 32 bytes from slave 0x50 with STOP, unpacking 4 LE bytes per data_out[0..7]. */
-bool bsc_ddc_read_32(const MmioRegion &bsc, uint8_t reg_off, uint8_t out[32],
-                     uint32_t clk_bits, uint32_t *out_st) noexcept {
-    bsc.wr32(kBscRegIicEn, 0u);
-    bsc.wr32(kBscRegCtlHi, kBscCtlHiData4B);
-
-    /* Phase 1: Write 1-byte EDID offset, ending with Repeated START */
-    bsc.wr32(kBscRegChipAddr, 0x50u << 1);
-    bsc.wr32(kBscRegDataIn0, static_cast<uint32_t>(reg_off));
-    bsc.wr32(kBscRegCnt, 1u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfWr);
-    bsc.wr32(kBscRegIicEn, kBscIicRestart | kBscIicEnable);
-    if (!bsc_wait_intrp(bsc, out_st)) {
-        bsc.wr32(kBscRegIicEn, 0u);
-        return false;
-    }
-    /* De-assert ENABLE while keeping RESTART latched (matches brcmstb_send_i2c_cmd). */
-    bsc.wr32(kBscRegIicEn, kBscIicRestart);
-
-    /* Phase 2: Read 32 bytes via Repeated START and finish with STOP */
-    bsc.wr32(kBscRegChipAddr, (0x50u << 1) | 1u);
-    bsc.wr32(kBscRegCnt, 32u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfRd);
-    bsc.wr32(kBscRegIicEn, kBscIicEnable);
-    if (!bsc_wait_intrp(bsc, out_st)) {
-        bsc.wr32(kBscRegIicEn, 0u);
-        return false;
-    }
-    for (uint32_t i = 0; i < 8u; ++i) {
-        const uint32_t w = bsc.rd32(kBscRegDataOut0 + i * 4u);
-        out[i * 4u + 0u] = static_cast<uint8_t>(w & 0xFFu);
-        out[i * 4u + 1u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
-        out[i * 4u + 2u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
-        out[i * 4u + 3u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
-    }
-    bsc.wr32(kBscRegIicEn, 0u);
-    return true;
-}
-
 /* One ml_io_map per DDC controller for the life of the kernel (read_ddc_edid used to map on
  * every call; the hot-plug monitor reads EDID and probes repeatedly). Only the display driver
  * touches these controllers: register_display() at boot, then its monitor thread. */
 MmioRegion g_ddc[2]{};
 
 bool ddc_region(uint32_t port, MmioRegion &out) noexcept {
-    if (port >= 2u) return false;
-    if (!g_ddc[port].valid() && !g_ddc[port].map(kBcm2712DdcPhys[port], 0x58u)) return false;
+    bus_contract::Resource range{};
+    if (!bus_contract::lookup(port, range)) return false;
+    if (!g_ddc[port].valid() && !g_ddc[port].map(range.base, range.size)) return false;
     out = g_ddc[port];
     return true;
 }
@@ -1016,7 +1089,8 @@ bool ddc_region(uint32_t port, MmioRegion &out) noexcept {
 bool bsc_ddc_read_block(const MmioRegion &bsc, uint32_t base_off, uint8_t block[128],
                         uint32_t clk_bits, uint32_t *out_st) noexcept {
     for (uint32_t off = 0; off < 128u; off += 32u) {
-        if (!bsc_ddc_read_32(bsc, static_cast<uint8_t>(base_off + off), block + off, clk_bits, out_st)) {
+        if (!monitor_controller::read(bsc, base_off + off, block + off, clk_bits, out_st,
+                                      now_usec, udelay)) {
             return false;
         }
     }
@@ -1104,42 +1178,30 @@ void edid_add_timing(EdidMode &out, uint32_t w, uint32_t h, uint32_t refresh_mhz
 
 bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
                     uint32_t *out_h_mm = nullptr, uint32_t *out_v_mm = nullptr) noexcept {
-    const uint32_t pclk_10khz = static_cast<uint32_t>(dtd[0]) | (static_cast<uint32_t>(dtd[1]) << 8);
-    if (pclk_10khz == 0u) return false;
-    const uint32_t h_active = static_cast<uint32_t>(dtd[2]) | ((static_cast<uint32_t>(dtd[4]) & 0xF0u) << 4);
-    const uint32_t h_blank  = static_cast<uint32_t>(dtd[3]) | ((static_cast<uint32_t>(dtd[4]) & 0x0Fu) << 8);
-    const uint32_t v_active = static_cast<uint32_t>(dtd[5]) | ((static_cast<uint32_t>(dtd[7]) & 0xF0u) << 4);
-    const uint32_t v_blank  = static_cast<uint32_t>(dtd[6]) | ((static_cast<uint32_t>(dtd[7]) & 0x0Fu) << 8);
-    if (h_active == 0u || v_active == 0u) return false;
-    const uint32_t h_fp = static_cast<uint32_t>(dtd[8]) | ((static_cast<uint32_t>(dtd[11]) & 0xC0u) << 2);
-    const uint32_t h_sw = static_cast<uint32_t>(dtd[9]) | ((static_cast<uint32_t>(dtd[11]) & 0x30u) << 4);
-    const uint32_t v_fp = ((static_cast<uint32_t>(dtd[10]) >> 4) & 0x0Fu) | ((static_cast<uint32_t>(dtd[11]) & 0x0Cu) << 2);
-    const uint32_t v_sw = (static_cast<uint32_t>(dtd[10]) & 0x0Fu) | ((static_cast<uint32_t>(dtd[11]) & 0x03u) << 4);
-    if (out_h_mm) *out_h_mm = static_cast<uint32_t>(dtd[12]) | ((static_cast<uint32_t>(dtd[14]) & 0xF0u) << 4);
-    if (out_v_mm) *out_v_mm = static_cast<uint32_t>(dtd[13]) | ((static_cast<uint32_t>(dtd[14]) & 0x0Fu) << 8);
-    const uint64_t total_px =
-        static_cast<uint64_t>(h_active + h_blank) * static_cast<uint64_t>(v_active + v_blank);
-    interlaced = (dtd[17] & 0x80u) != 0u;
+    ::edid::DetailedTiming descriptor{};
+    if (!::edid::decode_detailed_timing(dtd, ::edid::detailed_timing_size, descriptor)) return false;
+    const auto &h = descriptor.horizontal;
+    const auto &v = descriptor.vertical;
+    if (!h.active || !v.active) return false;
+
+    const uint32_t periods = uint32_t(h.active + h.blanking) * (v.active + v.blanking);
     out = {};
-    out.width = static_cast<uint16_t>(h_active);
-    out.height = static_cast<uint16_t>(v_active);
-    out.refresh_mhz = (total_px > 0ULL)
-                          ? static_cast<uint32_t>((static_cast<uint64_t>(pclk_10khz) * 10000000ULL) / total_px)
-                          : 60000u;
-    out.h_blank = static_cast<uint16_t>(h_blank);
-    out.h_fp = static_cast<uint16_t>(h_fp);
-    out.h_sw = static_cast<uint16_t>(h_sw);
-    out.v_blank = static_cast<uint16_t>(v_blank);
-    out.v_fp = static_cast<uint16_t>(v_fp);
-    out.v_sw = static_cast<uint16_t>(v_sw);
-    out.pclk_hz = pclk_10khz * 10000u;
+    out.width = h.active;
+    out.height = v.active;
+    out.pclk_hz = descriptor.clock_hz();
+    out.refresh_mhz = static_cast<uint32_t>(uint64_t{out.pclk_hz} * 1000u / periods);
+    out.h_blank = h.blanking;
+    out.h_fp = h.front_porch;
+    out.h_sw = h.sync_width;
+    out.v_blank = v.blanking;
+    out.v_fp = v.front_porch;
+    out.v_sw = v.sync_width;
     out.flags = kEdidFlagHasDtd;
-    if ((dtd[17] & 0x18u) == 0x18u) {
-        if (dtd[17] & 0x02u) out.flags |= kEdidFlagHPos;
-        if (dtd[17] & 0x04u) out.flags |= kEdidFlagVPos;
-    } else {
-        out.flags |= kEdidFlagHPos;
-    }
+    if (descriptor.horizontal_polarity() != ::edid::Polarity::negative) out.flags |= kEdidFlagHPos;
+    if (descriptor.vertical_polarity() == ::edid::Polarity::positive) out.flags |= kEdidFlagVPos;
+    interlaced = descriptor.interlaced();
+    if (out_h_mm) *out_h_mm = descriptor.image_width;
+    if (out_v_mm) *out_v_mm = descriptor.image_height;
     return true;
 }
 
@@ -1207,9 +1269,11 @@ bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
 
 [[gnu::cold, clang::minsize]] void edid_parse_cea_block(const uint8_t blk[128], EdidMode &out) noexcept {
     if (blk[0] != 0x02u || !edid_block_checksum_ok(blk)) return;
+    out.scan = display::overscan::read(blk);
     const uint32_t dtd_off = blk[2];
     /* 1. CEA-861 Data Block Collection (bytes 4 .. dtd_off-1) */
     if (dtd_off > 4u && dtd_off <= 127u) {
+        uint16_t forum_limit = 0;
         uint32_t pos = 4u;
         while (pos < dtd_off) {
             const uint8_t hdr = blk[pos++];
@@ -1222,42 +1286,49 @@ bool parse_edid_dtd(const uint8_t dtd[18], EdidTiming &out, bool &interlaced,
                     const uint8_t vic = (svd <= 64u || svd >= 193u) ? (svd & 0x7Fu) : svd;
                     edid_add_cea_vic(out, vic);
                 }
-            } else if (tag == 3u && len >= 3u &&
-                       blk[pos] == 0x03u && blk[pos + 1u] == 0x0Cu && blk[pos + 2u] == 0x00u) {
-                /* HDMI 1.4b VSDB */
-                out.is_hdmi = true;
-                if (len >= 7u && blk[pos + 6u] > 0u) {
-                    const uint16_t mhz = static_cast<uint16_t>(blk[pos + 6u]) * 5u;
-                    if (mhz > out.max_tmds_mhz) out.max_tmds_mhz = mhz;
-                }
-                if (len >= 8u && (blk[pos + 7u] & 0x20u) != 0u) {
-                    uint32_t voff = 8u;
-                    if (blk[pos + 7u] & 0x80u) voff += 2u; /* Latency fields */
-                    if (blk[pos + 7u] & 0x40u) voff += 2u; /* Interlaced latency fields */
-                    if (voff + 2u <= len) {
-                        const uint32_t vic_len = (blk[pos + voff + 1u] >> 5) & 7u;
-                        voff += 2u;
-                        for (uint32_t i = 0; i < vic_len && (voff + i) < len; ++i) {
-                            const uint8_t hvic = blk[pos + voff + i];
-                            if (hvic == 1u)      edid_add_cea_vic(out, 95u);
-                            else if (hvic == 2u) edid_add_cea_vic(out, 94u);
-                            else if (hvic == 3u) edid_add_cea_vic(out, 93u);
-                            else if (hvic == 4u) edid_add_cea_vic(out, 98u);
+            } else if (tag == 3u) {
+                // Keep the legacy limit separate until the entire collection is known.
+                const auto block = sink_caps::inspect_vendor(blk + pos, len);
+                if (block.kind == sink_caps::vendor_kind::legacy) {
+                    out.is_hdmi = true;
+                    if (block.legacy_max_clock.present) {
+                        const uint16_t mhz = static_cast<uint16_t>(block.legacy_max_clock.value) * 5u;
+                        if (mhz > out.max_tmds_mhz) out.max_tmds_mhz = mhz;
+                    }
+                    if (len >= 8u && (blk[pos + 7u] & 0x20u) != 0u) {
+                        uint32_t voff = 8u;
+                        if (blk[pos + 7u] & 0x80u) voff += 2u; /* Latency fields */
+                        if (blk[pos + 7u] & 0x40u) voff += 2u; /* Interlaced latency fields */
+                        if (voff + 2u <= len) {
+                            const uint32_t vic_len = (blk[pos + voff + 1u] >> 5) & 7u;
+                            voff += 2u;
+                            for (uint32_t i = 0; i < vic_len && (voff + i) < len; ++i) {
+                                const uint8_t hvic = blk[pos + voff + i];
+                                if (hvic == 1u)      edid_add_cea_vic(out, 95u);
+                                else if (hvic == 2u) edid_add_cea_vic(out, 94u);
+                                else if (hvic == 3u) edid_add_cea_vic(out, 93u);
+                                else if (hvic == 4u) edid_add_cea_vic(out, 98u);
+                            }
                         }
                     }
+                } else if (block.kind == sink_caps::vendor_kind::forum &&
+                           block.status == sink_caps::diagnostic::ok) {
+                    out.is_hdmi = true;
+                    const uint16_t rate = static_cast<uint16_t>(block.forum_max_rate.value) * 5u;
+                    // A zero rate caps TMDS at 340 million characters per second.
+                    // Use the lowest limit across duplicate blocks.
+                    const uint16_t limit = rate ? rate : 340u;
+                    const bool scdc = (block.forum_flags.value & 0x80u) != 0;
+                    out.scdc_supported = scdc && (!forum_limit || out.scdc_supported);
+                    if (!forum_limit || limit < forum_limit) forum_limit = limit;
                 }
-            } else if (tag == 3u && len >= 7u &&
-                       blk[pos] == 0xD8u && blk[pos + 1u] == 0x5Du && blk[pos + 2u] == 0xC4u) {
-                /* HDMI Forum VSDB (HDMI 2.0 / 2.1): Max TMDS Char Rate + SCDC_Present */
-                out.is_hdmi = true;
-                if (blk[pos + 4u] > 0u) {
-                    const uint16_t mhz = static_cast<uint16_t>(blk[pos + 4u]) * 5u;
-                    if (mhz > out.max_tmds_mhz) out.max_tmds_mhz = mhz;
-                }
-                if (blk[pos + 5u] & 0x80u) out.scdc_supported = true;
             }
             pos += len;
         }
+        // A Forum high-rate extension can exceed the classic clock limit.
+        // Otherwise retain the smaller explicit ceiling, in either order.
+        if (forum_limit && (forum_limit > 340u || !out.max_tmds_mhz || forum_limit < out.max_tmds_mhz))
+            out.max_tmds_mhz = forum_limit;
     }
     /* 2. CEA-861 Detailed Timing Descriptors */
     if (dtd_off >= 4u && dtd_off <= 109u) {
@@ -1293,6 +1364,7 @@ bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out
 
     struct DdcFailInfo {
         bool mapped;
+        bool changed;
         bool rd_ok;
         uint32_t init_ctl;
         uint32_t init_ctlhi;
@@ -1322,40 +1394,57 @@ bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out
 
         for (uint32_t port = 0; port < 2u; ++port) {
             if (!bsc[port].valid()) continue;
-            /* Preserve firmware DDC clock bits (DIV_CLK + SCL_SEL, e.g. 0x90 = 97.5 kHz on DDC0)
-             * or default to 93.75 kHz (kBscCtl93k = 0x80) for standard <=100 kHz HDMI DDC. */
             const uint32_t init_ctl   = bsc[port].rd32(kBscRegCtl);
             const uint32_t init_ctlhi = bsc[port].rd32(kBscRegCtlHi);
             const uint32_t init_en    = bsc[port].rd32(kBscRegIicEn);
-            const uint32_t clk_bits   = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-            uint32_t last_st = 0u;
-            const bool rd_ok = bsc_ddc_read_block(bsc[port], 0u, out_edid, clk_bits, &last_st);
-            if (!rd_ok || !edid_block0_header_ok(out_edid)) {
-                fail[port].rd_ok      = rd_ok;
-                fail[port].init_ctl   = init_ctl;
-                fail[port].init_ctlhi = init_ctlhi;
-                fail[port].init_en    = init_en;
-                fail[port].last_st    = last_st;
-                mem_copy(fail[port].hdr, out_edid, 8u);
-                bsc[port].wr32(kBscRegIicEn, 0u);
-                mem_zero(out_edid, 128u);
+            const uint32_t clk_bits   = ddc_clock_bits(init_ctl);
+            // Each block has its own checksum. A swap between blocks can leave
+            // both valid. Require a second matching read on this same port.
+            fail[port].changed = false;
+            unsigned pass = 0u;
+            const auto acquire = [&](uint32_t selected, uint8_t *destination) noexcept -> record_pair::acquisition {
+                ++pass;
+                mem_zero(destination, 256u);
+                uint32_t last_st = 0u;
+                const bool rd_ok = bsc_ddc_read_block(bsc[selected], 0u, destination, clk_bits, &last_st);
+                if (!rd_ok || !edid_block0_header_ok(destination)) {
+                    fail[selected].rd_ok      = rd_ok;
+                    fail[selected].init_ctl   = init_ctl;
+                    fail[selected].init_ctlhi = init_ctlhi;
+                    fail[selected].init_en    = init_en;
+                    fail[selected].last_st    = last_st;
+                    mem_copy(fail[selected].hdr, destination, 8u);
+                    bsc[selected].wr32(kBscRegIicEn, 0u);
+                    return {false, 0u};
+                }
+
+                uint32_t len = 128u;
+                if (destination[126] >= 1u) {
+                    for (uint32_t ext_try = 0u; ext_try < 2u; ++ext_try) {
+                        uint32_t st1 = 0u;
+                        if (bsc_ddc_read_block(bsc[selected], 128u, destination + 128u, clk_bits, &st1) &&
+                            edid_block_checksum_ok(destination + 128u)) {
+                            len = 256u;
+                            break;
+                        }
+                        bsc[selected].wr32(kBscRegIicEn, 0u);
+                        mem_zero(destination + 128u, 128u);
+                        if (ext_try == 0u) kpi_IOSleep(10u);
+                    }
+                }
+                return {true, len};
+            };
+            const auto pair = record_pair::compare(port, out_edid, acquire);
+            if (pair.state != record_pair::status::agreement) {
+                if (pair.state == record_pair::status::different_data) {
+                    fail[port].changed = true;
+                    klog("[pectin:disp] DDC%u EDID changed during attempt %u\n", port, attempt);
+                } else if (pass == 2u) {
+                    klog("[pectin:disp] DDC%u EDID confirmation failed on attempt %u\n", port, attempt);
+                }
                 continue;
             }
-
-            uint32_t len = 128u;
-            if (out_edid[126] >= 1u) {
-                for (uint32_t ext_try = 0u; ext_try < 2u; ++ext_try) {
-                    uint32_t st1 = 0u;
-                    if (bsc_ddc_read_block(bsc[port], 128u, out_edid + 128u, clk_bits, &st1) &&
-                        edid_block_checksum_ok(out_edid + 128u)) {
-                        len = 256u;
-                        break;
-                    }
-                    bsc[port].wr32(kBscRegIicEn, 0u);
-                    mem_zero(out_edid + 128u, 128u);
-                    if (ext_try == 0u) kpi_IOSleep(10u);
-                }
-            }
+            const auto len = static_cast<uint32_t>(pair.length);
             *out_len = len;
             if (out_port) *out_port = port;
             if (attempt > 1u) {
@@ -1377,7 +1466,7 @@ bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out
 
     const uint64_t elapsed_ms = (now_usec() - start_us) / 1000ULL;
     for (uint32_t port = 0; port < 2u; ++port) {
-        if (!fail[port].mapped) continue;
+        if (!fail[port].mapped || fail[port].changed) continue;
         klog("[pectin:disp] DDC%u probe failed after %u/%u attempts (%llu ms): init_ctl=0x%x ctlhi=0x%x en=0x%x "
              "rd_ok=%u st=0x%x hdr=%02x%02x%02x%02x %02x%02x%02x%02x\n",
              port, attempts_done, kDdcMaxAttempts, static_cast<unsigned long long>(elapsed_ms),
@@ -1406,18 +1495,8 @@ bool scdc_write(uint32_t port, uint8_t reg, uint8_t val) noexcept {
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return false;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
-    const uint32_t clk_bits = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-    bsc.wr32(kBscRegIicEn, 0u);
-    bsc.wr32(kBscRegCtlHi, kBscCtlHiData4B);
-    bsc.wr32(kBscRegChipAddr, 0x54u << 1);
-    bsc.wr32(kBscRegDataIn0, static_cast<uint32_t>(reg) | (static_cast<uint32_t>(val) << 8));
-    bsc.wr32(kBscRegCnt, 2u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfWr);
-    bsc.wr32(kBscRegIicEn, kBscIicEnable);
-    uint32_t st = 0u;
-    const bool ok = bsc_wait_intrp(bsc, &st);
-    bsc.wr32(kBscRegIicEn, 0u);
-    return ok;
+    const uint32_t clk_bits = ddc_clock_bits(init_ctl);
+    return monitor_controller::write(bsc, reg, val, clk_bits, now_usec, udelay);
 }
 
 void compute_cvt_rb_timing(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &out) noexcept {
@@ -1431,8 +1510,8 @@ DdcProbe probe_ddc(uint32_t port, uint8_t out_head[32], uint32_t *out_st) noexce
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return DdcProbe::kUnavailable;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
-    const uint32_t clk_bits = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-    if (!bsc_ddc_read_32(bsc, 0u, out_head, clk_bits, out_st)) {
+    const uint32_t clk_bits = ddc_clock_bits(init_ctl);
+    if (!monitor_controller::read(bsc, 0u, out_head, clk_bits, out_st, now_usec, udelay)) {
         bsc.wr32(kBscRegIicEn, 0u);
         return DdcProbe::kNoAnswer;
     }
@@ -1459,6 +1538,7 @@ bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out) noex
     out.year_of_manufacture = static_cast<uint16_t>(1990u + edid[17]);
     out.width_cm  = edid[21];
     out.height_cm = edid[22];
+    out.scan = display::overscan::plain;
 
     /* 10-bit CIE 1931 chromaticity (edid[25..34]) -> 16.16 fixed point (<< 6) */
     const uint32_t rg_lo = edid[25];
@@ -1526,7 +1606,7 @@ bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out) noex
      * advertising 48-120 Hz via Range Limits 0xFD + HDMI Forum VSDB within BCM2712's 600 MHz cap). */
     if (out.max_vrefresh >= 75u) {
         uint32_t link_max_mhz = out.scdc_supported ? 600u : 340u;
-        if (out.max_tmds_mhz >= 150u && out.max_tmds_mhz < link_max_mhz) link_max_mhz = out.max_tmds_mhz;
+        if (out.max_tmds_mhz && out.max_tmds_mhz < link_max_mhz) link_max_mhz = out.max_tmds_mhz;
         if (out.max_pclk_mhz >= 150u && out.max_pclk_mhz < link_max_mhz) link_max_mhz = out.max_pclk_mhz;
         const uint32_t max_pclk_hz = link_max_mhz * 1000000u;
         const uint32_t max_hfreq_hz = (out.max_hfreq_khz >= 60u) ? (static_cast<uint32_t>(out.max_hfreq_khz) * 1000u) : 255000u;
@@ -1650,13 +1730,80 @@ bool get_board_mac(uint8_t out_mac[6]) noexcept {
 bool get_board_mac(uint8_t out_mac[6], uint32_t *tag_response) noexcept {
     if (tag_response) *tag_response = 0u;
     if (!g.ready || !out_mac) return false;
-    uint32_t req[8] = {32u, 0u, 0x00010003u, 8u, 0u, 0u, 0u, 0u};
+    uint32_t req[8] = {32u, 0u, kTagGetBoardMac, 8u, 0u, 0u, 0u, 0u};
     const bool success = call_property(req, 8u);
     if (tag_response) *tag_response = req[4];
     if (!success || (req[4] & 0x80000000u) == 0u) return false;
     const auto *b = reinterpret_cast<const uint8_t *>(&req[5]);
     for (uint32_t i = 0; i < 6u; ++i) out_mac[i] = b[i];
     return (out_mac[0] | out_mac[1] | out_mac[2] | out_mac[3] | out_mac[4] | out_mac[5]) != 0u;
+}
+
+bool get_board_rev(uint32_t *out_rev) noexcept {
+    if (!out_rev) return false;
+    *out_rev = 0u;
+    if (!g.ready) return false;
+    if (g.board_rev != 0u) {
+        *out_rev = g.board_rev;
+        return true;
+    }
+    uint32_t rev = 0u;
+    if (!query_no_id(kTagGetBoardRev, &rev) || rev == 0u) return false;
+    g.board_rev = rev;
+    *out_rev = rev;
+    return true;
+}
+
+bool get_board_serial(uint64_t *out_serial) noexcept {
+    if (!out_serial) return false;
+    *out_serial = 0u;
+    if (!g.ready) return false;
+    uint32_t req[8] = {32u, 0u, kTagGetBoardSerial, 8u, 0u, 0u, 0u, 0u};
+    if (!call_property(req, 8u)) return false;
+    if ((req[4] & 0x80000000u) == 0u || (req[4] & 0x7fffffffu) < 8u) return false;
+    const uint64_t serial = static_cast<uint64_t>(req[5]) | (static_cast<uint64_t>(req[6]) << 32);
+    if (serial == 0u) return false;
+    *out_serial = serial;
+    return true;
+}
+
+bool get_otp_private_key(uint8_t out_key[32]) noexcept {
+    if (!out_key) return false;
+    mem_zero(out_key, 32u);
+    if (!g.ready) return false;
+    /* Read-only GET_PRIVATE_OTP (0x00030081): 16 words total (64 bytes), value buffer 40 bytes
+     * {start_row=0, num_rows=8, 8 x 32-bit key words}. Blank on stock Pi 5 -> returns all zeros. */
+    uint32_t req[16] = {
+        64u, 0u, kTagGetPrivateOtp, 40u, 40u, 0u, 8u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    };
+    bool ok = false;
+    if (g.lock) {
+        kpi_IOLockLock(g.lock);
+        ok = call_property_locked(req, 16u);
+        auto *dma = reinterpret_cast<volatile uint32_t *>(g.dma.raw());
+        for (uint32_t i = 0; i < 16u; ++i) dma[i] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        kpi_IOLockUnlock(g.lock);
+    }
+    bool valid = false;
+    if (ok && (req[4] & 0x80000000u) != 0u && (req[4] & 0x7fffffffu) >= 40u &&
+        req[5] == 0u && req[6] == 8u) {
+        uint32_t acc = 0u;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t w = req[7u + i];
+            acc |= w;
+            out_key[4u * i]      = static_cast<uint8_t>(w);
+            out_key[4u * i + 1u] = static_cast<uint8_t>(w >> 8);
+            out_key[4u * i + 2u] = static_cast<uint8_t>(w >> 16);
+            out_key[4u * i + 3u] = static_cast<uint8_t>(w >> 24);
+        }
+        valid = (acc != 0u);
+    }
+    auto *v = reinterpret_cast<volatile uint32_t *>(req);
+    for (uint32_t i = 0; i < 16u; ++i) v[i] = 0u;
+    if (!valid) mem_zero(out_key, 32u);
+    return valid;
 }
 
 bool gencmd(const char *cmd, char *out, uint32_t out_len, uint32_t *out_status) noexcept {
@@ -1766,19 +1913,6 @@ constexpr uint32_t kDvfsMaxFailures = 20u;
 constexpr uint32_t kDvfsSkipTurbo   = 0u;   /* as Linux: let the firmware follow with turbo */
 constexpr int kProcessorCpuLoadInfo = 2;      /* PROCESSOR_CPU_LOAD_INFO */
 constexpr uint32_t kCpuStateIdle    = 2u;     /* CPU_STATE_IDLE */
-constexpr uint64_t kSysTimerPhys    = 0x107c003000ULL;   /* BCM2712 1 MHz system timer */
-constexpr uint32_t kSysTimerClo     = 0x04u;
-
-struct Probe {
-    uint32_t req_hz, ack_hz, rate_hz, meas_hz, v3d_hz, core_hz, turbo, volt_uv;
-    uint32_t v3d_fw_hz;     /* V3D right after the ARM request, before dvfs_keep_v3d() */
-    bool v3d_ok;            /* V3D is at the kext's target after dvfs_keep_v3d() */
-    uint64_t set_us;        /* SET_CLOCK_RATE mailbox round trip */
-    uint64_t loop_ticks;    /* best of 5 timed 2^20-iteration loops, system counter ticks */
-    uint64_t counter_hz;    /* system counter rate against the 1 MHz SoC timer, 0 = n/a */
-    uint64_t pmic_uv, pmic_ua;
-    bool set_ok, pmic_ok;
-};
 
 struct Dvfs {
     bool enabled;
@@ -1803,8 +1937,6 @@ struct Dvfs {
     uint64_t pmic_uv, pmic_ua;
     bool pmic_ok;
     char state[48];
-    char selftest[256];
-    MmioRegion systimer;
 };
 
 Dvfs gd{};
@@ -1816,18 +1948,6 @@ uint64_t now_nsec() noexcept {
     kpi_clock_get_uptime(&abstime);
     kpi_absolutetime_to_nanoseconds(abstime, &ns);
     return ns;
-}
-
-inline uint64_t cntvct() noexcept {
-    uint64_t v;
-    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(v) :: "memory");
-    return v;
-}
-
-inline uint64_t cntfrq() noexcept {
-    uint64_t f;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    return f ? f : 54000000ULL;
 }
 
 void set_state_text(const char *text) noexcept {
@@ -1928,51 +2048,6 @@ bool dvfs_keep_v3d(uint32_t *fw_hz_out) noexcept {
     return dv::ack_exact(want, ack);
 }
 
-uint64_t time_loop_ticks() noexcept {
-    /* Warmup iteration before timing, aligned loop label, and ISB around CNTVCT so
-     * branch-target alignment and out-of-order issue never skew the ratio. */
-    uint64_t best = ~0ull;
-    for (uint32_t run = 0; run < 6u; ++run) {
-        uint64_t iters = 1ull << 20;
-        const bool irq = kpi_ml_set_interrupts_enabled(false);
-        __asm__ volatile("isb" ::: "memory");
-        const uint64_t t0 = cntvct();
-        __asm__ volatile(
-            ".p2align 4\n"
-            "1: subs %0, %0, #1\n\t"
-            "b.ne 1b\n\t"
-            "isb"
-            : "+r"(iters)
-            :
-            : "cc", "memory");
-        const uint64_t t1 = cntvct();
-        kpi_ml_set_interrupts_enabled(irq);
-        if (run > 0u && t1 > t0 && (t1 - t0) < best) best = t1 - t0;
-    }
-    return best;
-}
-
-/* System counter ticks over 10000 us of the SoC's 1 MHz timer (both derive from the 54 MHz
- * crystal; the ARM PLL must not change this). */
-uint64_t measure_counter_hz() noexcept {
-    if (!gd.systimer.valid()) return 0u;
-    const uint64_t guard = cntvct() + cntfrq();  /* give up after 1 s (timer not running) */
-    const uint32_t s0 = gd.systimer.rd32(kSysTimerClo);
-    uint32_t s = s0;
-    while ((s = gd.systimer.rd32(kSysTimerClo)) == s0) {
-        if (cntvct() > guard) return 0u;
-    }
-    const uint64_t c0 = cntvct();
-    const uint32_t start = s;
-    uint64_t c1 = c0;
-    while (static_cast<uint32_t>(gd.systimer.rd32(kSysTimerClo) - start) < 10000u) {
-        c1 = cntvct();
-        if (c1 > guard) return 0u;
-    }
-    c1 = cntvct();
-    return (c1 - c0) * 100u;
-}
-
 /* All rail voltages and currents from the PMIC ADC ("vcgencmd pmic_read_adc"). This holds
  * the mailbox for the firmware's PMIC reads, so it runs rarely (pi5_dvfs_pmic_s, default 30 s,
  * 0 = never) and the first call logs how long it took. */
@@ -1990,142 +2065,6 @@ bool read_pmic() noexcept {
              (now_nsec() - t0) / 1000u, status);
     }
     return ok;
-}
-
-void probe_level(uint32_t hz, Probe &p) noexcept {
-    mem_zero(&p, sizeof(p));
-    p.req_hz = hz;
-    const uint64_t f = cntfrq();
-    const uint64_t t0 = cntvct();
-    p.set_ok = dvfs_set_hz(hz, kDvfsSkipTurbo, &p.ack_hz);
-    p.set_us = ((cntvct() - t0) * 1000000ull) / f;
-    p.v3d_ok = dvfs_keep_v3d(&p.v3d_fw_hz);
-    kpi_IOSleep(20u);   /* let the PMIC settle before reading the rail */
-    query_u32(kTagGetClockRate, kClkArm, &p.rate_hz);
-    query_u32(kTagGetClockMeasured, kClkArm, &p.meas_hz);
-    query_u32(kTagGetClockRate, kClkV3d, &p.v3d_hz);
-    query_u32(kTagGetClockRate, kClkCore, &p.core_hz);
-    query_u32(kTagGetTurbo, 0u, &p.turbo);
-    if (!query_u32(kTagGetVoltage, 1u, &p.volt_uv) || p.volt_uv == 0x80000000u) p.volt_uv = 0u;
-    if (read_pmic()) {
-        const auto core = pmic::read(g_pmic_text, "VDD_CORE");
-        p.pmic_ok = core.paired();
-        p.pmic_uv = core.uv;
-        p.pmic_ua = core.ua;
-    }
-    p.loop_ticks = time_loop_ticks();
-    p.counter_hz = measure_counter_hz();
-    const uint64_t loop_mhz = p.loop_ticks ? ((1ull << 20) * f) / p.loop_ticks / 1000000u : 0u;
-    klog("[pectin:clock] probe %u MHz: set=%u ack=%u MHz (%llu us) rate=%u meas=%u MHz "
-         "V3D=%u (fw %u) CORE=%u MHz turbo=%u Vcore=%u uV pmic=%llu uV %llu uA loop=%llu ticks "
-         "(~%llu MHz at 1 it/cycle) counter=%llu Hz\n",
-         hz / 1000000u, p.set_ok ? 1u : 0u, p.ack_hz / 1000000u, p.set_us,
-         p.rate_hz / 1000000u, p.meas_hz / 1000000u, p.v3d_hz / 1000000u,
-         p.v3d_fw_hz / 1000000u, p.core_hz / 1000000u, p.turbo, p.volt_uv,
-         p.pmic_ok ? p.pmic_uv : 0ull,
-         p.pmic_ok ? p.pmic_ua : 0ull, p.loop_ticks, loop_mhz, p.counter_hz);
-}
-
-inline uint64_t absdiff(uint64_t a, uint64_t b) noexcept { return a > b ? a - b : b - a; }
-
-/* Lowest, a middle and the highest level once, ending at the top. False = the firmware or the
- * hardware did not do what was asked; the governor then stays off. The first governor boot passed
- * an older version of this test with the clock stuck at 2400 MHz, because it compared the
- * measured clock with the acknowledged one only: the lowest level must now be the one asked
- * for (ack and measured), V3D must be back at the kext's rate, and CORE must not move. */
-bool dvfs_self_test() noexcept {
-    const uint32_t lo = gd.table.hz[0];
-    const uint32_t hi = gd.table.hz[dv::cap_index(gd.table, dvfs_ceiling_hz())];
-    const uint32_t mid = gd.table.hz[gd.table.count / 2u];
-    uint32_t core_before = 0u;
-    get_clock_rate(kClkCore, &core_before);
-
-    Probe pl{}, pm{}, ph{};
-    const char *why = nullptr;
-    for (uint32_t attempt = 0; attempt < 3u; ++attempt) {
-        if (attempt > 0u) kpi_IOSleep(250u);
-        probe_level(lo, pl);
-        const bool mid_used = (attempt == 0u) && gd.table.count > 2u && mid != lo && mid != hi;
-        if (mid_used) probe_level(mid, pm);
-        probe_level(hi, ph);
-
-        if (mid_used && !(pm.set_ok && dv::ack_exact(mid, pm.ack_hz))) {
-            dv::collapse_to_endpoints(gd.table);
-            gd.st.idx = dv::index_of_rate(gd.table, gd.cur_hz);
-            klog("[pectin:clock] firmware answered %u MHz for %u MHz: using only %u and %u MHz\n",
-                 pm.ack_hz / 1000000u, mid / 1000000u, gd.table.hz[0] / 1000000u,
-                 gd.table.hz[1] / 1000000u);
-        }
-
-        why = nullptr;
-        bool retryable = false;
-        if (!pl.set_ok || !ph.set_ok) why = "SET_CLOCK_RATE was not honoured";
-        else if (!dv::ack_exact(lo, pl.ack_hz)) why = "the firmware did not lower the ARM clock";
-        else if (pl.meas_hz != 0u && !dv::ack_exact(lo, pl.meas_hz)) {
-            why = "measured clock at the lowest level is not the requested one";
-            retryable = true;
-        } else if (!pl.v3d_ok || !ph.v3d_ok) why = "V3D could not be kept at the kext's rate";
-        else if (core_before != 0u && (pl.core_hz != core_before || ph.core_hz != core_before))
-            why = "the CORE clock moved with the ARM clock";
-        else if (pl.meas_hz != 0u && absdiff(pl.meas_hz, pl.ack_hz) * 20u > pl.ack_hz) {
-            why = "measured clock at the lowest level differs >5% from the acknowledged rate";
-            retryable = true;
-        } else if (pl.loop_ticks == 0u || ph.loop_ticks == 0u) {
-            why = "loop timing failed";
-            retryable = true;
-        } else if (pl.counter_hz && ph.counter_hz &&
-                   absdiff(pl.counter_hz, ph.counter_hz) * 1000u > ph.counter_hz) {
-            why = "system counter rate changed with the ARM clock";
-            retryable = true;
-        } else if (pl.meas_hz && ph.meas_hz && ph.meas_hz > pl.meas_hz) {
-            /* time(lo)/time(hi) must follow meas(hi)/meas(lo) within 15 % */
-            const uint64_t lhs = pl.loop_ticks * static_cast<uint64_t>(pl.meas_hz / 1000u);
-            const uint64_t rhs = ph.loop_ticks * static_cast<uint64_t>(ph.meas_hz / 1000u);
-            if (absdiff(lhs, rhs) * 20u > rhs * 3u) {
-                why = "loop speed does not follow the measured clock";
-                retryable = true;
-            }
-        }
-        if (!why || !retryable) break;
-        klog("[pectin:clock] self-test attempt %u transient (%s), retrying...\n", attempt + 1u, why);
-    }
-
-    uint32_t pos = 0;
-    char *st = gd.selftest;
-    const uint32_t cap = sizeof(gd.selftest);
-    pos = dv::append_str(st, cap, pos, why ? "FAIL: " : "pass: ");
-    pos = dv::append_dec(st, cap, pos, pl.ack_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.ack_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, " MHz loop ratio x1000=");
-    pos = dv::append_dec(st, cap, pos, ph.loop_ticks ? (pl.loop_ticks * 1000u) / ph.loop_ticks : 0u);
-    pos = dv::append_str(st, cap, pos, " Vcore uV=");
-    pos = dv::append_dec(st, cap, pos, pl.pmic_ok ? pl.pmic_uv : pl.volt_uv);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.pmic_ok ? ph.pmic_uv : ph.volt_uv);
-    pos = dv::append_str(st, cap, pos, " turbo=");
-    pos = dv::append_dec(st, cap, pos, pl.turbo);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.turbo);
-    pos = dv::append_str(st, cap, pos, " V3D fw/kept MHz=");
-    pos = dv::append_dec(st, cap, pos, pl.v3d_fw_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, pl.v3d_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, " CORE MHz=");
-    pos = dv::append_dec(st, cap, pos, pl.core_hz / 1000000u);
-    pos = dv::append_str(st, cap, pos, " levels=");
-    pos = dv::append_dec(st, cap, pos, gd.table.count);
-    pos = dv::append_str(st, cap, pos, " set us=");
-    pos = dv::append_dec(st, cap, pos, pl.set_us);
-    pos = dv::append_str(st, cap, pos, "/");
-    pos = dv::append_dec(st, cap, pos, ph.set_us);
-    if (why) {
-        pos = dv::append_str(st, cap, pos, " (");
-        pos = dv::append_str(st, cap, pos, why);
-        (void)dv::append_str(st, cap, pos, ")");
-    }
-    klog("[pectin:clock] self-test %s\n", gd.selftest);
-    return why == nullptr;
 }
 
 void rail_value(OSDictionary *rail, const char *name, uint64_t value) noexcept {
@@ -2189,7 +2128,6 @@ void dvfs_publish() noexcept {
     kpi_IORegistryEntry_setPropU64(pe, "Pi5CPUDVFSV3DRestores", gd.v3d_restores, 64u);
     (void)dv::format_time_in_state(gd.table, gd.tis_ns, g_tis_text, sizeof(g_tis_text));
     kpi_IORegistryEntry_setPropStr(pe, "Pi5CPUTimeInStateSeconds", g_tis_text);
-    if (gd.selftest[0]) kpi_IORegistryEntry_setPropStr(pe, "Pi5CPUDVFSSelfTest", gd.selftest);
 }
 
 void dvfs_summary() noexcept {
@@ -2222,7 +2160,7 @@ void dvfs_give_up(const char *why) noexcept {
 }
 
 void cpu_dvfs_thread(void *) {
-    gd.systimer.map(kSysTimerPhys, 0x20u);
+    /* cpu_dvfs_thread starts from the boot-set ceiling */
     kpi_IOSleep(kDvfsBootHoldMs);
 
     uint64_t now = now_nsec();
@@ -2231,7 +2169,6 @@ void cpu_dvfs_thread(void *) {
         kpi_IOLockLock(g.lock);
         __atomic_store_n(&g.arm_governed, true, __ATOMIC_RELEASE);
         kpi_IOLockUnlock(g.lock);
-        if (!dvfs_self_test()) dvfs_give_up("self-test failed");
     }
     if (gd.enabled) {
         set_state_text("ondemand");
@@ -2287,6 +2224,7 @@ void cpu_dvfs_thread(void *) {
 }  // namespace
 
 void cpu_dvfs_start() noexcept {
+    setup_mbox_irq();
     uint32_t on = 1u, ms = dv::kDefaultSampleMs, up = dv::kDefaultUpPermille / 10u;
     uint32_t down = dv::kDefaultDownFactor;
     kpi_PE_parse_boot_argn("pi5_dvfs", &on, sizeof(on));

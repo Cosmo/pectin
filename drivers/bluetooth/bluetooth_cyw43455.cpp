@@ -10,6 +10,7 @@
 #include "radio_boot_data.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
+#include "vmm_identity.hpp"
 
 namespace pectin::bt {
 
@@ -48,6 +49,9 @@ inline constexpr uint32_t kMcrRtsAfe     = 0x22u; /* RTS (bit 1) | Auto Flow Con
 inline constexpr uint32_t kLsrDr         = 0x01u;
 inline constexpr uint32_t kLsrThre       = 0x20u;
 inline constexpr uint32_t kLsrTemt       = 0x40u;
+inline constexpr uint32_t kIerErbi       = 0x01u; /* RX data available / character timeout */
+inline constexpr uint32_t kIerEtbei      = 0x02u; /* TX holding register empty */
+inline constexpr unsigned kUartaIntId    = 308u;  /* BCM2712 UARTA GIC SPI 276 */
 
 /* Mach thread sleep constants */
 inline constexpr uint32_t kThreadUnint       = 0u;
@@ -103,6 +107,10 @@ struct alignas(8) BtUartService {
     bool active;
     bool is_bluetool;
     bool hw_ready;
+    bool irq_enabled;
+    bool irq_pending;
+    IOSimpleLock *irq_lock;
+    IOService *irq_nub;
 
     /* BlueTool H4 command assembler (used only while proc_selfname() == "BlueTool") */
     uint8_t bt_cmd[264];
@@ -123,7 +131,6 @@ struct alignas(8) BtUartService {
     uint64_t total_rx_bytes;
 };
 
-bool g_vmm_hide_for_bluetoothd = false;
 CustomMetaClass g_bt_meta{};
 uint64_t *g_bt_vptr = nullptr;
 BtUartService *g_bt = nullptr;
@@ -528,8 +535,57 @@ void publish_chip_report(BtUartService *s, ChipReports report) noexcept {
     kpi_IORegistryEntry_setPropU64(s, "PectinLastChipLength", report.length, 8u);
 }
 
+int64_t uarta_relay(bool enable) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = kUartaIntId;
+    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+void bt_uarta_irq(OSObject *, void *ctx, IOService *, int) noexcept {
+    auto *s = static_cast<BtUartService *>(ctx);
+    if (!s || !s->irq_lock) return;
+    kpi_IOSimpleLockLock(s->irq_lock);
+    s->uarta.wr32(kUartIerDlh, 0x00u);
+    s->irq_pending = true;
+    (void)kpi_thread_wakeup_prim(&s->worker_chan, false, 0);
+    kpi_IOSimpleLockUnlock(s->irq_lock);
+}
+
+void bt_wake_worker_locked(BtUartService *s) noexcept {
+    if (s->irq_lock) {
+        const bool irq = kpi_ml_set_interrupts_enabled(false);
+        kpi_IOSimpleLockLock(s->irq_lock);
+        s->irq_pending = true;
+        kpi_IOSimpleLockUnlock(s->irq_lock);
+        kpi_ml_set_interrupts_enabled(irq);
+    }
+    kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
+}
+
+void setup_uarta_irq(BtUartService *s) noexcept {
+    s->irq_lock = kpi_IOSimpleLockAlloc();
+    if (!s->irq_lock) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/uarta");
+    if (!entry) return;
+    s->irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!s->irq_nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(s->irq_nub);
+    if (kpi_IOService_registerInterrupt(s->irq_nub, 0, owner, bt_uarta_irq, s) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(s->irq_nub, 0) != kIOReturnSuccess || uarta_relay(true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(s->irq_nub, 0);
+        return;
+    }
+    s->irq_enabled = true;
+    klog("[pectin:bluetooth] UARTA interrupt enabled (GIC INTID=%u)\n", kUartaIntId);
+}
+
 /* --------------------------------------------------------------------------
- * Background UART I/O pump thread (0% CPU when closed; instant TX wakeup)
+ * Background UART I/O pump thread (0% CPU when closed; interrupt-driven when open)
  * -------------------------------------------------------------------------- */
 void bt_io_worker(void *arg) {
     auto *s = static_cast<BtUartService *>(arg);
@@ -538,6 +594,7 @@ void bt_io_worker(void *arg) {
     for (;;) {
         kpi_IOLockLock(s->lock);
         while (!s->acquired || !s->active) {
+            if (s->irq_enabled) s->uarta.wr32(kUartIerDlh, 0x00u);
             kpi_IOLockSleep(s->lock, &s->worker_chan, kThreadUnint);
         }
 
@@ -589,8 +646,37 @@ void bt_io_worker(void *arg) {
             continue;
         }
 
-        /* Idle while port open: 1 ms during active bursts, 4 ms steady-state.
-         * Auto-RTS/CTS guarantees zero RX drops during sleep; TX wakes instantly. */
+        if (s->irq_enabled && s->irq_lock) {
+            const bool want_rx = !bluetool_mode && (kRxRingSize - s->rx_count) >= 260u;
+            const bool want_tx = s->tx_count > 0u;
+            const uint32_t ier = (want_rx ? kIerErbi : 0u) | (want_tx ? kIerEtbei : 0u);
+            kpi_IOLockUnlock(s->lock);
+
+            uint64_t now_abs = 0, delta_abs = 0;
+            kpi_clock_get_uptime(&now_abs);
+            kpi_nanoseconds_to_absolutetime(5000000000ULL, &delta_abs);
+
+            const bool irq = kpi_ml_set_interrupts_enabled(false);
+            kpi_IOSimpleLockLock(s->irq_lock);
+            int ws = 0;
+            if (s->irq_pending) {
+                s->irq_pending = false;
+            } else {
+                s->uarta.wr32(kUartIerDlh, ier);
+                const uint32_t lsr = s->uarta.rd32(kUartLsr);
+                if ((want_rx && (lsr & kLsrDr) != 0u) || (want_tx && (lsr & kLsrThre) != 0u)) {
+                    s->uarta.wr32(kUartIerDlh, 0x00u);
+                } else {
+                    ws = kpi_assert_wait_deadline(&s->worker_chan, kThreadUnint, now_abs + delta_abs);
+                }
+            }
+            kpi_IOSimpleLockUnlock(s->irq_lock);
+            kpi_ml_set_interrupts_enabled(irq);
+            if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            continue;
+        }
+
+        /* Polling fallback only when /arm-io/uarta IRQ is unavailable. */
         const uint64_t idle_us = now_usec() - last_io_us;
         const uint64_t sleep_ns = (idle_us < 50000ULL) ? 1000000ULL : 4000000ULL;
         uint64_t now_abs = 0, delta_abs = 0;
@@ -634,7 +720,7 @@ IOReturn bt_acquire_port(void *self, bool sleep) {
     s->sent = {};
     s->port_state |= kPdSAcquired;
     kpi_IOLockWakeup(s->lock, &s->state_chan, false);
-    kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
+    bt_wake_worker_locked(s);
     kpi_IOLockUnlock(s->lock);
 
     klog("[pectin:bluetooth] acquirePort by '%s' (bluetool_shim=%u)\n",
@@ -746,7 +832,7 @@ IOReturn bt_execute_event(void *self, uint32_t event, uint32_t data) {
                               kPdRs232SDtr | kPdRs232SRts | kPdRs232SCts |
                               kPdRs232SCar | kPdRs232SDsr);
             s->port_state &= ~kPdSTxBusy;
-            kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
+            bt_wake_worker_locked(s);
         } else {
             s->active = false;
             s->port_state &= ~(kPdSActive | kPdSTxBusy);
@@ -952,7 +1038,7 @@ IOReturn bt_enqueue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
         handle_bluetool_tx_locked(s, buffer, size);
         *count = size;
         if (s->tx_count > 0u) {
-            kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
+            bt_wake_worker_locked(s);
         }
         kpi_IOLockUnlock(s->lock);
         return kIOReturnSuccess;
@@ -972,7 +1058,7 @@ IOReturn bt_enqueue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
             ++s->total_tx_bytes;
         }
         tx_update_state_locked(s);
-        kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
+        bt_wake_worker_locked(s);
 
         if (sent >= size || !sleep) break;
         const int r = kpi_IOLockSleep(s->lock, &s->tx_chan, kThreadAbortsafe);
@@ -1054,6 +1140,7 @@ void bt_bringup_thread(void *arg) {
         return;
     }
     s->hw_ready = true;
+    setup_uarta_irq(s);
 
     auto *svc = reinterpret_cast<IOService *>(s);
     IOService *resources = kpi_IOService_getResourceService();
@@ -1073,8 +1160,7 @@ void bt_bringup_thread(void *arg) {
 bool register_bluetooth() noexcept {
     if (g_bt) return true;
 
-    /* Enable per-process kern.hv_vmm_present=0 override for bluetoothd */
-    g_vmm_hide_for_bluetoothd = true;
+    vmm_identity::enable_bluetooth();
 
     auto *s = static_cast<BtUartService *>(kpi_IOMallocData(sizeof(BtUartService)));
     if (!s) return false;
@@ -1162,26 +1248,3 @@ bool register_bluetooth() noexcept {
 }
 
 }  // namespace pectin::bt
-
-/* Hooked at sysctl_hv_vmm_present (0xfffffe000a58961c) by kernel/interfaces/build.py.
- * Returns 0 ONLY for /usr/sbin/bluetoothd on Raspberry Pi 5 so stock macOS bluetoothd
- * enables real hardware UART transport (H4BC) while every other process continues to see
- * the global /defaults vmm-present value unchanged. */
-extern "C" int pectin_hv_vmm_present_hook(void *oidp, void *arg1, int arg2, void *req) {
-    (void)arg1;
-    (void)arg2;
-    int vmm_present = 0;
-    bool hide = false;
-    if (pectin::bt::g_vmm_hide_for_bluetoothd) {
-        char pname[32];
-        pectin::mem_zero(pname, sizeof(pname));
-        kpi_proc_selfname(pname, static_cast<int>(sizeof(pname)));
-        hide = pectin::bt::str_eq(pname, "bluetoothd");
-    }
-    if (!hide) {
-        uint32_t def_val = 0u;
-        (void)kpi_PE_get_default("vmm-present", &def_val, sizeof(def_val));
-        vmm_present = (def_val != 0u) ? 1 : 0;
-    }
-    return kpi_sysctl_handle_int(oidp, &vmm_present, 0, req);
-}

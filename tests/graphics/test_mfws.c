@@ -1,7 +1,7 @@
 /* test_mfws.c - stand-alone test of the WindowServer GPU back end (mfws).
  *
  *   test_mfws            offline: compile every pipeline variant and encode a
- *                        batch with the offline backend (this Mac)
+ *                        batch with the offline backend
  *   test_mfws --hw       on the Pi: draw through mfws into the tool's own BOs
  *                        and compare every pixel with a CPU reference
  *
@@ -294,19 +294,20 @@ ref_input(int in, const struct rtex *t, float u, float v, float pu, float pv, fl
    float s[4] = { 1, 1, 1, 1 };
    if (mfws_in_textured(in) && t)
       ref_sample(t, u, v, s);
+   const float green = t && t->fmt == MFWS_FMT_RG8 ? s[3] : s[1];
    float k;
    switch (in) {
    case MFWS_IN_TEX: memcpy(c, s, 16); return;
-   case MFWS_IN_SXR: c[0] = s[1]; c[1] = s[0]; c[2] = s[3]; c[3] = 1; return;
+   case MFWS_IN_SXR: c[0] = green; c[1] = s[0]; c[2] = s[3]; c[3] = 1; return;
    case MFWS_IN_XRG: c[0] = s[0]; c[1] = s[1]; c[2] = s[2]; c[3] = 1; return;
    case MFWS_IN_AAAA: c[0] = c[1] = c[2] = c[3] = s[3]; return;
    case MFWS_IN_RRRR: c[0] = c[1] = c[2] = c[3] = s[0]; return;
-   case MFWS_IN_GGGG: c[0] = c[1] = c[2] = c[3] = s[1]; return;
+   case MFWS_IN_GGGG: c[0] = c[1] = c[2] = c[3] = green; return;
    case MFWS_IN_BBBB: c[0] = c[1] = c[2] = c[3] = s[2]; return;
    case MFWS_IN_INV: for (int i = 0; i < 4; i++) c[i] = 1.0f - s[i]; return;
    case MFWS_IN_AAA1: c[0] = c[1] = c[2] = s[3]; c[3] = 1.0f; return;
    case MFWS_IN_RRR1: c[0] = c[1] = c[2] = s[0]; c[3] = 1.0f; return;
-   case MFWS_IN_RRRG: c[0] = c[1] = c[2] = s[0]; c[3] = s[1]; return;
+   case MFWS_IN_RRRG: c[0] = c[1] = c[2] = s[0]; c[3] = green; return;
    case MFWS_IN_BLK: c[0] = c[1] = c[2] = 0; c[3] = 1; return;
    case MFWS_IN_ZERO: c[0] = c[1] = c[2] = c[3] = 0; return;
    case MFWS_IN_CIR: k = ref_edge(1.0f - sqrtf(u * u + v * v), 0.5f * (pu + pv)); break;
@@ -921,7 +922,7 @@ ref_pack_bgra(const float c[4])
    return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-/* 2z22b: a clear-only job becomes the next pass's clear on its target, unless something samples the
+/* a clear-only job becomes the next pass's clear on its target, unless something samples the
  * target first; a CPU-written texture is cache-synced once per content generation, not once per job */
 static bool
 cl_has_handle(const struct mf_submit_cl *c, uint32_t h, int *idx)
@@ -990,6 +991,30 @@ test_clearfold_synctrack(uint32_t conn, struct mf_offline *off)
       fails++;
    }
 
+   /* another renderer takes over the clear of A, held or still open; B's draw is submitted as usual */
+   for (int held = 0; held < 2; held++) {
+      const uint32_t before = off->cl_count;
+      mfws_clear(conn, &sa, z4);
+      if (held) {
+         memset(&d, 0, sizeof(d));
+         d.dst = sb; d.fs = MFWS_FS_COLOR; d.clip_x1 = 64; d.clip_y1 = 64; d.verts = v; d.count = 4; d.strip = 1;
+         mfws_draw(conn, &d);
+      }
+      const bool other = mfws_take_clear(&sb), first = mfws_take_clear(&sa), second = mfws_take_clear(&sa);
+      mfws_flush();
+      if (other || !first || second || off->cl_count - before != (uint32_t)held) {
+         printf("FAIL clearfold: taken clear (%d): %d %d %d, %u jobs\n", held, other, first, second, off->cl_count - before);
+         fails++;
+      }
+   }
+   /* a coloured clear stays with the compositor */
+   mfws_clear(conn, &sa, c);
+   if (mfws_take_clear(&sa)) {
+      printf("FAIL clearfold: a coloured clear was handed over\n");
+      fails++;
+   }
+   mfws_flush();
+
    /* synctrack: T (CPU-written, gen 77) is synced by the first job only; gen 78 is synced again */
    struct mfws_surface st = surf(bt, 64, 64, 256, 4);
    st.gpu_clean = 0;
@@ -1015,7 +1040,174 @@ test_clearfold_synctrack(uint32_t conn, struct mf_offline *off)
       printf("FAIL synctrack: no-sync bits %u %u %u (want 0 1 0)\n", mask_bit[0], mask_bit[1], mask_bit[2]);
       fails++;
    }
-   printf("clearfold/synctrack: %s\n", fails ? "FAILED" : "3 clear-fold + 3 sync cases checked");
+   printf("clearfold/synctrack: %s\n", fails ? "FAILED" : "6 clear-fold + 3 sync cases checked");
+   g_fail += fails;
+}
+
+/* A picture drawn between two of its mip levels reads both of them, and nothing outside its buffer. */
+static void
+test_mip_levels(uint32_t conn, struct mf_offline *off)
+{
+   /* 64 x 64, then 32 x 32, then 16 x 16 */
+   struct mf_bo *target = mf_bo_create(&g_dev, 64 * 4 * 64, "mip_target");
+   struct mf_bo *chain = mf_bo_create(&g_dev, 256 * 64 + 128 * 32 + 64 * 16, "mip_chain");
+   if (!target || !chain) {
+      printf("FAIL mip level BOs\n");
+      g_fail++;
+      return;
+   }
+   const float c[4] = { 1, 1, 1, 1 };
+   struct mfws_vertex v[4];
+   rect(v, 0, 0, 24, 24, 0, 0, 1, 1, c);
+   struct mfws_draw d;
+   memset(&d, 0, sizeof(d));
+   d.dst = surf(target, 64, 64, 256, 4);
+   d.fs = MFWS_FS_TEX; d.blend = 1; d.clip_x1 = 64; d.clip_y1 = 64; d.verts = v; d.count = 4; d.strip = 1;
+   d.tex[0] = surf(chain, 32, 32, 128, 4);
+   d.tex[0].len = 256 * 64 + 128 * 32 + 64 * 16;
+   d.tex[0].bo_offset = 256 * 64;
+   d.tex[0].normalized = 1; d.tex[0].linear = 1;
+   d.tex[0].next_width = 16; d.tex[0].next_height = 16; d.tex[0].next_pitch = 64; d.tex[0].next_offset = 128 * 32;
+   d.tex[0].next_mix = 0.4f;
+   int fails = 0;
+   const uint32_t jobs = off->cl_count;
+   if (mfws_draw(conn, &d) != 1) fails++;
+   mfws_flush();
+   if (off->cl_count != jobs + 1) fails++;
+   d.tex[0].next_offset += 4;      /* the last row ends after the buffer */
+   if (mfws_draw(conn, &d)) fails++;
+   d.tex[0].next_offset -= 4;
+   d.tex[0].next_pitch = 60;       /* rows overlap */
+   if (mfws_draw(conn, &d)) fails++;
+   d.tex[0].next_pitch = 64;
+   d.tex[0].normalized = 0;        /* texel coordinates belong to one level */
+   if (mfws_draw(conn, &d)) fails++;
+   mfws_flush();
+   printf("%s pictures between two mip levels\n", fails ? "FAIL" : "PASS");
+   g_fail += fails;
+}
+
+/* A BGRA8 display surface and its scanout buffer are written by the same job: one load at most, two stores. */
+static void
+test_scanout_copy(uint32_t conn, struct mf_offline *off)
+{
+   enum { SW = 1920, SH = 1080, PITCH = SW * 4, SCAN_PITCH = PITCH + 64 };
+   struct mf_bo *fb = mf_bo_create(&g_dev, PITCH * SH, "display surface");
+   struct mf_bo *back = mf_bo_create(&g_dev, SCAN_PITCH * SH, "scanout");
+   if (!fb || !back) {
+      printf("FAIL scanout copy BOs\n");
+      g_fail++;
+      return;
+   }
+   const struct mfws_surface src = surf(fb, SW, SH, PITCH, 4), scan = surf(back, SW, SH, SCAN_PITCH, 4);
+   const float white[4] = { 1, 1, 1, 1 }, black[4] = { 0, 0, 0, 1 };
+   int none[1][4] = { { 10, 10, 20, 20 } };
+   int far[2][4] = { { 10, 10, 20, 20 }, { 1900, 1000, 1920, 1080 } };
+   struct mfws_vertex v[4];
+   struct mfws_draw d;
+   memset(&d, 0, sizeof(d));
+   d.dst = src; d.fs = MFWS_FS_COLOR; d.clip_x1 = SW; d.clip_y1 = SH; d.verts = v; d.count = 4; d.strip = 1;
+   int fails = 0;
+#define EXPECT(c) do { if (!(c)) { printf("FAIL scanout copy line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+   struct mf_cl_stats st;
+   uint32_t at = off->cl_count;
+   /* exactly one more job, still in its command buffers */
+#define NEXT() do { \
+      EXPECT(off->cl_count == ++at); \
+      memset(&st, 0, sizeof(st)); \
+      EXPECT(!mf_validate_submit(&g_dev, &off->cl[at - 1], off->bos, off->bo_count, &st, stdout)); \
+   } while (0)
+
+   /* unpaired, or nothing queued: the caller copies */
+   rect(v, 8, 8, 40, 40, 0, 0, 1, 1, white);
+   EXPECT(mfws_draw(conn, &d) && !mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.stores == 1 && !cl_has_handle(&off->cl[at - 1], scan.handle, NULL));
+   const uint32_t one = st.supertiles;
+   mfws_onepass_pair(&src, &scan);
+   EXPECT(!mfws_onepass(&src, scan.handle, none, 1));
+
+   /* damage inside the drawn tiles adds a store and nothing else */
+   mfws_draw(conn, &d);
+   EXPECT(!mfws_onepass(&src, scan.handle + 1000, none, 1) && !mfws_onepass(&src, scan.handle, none, 0));
+   EXPECT(mfws_onepass(&src, scan.handle, none, 1) && !mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 1 && st.load_addr[0] == src.va);
+   EXPECT(st.stores == 2 && st.store_addr[0] == src.va && st.store_addr[1] == scan.va && st.supertiles == one);
+
+   /* a later draw belongs to the next picture */
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, none, 1));
+   mfws_draw(conn, &d);
+   mfws_flush();
+   at++;
+   NEXT();
+   EXPECT(st.stores == 1 && !cl_has_handle(&off->cl[at - 1], scan.handle, NULL));
+
+   /* earlier damage elsewhere: its tiles are loaded and stored without a draw */
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, far, 2));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.stores == 2 && st.supertiles > one && st.supertiles < 8 && st.draws == 1);
+
+   /* tiles an opaque draw replaces are not loaded */
+   rect(v, 0, 0, SW, SH, 0, 0, 1, 1, white);
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, far, 2));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 0 && st.stores == 2);
+
+   /* a clear covers the whole surface */
+   rect(v, 8, 8, 40, 40, 0, 0, 1, 1, white);
+   mfws_clear(conn, &src, black);
+   mfws_draw(conn, &d);
+   EXPECT(mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 0 && st.stores == 2 && st.supertiles > 100);
+
+   mfws_onepass_forget(scan.handle);
+   mfws_draw(conn, &d);
+   EXPECT(!mfws_onepass(&src, scan.handle, none, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.stores == 1);
+
+   /* with the batch gone, a job of its own loads the surface and stores the scanout buffer, only where needed */
+   EXPECT(mfws_copy_tiles(&src, &scan, far, 2));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.loads == 1 && st.load_addr[0] == src.va && st.draws == 0);
+   EXPECT(st.stores == 1 && st.store_addr[0] == scan.va && st.supertiles > one && st.supertiles < 8);
+
+   /* it comes after the drawing that is still open, and a later draw does not join it */
+   mfws_draw(conn, &d);
+   EXPECT(mfws_copy_tiles(&src, &scan, none, 1));
+   mfws_flush();
+   at++;
+   NEXT();
+   EXPECT(st.draws == 0 && st.stores == 1 && st.store_addr[0] == scan.va);
+   EXPECT(mfws_copy_tiles(&src, &scan, none, 1));
+   mfws_draw(conn, &d);
+   mfws_flush();
+   at++;
+   NEXT();
+   EXPECT(st.draws == 1 && st.stores == 1 && st.store_addr[0] == src.va);
+
+   /* surfaces that differ are drawn, and nothing is queued for them */
+   struct mfws_surface other = scan;
+   other.height--;
+   EXPECT(!mfws_copy_tiles(&src, &other, none, 1) && !mfws_copy_tiles(&src, &src, none, 1) &&
+          !mfws_copy_tiles(&src, &scan, none, 0));
+   mfws_flush();
+   EXPECT(off->cl_count == at);
+#undef NEXT
+#undef EXPECT
+   printf("scanout copy: %s\n", fails ? "FAILED" : "stores, loads and damage checked");
    g_fail += fails;
 }
 
@@ -1137,6 +1329,84 @@ static int
 coverage_test(uint32_t conn, int hardware)
 {
    return coverage_grid(conn, hardware, 64, 64) || coverage_grid(conn, hardware, 448, 128);
+}
+
+/* Jobs with a large CPU texture take turns with a few upload buffers, each with the bytes of its draw. */
+/* the bytes that the last job names for one of its buffers */
+static uint32_t
+last_upload(const struct mf_offline *gpu, const char *name)
+{
+   const struct mf_submit_cl *last = &gpu->cl[gpu->cl_count - 1];
+   for (unsigned b = 0; b < last->bo_handle_count; ++b)
+      for (unsigned i = 0; i < gpu->bo_count; ++i)
+         if (gpu->bos[i] && gpu->bos[i]->handle == last->bo_handles[b] && !strcmp(gpu->bos[i]->name, name))
+            return last->bo_upload_bytes[b];
+   return 0;
+}
+
+static int
+large_uploads(uint32_t conn, const struct mf_offline *gpu)
+{
+   enum { width = 1024, height = 512, buffers = 8, draws = 3 * buffers };
+   struct mf_bo *dst[2] = { mf_bo_create(&g_dev, 64 * 64 * 4, "large upload destination"),
+                            mf_bo_create(&g_dev, 64 * 64 * 4, "large upload destination") };
+   uint32_t *pixels = calloc(width * height, 4);
+   if (!dst[0] || !dst[1] || !pixels) return 2;
+   const struct rtex src = { (const uint8_t *)pixels, width, height, width * 4, MFWS_FMT_BGRA8, 1, 0 };
+   const struct mfws_surface cpu = { .width = width, .height = height, .pitch = width * 4, .len = width * height * 4,
+      .bpp = 4, .fmt = MFWS_FMT_BGRA8, .cpu = pixels, .normalized = 1 };
+   const struct rdraw draw = { .x1 = 64, .y1 = 64, .col = {1,1,1,1},
+      .uv = {{0,0,1,1}}, .op = MFWS_OP_IMG, .in = {MFWS_IN_TEX}, .t = {&src} };
+   for (unsigned i = 0; i < draws; ++i) {
+      pixels[0] = i + 1;
+      if (!gpu_rdraw(conn, surf(dst[i % 2], 64, 64, 64 * 4, 4), &draw, &cpu)) return 2;
+   }
+   mfws_flush();
+   /* the job names the bytes the CPU wrote in each upload buffer, and nothing for the target */
+   const struct mf_submit_cl *last = &gpu->cl[gpu->cl_count - 1];
+   unsigned uploads = 0;
+   for (unsigned b = 0; b < last->bo_handle_count; ++b)
+      for (unsigned i = 0; i < gpu->bo_count; ++i) {
+         const struct mf_bo *bo = gpu->bos[i];
+         if (!bo || bo->handle != last->bo_handles[b]) continue;
+         const uint32_t bytes = last->bo_upload_bytes[b];
+         if (!strcmp(bo->name, "mfws_upload_lg")) {
+            if (bytes < width * height * 4 || bytes >= width * height * 4 + 65536) return 1;
+            ++uploads;
+         } else if (!strcmp(bo->name, "BCL") || !strcmp(bo->name, "RCL") || !strcmp(bo->name, "indirect")) {
+            if (!bytes || bytes >= bo->size / 2) return 1;
+            ++uploads;
+         } else if (!strcmp(bo->name, "large upload destination") && bytes) return 1;
+      }
+   if (uploads != 4) return 1;
+   unsigned found = 0, seen = 0;
+   for (unsigned i = 0; i < gpu->bo_count; ++i) {
+      const struct mf_bo *bo = gpu->bos[i];
+      if (!bo || strcmp(bo->name, "mfws_upload_lg")) continue;
+      const uint32_t first = *(const uint32_t *)bo->map;
+      if (first <= draws - buffers || first > draws) return 1;
+      ++found;
+      seen |= 1u << (draws - first);
+   }
+   if (found != buffers || seen != (1u << buffers) - 1) return 1;
+   /* the page that small streams share: vertices, parameters from 2 KiB on, small uploads from 6 KiB on */
+   enum { COMPACT_PARAMS = 2048, COMPACT_UPLOAD = 6144, COMPACT_BYTES = 16384 };
+   const uint32_t streams = last_upload(gpu, "draw_streams");
+   if (streams <= COMPACT_PARAMS || streams > COMPACT_UPLOAD) return 1;
+   struct mfws_surface small = cpu;
+   small.width = small.height = 16;
+   small.len = small.pitch * 16;
+   const struct rtex part = { (const uint8_t *)pixels, 16, 16, width * 4, MFWS_FMT_BGRA8, 1, 0 };
+   struct rdraw one = draw;
+   one.t[0] = &part;
+   if (!gpu_rdraw(conn, surf(dst[0], 64, 64, 64 * 4, 4), &one, &small)) return 2;
+   mfws_flush();
+   const uint32_t packed = last_upload(gpu, "draw_streams");
+   if (packed < COMPACT_UPLOAD + 16 * 16 * 4 || packed > COMPACT_BYTES) return 1;
+   for (unsigned i = 0; i < 2; ++i) mf_bo_destroy(&g_dev, dst[i]);
+   free(pixels);
+   puts("PASS large uploads take turns with their buffers");
+   return 0;
 }
 
 // A stream of small independent redraws, followed by a single larger pass.
@@ -1452,6 +1722,8 @@ main(int argc, char **argv)
                        { MFWS_IN_SXR, 0 }, { &rt_rgba, NULL }, 0 }, { s_rgba } },
       { "RRRG rg8 linear", { 100, 300, 164, 364, { { 0, 0, 1, 1 }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
                              { MFWS_IN_RRRG, 0 }, { &rt_rg, NULL }, 1 }, { s_rg } },
+      { "GGGG rg8 linear", { 420, 300, 484, 364, { { 0, 0, 1, 1 }, { 0 } }, { 1, .5f, .25f, 1 }, MFWS_OP_IMG,
+                             { MFWS_IN_GGGG, 0 }, { &rt_rg, NULL }, 1 }, { s_rg } },
       { "RRRR r8 replace", { 180, 300, 244, 364, { { 0, 0, TW, TH }, { 0 } }, { 1, .5f, .25f, 1 }, MFWS_OP_IMG,
                              { MFWS_IN_RRRR, 0 }, { &rt_r8, NULL }, 0 }, { s_r8 } },
       { "CIR", { 260, 300, 324, 364, { { -1, -1, 1, 1 }, { 0 } }, { 0, 0, 1, 1 }, MFWS_OP_IMG,
@@ -3002,6 +3274,8 @@ main(int argc, char **argv)
          g_fail++;
       }
       test_clearfold_synctrack(conn, &off);
+      test_mip_levels(conn, &off);
+      test_scanout_copy(conn, &off);
       if (argc == 3) {
          struct mf_perf_counters c;
          mf_perf_take_reset(&c);
@@ -3013,6 +3287,7 @@ main(int argc, char **argv)
          } else return 2;
       }
       if (short_draws(conn, 0)) return 1;
+      if (large_uploads(conn, &off)) return 1;
       printf(g_fail ? "FAILED\n" : "PASSED (offline: compile + encode)\n");
       return g_fail ? 1 : 0;
    }

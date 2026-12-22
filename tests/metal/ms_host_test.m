@@ -1,4 +1,4 @@
-// Host test of 2q (4x multisampling): 4x textures are made (type 2DMultisample, sample count 4,
+// Host test of 4x multisampling: 4x textures are made (type 2DMultisample, sample count 4,
 // the samples as V3D's tile buffer stores them: rows of 2 x width pixels, 2 x height rows), other
 // sample counts, multisample arrays, mipmapped and 32-bit float 4x textures are refused; the default
 // sample positions are this Mac's GPU's; CPU access and copies Metal has no such thing for are

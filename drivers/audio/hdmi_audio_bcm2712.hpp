@@ -16,8 +16,12 @@ void reconnect_sink(uint32_t port, const uint8_t *edid, size_t length) noexcept;
 void register_device() noexcept;
 
 bool prepare() noexcept;
+void set_wrap_callback(void (*cb)(void *, uint64_t) noexcept, void *ctx) noexcept;
+bool irq_active() noexcept;
 bool start(uint32_t rate_hz) noexcept;
+// stop requires a settled packet. The engine asks only whether transport stopped.
 bool stop() noexcept;
+bool stop_transport() noexcept;
 bool link_ok() noexcept;
 bool link_clock_unchanged() noexcept;
 bool dma_frame(uint32_t &frame) noexcept;

@@ -1,7 +1,7 @@
 // QEMU virt test for the production entry, using a local return context.
 // Enter each slot with known values and verify the C handler's edits.
 .global el2_main, el2_secondary_main
-.global el2_handle_sync, el2_handle_irq, el2_handle_unhandled
+.global el2_handle_sync, el2_handle_unhandled
 .global test_entry
 .bss
 .balign 16
@@ -50,7 +50,6 @@ el2_secondary_main:
     .endr
 .endm
     exercise 8
-    exercise 9
     adr x0, marker
     mov x1, #42
     str x1, [x0]

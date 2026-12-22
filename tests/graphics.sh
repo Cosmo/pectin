@@ -7,7 +7,7 @@ tests="$root/build/tests/graphics"
 mkdir -p "$tests/out/test"
 cd "$tests"
 python3 -B "$root/tests/graphics/test_shaders.py"
-for name in packets geometry texture_access transfer integral display damage draw pixels blend fragment_inputs blit layers resources raster arguments desktop diagnostics; do
+for name in packets geometry texture_access transfer integral display damage draw pixels blend fragment_inputs blit layers resources raster arguments desktop heap_cache diagnostics; do
     xcrun clang -std=c11 -O2 -Wall -Werror -fsanitize=undefined,address \
         -I"$out/generated" -I"$root/graphics/metal" -I"$root/graphics/metal/freestanding" \
         -I"$out/../mesa/src" -I"$out/mesa-build/src/broadcom/cle" "$root/tests/graphics/test_$name.c" -o "$name"
@@ -33,7 +33,7 @@ xcrun clang $CFLAGS -I"$root/tests/graphics" -c "$root/tests/graphics/command_de
 xcrun ar rcs libdiagnostics.a validation.o decoder.o clif.o dump42.o dump71.o
 
 # Exercise internal pass and cache operations with an offline GPU.
-for name in mip_cache depth_stencil; do
+for name in mip_cache depth_stencil queue; do
     xcrun clang $CFLAGS -Wl,-dead_strip -fsanitize=address,undefined -fno-sanitize-recover=all \
         "$root/tests/graphics/test_$name.c" -o "$name" "$out/lib/libair2nir.a" \
         "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
@@ -47,14 +47,22 @@ xcrun clang $CFLAGS -I"$llvm_inc" -Wl,-dead_strip "$root/tests/graphics/test_uno
     -o unordered "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
 ./unordered
 
-# Assemble a synthetic AIR module with the same LLVM used by the driver.
-"$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/clip.ll" -o clip.bc
+# Assemble synthetic AIR modules with the same LLVM used by the driver.
 read -ra llvm_libs < "$out/llvm-static.libs"
-# This host-only executable links the local LLVM archives.
-xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip "$root/tests/graphics/test_clip.c" -o clip \
-    "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
-    "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
-./clip
+rm -rf config-cache
+for name in clip config; do
+    "$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/$name.ll" -o "$name.bc"
+    # This host-only executable links the local LLVM archives.
+    xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip "$root/tests/graphics/test_$name.c" -o "$name" \
+        "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
+        "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
+    "./$name"
+done
+for check in thread address,undefined; do
+    xcrun clang -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize="$check" -fno-sanitize-recover=all \
+        -I"$ROOT/compositor" "$root/tests/graphics/test_stream.c" "$ROOT/compositor/stream.c" -o stream
+    TSAN_OPTIONS=halt_on_error=1 ./stream
+done
 
 for name in register_intervals byte_dot v3d71_cl mfws; do
     xcrun clang $CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=all "$root/tests/graphics/test_$name.c" -o "$name" \

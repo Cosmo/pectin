@@ -9,8 +9,8 @@
  *   - Line-rate RP1 AXI pipelining (GEM_AMP = 0x00010808: ar2r=8, aw2w=8, aw2b_fill=1)
  *   - IEEE 802.3x PAUSE hardware flow control + 16-beat AXI bursts + full packet SRAM
  *   - BCM54213PE RGMII-ID PHY MDIO management (1000/100/10 Mbps Full/Half Duplex)
- *   - Adaptive ultra-low-latency NAPI RX/TX batching (up to 128 chained mbufs/call via
- *     ifnet_input_extended) + full BSD ifnet (en0), BPF (tcpdump), & SIOCGIFMEDIA support
+ *   - Interrupt-driven RX/TX (up to 128 chained mbufs per ifnet_input_extended call), XNU
+ *     input polling under load, full BSD ifnet (en0), BPF (tcpdump) & SIOCGIFMEDIA support
  */
 
 #include "eth_rp1_macb.hpp"
@@ -19,6 +19,7 @@
 #include "queue_memory.hpp"
 #include "boot_device.hpp"
 #include "rp1.hpp"
+#include "rp1_msi.hpp"
 #include "platform.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -33,7 +34,7 @@ inline constexpr uint32_t kRxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached 
 inline constexpr uint32_t kTxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached ml_io_map ring) */
 inline constexpr uint32_t kRxBufSize     = 2048u;
 inline constexpr uint32_t kRxBufOffset   = 2u;   /* 2-byte RBOF -> 4-byte aligned IP header */
-inline constexpr uint32_t kNapiBatchMax  = 128u;
+inline constexpr uint32_t kRxBatchMax    = 128u;
 inline constexpr uint32_t kTxMaxSegs     = 24u;
 
 /* Cadence GEM register offsets */
@@ -45,7 +46,17 @@ inline constexpr uint32_t kRegDmacfg     = 0x0010u; /* DMA Config */
 inline constexpr uint32_t kRegTsr        = 0x0014u; /* Transmit Status */
 inline constexpr uint32_t kRegRsr        = 0x0020u; /* Receive Status */
 inline constexpr uint32_t kRegIsr        = 0x0024u; /* Interrupt Status */
+inline constexpr uint32_t kRegIer        = 0x0028u; /* Interrupt Enable */
 inline constexpr uint32_t kRegIdr        = 0x002Cu; /* Interrupt Disable */
+inline constexpr uint32_t kRegImr        = 0x0030u; /* Interrupt Mask (1 = disabled) */
+/* Queue 0 ISR bits: receive complete, RX/TX used bit read, transmit complete, RX overrun. */
+inline constexpr uint32_t kIsrRcomp      = 1u << 1;
+inline constexpr uint32_t kIsrRxubr      = 1u << 2;
+inline constexpr uint32_t kIsrTxubr      = 1u << 3;
+inline constexpr uint32_t kIsrTcomp      = 1u << 7;
+inline constexpr uint32_t kIsrRovr       = 1u << 10;
+inline constexpr uint32_t kRxIrqs        = kIsrRcomp | kIsrRxubr | kIsrRovr;
+inline constexpr uint32_t kTxIrqs        = kIsrTcomp | kIsrTxubr;
 
 inline constexpr uint32_t kRegAmp        = 0x0054u; /* AXI Max Pipeline */
 inline constexpr uint32_t kRegHrb        = 0x0080u; /* Multicast Hash Bottom */
@@ -146,6 +157,7 @@ inline constexpr uint32_t kNcrMpe        = (1u << 4);
 inline constexpr uint32_t kNcrClrstat    = (1u << 5);
 inline constexpr uint32_t kNcrTstart     = (1u << 9);
 inline constexpr uint32_t kNcrThalt      = (1u << 10);
+inline constexpr uint32_t kTsrTgo        = (1u << 3);  /* a frame is being transmitted */
 
 /* DMACFG bits */
 inline constexpr uint32_t kDmacfgFbldo16 = 16u;
@@ -200,6 +212,14 @@ struct DriverState {
     uint8_t *tx_lin_va;
 
     bool tx_lin_busy;      /* tx_lin holds a frame the GEM has not finished sending */
+    mbuf_t tx_held;        /* dequeued frame the ring had no room for; the start thread owns it */
+    bool tx_stalled;       /* the start callback stopped on a full ring (tx_lock) */
+    bool tx_kick_pending;  /* TSTART was written while TGO was set and may be lost (tx_lock) */
+    IOSimpleLock *irq_lock;
+    IOLock *rx_lock;       /* one reader of the receive ring at a time */
+    bool rx_polled;        /* XNU polls the receive ring and its interrupts stay off (rx_lock) */
+    bool irq_pending;      /* the GEM interrupted since the worker last armed it (irq_lock) */
+    uint64_t irqs;
     uint64_t dma_hi_mask;  /* 0x10_0000_0000ULL (64 GiB hole-free RC_BAR4) */
     uint64_t rp1_bar1_pa;  /* Live RP1 BAR1 CPU physical base (0x1c_0000_0000 or 0x1f_0000_0000) */
 
@@ -217,7 +237,6 @@ struct DriverState {
     bool promisc;
     bool running;
     bool online;
-    volatile uint64_t last_activity_us;
 
     uint64_t rx_packets;
     uint64_t tx_packets;
@@ -588,7 +607,7 @@ void log_stats_if_due(uint64_t now) noexcept {
 }
 
 /* =========================================================================
- * RX & TX Ring Allocation, Arming, Zero-Copy Reclaim, and NAPI Processing
+ * RX & TX Ring Allocation, Arming, Zero-Copy Reclaim and Delivery
  * ========================================================================= */
 mbuf_t alloc_rx_mbuf(uint64_t *out_pa) noexcept {
     mbuf_t m = nullptr;
@@ -616,9 +635,13 @@ void arm_rx_desc(uint32_t idx, uint64_t dma_pa) noexcept {
     RxRing::receive(g_drv->rx_ring, idx, dma_pa, platform::dsb_st);
 }
 
+// Descriptor rings and the parked page are write-combined, the only CPU mapping
+// of each, as Apple allocates uncached DMA memory. The linear copy stays cached.
 struct RingMemory {
-    IOBufferMemoryDescriptor *allocate() const {
-        return kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, kHostPageSize, kHostPageSize);
+    IOBufferMemoryDescriptor *allocate(bool uncached) const {
+        constexpr IOOptionBits write_combine = 0x400;  // kIOMapWriteCombineCache
+        return kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut | (uncached ? write_combine : 0),
+                                                        kHostPageSize, kHostPageSize);
     }
 
     void *prepare(IOBufferMemoryDescriptor *buffer, uint64_t &physical, bool uncached) const {
@@ -629,11 +652,8 @@ struct RingMemory {
         if (!address || bytes < kHostPageSize) return nullptr;
         physical = address;
         auto *cpu = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(buffer);
-        if (!cpu || !uncached) return cpu;
-        // Flush the original cache lines before DMA sees the uncached alias.
-        mem_zero(cpu, kHostPageSize);
-        cpu_cache_clean_inv(cpu, kHostPageSize);
-        return reinterpret_cast<void *>(kpi_ml_io_map(address, kHostPageSize));
+        if (cpu && uncached) mem_zero(cpu, kHostPageSize);
+        return cpu;
     }
 };
 
@@ -682,13 +702,31 @@ bool init_rings() noexcept {
     return true;
 }
 
-/* Reclaim all hardware-completed TX descriptors (caller MUST hold tx_lock) */
+/* Once the transmitter stops after a TSTART it may have missed, start it again if frames are
+ * still queued past where it stopped (TBQP holds the descriptor it will read next). */
+void restart_tx_locked() noexcept {
+    auto &d = *g_drv;
+    if (!d.tx_kick_pending || (d.mmio.rd32(kRegTsr) & kTsrTgo)) return;
+    d.tx_kick_pending = false;
+    if (d.tx_head == d.tx_tail) return;
+    const uint32_t ring = uint32_t(to_rp1_dma(d.physical[gem::transmit]));
+    const uint32_t next = (d.mmio.rd32(gem::tx_base) - ring) / sizeof(gem::Descriptor);
+    if ((next & TxRing::mask) != d.tx_head) d.mmio.wr32(kRegNcr, d.mmio.rd32(kRegNcr) | kNcrTstart);
+}
+
+/* Reclaim all hardware-completed TX descriptors (caller MUST hold tx_lock). Room in the ring
+ * restarts a start callback that stopped on a full ring. */
 uint32_t reclaim_tx_locked() noexcept {
     platform::dsb_ld();
     const unsigned total = gem::retire<kTxRingSize>(
         g_drv->tx_ring, g_drv->tx_meta, g_drv->tx_tail, g_drv->tx_head, g_drv->tx_lin_busy,
         [](mbuf_t m) { kpi_mbuf_freem(m); });
     if (total) platform::dsb_st();
+    if (total && g_drv->tx_stalled && g_drv->ifp) {
+        g_drv->tx_stalled = false;
+        kpi_ifnet_start(g_drv->ifp);
+    }
+    restart_tx_locked();
     return total;
 }
 
@@ -742,23 +780,66 @@ struct InputBatch {
         return true;
     }
 
-    void submit() {
+    void check_status() {
         const auto status = driver.mmio.rd32(kRegRsr);
         if (status & 15) driver.mmio.wr32(kRegRsr, status & 15);
         if (status & 8)
             klog("[pectin:ethernet] RX HRESP error! RSR=0x%08x RBQP=0x%08x tail=%u\n",
                  status, driver.mmio.rd32(gem::rx_base), driver.rx_tail);
+    }
+
+    void submit() {
+        check_status();
         if (first) kpi_ifnet_input_extended(driver.ifp, first, last, &stats);
     }
 };
 
 uint32_t poll_rx_batch() noexcept {
     if (!g_drv->running || !g_drv->ifp) return 0;
+    platform::ScopedIoLock guard(g_drv->rx_lock);
+    if (g_drv->rx_polled) return 0;
     InputBatch batch{*g_drv};
-    auto count = gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, kNapiBatchMax,
+    auto count = gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, kRxBatchMax,
                                          kRxBufSize - kRxBufOffset, batch);
     batch.submit();
     return count;
+}
+
+// XNU's poller, once input polling is on: hand back up to max_count frames.
+void macb_input_poll(ifnet_t, uint32_t, uint32_t max_count, mbuf_t *first, mbuf_t *last,
+                     uint32_t *count, uint32_t *bytes) noexcept {
+    InputBatch batch{*g_drv};
+    if (g_drv->running && max_count) {
+        platform::ScopedIoLock guard(g_drv->rx_lock);
+        gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, max_count, kRxBufSize - kRxBufOffset, batch);
+        batch.check_status();
+    }
+    if (first) *first = batch.first;
+    if (last) *last = batch.last;
+    if (count) *count = batch.stats.packets_in;
+    if (bytes) *bytes = batch.stats.bytes_in;
+}
+
+void wake_worker(DriverState &d) noexcept;
+
+// XNU switches between interrupts and polling by the rate of receive wakeups, as for
+// IONetworkController::setInputPacketPollingEnable. Polling keeps receive interrupts off.
+errno_t macb_input_ctl(ifnet_t, uint32_t command, uint32_t length, void *argument) noexcept {
+    auto &d = *g_drv;
+    auto *params = static_cast<ifnet_model_params *>(argument);
+    if (length != sizeof(ifnet_model_params) || !params) return 22;   // EINVAL
+    if (command == kIfnetCtlGetInputModel) {
+        params->model = __atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE) ? kIfnetModelInputPollOn
+                                                                         : kIfnetModelInputPollOff;
+        return 0;
+    }
+    if (command != kIfnetCtlSetInputModel || params->model > kIfnetModelInputPollOn) return 22;
+    {
+        platform::ScopedIoLock guard(d.rx_lock);
+        __atomic_store_n(&d.rx_polled, params->model == kIfnetModelInputPollOn, __ATOMIC_RELEASE);
+    }
+    if (params->model == kIfnetModelInputPollOff) wake_worker(d);   // take the ring back
+    return 0;
 }
 
 struct OutputMapping {
@@ -773,8 +854,11 @@ struct OutputMapping {
     }
 };
 
-bool queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
+enum class Queued { sent, full, dropped };
+
+Queued queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     platform::ScopedIoLock guard(d.tx_lock);
+    if (!d.running) return Queued::dropped;
     const auto status = d.mmio.rd32(kRegTsr) & 255;
     if (status) d.mmio.wr32(kRegTsr, status);
     reclaim_tx_locked();
@@ -782,8 +866,10 @@ bool queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     OutputMapping mapping;
     const auto head = d.tx_head;
     if (!frame.gather(packet, mapping, TxRing::available(head, d.tx_tail), d.tx_lin_busy)) {
-        ++d.tx_drops;
-        return false;
+        if (!frame.count) return Queued::dropped;
+        // Completion restarts the start callback, as a full ring does in IONetworkInterface.
+        d.tx_stalled = true;
+        return Queued::full;
     }
     if (frame.linear) {
         kpi_mbuf_copydata(packet, 0, length, d.tx_lin_va);
@@ -794,45 +880,74 @@ bool queue_frame(DriverState &d, mbuf_t packet, unsigned length) noexcept {
     d.tx_meta[head] = {packet, uint16_t(frame.count), uint16_t(length), frame.linear};
     if (frame.linear) d.tx_lin_busy = true;
     d.tx_head = next;
+    // The GEM can ignore TSTART while it is still sending, as Linux's macb notes.
+    if (d.mmio.rd32(kRegTsr) & kTsrTgo) d.tx_kick_pending = true;
     d.mmio.wr32(kRegNcr, d.mmio.rd32(kRegNcr) | kNcrTstart);
     ++d.tx_packets;
-    d.last_activity_us = now_usec();
-    return true;
+    return Queued::sent;
 }
 
-errno_t macb_output(ifnet_t ifp, mbuf_t m) noexcept {
-    if (!m) return 0;
-    if (!g_drv || !g_drv->running) {
-        kpi_mbuf_freem(m);
-        return 0;
-    }
+// XNU's start callback runs on the interface's own thread, one call at a
+// time. Dequeue while the ring has room; a frame that does not fit waits
+// in tx_held until transmit completion calls ifnet_start again.
+void macb_start(ifnet_t ifp) noexcept {
+    if (!g_drv) return;
+    auto &d = *g_drv;
+    for (;;) {
+        mbuf_t m = d.tx_held;
+        d.tx_held = nullptr;
+        const bool fresh = !m;
+        if (fresh && kpi_ifnet_dequeue(ifp, &m)) return;
+        if (!m) return;
 
-    const size_t total_len = kpi_mbuf_pkthdr_len(m);
-    if (total_len < gem::header_bytes || total_len > gem::max_frame) {
-        kpi_mbuf_freem(m);
-        kpi_ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
-        return 0;
-    }
-
-    kpi_bpf_tap_out(ifp, kDltEn10mb, m, nullptr, 0u);
-
-    if (g_drv->tx_frame_logs < kFrameLogMax) {
-        uint8_t hdr[64];
-        const size_t hl = total_len < sizeof(hdr) ? total_len : sizeof(hdr);
-        if (kpi_mbuf_copydata(m, 0u, hl, hdr) == 0) {
-            log_frame("TX", ++g_drv->tx_frame_logs, hdr, static_cast<uint32_t>(hl),
-                      static_cast<uint32_t>(total_len));
+        const size_t total_len = kpi_mbuf_pkthdr_len(m);
+        if (!d.running || total_len < gem::header_bytes || total_len > gem::max_frame) {
+            kpi_mbuf_freem(m);
+            kpi_ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+            continue;
+        }
+        if (fresh) {
+            kpi_bpf_tap_out(ifp, kDltEn10mb, m, nullptr, 0u);
+            if (d.tx_frame_logs < kFrameLogMax) {
+                uint8_t hdr[64];
+                const size_t hl = total_len < sizeof(hdr) ? total_len : sizeof(hdr);
+                if (kpi_mbuf_copydata(m, 0u, hl, hdr) == 0)
+                    log_frame("TX", ++d.tx_frame_logs, hdr, static_cast<uint32_t>(hl),
+                              static_cast<uint32_t>(total_len));
+            }
+        }
+        switch (queue_frame(d, m, uint32_t(total_len))) {
+        case Queued::sent:
+            kpi_ifnet_stat_increment_out(ifp, 1u, total_len, 0u);
+            break;
+        case Queued::full:
+            d.tx_held = m;
+            return;
+        case Queued::dropped:
+            ++d.tx_drops;
+            kpi_mbuf_freem(m);
+            kpi_ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+            break;
         }
     }
-
-    if (!queue_frame(*g_drv, m, uint32_t(total_len))) {
-        kpi_mbuf_freem(m);
-        kpi_ifnet_stat_increment_out(ifp, 0, 0, 1);
-        return 55; // ENOBUFS
-    }
-    kpi_ifnet_stat_increment_out(ifp, 1u, total_len, 0u);
-    return 0;
 }
+
+} // namespace
+
+// Stop both DMA engines before the system powers off or restarts, so the
+// controller writes no frame into memory that macOS has handed back.
+void shutdown() noexcept {
+    if (!g_drv || !g_drv->online) return;
+    auto &d = *g_drv;
+    platform::ScopedIoLock guard(d.tx_lock);
+    d.running = false;
+    d.mmio.wr32(kRegNcr, kNcrMpe | kNcrThalt);
+    (void)platform::wait_us_until(2000, 10, [&] { return !(d.mmio.rd32(kRegTsr) & kTsrTgo); });
+    d.mmio.wr32(kRegNcr, kNcrMpe);
+    (void)d.mmio.rd32(kRegNcr);   // the write has reached RP1
+}
+
+namespace {
 
 void configure_interface(DriverState &d, ifnet_t interface) noexcept {
     const auto update = iface::changes(d.running, d.promisc, kpi_ifnet_flags(interface));
@@ -878,52 +993,113 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
 }
 
 /* =========================================================================
- * Adaptive Ultra-Low-Latency NAPI RX/TX Engine Thread
- *   - Active traffic window (5 ms): sub-10 us hot poll -> <0.25 ms RTT & 900+ Mbps
- *   - Idle window: 1 ms sleep -> <0.1% CPU utilization
+ * Interrupt-driven RX/TX, as Apple's Ethernet drivers run
+ *   The handler masks the GEM and wakes the worker. The worker drains both rings with the
+ *   GEM masked, then unmasks it and sleeps until the next interrupt or link check.
  * ========================================================================= */
-void napi_worker_thread(void *) {
+void eth_interrupt(OSObject *, void *, IOService *, int) noexcept {
+    auto &d = *g_drv;
+    d.mmio.wr32(kRegIdr, kRxIrqs | kTxIrqs);
+    (void)d.mmio.rd32(kRegImr);   // the GEM drops its level request before RP1 re-arms the line
+    rp1::msi::acknowledge(rp1::msi::eth);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = true;
+    ++d.irqs;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
+}
+
+bool route_interrupt(DriverState &d) noexcept {
+    if (!bootdev::ethernet_interrupt() || !rp1::msi::prepare(rp1::base())) return false;
+    if (!d.irq_lock) d.irq_lock = kpi_IOSimpleLockAlloc();
+    auto *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/rp1-msi");
+    auto *nub = entry ? static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService")) : nullptr;
+    if (!d.irq_lock || !nub) {
+        if (entry) kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    constexpr int vector = rp1::msi::ethVector;
+    d.mmio.wr32(kRegIdr, 0xFFFFFFFFu);
+    if (kpi_IOService_registerInterrupt(nub, vector, reinterpret_cast<OSObject *>(nub), eth_interrupt, nullptr)) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    if (kpi_IOService_enableInterrupt(nub, vector) ||
+        !rp1::msi::route(rp1::msi::eth, vector, rp1::msi::Trigger::level)) {
+        kpi_IOService_disableInterrupt(nub, vector);
+        kpi_IOService_unregisterInterrupt(nub, vector);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    return true;   // the interrupt keeps its reference to the nub
+}
+
+void wake_worker(DriverState &d) noexcept {
+    if (!d.irq_lock) return;
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = true;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
+}
+
+bool rings_have_work(const DriverState &d) noexcept {
+    platform::dsb_ld();
+    const bool rx = !__atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE);
+    return (rx && (d.rx_ring[d.rx_tail].low & gem::rx_owned)) ||
+           (d.tx_tail != d.tx_head && (d.tx_ring[d.tx_tail].status & gem::tx_owned));
+}
+
+// Unmask the GEM and sleep until it interrupts or until_us passes. Returns masked again.
+void wait_for_interrupt(DriverState &d, uint64_t until_us) noexcept {
+    constexpr uint32_t irqs = kRxIrqs | kTxIrqs;
+    const uint32_t armed = __atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE) ? kTxIrqs : irqs;
+    bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = false;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    d.mmio.wr32(kRegIer, armed);
+    if (!rings_have_work(d)) {
+        const uint64_t now = now_usec();
+        uint64_t deadline = 0;
+        kpi_nanoseconds_to_absolutetime((until_us > now ? until_us - now : 1) * 1000ULL, &deadline);
+        uint64_t start = 0;
+        kpi_clock_get_uptime(&start);
+        int wait = kThreadAwakened;
+        prev = kpi_ml_set_interrupts_enabled(false);
+        kpi_IOSimpleLockLock(d.irq_lock);
+        if (!d.irq_pending) wait = kpi_assert_wait_deadline(&d.irq_pending, kThreadUnint, start + deadline);
+        kpi_IOSimpleLockUnlock(d.irq_lock);
+        kpi_ml_set_interrupts_enabled(prev);
+        if (wait == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    }
+    d.mmio.wr32(kRegIdr, irqs);
+}
+
+void interrupt_worker_thread(void *) {
+    auto &d = *g_drv;
     uint64_t last_phy_us = now_usec();
     for (;;) {
+        const uint32_t status = d.mmio.rd32(kRegIsr);
+        if (status) d.mmio.wr32(kRegIsr, status);
         const uint32_t rx_n = poll_rx_batch();
-
         uint32_t tx_n = 0u;
-        if (g_drv->tx_tail != g_drv->tx_head) {
-            kpi_IOLockLock(g_drv->tx_lock);
+        if (d.tx_tail != d.tx_head) {
+            kpi_IOLockLock(d.tx_lock);
             tx_n = reclaim_tx_locked();
-            kpi_IOLockUnlock(g_drv->tx_lock);
+            kpi_IOLockUnlock(d.tx_lock);
         }
-
         const uint64_t now = now_usec();
-        if (rx_n > 0u || tx_n > 0u) {
-            g_drv->last_activity_us = now;
-            if (rx_n >= kNapiBatchMax) {
-                /* Saturated Gigabit stream: immediately drain next batch! */
-                continue;
-            }
-            __asm__ volatile("yield");
-            continue;
-        }
-
-        /* Monitor BCM54213PE PHY link state: every 2 s with link, every 500 ms while waiting for it */
-        if (now - last_phy_us >= (g_drv->link_up ? 2000000ULL : 500000ULL)) {
+        const uint64_t phy_period = d.link_up ? 2000000ULL : 500000ULL;
+        if (now - last_phy_us >= phy_period) {
             last_phy_us = now;
             poll_phy_link(true);
         }
         log_stats_if_due(now);
-
-        /* 3-tier adaptive NAPI polling:
-         *   0..500 us after packet  -> yield-poll (sub-100 us RTT, 940 Mbps line-rate!)
-         *   500 us..10 ms           -> 5 us pause (keeps interactive flows snappy)
-         *   > 10 ms idle            -> 1 ms IOSleep (<0.1% idle CPU) */
-        const uint64_t idle_us = now - g_drv->last_activity_us;
-        if (idle_us < 500ULL) {
-            __asm__ volatile("yield");
-        } else if (idle_us < 10000ULL) {
-            udelay(5u);
-        } else {
-            kpi_IOSleep(1u);
-        }
+        if (rx_n || tx_n) continue;   // keep draining with the GEM masked
+        wait_for_interrupt(d, last_phy_us + phy_period);
     }
 }
 
@@ -937,7 +1113,12 @@ bool is_gem_module(uint32_t mid) noexcept {
 bool publish_interface(DriverState &d) noexcept {
     static constexpr char identifier[] = "rp1-gem-en0";
     static constexpr uint8_t broadcast[] = {255, 255, 255, 255, 255, 255};
-    ifnet_init_params network{};
+    ifnet_init_eparams network{};
+    network.ver = kIfnetInitVersion2;
+    network.len = sizeof network;
+    network.flags = kIfnetInitInputPoll;
+    network.input_poll = macb_input_poll;
+    network.input_ctl = macb_input_ctl;
     network.name = "en";
     network.uniqueid = identifier;
     network.uniqueid_len = sizeof identifier - 1;
@@ -945,7 +1126,7 @@ bool publish_interface(DriverState &d) noexcept {
     network.family = kIfnetFamilyEther;
     network.softc = &d;
     network.ioctl = macb_ioctl;
-    network.output = macb_output;
+    network.start = macb_start;
     network.framer = kpi_ether_frameout;
     network.demux = kpi_ether_demux;
     network.check_multi = kpi_ether_check_multi;
@@ -953,9 +1134,9 @@ bool publish_interface(DriverState &d) noexcept {
     network.del_proto = kpi_ether_del_proto;
     network.broadcast_len = sizeof broadcast;
     network.broadcast_addr = broadcast;
-    const auto allocated = kpi_ifnet_allocate(&network, &d.ifp);
+    const auto allocated = kpi_ifnet_allocate_extended(&network, &d.ifp);
     if (allocated || !d.ifp) {
-        klog("[pectin:ethernet] ifnet_allocate(en0) failed: err=%d\n", allocated);
+        klog("[pectin:ethernet] ifnet_allocate_extended(en0) failed: err=%d\n", allocated);
         return false;
     }
 
@@ -1075,7 +1256,8 @@ bool register_ethernet() noexcept {
 
     g_drv->tx_lock = kpi_IOLockAlloc();
     g_drv->mdio_lock = kpi_IOLockAlloc();
-    if (!g_drv->tx_lock || !g_drv->mdio_lock) return false;
+    g_drv->rx_lock = kpi_IOLockAlloc();
+    if (!g_drv->tx_lock || !g_drv->mdio_lock || !g_drv->rx_lock) return false;
 
     /* Route ALL RP1 64-bit DMA through 0x10_0000_0000 (bcm2712-rpi-5-b.dts inbound RP1 1x->PCIe 1x
      * -> RC_BAR4 64 GiB @ 0x10_0000_0000 -> Host 0x0), eliminating the 0x80000000..0xBFFFFFFF hole! */
@@ -1133,15 +1315,15 @@ bool register_ethernet() noexcept {
     g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
 
     /* Configure GEM_NCFGR for 1000FD until the PHY reports the real result. Autoneg was just
-     * restarted in phy_configure(), so the link is normally still down here; the NAPI thread
+     * restarted in phy_configure(), so the link is normally still down here; the worker
      * polls BMSR every 500 ms, reprograms NCFGR to the negotiated speed and posts KEV_DL_LINK_ON. */
     g_drv->mtu = 1500u;
     g_drv->speed_mbps = 1000u;
     g_drv->full_duplex = true;
     apply_mac_link_config(1000u, true, false);
     {
-        /* Non-blocking initial PHY poll; 1000BASE-T autoneg takes ~2-3 s and the NAPI
-         * background thread already polls BMSR every 500 ms and posts KEV_DL_LINK_ON. */
+        /* Non-blocking initial PHY poll; 1000BASE-T autoneg takes ~2-3 s and the
+         * worker checks BMSR every 500 ms and posts KEV_DL_LINK_ON. */
         if (g_drv->phy_ok) (void)poll_phy_link(false);
         const int bmsr = mdio_read(g_phy_addr, kMiiBmsr);
         klog("[pectin:ethernet] async autoneg started: BMSR=0x%04x an_done=%u link=%s %u Mbps %s\n",
@@ -1150,17 +1332,24 @@ bool register_ethernet() noexcept {
              g_drv->full_duplex ? "FD" : "HD");
     }
 
+    // Every Pi 5 family tree wires the GEM interrupt; without it en0 does not appear.
+    if (!route_interrupt(*g_drv)) {
+        klog("[pectin:ethernet] interrupt not routed, Ethernet stays off\n");
+        return false;
+    }
     if (!publish_interface(*g_drv)) return false;
 
-    /* Enable GEM RX + TX hardware engines & launch adaptive ultra-low-latency NAPI thread! */
+    /* Enable the GEM RX + TX engines and start the interrupt worker */
     g_drv->running = true;
     g_drv->mmio.wr32(kRegNcr, kNcrMpe | kNcrRe | kNcrTe);
     g_drv->online = true;
-    g_drv->last_activity_us = now_usec();
-    g_drv->last_stats_us = g_drv->last_activity_us;
+    g_drv->last_stats_us = now_usec();
     update_timesync_link(g_drv->link_up, g_drv->speed_mbps);
     if (g_drv->link_up) post_link_event(true);
-    kpi_IOCreateThread(napi_worker_thread, nullptr);
+    if (!kpi_IOCreateThread(interrupt_worker_thread, nullptr)) {
+        klog("[pectin:ethernet] worker thread failed to start\n");
+        return false;
+    }
 
     klog("[pectin:ethernet] ONLINE! en0 (RP1 Cadence GEM 64-bit DMA, %u/%u uncached rings, HW CSUM, AMP=0x10808) "
          "link=%s %uMbps %s phy=%s\n",

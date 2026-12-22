@@ -74,11 +74,17 @@ struct StationEndpoint {
     IOSkywalkPacket *tx_ring[kTxRingSize];
     unsigned tx_head;
     unsigned tx_tail;
+    void (*wake_worker)(void *) noexcept;
+    void *wake_context;
+
+    void wake() const noexcept {
+        if (wake_worker) wake_worker(wake_context);
+    }
 };
 
 bool start_mac80211_service(StationEndpoint &station) noexcept;
 bool publish_mac80211_availability(bool available) noexcept;
-void service_mac80211_scan(StationEndpoint &station) noexcept;
+void service_mac80211_scan(StationEndpoint &station, sdio::Dat1Interrupt *dat1 = nullptr) noexcept;
 void stop_mac80211_requests(StationEndpoint &station) noexcept;
 bool start_native_station(bool is_d0, const MmioRegion &firmware, const FirmwareDescriptor &descriptor,
                           bool (*identify)(sdio::Bcm2712Host &, Backplane &, WlanCores &, bool) noexcept) noexcept;

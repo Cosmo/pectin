@@ -8,8 +8,8 @@ OBJ=${1:?usage: run_nvstore_tests.sh <kext build dir, e.g. build/output/work/obj
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
     -I "$SRC/../drivers/storage/sdhci" -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" \
-    -I "$SRC/../drivers/ethernet" -I "$OBJ" \
-    "$H/nvstore_host_test.cpp" "$SRC/../kernel/runtime/nvstore_ean.cpp" -o "$W/nvtest" || exit 1
+    -I "$SRC/../drivers/ethernet" -I "$SRC/../drivers/display" -I "$OBJ" \
+    "$H/nvstore_host_test.cpp" "$SRC/../kernel/runtime/keystore_identity.cpp" "$SRC/../kernel/runtime/nvstore_ean.cpp" -o "$W/nvtest" || exit 1
 python3 -B - "$H" "$W" <<'PYEOF' || exit 1
 from pathlib import Path
 import struct
@@ -54,8 +54,8 @@ chk() { if echo "$2" | grep -qE "$3"; then echo "PASS $1"; else echo "FAIL $1"; 
 cp disk.img t.img
 o=$($T t.img read:xrtC save:3:41 save:3:42 2>&1); chk "fresh store, two saves" "$o" "READ xrtC: absent"
 o=$($T t.img read:xrtC read:xrtP 2>&1); chk "reboot keeps xrtC" "$o" "READ xrtC: rc=0 size=12288 fill=0x42"
-e1=$(echo "$o" | sed -n "s/^entropy.*=//p")
-o=$($T t.img 2>&1); chk "xART key stable across boots" "$o" "$e1"
+u1=$(echo "$o" | sed -n "s/^uid.*=//p")
+o=$($T t.img 2>&1); chk "UID0 key stable across boots" "$o" "$u1"
 for n in 1 2 3; do cp t.img c.img; CRASH_AT_WRITE=$n $T c.img save:3:43 >/dev/null 2>&1
   o=$($T c.img read:xrtC read:xrtP 2>&1); chk "power loss at write $n -> consistent" "$o" "READ xrtC: rc=0 size=12288 fill=0x4[23]"; done
 cp t.img c.img; for n in 1 2 3 4 5 6; do CRASH_AT_WRITE=$n $T c.img save:2:5$n >/dev/null 2>&1; done
@@ -63,9 +63,18 @@ o=$($T c.img read:xrtC 2>&1); chk "6 successive power losses -> still loads" "$o
 cp t.img c.img; o=$(FAIL_AT_WRITE=1 $T c.img save:3:45 read:xrtC 2>&1); chk "I/O error -> caller gets error, RAM unchanged" "$o" "write P=e00002ca.*|READ xrtC: rc=0 size=12288 fill=0x42"
 o=$($T c.img read:xrtC 2>&1); chk "after I/O error disk still has last commit" "$o" "fill=0x42"
 o=$(MAC=dc:a6:32:00:00:01 $T t.img read:xrtC save:1:44 2>&1); chk "other board -> volatile, disk untouched" "$o" "VOLATILE.*different board"
+o=$(SERIAL=1000000011223344 $T t.img read:xrtC save:1:44 2>&1); chk "other serial -> volatile, disk untouched" "$o" "VOLATILE.*different board"
+OTP=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+o=$(OTP_KEY=$OTP $T t.img read:xrtC save:1:44 2>&1); chk "OTP tier change -> volatile, disk untouched" "$o" "VOLATILE.*different board"
 o=$($T t.img read:xrtC 2>&1); chk "original board still reads its keys" "$o" "fill=0x42"
 cp t.img c.img; BA_pectin_nv_rebind=1 MAC=dc:a6:32:00:00:01 $T c.img save:2:44 >/dev/null 2>&1
 o=$(MAC=dc:a6:32:00:00:01 $T c.img read:xrtC 2>&1); chk "rebind adopts the new board" "$o" "PERSISTENT.*|fill=0x44"
+cp t.img c.img; BA_pectin_nv_rebind=1 OTP_KEY=$OTP $T c.img save:2:46 >/dev/null 2>&1
+o=$(OTP_KEY=$OTP $T c.img read:xrtC 2>&1); chk "rebind adopts OTP key tier" "$o" "source=board-otp"
+chk "OTP key tier persists data" "$o" "fill=0x46"
+cp disk.img c.img; printf 'MALUMNV1' | dd of=c.img bs=1 seek=$((40 * 512)) conv=notrunc 2>/dev/null
+o=$($T c.img save:1:48 2>&1); chk "legacy MALUMNV1 partition resets cleanly" "$o" "empty store.*first use"
+o=$($T c.img read:xrtC 2>&1); chk "re-initialized PECTNV01 store persists" "$o" "fill=0x48"
 o=$(BA_pectin_nv_wait=5 NO_DISK=1 $T t.img read:xrtC save:1:47 read:xrtC 2>&1); chk "no drive -> volatile after timeout" "$o" "VOLATILE.*in time"
 o=$(BA_pectin_nv=0 $T t.img 2>&1); chk "pectin_nv=0 -> volatile" "$o" "VOLATILE.*pectin_nv=0"
 cp t.img c.img; printf 'Z' | dd of=c.img bs=1 seek=$(( (40 + (2+72)*8) * 512 + 100 )) conv=notrunc 2>/dev/null
@@ -90,7 +99,14 @@ reject "DT boot UUID overrides rd" disk.img "device tree overrides" DT_BOOT_UUID
 reject "ambiguous BSD match rejected" disk.img "ambiguous startup media" DUPLICATE_MEDIA=1
 reject "ambiguous topology rejected" disk.img "ambiguous provider chain" AMBIGUOUS_PARENT=1
 reject "non-GPT provider rejected" disk.img "unexpected or ambiguous provider" BAD_PROVIDER_CHAIN=1
-reject "Apple USB storage cannot claim the keystore" disk.img "no live startup storage provider" STARTUP_BUS=USB
+cp disk.img usb.img
+o=$(STARTUP_BUS=USB BOOTED_FROM_USB=1 NO_DISK=1 ROOT_PARTUUID=01234567-89ab-cdef-0123-456789abcdef BA_rd= "$T" usb.img save:1:59 2>&1)
+chk "Apple USB storage holds the keystore" "$o" "to USB attachment"
+chk "USB store mode" "$o" "store mode: PERSISTENT"
+o=$(STARTUP_BUS=USB BOOTED_FROM_USB=1 NO_DISK=1 ROOT_PARTUUID=01234567-89ab-cdef-0123-456789abcdef BA_rd= "$T" usb.img read:xrtC 2>&1)
+chk "USB persistent after reboot" "$o" "fill=0x59"
+reject "USB boot without the probe stays volatile" disk.img "in time" STARTUP_BUS=USB NO_DISK=1 BA_pectin_nv_wait=5
+reject "detached Apple USB storage rejected" disk.img "no live startup storage provider" STARTUP_BUS=USB DETACHED_PROVIDER=1
 reject "detached provider rejected" disk.img "no live startup storage provider" DETACHED_PROVIDER=1
 reject "late provider rejected" disk.img "no live startup storage provider" LATE_PROVIDER=1
 reject "invalid IOMedia UUID rejected" disk.img "valid GPT UUID" MEDIA_UUID=invalid

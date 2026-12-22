@@ -10,8 +10,8 @@ OBJ=${1:?usage: run_bootdev_tests.sh <kext build dir> <bcm2712-rpi-5-b.dtb>}
 DTB=${2:?usage: run_bootdev_tests.sh <kext build dir> <bcm2712-rpi-5-b.dtb>}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
-    -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" \
-    -I "$SRC/../drivers/wifi" -I "$SRC/../drivers/video" -I "$SRC/../drivers/ethernet" -I "$OBJ" \
+    -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" -I "$SRC/../drivers/usb" \
+    -I "$SRC/../drivers/audio" -I "$SRC/../drivers/wifi" -I "$SRC/../drivers/video" -I "$SRC/../drivers/ethernet" -I "$OBJ" \
     "$H/bootdev_host_test.cpp" "$SRC/../drivers/storage/boot_device.cpp" -o "$W/bdtest" || exit 1
 dtc -q -I dtb -O dts -o "$W/base.dts" "$DTB" || exit 1
 ROOT=d783299b-efe0-43b3-a507-b8c17eda6147
@@ -52,6 +52,14 @@ o=$($T sd-rec.dtb sd:1:$ROOT sd:1:$OTHER sd:0:$ROOT 2>&1)
 chk "recorded APFS card early" "$o" "sd:1:$ROOT -> EARLY"
 chk "other APFS card deferred" "$o" "sd:1:$OTHER -> DEFERRED"
 chk "non-APFS partition with matching GUID deferred" "$o" "sd:0:$ROOT -> DEFERRED"
+chk "RTC charging off by default" "$o" "rtc charge 0 uV"
+cp sd-norec.dtb charge.dtb
+fdtput -t i charge.dtb /soc@107c000000/rpi_rtc trickle-charge-microvolt 3000000
+o=$($T charge.dtb 2>&1)
+chk "RTC charging from dtparam=rtc_bbat_vchg" "$o" "rtc charge 3000000 uV"
+fdtput -t s charge.dtb /soc@107c000000/rpi_rtc compatible other
+o=$($T charge.dtb 2>&1)
+nchk "RTC charging needs the rpi_rtc node" "$o" "rtc charge"
 o=$($T usb-norec.dtb sd:1:- 2>&1)
 chk "no record: legacy rd= kept" "$o" "no startup partition recorded, using rd="
 nchk "no record: no root-matching" "$o" "root-matching ="

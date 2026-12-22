@@ -1,4 +1,4 @@
-// Host test of 2r2 (layered rendering): render passes with renderTargetArrayLength above 1 pass
+// Host test of layered rendering: render passes with renderTargetArrayLength above 1 pass
 // the plug-in's checks for 2D array, cube and 3D attachments whose slices cover the layers (they
 // reach the V3D back end, which is not there on this Mac), and are refused where the slices run
 // out and for a plain 2D texture. Pipelines writing and reading [[render_target_array_index]] are

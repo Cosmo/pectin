@@ -60,10 +60,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
  * running passes are not held up by it */
 static pthread_mutex_t g_front_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mf_iokit g_kio;
-/* the IOKit backend the device submits through: g_kio (mfcs_init), or the caller's
- * (mfcs_init_backend with mf_iokit_ops); NULL for other backends. Its last_kr / last_job_us
- * describe the last submit (2z6: errors used to print g_kio's, which mfcs_init_backend never
- * touches, so a failed submit in test_mfcs --hw read "kr 0x0"). */
+/* Read errors and timings from the active IOKit backend, which may be supplied by the caller. */
 static struct mf_iokit *g_kio_used;
 static void rp_drain_locked(void);
 static void rp_wait_handle_locked(uint32_t handle);
@@ -106,6 +103,12 @@ mfcs_set_shader_cache_dir(const char *dir)
    const int ok = g_ok && mf_device_set_shader_cache_dir(&g_dev, dir);
    pthread_mutex_unlock(&g_lock);
    return ok;
+}
+
+void
+mfcs_write_cache_behind(void)
+{
+   mf_shader_cache_write_behind();
 }
 
 int
@@ -180,7 +183,7 @@ static const struct fmt_desc k_formats[] = {
    { 125, F_RGBA32F, 16, 0, 1 },
    { 240, F_GBGR422, 2, 0, 0 }, { 241, F_BGRG422, 2, 0, 0 }, { 53, F_R32UI, 4, 0, 0 },
    { 252, F_D32F, 4, 0, 0 },   { 250, F_D16, 2, 0, 0 },
-   /* (at the end: variant keys hold the index) Geekbench's Path Tracer samples an RGBA8Uint sky */
+   /* Append formats here to keep indices in existing variant keys stable. */
    { 13, F_INT, 1, 0, 0, 1, 8, 0 },    { 14, F_INT, 1, 0, 0, 1, 8, 1 },
    { 23, F_INT, 2, 0, 0, 1, 16, 0 },   { 24, F_INT, 2, 0, 0, 1, 16, 1 },
    { 33, F_INT, 2, 0, 0, 2, 8, 0 },    { 34, F_INT, 2, 0, 0, 2, 8, 1 },
@@ -622,13 +625,8 @@ mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t tex_mask)
       p->exact_tex_mask = tex_mask;
 }
 
-/* Formats whose TMU result is not the exact value (2z8): RGB10A2 and the 16-bit floats return
- * as fp16 and filter in fp16. On the Pi (cand-2z4, hw-2z6pre2) the TMU gave RGB10A2's 2-bit
- * alpha 1/3 and 2/3 as fp16 0.33325 and 0.66650, so the mean of two texels of alpha 1 and 2 came
- * out 0.49988 and a mip level stored alpha 1 where Apple's GPU stores 2 (2.0x the tolerance two
- * levels down: a level is made from the one above); a 32-bit return did not change it (the
- * filtering is the format's). 8-bit formats are exact in fp16; 32-bit floats already take the
- * memory path when filtered. */
+/* The TMU filters RGB10A2 and 16-bit float textures at half precision even with
+ * a 32-bit result. Use the memory path when rounding would propagate through mip levels. */
 static bool
 tmu_inexact_format(const struct fmt_desc *f)
 {
@@ -662,7 +660,7 @@ struct lower_ctx {
    uint32_t tmu_forbidden_mask;       /* bit t = slot t must stay on raw memory (e.g. written in CS) */
    uint32_t max_units;                /* 0 = MF_MAX_DRAW_TEXTURES */
    unsigned tex_mem_base, tex_param_base;
-   /* render stages (2v): levels past 0 of texture slot t come from mip table slot
+   /* render stages: levels past 0 of texture slot t come from mip table slot
     * mip_slot_base + t of the parameter block (RP_MIP_TABLE); *mip_used gets its bit */
    uint32_t *mip_used;
    unsigned mip_slot_base;
@@ -716,7 +714,7 @@ def_is_const_zero(const nir_def *d)
 
 /* Per-mip-level parameters (width, height, pitch, rel_byte_off) for texture slot 't'.
  * Level 0 (or render-stage UBO path) reads the fixed PARAM_TEX slot with offset 0. */
-/* Render stages' mip table (2v): after the parameter slots, per table slot (rp_mip_slot) 16
+/* Render stages' mip table: after the parameter slots, per table slot (rp_mip_slot) 16
  * entries of 16 bytes - levels 0..14 as kernels have them (width, height, pitch, offset from
  * level 0; levels past the texture's last repeat it) and in entry 15 the last level. Filled by
  * mfrp_draw for the slots a variant uses. */
@@ -973,7 +971,7 @@ tex_compare(nir_builder *b, const struct lower_ctx *lc, nir_def *v)
 }
 
 /* Images of texture slot 't': at level 0 (params) and at level 'lod' (a 3D texture halves its
- * depth per level, arrays and cubes keep their count). Render stages: from the mip table (2v). */
+ * depth per level, arrays and cubes keep their count). Render stages: from the mip table. */
 static nir_def *
 tex_layers(nir_builder *b, const struct lower_ctx *lc, unsigned t, bool is_3d, nir_def *lod)
 {
@@ -1128,11 +1126,8 @@ cube_fetch(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f,
    return tex_compare(b, lc, fetch_at(b, lc, f, t, x, y, n, pitch, layer_off(b, base_off, face, n, pitch)));
 }
 
-/* Texel (x, y) of face 'face' where x or y may be one texel off the face (bilinear taps): Apple
- * GPUs filter across cube edges (seamless). A tap off one edge reads the texel of the adjacent
- * face its centre's direction falls in; a tap off a corner reads the corner texel of the X face
- * among the three faces there (measured, tests/mfcs/tex_capture.m; 2r: so for 16-bit float and
- * depth formats - 8-bit formats average the three corner texels, cube_tap) */
+/* For seamless cube filtering, map taps beyond one edge to the adjacent face.
+ * For float and depth formats, a corner tap uses the X face. */
 static nir_def *
 cube_tap_x(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, unsigned t, nir_def *face,
            nir_def *x, nir_def *y, nir_def *n, nir_def *pitch, nir_def *base_off)
@@ -1165,10 +1160,7 @@ cube_tap_x(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f,
                     cube_fetch(b, lc, f, t, f2, x2, y2, n, pitch, base_off));
 }
 
-/* 8-bit unorm formats: Apple GPUs make a tap off a cube corner the mean of the three texels at
- * that corner (the face's corner texel and its neighbours across the two edges); 16-bit float
- * and depth formats read the X face's (2r, measured with tt_capture: RGBA8 samples 0 of 1280
- * pixels off by more than 2.5/255 this way, 30 the other way; RGBA16F 0 the X-face way) */
+/* For 8-bit normalized textures, average the three corner texels instead. */
 static bool
 cube_corner_mean(const struct fmt_desc *f)
 {
@@ -1193,9 +1185,7 @@ cube_tap(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, u
    return nir_bcsel(b, corner, nir_fmul_imm(b, m, 1.0 / 3.0), v);
 }
 
-/* Linear cube filtering and gathers place the taps at texel coordinates with 8 fractional bits
- * (Apple GPUs, measured with tt_capture: RGBA16F cube samples move from 2.4e-3 to 2e-4 of Apple's,
- * gathers near a texel centre pick Apple's four texels) */
+/* Cube gathers and linear filtering use eight fractional bits for texel positions. */
 static nir_def *
 cube_snap(nir_builder *b, nir_def *u)
 {
@@ -1497,18 +1487,8 @@ sample_levels(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr *t
    return l1 ? nir_flrp(b, c0, sample_any(b, lc, tex, f, t, s, coord, linear, l1, off), frac) : c0;
 }
 
-/* Sampling with Metal's LOD rules (2v; measured on Apple's GPU, r2u/lod.m, lod2.m, lod3.m):
- *  - lod: the level asked for (level()), else the implicit LOD (fragment functions; kernels have
- *    no derivatives: 0) plus bias();
- *  - then max(lod, min_lod_clamp), then the sampler's lodMinClamp and lodMaxClamp, in that order
- *    (a maximum below the minimum wins);
- *  - the minification filter where that LOD is above 0, magnification else - samplers that are
- *    not mipmapped too, which sample level 0 at any LOD;
- *  - mip filter nearest: level ceil(lod - 0.5) (1.5 -> 1); linear: between floor(lod) and the next
- *    level; levels past the texture's last sample the last one.
- * Before 2v this path sampled level 0 for implicit LODs and bias, dropped min_lod_clamp and the
- * sampler's clamps, and filtered explicit levels with the magnification filter.
- * Anisotropic filtering is not done here: this path samples isotropically. */
+/* Apply the shader minimum before the sampler clamps. The maximum wins if the bounds cross.
+ * For nearest mip filtering, exact half-level ties select the lower level. */
 static nir_def *
 sample_filtered(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr *tex, const struct fmt_desc *f,
                 unsigned t, const struct sampler_key *s, nir_def *coord, bool is_1d)
@@ -1541,12 +1521,7 @@ sample_filtered(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr 
          l0 = nir_f2u32(b, fl);
          l1 = nir_iadd_imm(b, l0, 1);
          frac = nir_fsub(b, lc_, fl);
-         /* an explicit LOD's fraction floored to 1/64, as Apple's GPUs blend two levels (2z8;
-          * measured: probes-2z7/lodfrac.m, LOD i/4096 between a level of 0 and one of 255 steps
-          * at every 64th i). The exact fraction was up to 1/64 of the step between levels off
-          * (Pi, cand-2z4: tt_samp_2da linear_miplinear 1.63x the tolerance; matches with this).
-          * Not for implicit LODs: Apple's derivative LOD is not floored that way (flooring it
-          * made tt_fs_imp_2da 1.68x on the Pi) */
+         /* Quantize explicit mip blends to 1/64. Derivative-based LODs use the full fraction. */
          if (tex->op == nir_texop_txl)
             frac = nir_fmul_imm(b, nir_ffloor(b, nir_fmul_imm(b, frac, 64.0)), 1.0 / 64.0);
       }
@@ -1665,23 +1640,9 @@ swz_apply(nir_builder *b, nir_def *res, uint32_t app, bool integer)
 
 static const struct sampler_key *smp_key(struct lower_ctx *lc, unsigned s);
 
-/* Linear filtering's sub-texel position, as Apple's GPUs take it: rounded to 1/256 of a texel
- * (half up). V3D's TMU truncates it to 1/256, so its weights are up to 1/256 short of Apple's
- * (0.5 became 127/256, 2/3 170/256 where Apple has 128 and 171: generateMipmaps of 16-bit float
- * and 10-bit textures and linear samples of every format differed by up to 1/256 of the step
- * between texels on the Pi, 2z2 hardware run). Measured on this Mac (q/subtexel/st.m): the weight
- * steps at (x - 0.5) * 256 = k + 0.5; nearest picks are not rounded (they change exactly at the
- * texel edge). So linear samples get half a 1/256 step added to their coordinate - then V3D's
- * truncation rounds as Apple does: 1/512 of a texel of the level sampled (the base level, or for
- * an explicit LOD its level), 1/512 of a pixel for pixel coordinates. A sampler that filters
- * linearly in one direction only is left alone (the level decides which filter applies). */
-/* The LOD fraction of a linear mip blend as Apple's GPUs take it (2z8): floored to 1/64.
- * Measured on this Mac (probes-2z7/lodfrac.m: explicit LOD i/4096 between a level of 0 and one of
- * 255): the blend steps exactly at every 64th i. V3D's TMU takes a finer fraction: the same
- * probe on the Pi (test_mfcs run with probes-2z7's AIR, hw-2z6pre3) had 3072 of the 4097 LODs
- * more than 0.5/255 off Apple's without this, 32 with it. So the explicit
- * LOD is clamped to the sampler's range and floored to 1/64 here; V3D's own clamp then leaves it
- * as it is. Implicit LODs are the TMU's own. */
+/* V3D truncates linear filter weights to eight fractional bits. Bias by half a step
+ * at the sampled level to round to nearest. Nearest sampling must keep exact texel edges. */
+/* Clamp before rounding explicit LODs down to a multiple of 1/64. */
 static void
 tmu_quantise_lod(nir_builder *b, nir_tex_instr *t, const struct sampler_key *s)
 {
@@ -1713,12 +1674,7 @@ tmu_round_subtexel(nir_builder *b, nir_tex_instr *t, const struct sampler_key *s
       b->cursor = nir_before_instr(&t->instr);
       const int li = t->op == nir_texop_txl ? nir_tex_instr_src_index(t, nir_tex_src_lod) : -1;
       if (li < 0 && s->mip) {
-         /* an implicit LOD whose level the sampler's clamps decide (2z8): lodMinClamp >=
-          * lodMaxClamp pins the LOD to lodMaxClamp, and a range inside one level does too. The
-          * rounding is then for that level's texels, not the base level's (Pi: tt_fs_imp
-          * miplinear_min3_max1, which samples level 1 only, went from 5 values off and 1.36x
-          * the tolerance (cand-2z4) to 1 value at 1.11x (hw-2z6pre3)). Other implicit
-          * LODs keep the base level's (the level is known only to the TMU). */
+         /* When the sampler clamps force one mip level, round in texels of that level. */
          const float lmin = fmaxf(smp_lod_min_f(s), 0.0f), lmax = fmaxf(smp_lod_max_f(s), 0.0f);
          int lv0, lv1;
          if (s->mip == 1) {
@@ -1733,12 +1689,7 @@ tmu_round_subtexel(nir_builder *b, nir_tex_instr *t, const struct sampler_key *s
             size = nir_imax(b, nir_ishr_imm(b, size, lv0 < 15 ? lv0 : 15), nir_imm_int(b, 1));
       }
       if (li >= 0 && s->mip) {
-         /* the level an explicit LOD samples (the finer one of a linear mip blend): the LOD in
-          * the sampler's clamps (lodMinClamp, then lodMaxClamp: hi wins, smp_key_lod), rounded
-          * to the nearest level for a nearest mip filter, else its floor (2z3 hardware run: the
-          * unclamped floor took level 3 for tt_lod_*_min3_max1, which samples level 1, and level
-          * 1 for mipnearest_1_5to2_5 - a bias for the wrong texel size, up to 2.8x the
-          * tolerance). V3D clamps the level to the texture's levels; so does the size here. */
+         /* Use the clamped level for nearest sampling and the finer level for a linear blend. */
          nir_def *lod = t->src[li].src.ssa;
          lod = nir_fmax(b, lod, nir_imm_float(b, smp_lod_min_f(s)));
          lod = nir_fmin(b, lod, nir_imm_float(b, smp_lod_max_f(s)));
@@ -1778,7 +1729,7 @@ rp_tmu_try(nir_builder *b, struct lower_ctx *lc, nir_tex_instr *t, const struct 
    if (nir_tex_instr_src_index(t, nir_tex_src_offset) >= 0)
       return false;
    /* min_lod_clamp: the TMU's minimum LOD is sampler state, this one is per sample - the memory
-    * path applies it (2v) */
+    * path applies it */
    if (nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0)
       return false;
    unsigned skey = 0xff;
@@ -4210,7 +4161,7 @@ decode_inline_sampler(uint64_t bits, struct sampler_key *k)
    k->normalized = !((bits >> 15) & 1);
    k->border = (bits >> 56) & 3;
    k->addr_r = addr[(bits >> 6) & 7];
-   /* compare_func (bits 16-19, measured with this Mac's Metal compiler: 1 less, 2 less_equal,
+   /* compare_func (bits 16-19, measured with the host Mac's Metal compiler: 1 less, 2 less_equal,
     * 3 greater, 4 greater_equal, 5 equal, 6 not_equal, 7 always, 8 never = the default) as
     * MTLCompareFunction (0 never, 1 less, 2 equal, 3 less_equal, 4 greater, 5 not_equal,
     * 6 greater_equal, 7 always) */
@@ -4220,7 +4171,7 @@ decode_inline_sampler(uint64_t bits, struct sampler_key *k)
     * glass_background_* (LOD log2 of the blur radius) 2 */
    k->mip = (bits >> 13) & 3;
    /* max_anisotropy(n) is n - 1 in bits 20-23, lod_clamp(min, max) half floats in bits 24-39 and
-    * 40-55 (measured with this Mac's Metal compiler: defaults 1, 0 and 65504) */
+    * 40-55 (measured with the host Mac's Metal compiler: defaults 1, 0 and 65504) */
    smp_key_lod(k, _mesa_half_to_float((uint16_t)(bits >> 24)), _mesa_half_to_float((uint16_t)(bits >> 40)),
                (unsigned)((bits >> 20) & 15) + 1);
 }
@@ -4312,15 +4263,9 @@ wrap_bo(struct mf_bo *bo, uint32_t handle, uint32_t va)
    return wrap_bo_ex(bo, handle, va, ~0u, false, false);
 }
 
-/* run a dispatch in slices of about CS_SLICE_US. The kernel driver stops a compute job after 500 ms (and
- * resets the GPU), and one job at a time uses the compute queue, so a long one also holds up the desktop. Apple's
- * GPUs have no such limit that applications know of: Geekbench's Super Resolution runs convolutions of over 0.5 s.
- * The time of a workgroup is measured per variant; before it is known, and whenever slices take longer than
- * expected, the next one is small. A slice never grows more than 8 times over the one before it.
- * where every thread loops for as long as its data says, earlier jobs tell nothing about the next one
- * (Path Tracer's shadow rays: 1.8 ms for an empty scene, then 1.6 s for the same number of groups). Large jobs of
- * such a shader always start with a small slice, go on in eighths at most, and no slice is longer than
- * CS_SAFE_US at the highest cost ever seen. */
+/* Split long dispatches to keep the shared compute queue responsive and avoid the
+ * 500 ms GPU watchdog. For data-dependent loops, bound slice size using the peak
+ * workgroup cost because an earlier slice may have done much less work. */
 #define CS_SAFE_US 200000.0f
 #define CS_UNEVEN_THREADS (256u * 1024u)
 static bool
@@ -4332,7 +4277,7 @@ cs_run_sliced(struct variant *v, struct mf_compute_dispatch *d, uint64_t *us, un
    d->all_y = ny;
    d->all_z = nz;
    uint64_t done = 0, last = 0;
-   float top = 0;   /* the dearest group of this job */
+   float top = 0;   /* peak time per workgroup */
    *us = 0;
    *slices = 0;
    while (done < all) {
@@ -4350,8 +4295,7 @@ cs_run_sliced(struct variant *v, struct mf_compute_dispatch *d, uint64_t *us, un
          want = 1;
       if (want > 1u << 22)
          want = 1u << 22;
-      /* a box from 'done' on: part of a row, whole rows of a layer, or whole layers; the
-       * hardware takes at most 65,535 in each direction (Geekbench's Photo Filter asks for 1,048,576) */
+      /* Each axis is limited to 65,535 groups. Split at row and layer boundaries. */
       const uint32_t x = (uint32_t)(done % nx), y = (uint32_t)(done / nx % ny), z = (uint32_t)(done / nx / ny);
       d->base_x = x;
       d->base_y = y;
@@ -4384,8 +4328,7 @@ cs_run_sliced(struct variant *v, struct mf_compute_dispatch *d, uint64_t *us, un
       }
       const uint64_t t = rp_last_job_us();
       const float per = (float)(t > 81 ? t - 80 : 1) / (float)n;   /* (submitting takes about 80 us) */
-      /* Groups of one job can cost very different times (Geekbench's Path Tracer: rays that hit nothing, then
-       * ones that cross the whole scene), so a cheap stretch must not make the next slice long. */
+      /* Raise the cost estimate immediately, but lower it only after the entire dispatch. */
       if (per > v->us_per_wg)
          v->us_per_wg = per;
       if (per > top)
@@ -4809,7 +4752,7 @@ rp_lower_base_vertex(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
-/* [[point_size]] in a point draw (2t), as Apple's GPUs draw it (tests/mfcs/pt_capture.m): sizes
+/* [[point_size]] in a point draw, as Apple's GPUs draw it (tests/mfcs/pt_capture.m): sizes
  * from 511 up, +inf and NaN make 511-pixel points; sizes below 1/16 (0 and negative ones) make
  * none. V3D takes the size from the VPM as it is, after the compiler's clamp to at least 1
  * (vir.c: nir_lower_point_size(1, 0)), so the clamp at the top is made here and a point too
@@ -4956,17 +4899,19 @@ struct vertex_bindings {
 };
 
 struct rp_key {
-   /* a vertex function writing [[render_target_array_index]] (2r2): 1 + the MF_GS_PRIM_* class of
+   /* a vertex function writing [[render_target_array_index]]: 1 + the MF_GS_PRIM_* class of
     * the draw's primitives, which the layer geometry shader takes in; 0: no geometry shader */
    uint8_t layer_prim;
    /* a point draw whose vertex function writes [[point_size]] or whose fragment function reads
-    * [[point_coord]] (2t): rp_lower_point_size, FS compiled with is_points */
+    * [[point_coord]]: rp_lower_point_size, FS compiled with is_points */
    uint8_t points;
    uint32_t raster_fragment_mask;
    struct vertex_bindings vertex;
    uint8_t fs_tex[MFCS_MAX_TEXTURES];
    uint32_t fs_swz[MFCS_MAX_TEXTURES];   /* swz_norm; 0 = none */
    struct sampler_key fs_smp[RP_NUM_SMP];
+   uint8_t fs_config_size;
+   uint8_t fs_config[MFRP_MAX_CONFIG];   /* mfrp_draw_state.fs_config */
 };
 
 /* A variant is compiled once, by whichever thread gets to it first: a
@@ -4986,6 +4931,7 @@ struct rp_variant {
    uint32_t mip_used;   /* mip table slots the stages read (RP_MIP_TABLE): fragment t, vertex 16 + t */
    uint32_t serial;
    enum rp_variant_state state;
+   pthread_t runner;   /* who compiles it (RP_V_COMPILING) */
    bool ok;
    char err[256];    /* why it failed */
    struct rp_variant *next;
@@ -4995,6 +4941,8 @@ struct mfrp_pipeline {
    char name[160];
    bool qc_fixed_position;
    struct rp_stage vs, fs;
+   bool cacheable;
+   uint8_t digest[32];   /* names the translated pair on disk (rp_disk_key), if cacheable */
    struct mfrp_color_desc color[MFRP_MAX_RTS];
    enum mf_format rt_fmt[MFRP_MAX_RTS];
    uint32_t nrt;
@@ -5015,11 +4963,12 @@ struct mfrp_pipeline {
    uint32_t nvariants;
    uint32_t refs;                /* the application's + one per queued compile */
    bool destroyed;               /* the application released it */
-   /* 2z5, defer_translation: the AIR is translated on a compile thread (xlate under lock; the
+   /* defer_translation: the AIR is translated on a compile thread (xlate under lock; the
     * stages, attributes and texture masks are read only once it is RP_X_DONE). ddesc is the
     * description kept for it, with its own copies of the names and constants. Such pipelines
     * with the same description are shared (share_key, app_refs: the creators still holding it). */
    int xlate;                    /* enum rp_xlate */
+   pthread_t runner;             /* who translates it (RP_X_RUNNING) */
    struct mfrp_pipeline_desc *ddesc;
    struct mfcs_constants dconst[2];
    char dname[2][128];
@@ -5222,16 +5171,16 @@ rp_constants(const struct mfcs_constants *in, struct mf_air_constants *out)
    return out;
 }
 
-/* 2z5: deferred pipelines with the same description (mfrp_pipeline_desc.defer_translation) */
+/* deferred pipelines with the same description (mfrp_pipeline_desc.defer_translation) */
 static pthread_mutex_t g_rp_share_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mfrp_pipeline *g_rp_share;
-/* 2z5: counters (mfrp_debug_counts) and the compile thread limit (mfrp_set_compile_threads) */
+/* counters (mfrp_debug_counts) and the compile thread limit (mfrp_set_compile_threads) */
 static uint64_t g_rp_ntranslations, g_rp_ncompiles;
 static unsigned g_rp_thread_limit;
 
 /* The AIR of both stages translated into the pipeline's NIR templates, and what the draws need
  * from them (attributes, texture masks); false + err if it does not translate or does not fit the
- * pipeline. Runs in mfrp_pipeline_create, or on a compile thread for defer_translation (2z5). */
+ * pipeline. Runs in mfrp_pipeline_create, or on a compile thread for defer_translation. */
 /* One entry per linked pair of QuartzCore stages. Never store pointers,
  * Metal resources or unresolved descriptor addresses. Only the deferred
  * (WS) path uses this cache. All sizes covered by the payload checksum. */
@@ -5305,6 +5254,18 @@ rp_disk_write(const struct mfrp_pipeline *p, const uint8_t digest[32], uint32_t 
    blob_finish(&data);
 }
 
+/* A Metal render pipeline without a fragment function still tests and writes
+ * depth and stencil and leaves the colour attachments alone. V3D always runs a
+ * fragment shader, so it gets one that writes nothing, as v3dv does. */
+static nir_shader *
+rp_null_fs(struct mf_air_info *info)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, mf_nir_options(&g_dev), "null_fragment");
+   memset(info, 0, sizeof(*info));
+   info->stage = MESA_SHADER_FRAGMENT;
+   return b.shader;
+}
+
 static bool
 rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *err, size_t err_size)
 {
@@ -5316,17 +5277,18 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
    const struct mf_air_constants *vs_fc = rp_constants(d->vs_constants, &fcs[0]);
    const struct mf_air_constants *fs_fc = rp_constants(d->fs_constants, &fcs[1]);
    const uint64_t t0 = rp_now_us();
-   uint8_t digest[32];
    /* Both application and deferred pipelines translate the same AIR.
     * Linked functions remain excluded by rp_disk_key. */
-   const bool cacheable = rp_disk_key(d, digest);
-   const bool hit = cacheable && rp_disk_read(p, digest, &vary);
+   p->cacheable = rp_disk_key(d, p->digest);
+   const bool hit = p->cacheable && rp_disk_read(p, p->digest, &vary);
    if (!hit) {
       pthread_mutex_lock(&g_front_lock);
       p->vs.tmpl = mf_air_to_nir_linked(&g_dev, d->vs_bitcode, d->vs_size, d->vs_name, vs_fc,
                                         (const struct mf_air_linked_function *)d->vs_linked, d->vs_linked_count,
                                         &vary, &p->vs.info, err, err_size);
-      if (p->vs.tmpl)
+      if (p->vs.tmpl && !d->fs_bitcode)
+         p->fs.tmpl = rp_null_fs(&p->fs.info);
+      else if (p->vs.tmpl)
          p->fs.tmpl = mf_air_to_nir_linked(&g_dev, d->fs_bitcode, d->fs_size, d->fs_name, fs_fc,
                                            (const struct mf_air_linked_function *)d->fs_linked, d->fs_linked_count,
                                            &vary, &p->fs.info, err, err_size);
@@ -5398,24 +5360,35 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
          p->attr_off[n] = a->offset;
       }
    }
-   /* 26B131 fixed_vert_lph_spc: the AIR always returns buffer(2)'s
-    * float4x4 times attribute(0) as position. Only trust the inspected AIR,
-    * never a shader name or a guessed layout. */
-   if (d->vs_bitcode && d->vs_size == 11536 && !d->vs_linked_count && d->vs_name &&
-       !strcmp(d->vs_name, "fixed_vert_lph_spc") &&
+   /* These 26B131 vertex shaders always return buffer(2)'s float4x4 times
+    * attribute(0) as position. Only trust the inspected AIR, never a shader
+    * name or a guessed layout. */
+   static const struct {
+      const char *name;
+      uint32_t size;
+      uint8_t digest[32];
+   } fixed_position[] = {
+      { "fixed_vert_lph_spc", 11536, {
+         0x2f, 0x96, 0xbd, 0xab, 0x73, 0xe9, 0x05, 0x34, 0x35, 0x7d, 0x2b, 0xdd, 0x96, 0x98, 0x9d, 0xd4,
+         0x06, 0xd5, 0x0d, 0x1d, 0xe3, 0x59, 0xe9, 0x54, 0x48, 0x33, 0xbd, 0x01, 0xc7, 0x0e, 0xcc, 0xb6 } },
+      { "variable_blur_vert_lph", 3952, {
+         0x58, 0x45, 0xf0, 0x5c, 0x46, 0x83, 0xa0, 0x10, 0xe5, 0x1d, 0x05, 0xdf, 0xdb, 0xc2, 0x03, 0xdd,
+         0x43, 0x2c, 0x21, 0xa3, 0x8f, 0x3f, 0x43, 0xb7, 0x19, 0xf1, 0xe0, 0x0a, 0x1f, 0x24, 0xb2, 0x3d } },
+   };
+   if (d->vs_bitcode && !d->vs_linked_count && d->vs_name &&
        p->nattrs && p->attr_loc[0] == 0 && d->attr[0].format == 31 && d->attr[0].buffer == 1 &&
        d->attr[0].offset == 0 && d->layout[1].stride == 48 && d->layout[1].step_function == 1 &&
        d->layout[1].step_rate == 1 && (p->vs.info.buffer_mask & 4)) {
-      static const uint8_t expected[32] = {
-         0x2f, 0x96, 0xbd, 0xab, 0x73, 0xe9, 0x05, 0x34, 0x35, 0x7d, 0x2b, 0xdd, 0x96, 0x98, 0x9d, 0xd4,
-         0x06, 0xd5, 0x0d, 0x1d, 0xe3, 0x59, 0xe9, 0x54, 0x48, 0x33, 0xbd, 0x01, 0xc7, 0x0e, 0xcc, 0xb6
-      };
-      struct mesa_blake3 hash;
-      uint8_t digest[32];
-      _mesa_blake3_init(&hash);
-      _mesa_blake3_update(&hash, d->vs_bitcode, d->vs_size);
-      _mesa_blake3_final(&hash, digest);
-      p->qc_fixed_position = !memcmp(digest, expected, sizeof(digest));
+      for (unsigned i = 0; i < ARRAY_SIZE(fixed_position); i++) {
+         if (d->vs_size != fixed_position[i].size || strcmp(d->vs_name, fixed_position[i].name))
+            continue;
+         struct mesa_blake3 hash;
+         uint8_t digest[32];
+         _mesa_blake3_init(&hash);
+         _mesa_blake3_update(&hash, d->vs_bitcode, d->vs_size);
+         _mesa_blake3_final(&hash, digest);
+         p->qc_fixed_position = !memcmp(digest, fixed_position[i].digest, sizeof(digest));
+      }
    }
    // Capture before the translated templates are released on either
    // a cache hit or a fresh translation. Stores and atomics set this flag.
@@ -5439,8 +5412,8 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
       snprintf(err, err_size, "out of memory storing translated shader");
       return false;
    }
-   if (cacheable)
-      rp_disk_write(p, digest, vary.count);
+   if (p->cacheable)
+      rp_disk_write(p, p->digest, vary.count);
    return true;
 }
 
@@ -5455,8 +5428,8 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
       snprintf(err, err_size, "GPU back end not initialised");
       return NULL;
    }
-   if (!d->fs_bitcode || !d->rasterization_enabled) {
-      snprintf(err, err_size, "render pipelines without a fragment function are not supported yet");
+   if (!d->rasterization_enabled) {
+      snprintf(err, err_size, "render pipelines with rasterization disabled are not supported yet");
       return NULL;
    }
    if (d->sample_count > 1 && d->sample_count != 4) {
@@ -5468,7 +5441,7 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
       snprintf(err, err_size, "out of memory");
       return NULL;
    }
-   snprintf(p->name, sizeof(p->name), "%s+%s", d->vs_name, d->fs_name);
+   snprintf(p->name, sizeof(p->name), "%s+%s", d->vs_name, d->fs_bitcode ? d->fs_name : "-");
    pthread_mutex_init(&p->lock, NULL);
    pthread_cond_init(&p->cond, NULL);
    p->refs = 1;
@@ -5479,6 +5452,8 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    p->ms.alpha_to_one = d->alpha_to_one != 0;
    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
       p->color[i] = d->color[i];
+      if (!d->fs_bitcode)
+         p->color[i].blend = p->color[i].write_mask = 0;
       if (!d->color[i].pixel_format)
          continue;
       bool ok;
@@ -5508,8 +5483,8 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    }
    memcpy(p->layout, d->layout, sizeof(p->layout));
 
-   if (d->defer_translation) {
-      /* 2z5: translated on a compile thread (mfrp_draw_ready queues it again if it is cancelled) */
+   if (d->defer_translation && d->fs_bitcode) {
+      /* translated on a compile thread (mfrp_draw_ready queues it again if it is cancelled) */
       if (d->vs_linked_count || d->fs_linked_count) {
          snprintf(err, err_size, "linked functions are not taken with deferred translation");
          free(p);
@@ -5525,7 +5500,7 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    return p;
 
 fail:
-   logf_("mfrp: pipeline %s+%s refused: %s", d->vs_name, d->fs_name, err);
+   logf_("mfrp: pipeline %s refused: %s", p->name, err);
    pthread_mutex_lock(&g_lock);
    rp_destroy_locked(p);
    pthread_mutex_unlock(&g_lock);
@@ -5538,7 +5513,7 @@ mfrp_pipeline_destroy(struct mfrp_pipeline *p)
    if (!p)
       return;
    if (p->share_key) {
-      /* a shared deferred pipeline (2z5): released when its last creator releases it */
+      /* a shared deferred pipeline: released when its last creator releases it */
       pthread_mutex_lock(&g_rp_share_lock);
       pthread_mutex_lock(&p->lock);
       const bool last = --p->app_refs == 0;
@@ -5560,6 +5535,97 @@ mfrp_pipeline_destroy(struct mfrp_pipeline *p)
    p->destroyed = true;   /* queued compiles of it are dropped */
    pthread_mutex_unlock(&p->lock);
    rp_unref(p);
+}
+
+/* Loads from the configuration in fragment buffer 0 become its values. */
+static bool
+rp_config_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct rp_key *key = data;
+   if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) != 0 ||
+       !nir_src_is_const(in->src[1]))
+      return false;
+   const unsigned bytes = in->def.bit_size / 8, n = in->def.num_components;
+   const uint64_t at = nir_src_as_uint(in->src[1]);
+   if (!bytes || at + (uint64_t)bytes * n > key->fs_config_size)
+      return false;
+   nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+   memset(v, 0, sizeof(v));
+   for (unsigned c = 0; c < n; c++)
+      memcpy(&v[c], key->fs_config + at + c * bytes, bytes);
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def_replace(&in->def, nir_build_imm(b, n, in->def.bit_size, v));
+   return true;
+}
+
+/* What the configuration decides is decided here, so that the other cases never reach the compiler. Deciding one
+ * branch or loop can make the address of another load constant. The passes that are slow on a large shader run
+ * once the dead cases are gone. */
+static void
+rp_apply_config(nir_shader *s, const struct rp_key *key)
+{
+   if (!key->fs_config_size)
+      return;
+   bool more;
+   do {
+      bool loads;
+      do {
+         loads = false;
+         NIR_PASS(loads, s, nir_shader_intrinsics_pass, rp_config_instr, nir_metadata_control_flow, (void *)key);
+         bool progress;
+         do {
+            progress = false;
+            NIR_PASS(progress, s, nir_opt_constant_folding);
+            NIR_PASS(progress, s, nir_opt_dead_cf);
+            NIR_PASS(progress, s, nir_opt_remove_phis);
+            NIR_PASS(progress, s, nir_opt_copy_prop);
+            /* Folding leaves what it replaced, and would fold it again. */
+            NIR_PASS(progress, s, nir_opt_dce);
+         } while (progress);
+      } while (loads);
+      more = false;
+      NIR_PASS(more, s, nir_opt_algebraic);
+      NIR_PASS(more, s, nir_opt_cse);
+   } while (more);
+}
+
+/* The fragment shader of p for the configuration in key. The result is kept on disk. The compiled programs are
+ * found by the shader they were made from, so without it a known program would still need the whole template. */
+static nir_shader *
+rp_fragment_shader(const struct mfrp_pipeline *p, const struct rp_key *key)
+{
+   const bool stored = key->fs_config_size && p->cacheable;
+   uint8_t digest[32];
+   if (stored) {
+      struct mesa_blake3 h;
+      _mesa_blake3_init(&h);
+      _mesa_blake3_update(&h, "configuration", 13);
+      _mesa_blake3_update(&h, p->digest, sizeof(p->digest));
+      _mesa_blake3_update(&h, key->fs_config, key->fs_config_size);
+      _mesa_blake3_final(&h, digest);
+      size_t n = 0;
+      void *data = mf_air_cache_read(&g_dev, digest, &n);
+      if (data) {
+         struct blob_reader reader;
+         blob_reader_init(&reader, data, n);
+         nir_shader *s = nir_deserialize(NULL, p->fs.options, &reader);
+         free(data);
+         return s;
+      }
+   }
+   nir_shader *s = rp_clone_template(&p->fs);
+   NIR_PASS(_, s, nir_lower_returns);
+   rp_apply_config(s, key);
+   if (stored) {
+      struct rp_stage small = { .tmpl = s };
+      if (rp_pack_template(&small)) {
+         mf_air_cache_write(&g_dev, digest, small.packed.data, small.packed.size);
+         /* the same form as when it is read back, so that both find the same program */
+         s = rp_clone_template(&small);
+      }
+      blob_finish(&small.packed);
+   }
+   return s;
 }
 
 /* fragment [[buffer(n)]] -> UBO RP_UBO_FS_BUF + n */
@@ -5687,9 +5753,7 @@ rp_thread_start(pthread_t *t, void *(*fn)(void *), void *arg, bool detached)
    if (detached)
       pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0);
    else
-      /* a compile's helper threads (coordinate / vertex shader) at its own QoS: a background
-       * compile stays background (2z5; they used to start at the default QoS, ahead of
-       * WindowServer's own work) */
+      /* Inherit the compile thread’s QoS so helpers cannot outrank WindowServer. */
       pthread_attr_set_qos_class_np(&attr, qos_class_self(), 0);
    if (detached)
       pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -5788,8 +5852,7 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    const struct rp_key *key = &v->key;
    const uint64_t t0 = rp_now_us();
 
-   nir_shader *fs = rp_clone_template(&p->fs);
-   NIR_PASS(_, fs, nir_lower_returns);
+   nir_shader *fs = rp_fragment_shader(p, key);
    rp_remap_fs_buffers(fs);
    if (p->nrt && p->rt_fmt[0] == MF_FORMAT_BGR10_XR) {
       struct rp_xr_lower x = { .mask = p->color[0].write_mask };
@@ -5843,7 +5906,7 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    ms.clip_distances = vs->info.clip_distance_array_size;
 
    if (key->layer_prim) {
-      /* layered (2r2): the coordinate and vertex shaders are compiled for the layer geometry
+      /* layered: the coordinate and vertex shaders are compiled for the layer geometry
        * shader that is made from the vertex outputs and the FS's inputs, after the FS */
       const uint64_t tf = rp_now_us();
       if (!mf_pipeline_compile_fs_targets_cb(&g_dev, fs, p->nattrs, p->attr_comps, p->rt_fmt, p->nrt, v->tex32, &ms,
@@ -5937,6 +6000,27 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    return true;
 }
 
+static void
+rp_translating_locked(struct mfrp_pipeline *p)
+{
+   p->xlate = RP_X_RUNNING;
+   p->runner = pthread_self();
+}
+
+/* Waits until something about p changes. The runner may be a compile thread, which gives way to all other work,
+ * so it gets the caller's priority for that long. A thread without a QoS class has a fixed one that no class
+ * reaches: WindowServer's drawing threads. */
+static void
+rp_wait_locked(struct mfrp_pipeline *p, pthread_t runner)
+{
+   const qos_class_t own = qos_class_self();
+   pthread_override_t raised = pthread_override_qos_class_start_np(
+      runner, own == QOS_CLASS_UNSPECIFIED ? QOS_CLASS_USER_INTERACTIVE : own, 0);
+   pthread_cond_wait(&p->cond, &p->lock);
+   if (raised)
+      pthread_override_qos_class_end_np(raised);
+}
+
 /* Compile v, which the caller has just moved to RP_V_COMPILING, and publish
  * the result. */
 static void
@@ -5958,6 +6042,7 @@ rp_new_variant_locked(struct mfrp_pipeline *p, const struct rp_key *key, enum rp
       return NULL;
    v->key = *key;
    v->state = state;
+   v->runner = pthread_self();
    v->next = p->variants;
    p->variants = v;
    v->serial = ++p->nvariants;
@@ -5986,13 +6071,14 @@ rp_get_variant(struct mfrp_pipeline *p, const struct rp_key *key, char *err, siz
       pthread_mutex_lock(&p->lock);
    } else if (v->state == RP_V_QUEUED) {
       v->state = RP_V_COMPILING;
+      v->runner = pthread_self();
       pthread_mutex_unlock(&p->lock);
       rp_run_variant(p, v);
       pthread_mutex_lock(&p->lock);
    } else if (v->state == RP_V_COMPILING) {
       const uint64_t t0 = rp_now_us();
       while (v->state != RP_V_DONE)
-         pthread_cond_wait(&p->cond, &p->lock);
+         rp_wait_locked(p, v->runner);
       logf_("mfrp: %s: waited %llu ms for its compile", p->name, (unsigned long long)((rp_now_us() - t0) / 1000));
    }
    const bool ok = v->ok;
@@ -6056,11 +6142,11 @@ rp_compile_worker(void *arg)
       struct rp_variant *v = j->v;
       free(j);
       if (!v) {
-         /* a deferred pipeline's translation (2z5) */
+         /* a deferred pipeline's translation */
          pthread_mutex_lock(&p->lock);
          const bool tmine = p->xlate == RP_X_QUEUED && !p->destroyed;
          if (tmine)
-            p->xlate = RP_X_RUNNING;
+            rp_translating_locked(p);
          else if (p->xlate == RP_X_QUEUED)
             p->xlate = RP_X_PENDING;
          pthread_mutex_unlock(&p->lock);
@@ -6074,6 +6160,7 @@ rp_compile_worker(void *arg)
       const bool mine = v->state == RP_V_QUEUED && !p->destroyed;
       if (mine) {
          v->state = RP_V_COMPILING;
+      v->runner = pthread_self();
       } else if (v->state == RP_V_QUEUED) {
          /* the pipeline was released before its compile started */
          v->state = RP_V_DONE;
@@ -6125,7 +6212,7 @@ rp_queue_compile(struct mfrp_pipeline *p, const struct rp_key *key)
       logf_("mfrp: %s: no compile thread, compiled at its first draw", p->name);
 }
 
-/* ---- deferred translation (2z5) ------------------------------------------------ */
+/* ---- deferred translation ------------------------------------------------ */
 
 /* Queues the translation of deferred pipeline p (RP_X_PENDING) on the compile threads. */
 static void
@@ -6187,7 +6274,8 @@ rp_run_translate(struct mfrp_pipeline *p)
    if (!ok)
       return;
    struct rp_key pk;
-   if (!rp_predict_key(p, &pk))
+   /* a configuration is known only at a draw */
+   if (p->ddesc->fs_config || !rp_predict_key(p, &pk))
       return;
    pthread_mutex_lock(&p->lock);
    struct rp_variant *v = p->variants;
@@ -6198,6 +6286,7 @@ rp_run_translate(struct mfrp_pipeline *p)
       mine = rp_new_variant_locked(p, &pk, RP_V_COMPILING);
    else if (v->state == RP_V_QUEUED) {
       v->state = RP_V_COMPILING;
+      v->runner = pthread_self();
       mine = v;
    }
    pthread_mutex_unlock(&p->lock);
@@ -6220,13 +6309,13 @@ rp_ensure_translated(struct mfrp_pipeline *p, char *err, size_t err_size)
          return false;
       }
       if (p->xlate == RP_X_PENDING || p->xlate == RP_X_QUEUED) {
-         p->xlate = RP_X_RUNNING;
+         rp_translating_locked(p);
          pthread_mutex_unlock(&p->lock);
          rp_run_translate(p);
          pthread_mutex_lock(&p->lock);
          continue;
       }
-      pthread_cond_wait(&p->cond, &p->lock);
+      rp_wait_locked(p, p->runner);
    }
    pthread_mutex_unlock(&p->lock);
    return true;
@@ -6280,8 +6369,8 @@ rp_share_key(const struct mfrp_pipeline_desc *d, struct rp_keybuf *k)
    RP_KB(k, d->depth_format);
    RP_KB(k, d->stencil_format);
    RP_KB(k, d->sample_count);
-   const uint8_t f[5] = { d->alpha_to_coverage, d->alpha_to_one, d->rasterization_enabled, d->has_vertex_desc,
-                          d->topology_class };
+   const uint8_t f[6] = { d->alpha_to_coverage, d->alpha_to_one, d->rasterization_enabled, d->has_vertex_desc,
+                          d->topology_class, d->fs_config };
    RP_KB(k, f);
    for (unsigned i = 0; i < MFRP_MAX_ATTRS; i++) {
       RP_KB(k, d->attr[i].format);
@@ -6472,11 +6561,7 @@ mfrp_debug_counts(uint64_t *translations, uint64_t *compiles, uint32_t *queued, 
 static void
 rp_predict_prim(const struct mfrp_pipeline *p, struct rp_key *key)
 {
-   /* points only when the pipeline says so (inputPrimitiveTopology): QuartzCore's generic
-    * functions write [[point_size]] and read [[point_coord]] and are drawn as triangles. A wrong
-    * guess compiles a variant no draw uses (20 s for the larger QuartzCore fragment functions on
-    * this Mac) and makes mfrp_draw_ready answer "not ready" until it is done (2t predicted points
-    * from the functions alone) */
+   /* Use the declared topology. QuartzCore triangle shaders can also access point attributes. */
    const bool points = p->topology_class == 1;
    /* as mfrp_draw keys a draw of that primitive */
    key->points = points && (p->vs.info.writes_point_size || p->fs.info.reads_point_coord);
@@ -6495,6 +6580,13 @@ mfrp_can_join(struct mfrp_pipeline *p)
    return ok;
 }
 
+static void
+rp_config_key(const struct mfrp_draw_state *st, struct rp_key *key)
+{
+   key->fs_config_size = MIN2(st->fs_config_size, MFRP_MAX_CONFIG);
+   memcpy(key->fs_config, st->fs_config, key->fs_config_size);
+}
+
 /* Whether the variant a draw with 'st' needs is compiled (1), still being or
  * waiting to be compiled (0: its compile is queued now if nobody started it),
  * or failed to compile (-1, the reason in err). A caller that must not wait
@@ -6510,7 +6602,7 @@ mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size)
       snprintf(err, err_size, "draw without a pipeline");
       return -1;
    }
-   /* a deferred pipeline (2z5): translated on a compile thread first */
+   /* a deferred pipeline: translated on a compile thread first */
    pthread_mutex_lock(&p->lock);
    const int xs = p->xlate;
    if (xs == RP_X_FAILED)
@@ -6533,6 +6625,7 @@ mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size)
        !rp_stage_key(p, &p->fs, &st->fs, key.fs_tex, key.fs_swz, key.fs_smp, "fragment", err, err_size))
       return -1;
    rp_predict_prim(p, &key);
+   rp_config_key(st, &key);
    rp_canonical_key(p, &key);
    pthread_mutex_lock(&p->lock);
    struct rp_variant *v = p->variants;
@@ -6609,8 +6702,11 @@ struct rp_chunk {
    struct mf_bo bo[];
 };
 
+/* A desktop pass with more draws than this renders the whole bounding box of its draws. */
+#define RP_BOUND_DRAWS 64
 struct mfrp_pass {
    struct mfrp_output output;
+   bool writes_memory;             /* a draw used a pipeline that stores to buffers or textures */
    struct mfrp_ticket *ticket;
    struct mf_submit_cl submitted;
    uint64_t receipt;
@@ -6634,6 +6730,7 @@ struct mfrp_pass {
       struct mf_miptree mt;
       struct shadow_cache_ent *cache_ent;
       bool needs_copy;
+      uint64_t receipts[MFCS_MAX_LEVELS]; /* queued copies, one per level, checked once the pass has run */
    } shadow[RP_MAX_SHADOWS];
    uint32_t nshadow;
    uint32_t nshadow_copied;        /* shadows the TFU has filled (before an earlier job) */
@@ -6644,7 +6741,7 @@ struct mfrp_pass {
    struct mf_rt_target rts[MFRP_MAX_RTS];
    uint32_t nrt;
    uint32_t samples;               /* 1, or 4: 4x tile buffer (mf_job.msaa), attachments in V3D's sample layout */
-   uint32_t layers;                /* layered pass (2r2): 1, or renderTargetArrayLength */
+   uint32_t layers;                /* layered pass: 1, or renderTargetArrayLength */
    struct mf_surface resolve_surf[MFRP_MAX_RTS];   /* resolve textures (bo NULL: none) */
    bool zs_on;
    enum mf_format zs_fmt;
@@ -6653,7 +6750,7 @@ struct mfrp_pass {
    struct mf_zs_target zs[2];   /* depth and stencil, independently loaded and stored */
    struct mf_bo *zs_scratch[2];
    uint32_t njobs, draws_done;
-   uint32_t barriers;              /* jobs ended by mfrp_pass_barrier (2y) */
+   uint32_t barriers;              /* jobs ended by mfrp_pass_barrier */
    void (*prepare_split)(void *);
    void *prepare_ctx;
    /* These refer to pass-owned arena uploads or client BO wrappers, never
@@ -6663,12 +6760,13 @@ struct mfrp_pass {
       uint32_t voff, moff, ioff, n, index_bytes, vertex_bytes;
       struct mf_rect clip;
       bool strip;
-   } qc[16];
+   } qc[RP_BOUND_DRAWS];
    uint64_t gpu_us;
 };
 
 /* job pools (control lists, tile state) reused across passes */
-#define RP_MAX_POOLS 4
+#define RP_MAX_POOLS 16
+#define RP_APP_POOLS 4   /* an application's pools can hold the large lists */
 /* Keep one pool available for building the next pass. Submitted passes
  * retain their job, tile memory, uploads, pinned images and BO wrappers. */
 static struct mfrp_pass *in_flight[RP_MAX_POOLS - 1];
@@ -6677,14 +6775,30 @@ static void rp_retire_locked(void);
 static struct mf_job_pool *g_rp_pools[RP_MAX_POOLS];
 static bool g_rp_pool_busy[RP_MAX_POOLS];
 
+static bool
+rp_window_server(void)
+{
+   static int known = -1;
+   if (known < 0) {
+      const char *prog = getprogname();
+      known = prog && !strcmp(prog, "WindowServer");
+   }
+   return known;
+}
+
+static unsigned
+rp_pool_limit(void)
+{
+   return rp_window_server() ? RP_MAX_POOLS : RP_APP_POOLS;
+}
+
 /* A capacity break stores the current attachment and reloads it. Keep
  * layered, MSAA, depth/stencil and multiple-target apps on the large
  * lists to minimize intermediate stores. */
 static bool
 rp_compact(const struct mfrp_pass_desc *d, uint32_t nrt)
 {
-   const char *prog = getprogname();
-   if (prog && !strcmp(prog, "WindowServer"))
+   if (rp_window_server())
       return true;
    const char *test = getenv("MFRP_COMPACT_TEST");
    if (test && !strcmp(test, "0"))
@@ -6696,10 +6810,10 @@ rp_compact(const struct mfrp_pass_desc *d, uint32_t nrt)
 static struct mf_job_pool *
 rp_pool_get(bool compact)
 {
-   /* Reuse a matching idle pool first. Keep the four-pool limit across
+   /* Reuse a matching idle pool first. Keep the pool limit across
     * both classes. Only resize an idle slot when all slots exist. */
    unsigned empty = RP_MAX_POOLS, idle = RP_MAX_POOLS, pick = RP_MAX_POOLS;
-   for (unsigned i = 0; i < RP_MAX_POOLS; i++) {
+   for (unsigned i = 0; i < rp_pool_limit(); i++) {
       if (g_rp_pool_busy[i])
          continue;
       if (!g_rp_pools[i]) {
@@ -6758,9 +6872,7 @@ rp_bo_take_locked(uint32_t size, bool need_map, const char *tag)
       struct mf_bo *b = g_rp_bo_pool[i];
       if (!b || b->size < size)
          continue;
-      /* Segregate CPU-mapped (mfrp_upload) and unmapped GPU-only (mfrp_tex/mfrp_zs)
-       * BOs so an unmapped BO is never handed to a CPU caller and a mapped BO does
-       * not defeat D4 cache-sync skipping on GPU-only paths. */
+      /* Keep GPU-only buffers unmapped so the kernel can skip cache maintenance. */
       if ((b->map != NULL) != need_map)
          continue;
       /* Accept exact match or up to 2x requested size to avoid memory bloat */
@@ -6779,6 +6891,7 @@ rp_bo_take_locked(uint32_t size, bool need_map, const char *tag)
       for (uint32_t i = best + 1u; i < g_rp_bo_pool_n; i++)
          g_rp_bo_pool[i - 1u] = g_rp_bo_pool[i];
       g_rp_bo_pool[--g_rp_bo_pool_n] = NULL;
+      b->upload_bytes = 0;
       return b;
    }
    return mf_bo_create_ex(&g_dev, size, tag, need_map);
@@ -6816,10 +6929,7 @@ rp_bo_give_locked(struct mf_bo *bo)
  * across passes and frames with 0 TFU copies and 0 dc civac on cache hit.
  * Always called with g_lock held.
  * ------------------------------------------------------------------------ */
-/* 2z5: 64 entries (was 16). A WindowServer frame with its render pipelines from AIR (2m) samples
- * about two dozen distinct textures; with 16 entries LRU evicted each shadow before the next
- * frame came back to it, so every frame made a TFU copy of every texture (live 2z4: h=2 m=22 per
- * frame, 130-320 ms of shadow copies). The byte limit below still bounds the memory. */
+/* Keep enough shadows for reuse across WindowServer frames. Eviction forces another TFU copy. */
 #define RP_SHADOW_CACHE_MAX       64u
 #define RP_SHADOW_CACHE_MAX_BYTES (128u * 1024u * 1024u)
 
@@ -7003,7 +7113,7 @@ static int
 tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface *dst_l0,
                        uint32_t levels, uint32_t copy_mask, const uint32_t level_offset[MFCS_MAX_LEVELS],
                        const uint32_t level_pitch[MFCS_MAX_LEVELS], const struct mf_miptree *mt,
-                       uint32_t width, uint32_t height, uint32_t mtl, char *err, size_t err_size)
+                       uint32_t width, uint32_t height, uint32_t mtl, uint64_t *receipts, char *err, size_t err_size)
 {
    if (mf_perf_tracing() && width >= 1280 && height >= 720)
       mf_perf_trace("S%u.%u/f%u/%ux%u/l%u/c%u", src_l0->bo->handle, src_l0->offset, mtl, width, height,
@@ -7034,7 +7144,8 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
          }
          if (tfu.bo_handles[1])
             tfu.bo_pre_nosync_mask |= (1u << 1);
-         if (!g_dev.ops->submit_tfu(g_dev.backend, &tfu)) {
+         if (receipts ? !(receipts[l] = mf_iokit_submit_tfu_async(g_kio_used, &tfu))
+                      : !g_dev.ops->submit_tfu(g_dev.backend, &tfu)) {
             snprintf(err, err_size, "mip level %u copy for sampling failed (%ux%u, format %u)", l, dst.width,
                      dst.height, mtl);
             mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
@@ -7044,7 +7155,12 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
       mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
       return 1;
    }
-   if (!mf_tfu_raster_to_uif(&g_dev, src_l0, dst_l0, &tfu) || !g_dev.ops->submit_tfu(g_dev.backend, &tfu)) {
+   bool ok = mf_tfu_raster_to_uif(&g_dev, src_l0, dst_l0, &tfu);
+   if (ok && receipts)
+      ok = (receipts[0] = mf_iokit_submit_tfu_async(g_kio_used, &tfu)) != 0;
+   else if (ok)
+      ok = g_dev.ops->submit_tfu(g_dev.backend, &tfu);
+   if (!ok) {
       snprintf(err, err_size, "texture copy for sampling failed (%ux%u, format %u)", width, height, mtl);
       mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
       return 0;
@@ -7080,7 +7196,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
                mf_surface_init_raster(&src, &raster, bt->offset, bt->width, bt->height, bt->pitch, mf);
                if (!tfu_fill_shadow_locked(&src, &ent->dst, lvls, dirty, ent->level_offset,
                                            ent->level_pitch, &ent->mt, bt->width, bt->height,
-                                           bt->pixel_format, err, err_size)) {
+                                           bt->pixel_format, NULL, err, err_size)) {
                   ent->valid = false;
                   return 0;
                }
@@ -7132,7 +7248,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
       lpit[l] = bt->level_pitch[l];
    }
    if (!tfu_fill_shadow_locked(&src_surf, &dst_surf, lvls, UINT32_MAX, loff, lpit, &mt,
-                               bt->width, bt->height, bt->pixel_format, err, err_size)) {
+                               bt->width, bt->height, bt->pixel_format, NULL, err, err_size)) {
       rp_bo_give_locked(dst_bo);
       return 0;
    }
@@ -7190,7 +7306,6 @@ mfcs_invalidate_bo(uint32_t handle)
    if (!handle)
       return;
    pthread_mutex_lock(&g_lock);
-   rp_wait_handle_locked(handle);
    shadow_cache_invalidate_locked(handle, 0);
    pthread_mutex_unlock(&g_lock);
 }
@@ -7298,7 +7413,10 @@ perf_frames_log(const struct mf_perf_counters *c)
    }
    if (traced) {
       /* the events of the traced frame, in order: J<w>x<h>/h<target handle>/d<draws>/L<load>/r<rendered px>:<us>
-       * (render job, waited alone), C<kernel>:<us> (compute), T<us> (shadow TFU), F<us> (a wait for mfws work) */
+       * (render job, waited alone), C<kernel>:<us> (compute), T<us> (shadow TFU), F<us> (a wait for mfws work),
+       * H<w>x<h>/f<pixel format>/<r: reused, n: new>/k<kept textures>/m<heap MiB> (heap texture),
+       * W<textures>/<w>x<h>/<shader> (a wait because the CPU needs the memory), N<shaders>/i<QPU instructions>
+       * (a shader pass's draw), G<w>x<h>/c<copies us>:<us> (that pass, run alone) */
       static char tb[8192 + 16];
       size_t tn = mf_perf_trace_take(tb + 6, sizeof(tb) - 7);
       memcpy(tb, "trace ", 6);
@@ -7385,6 +7503,7 @@ static struct mf_bo *
 rp_wrap_buffer(struct mfrp_pass *ps, const struct mfcs_buffer *b, bool read_only)
 {
    struct mf_bo *bo = rp_wrap_ex(ps, b->handle, b->va, ~0u, false, false, b->owned_bo && read_only);
+   if (bo) bo->binning = true;
    if (bo && b->surface_id) bo->surface_id = b->surface_id;
    return bo;
 }
@@ -7407,6 +7526,7 @@ rp_alloc(struct mfrp_pass *ps, uint32_t size, struct mf_bo **bo, uint32_t *off)
    *bo = ps->arena[ps->narena - 1];
    *off = ps->arena_used;
    ps->arena_used += size;
+   mf_bo_wrote(*bo, ps->arena_used);
    void *p = (uint8_t *)(*bo)->map + *off;
    memset(p, 0, size);
    return p;
@@ -7466,15 +7586,38 @@ rp_mark_store(const struct mfrp_pass *ps, bool ok)
    out->mark(out->sid, out->width, out->height, r.x0, r.y0, r.x1, r.y1);
 }
 
+/* The outcome of the pass's queued texture copies. They ran before its render job. */
+static bool
+rp_copies_ok(struct mfrp_pass *ps)
+{
+   bool ok = true;
+   for (uint32_t i = 0; i < ps->nshadow_copied; i++) {
+      struct rp_shadow *sh = &ps->shadow[i];
+      for (uint32_t l = 0; l < sh->levels; l++) {
+         if (sh->receipts[l] && !mf_iokit_wait_seqno(g_kio_used, sh->receipts[l])) {
+            shadow_cache_invalidate_locked(sh->handle, 0);
+            ok = false;
+         }
+         sh->receipts[l] = 0;
+      }
+   }
+   return ok;
+}
+
 static void
 rp_retire_locked(void)
 {
    struct mfrp_pass *ps = in_flight[0];
-   bool ok = mf_iokit_finish_cl(g_kio_used, &ps->submitted, ps->receipt, ps->post_sync);
+   g_kio_used->last_fault = PECTIN_FAULT_NONE;
+   bool ok = rp_copies_ok(ps);
+   ok &= mf_iokit_finish_cl(g_kio_used, &ps->submitted, ps->receipt, ps->post_sync);
    rp_mark_store(ps, ok);
    if (!ok) {
       for (uint32_t i = 0; i < ps->nrt; i++)
          if (ps->rts[i].surf.bo) shadow_cache_invalidate_locked(ps->rts[i].surf.bo->handle, ps->output.sid);
+      uint32_t none = PECTIN_FAULT_NONE;
+      const uint32_t fault = g_kio_used->last_fault ? g_kio_used->last_fault : PECTIN_FAULT_OTHER;
+      __atomic_compare_exchange_n(&ps->ticket->fault, &none, fault, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
       __atomic_store_n(&ps->ticket->failed, 1, __ATOMIC_RELEASE);
    }
    --in_flight_count;
@@ -7508,6 +7651,10 @@ rp_wait_storage_locked(uint32_t handle, uint32_t va, bool shared_read, uint32_t 
    if (!handle && !sid) return;
    for (unsigned i = in_flight_count; i; --i) {
       const struct mfrp_pass *ps = in_flight[i - 1];
+      if (sid && sid == ps->output.sid) {
+         while (i--) rp_retire_locked();
+         return;
+      }
       for (const struct rp_chunk *c = ps->wraps; c; c = c->next) {
          for (uint32_t b = 0; b < c->used; ++b) {
             const struct mf_bo *prior = &c->bo[b];
@@ -7543,9 +7690,39 @@ mfrp_wait_resource(uint32_t handle)
 }
 
 void
+mfrp_wait_surface(uint32_t handle, uint32_t sid)
+{
+   if (!in_flight_count) return;
+   pthread_mutex_lock(&g_lock);
+   rp_wait_storage_locked(handle, 0, false, sid);
+   pthread_mutex_unlock(&g_lock);
+}
+
+void
+mfrp_wait_writes(uint32_t handle, uint32_t va)
+{
+   if (!handle || !in_flight_count) return;
+   pthread_mutex_lock(&g_lock);
+   rp_wait_access_locked(handle, va, true);
+   pthread_mutex_unlock(&g_lock);
+}
+
+void
 mfrp_enqueue(struct mfrp_pass *pass, struct mfrp_ticket *ticket)
 {
    pass->ticket = ticket;
+}
+
+/* MTLCommandBufferError: Internal 1, Timeout 2, PageFault 3, OutOfMemory 8. */
+long
+mfrp_metal_error(uint32_t fault, const char **why)
+{
+   switch (fault) {
+   case PECTIN_FAULT_TIMEOUT: *why = "the GPU did not finish the work in time"; return 2;
+   case PECTIN_FAULT_PAGE: *why = "the GPU accessed memory that is not mapped"; return 3;
+   case PECTIN_FAULT_MEMORY: *why = "the GPU ran out of memory for binning"; return 8;
+   default: *why = "the GPU reported an error"; return 1;
+   }
 }
 
 int
@@ -7683,6 +7860,13 @@ rp_job_begin(struct mfrp_pass *ps)
    return !ps->job.failed;
 }
 
+/* The pass's jobs and copies can go into the kernel's queue without waiting for them. */
+static bool
+rp_queues(const struct mfrp_pass *ps)
+{
+   return ps->ticket && g_kio_used && g_kio_used->queued_compute;
+}
+
 /* Fill the shadow copies the job about to run samples (TFU, raster -> UIF). */
 static int
 rp_copy_shadows(struct mfrp_pass *ps, char *err, size_t err_size)
@@ -7691,11 +7875,15 @@ rp_copy_shadows(struct mfrp_pass *ps, char *err, size_t err_size)
       struct rp_shadow *sh = &ps->shadow[ps->nshadow_copied];
       if (!sh->needs_copy)
          continue;
-      rp_wait_storage_locked(sh->handle, sh->src.bo->offset, sh->src.bo->shared_read, sh->src.bo->surface_id);
+      /* A queued copy runs after the jobs submitted before it. A direct one, and a sync by the CPU, wait. */
+      const bool queued = rp_queues(ps) && sh->dst.bo->no_sync;
+      if (!queued || !sh->src.bo->no_sync)
+         rp_wait_storage_locked(sh->handle, sh->src.bo->offset, sh->src.bo->shared_read, sh->src.bo->surface_id);
       const uint32_t dirty = sh->cache_ent ? shadow_dirty_for_view(sh->cache_ent, sh->levels) : 0;
       if (!tfu_fill_shadow_locked(&sh->src, &sh->dst, sh->levels, dirty ? dirty : UINT32_MAX,
                                   sh->level_offset, sh->level_pitch,
-                                  &sh->mt, sh->width, sh->height, sh->mtl, err, err_size))
+                                  &sh->mt, sh->width, sh->height, sh->mtl, queued ? sh->receipts : NULL,
+                                  err, err_size))
          return 0;
       sh->needs_copy = false;
       if (sh->cache_ent) {
@@ -7741,21 +7929,44 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
    // All client allocations are in wraps. Recheck here because another
    // encoder can submit between two draws. Job-private allocations remain
    // in the pool and are never handed out until the receipt is complete.
-   for (const struct rp_chunk *c = ps->wraps; c && in_flight_count; c = c->next)
-      for (uint32_t b = 0; b < c->used; ++b)
-         rp_wait_storage_locked(c->bo[b].handle, c->bo[b].offset, c->bo[b].shared_read, c->bo[b].surface_id);
+   // The kernel renders in submission order, but it can start this job's
+   // geometry step while the previous job still renders. Wait for memory
+   // that step may access, and for memory the CPU syncs before the job.
+   for (const struct rp_chunk *c = ps->wraps; c && g_kio_used; c = c->next)
+      for (uint32_t b = 0; b < c->used; ++b) {
+         const struct mf_bo *bo = &c->bo[b];
+         if (bo->binning || !bo->no_sync)
+            rp_wait_storage_locked(bo->handle, bo->offset, bo->shared_read, bo->surface_id);
+         if (bo->binning && !mf_iokit_wait_writer(g_kio_used, bo->handle))
+            return false;
+      }
    const struct mf_bo *target = ps->job.rt[0].surf.bo;
    const bool tracked = !ps->output.mark || (target && ps->output.sid &&
       ps->output.sid == target->surface_id && ps->output.handle == target->handle);
    rp_mark_store(ps, true);
-   if (ps->ticket && g_kio_used && g_kio_used->queued_compute && tracked && ps->nrt == 1 &&
+   if (rp_queues(ps) && tracked && ps->nrt == 1 &&
        !ps->zs_on && ps->samples == 1 && ps->layers == 1 && ps->njobs == 1) {
-      if (in_flight_count == RP_MAX_POOLS - 1) rp_retire_locked();
+      if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
+#if PECTIN_GRAPHICS_DIAGNOSTICS
+      /* A traced pass runs alone, so that its copies and its job can be timed apart. */
+      const bool traced = mf_perf_tracing();
+      uint64_t start = mf_perf_now_ns(), copies = 0;
+      if (traced) {
+         rp_drain_locked();
+         start = mf_perf_now_ns();
+         if (!rp_copies_ok(ps)) __atomic_store_n(&ps->ticket->failed, 1, __ATOMIC_RELEASE);
+         copies = mf_perf_now_ns() - start;
+         start += copies;
+      }
+#endif
       ps->receipt = mf_iokit_submit_cl_async(g_kio_used, sub, &ps->post_sync);
       if (!ps->receipt) {
          rp_mark_store(ps, false);
          return false;
       }
+      for (const struct rp_chunk *c = ps->wraps; c; c = c->next)
+         for (uint32_t b = 0; b < c->used; ++b)
+            if (!c->bo[b].shared_read) mf_iokit_note_write(c->bo[b].handle, ps->receipt);
       ps->submitted = *sub;
       __atomic_add_fetch(&ps->ticket->outstanding, 1u, __ATOMIC_RELEASE);
       in_flight[in_flight_count] = ps;
@@ -7764,9 +7975,17 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
       if (g_log) logf_("mfrp: submitted with %u pending renders", (unsigned)in_flight_count);
 #endif
       ++g_kio_used->render_pending;
+#if PECTIN_GRAPHICS_DIAGNOSTICS
+      if (traced) {
+         mf_iokit_wait_seqno(g_kio_used, ps->receipt);
+         mf_perf_trace("G%ux%u/c%llu:%llu", ps->width, ps->height, (unsigned long long)(copies / 1000u),
+                       (unsigned long long)((mf_perf_now_ns() - start) / 1000u));
+      }
+#endif
       return true;
    }
    bool ok = g_dev.ops->submit_cl(g_dev.backend, sub);
+   ok &= rp_copies_ok(ps);
    rp_mark_store(ps, ok);
    return ok;
 }
@@ -7840,9 +8059,7 @@ rp_split(struct mfrp_pass *ps, enum mf_rp_end reason, char *err, size_t err_size
    mf_perf_record_mfrp(mf_perf_now_ns() - t0, &ps->job, reason, 0);
    ps->gpu_us += rp_last_job_us();
    ps->draws_done += draws;
-   /* Invalidate cached shadows of any colour target this job wrote: a split job stores every
-    * target, whatever the pass's own store action (2y: before, only targets the pass stores at
-    * its end, so a texture copy of a DontCare target made before a barrier stayed in use) */
+   /* Splitting a pass stores all targets, even those discarded at the end of the pass. */
    for (uint32_t i = 0; i < ps->nrt; i++)
       if (ps->rts[i].surf.bo)
          shadow_cache_invalidate_locked(ps->rts[i].surf.bo->handle, ps->output.sid);
@@ -7889,7 +8106,7 @@ mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size)
    memset(rts, 0, sizeof(rts));
    uint32_t nrt = 0;
    pthread_mutex_lock(&g_lock);
-   if (in_flight_count == RP_MAX_POOLS - 1) rp_retire_locked();
+   if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
       const struct mfrp_attachment *a = &d->color[i];
       if (!a->pixel_format)
@@ -7996,6 +8213,12 @@ fail:
    pthread_mutex_unlock(&g_lock);
    logf_("mfrp: pass refused: %s", err);
    return NULL;
+}
+
+int
+mfrp_pass_writes_memory(const struct mfrp_pass *ps)
+{
+   return ps->writes_memory;
 }
 
 void
@@ -8122,6 +8345,7 @@ rp_bind_stage(struct mfrp_pass *ps, const struct mfrp_pipeline *p, const struct 
        * Any CPU-dirty alias still overrides no_sync in rp_wrap_ex. */
       ubos[tex_base + t] = rp_wrap_ex(ps, bt->handle, bt->va, tex_byte_span(bt),
                                      bt->gpu_clean != 0, true, bt->owned_bo && st->read_only);
+      if (ubos[tex_base + t] && tex_base == RP_UBO_VS_TEX) ubos[tex_base + t]->binning = true;
       if (ubos[tex_base + t] && bt->surface_id) ubos[tex_base + t]->surface_id = bt->surface_id;
       offs[tex_base + t] = bt->offset;
       if (!ubos[tex_base + t]) {
@@ -8136,7 +8360,6 @@ static const struct mf_surface *
 rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf, char *err, size_t err_size)
 {
    const uint32_t lvls = bt->levels > 1 ? bt->levels : 1;
-   rp_wait_storage_locked(bt->handle, bt->va, bt->owned_bo, bt->surface_id);
    for (uint32_t i = 0; i < ps->nshadow; i++) {
       const struct rp_shadow *sh = &ps->shadow[i];
       if (sh->handle == bt->handle && sh->offset == bt->offset && sh->pitch == bt->pitch &&
@@ -8295,7 +8518,6 @@ rp_sampler_state(struct mf_texture_binding *tb, const struct sampler_key *k)
    tb->border = k && (k->addr_s == MFCS_ADDR_CLAMP_BORDER || k->addr_t == MFCS_ADDR_CLAMP_BORDER) && k->border < 3
                    ? border[k->border] : RP_BORDER_0000;
    tb->mip_filter = k ? (k->mip < 3 ? k->mip : 0) : 1;
-   /* 2v: the LOD clamps and anisotropy (before: 0 .. 15 and none whatever the sampler said) */
    tb->min_lod = k ? k->lod_min : 0;
    tb->max_lod = (uint16_t)(k ? SMP_LOD_TOP - k->lod_max_c : SMP_LOD_TOP);
    tb->max_aniso = k ? k->aniso : 0;
@@ -8308,13 +8530,8 @@ static void
 rp_canonical_key(const struct mfrp_pipeline *p, struct rp_key *key)
 {
    const struct fmt_desc *rgba16f = fmt_lookup(115);
-   /* The draw's bindings decide whether a slot the shader would let the TMU take really goes
-    * there (rp_tmu_try): a format the TMU cannot sample (RGBA16Unorm …) or a 32-bit float
-    * texture with a linear filter stays on the memory path, which compiles the format, the
-    * swizzle and the whole sampler in - those slots, and the samplers used with them, keep their
-    * full keys. (Before, they were keyed by class: fragment samples of RGBA16Unorm lost their
-    * address modes and filter and RGBA32Float linear samples their swizzle and borders - 2z3
-    * hardware run, swz frag_rgba16_* and frag_rgba32f_*_s1/s2, up to 248x the tolerance.) */
+   /* Memory sampling compiles the format, swizzle and sampler into the shader.
+    * Retain full keys for these bindings, including unsupported TMU formats and linear float32 reads. */
    uint32_t mem_tex = 0, mem_smp = 0;
    for (unsigned t = 0; t < MFCS_MAX_TEXTURES; t++) {
       if (!(p->fs.tmu_tex_mask & (1u << t)) || !key->fs_tex[t])
@@ -8358,12 +8575,8 @@ rp_canonical_key(const struct mfrp_pipeline *p, struct rp_key *key)
                used_32 = true;
          }
       struct sampler_key *k = &key->fs_smp[s];
-      /* the filter stays in the key: a linear one gets the sub-texel rounding in the shader
-       * (tmu_round_subtexel; 2z3 hardware run: fragment samples of 8-bit and 16-bit float
-       * textures were still truncated, swz frag_* up to 1.43x the tolerance, because the class
-       * key had dropped it), and 32-bit float textures are refused linear filtering at
-       * compile time; for an explicit LOD the mip filter and LOD clamps pick the level whose
-       * texel size it rounds to */
+      /* The filter controls subtexel rounding. Explicit LODs also need the mip filter
+       * and clamps to determine the texel size at the sampled level. */
       (void)used_32;
       const struct sampler_key c = { .used = k->used, .normalized = k->normalized,
                                      .min_linear = k->min_linear, .mag_linear = k->mag_linear,
@@ -8443,6 +8656,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    /* the draw's own sampler state (TMU units take it from here) */
    struct sampler_key fs_smp_full[RP_NUM_SMP];
    memcpy(fs_smp_full, key.fs_smp, sizeof(fs_smp_full));
+   rp_config_key(st, &key);
    rp_canonical_key(p, &key);
 
    int ret = 0;
@@ -8458,6 +8672,8 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
                        (unsigned)p->qc_fixed_position, b, p->attr_off[0], p->layout[b].stride, p->attr_comps[0],
                        p->name);
       }
+      else
+         mf_perf_trace("N%s/i%u", p->name, v->rp.fs.qpu_count);
       for (unsigned t = 0; t < MFCS_MAX_TEXTURES; ++t) {
          const struct mfcs_texture *bt = &st->fs.textures[t];
          if (!(p->fs.tex_mask & (1u << t)) || !bt->handle || bt->width < 1280 || bt->height < 720)
@@ -8478,7 +8694,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
        * stack table would do; the upload arena keeps it simple */
       ubos = calloc(RP_NUM_UBOS, sizeof(*ubos));
       offs = calloc(RP_NUM_UBOS, sizeof(*offs));
-      /* the mip table up to the last slot the variant reads (2v) */
+      /* the mip table up to the last slot the variant reads */
       const uint32_t nslots = v->mip_used ? 32u - (uint32_t)__builtin_clz(v->mip_used) : 0;
       const uint32_t pbytes = nslots ? RP_MIP_TABLE + nslots * RP_MIP_SLOT_BYTES : RP_PARAM_BYTES;
       uint8_t *pb = rp_alloc(ps, pbytes, &tb, &toff);
@@ -8673,8 +8889,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
                snprintf(err, err_size, "%s: vertex buffer %u is not bound", p->name, bi);
                goto out_free;
             }
-            /* a dynamic layout: the binding's attributeStride (2w; before, 0xffffffff from
-             * MTLBufferLayoutStrideDynamic went to the attribute record) */
+            /* Resolve dynamic strides from the binding before emitting the attribute record. */
             vb->stride = p->layout[bi].stride == MFRP_STRIDE_DYNAMIC ? bb->attr_stride : p->layout[bi].stride;
             if (s == 0)
                g_last_vb_stride = vb->stride;
@@ -8748,6 +8963,8 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       snprintf(err, err_size, "%s: draw encoding failed", p->name);
       goto out_free;
    }
+   if (!p->vs.read_only || !p->fs.read_only)
+      ps->writes_memory = true;
    if (p->qc_fixed_position && ps->job.draw_count <= ARRAY_SIZE(ps->qc) && ps->njobs == 1 &&
        (dr->primitive == 3 || dr->primitive == 4) && !dr->vertex_start && !dr->base_vertex &&
        !dr->base_instance && dr->instance_count == 1 && dr->vertex_count >= 3 && dr->vertex_count <= 192 &&

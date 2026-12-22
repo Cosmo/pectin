@@ -2,7 +2,9 @@
 #include "cursor.hpp"
 #include "hvs_plane.hpp"
 #include "swap.hpp"
+#include "overscan.hpp"
 #include "display_bcm2712.hpp"
+#include "text_console.hpp"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -20,6 +22,12 @@ static void display_scaling() {
     static_assert(!Raster::for_copy(1280, 0, hd, UINT32_MAX).width);
     static_assert(Raster::for_copy(1281, 720, hd, UINT32_MAX).pitch == 5184);
     static_assert(Raster::for_copy(1920, 1080, {1920, 1080, 8192}, UINT32_MAX).pitch == 8192);
+    // Drawn in the back buffer: any size that fits in the display's own frame, with the row layout of a copy.
+    constexpr auto own = Raster::for_direct(1920, 1080, hd), smaller = Raster::for_direct(1280, 720, hd);
+    static_assert(own.pitch == 7680 && !own.scaled(hd));
+    static_assert(smaller.width == 1280 && smaller.height == 720 && smaller.pitch == 5120 && smaller.scaled(hd));
+    static_assert(Raster::for_direct(1344, 756, hd).pitch == 5376);
+    static_assert(!Raster::for_direct(2560, 1440, hd).width && !Raster::for_direct(320, 200, hd).width);
     static_assert(hvs::coefficient_word(5) == (240u | 240u << 9));
     for (unsigned i = 0; i < 5; ++i) assert(hvs::coefficient_word(i) == hvs::coefficient_word(10 - i));
     for (bool d0 : {false, true}) {
@@ -56,6 +64,55 @@ static void display_scaling() {
         const hvs::Desktop mixed(base, {1921, 1080, 7744}, 1280, 720, 1, 0x6c0);
         assert(mixed.size == hvs::Desktop::limit && mixed.words[mixed.size - 1] == hvs::end);
     }
+}
+
+static void underscan() {
+    using namespace pectin::display;
+    using overscan::Scan;
+    // The slider at 90%, a 4:3 mode, and rectangles that are not an inset.
+    constexpr Rect small{96, 54, 1728, 972};
+    static_assert(hvs::inset(small, 1920, 1080).width == 1728);
+    static_assert(hvs::inset({240, 0, 1440, 1080}, 1920, 1080).x == 240);
+    for (Rect r : {Rect{0, 0, 1920, 1080}, Rect{0, 0, 1728, 972}, Rect{96, 54, 1728, 970}, Rect{-96, 0, 2112, 1080},
+                   Rect{960, 0, 0, 1080}, Rect{}}) assert(!hvs::inset(r, 1920, 1080).width);
+
+    const uint32_t base[] = {0x490cc007u, 0, 0xfff0u, (1079u << 16) | 1919u, 0, 0x1000801, 0xabc00000, 7680};
+    const hvs::Desktop native(base, {}, 1920, 1080, 0, 0x6c0, small);
+    assert(native.size == 18 && native.words[1] == (54u << 16 | 96));
+    assert(native.words[3] == (971u << 16 | 1727) && native.words[4] == base[3] && native.words[8] == 7680);
+    // A picture with exactly the size of the area is not scaled, but has its own size and pitch.
+    const hvs::Desktop exact(base, {1728, 972, 6912}, 1920, 1080, 0, 0x6c0, small);
+    assert(exact.size == 9 && exact.words[1] == native.words[1]);
+    assert(exact.words[3] == (971u << 16 | 1727) && exact.words[7] == 6912);
+    // More than 2:1 falls back to the whole output.
+    const hvs::Desktop dense(base, {3840, 2160, 15360}, 1920, 1080, 0, 0x6c0, small);
+    assert(dense.words[1] == 0 && dense.words[3] == base[3]);
+    // A 4:3 mode gets the same list with and without its area.
+    const hvs::Desktop bars(base, {1024, 768, 4096}, 1920, 1080, 0, 0x6c0);
+    const hvs::Desktop same(base, {1024, 768, 4096}, 1920, 1080, 0, 0x6c0, {240, 0, 1440, 1080});
+    assert(bars.size == same.size);
+    for (unsigned i = 0; i < bars.size; ++i) assert(bars.words[i] == same.words[i]);
+
+    static_assert(overscan::plain.timing(true, 16) == Scan::underscan);
+    uint8_t cta[128] = {2, 3, 4, 0};
+    assert(overscan::read(cta).timing(true, 16) == Scan::overscan);
+    assert(overscan::read(cta).timing(false, 0) == Scan::overscan);
+    cta[3] = 0x80;   // computer formats are underscanned
+    assert(overscan::read(cta).timing(false, 16) == Scan::overscan);
+    assert(overscan::read(cta).timing(false, 0) == Scan::underscan && overscan::read(cta).timing(false, 1) == Scan::underscan);
+    // A video block, then capabilities: preferred none, computer selectable, television underscanned.
+    const uint8_t blocks[] = {0x41, 16, 0xe2, 0, 0x0e};
+    for (unsigned i = 0; i < sizeof blocks; ++i) cta[4 + i] = blocks[i];
+    cta[2] = 4 + sizeof blocks;
+    cta[3] = 0;
+    assert(overscan::read(cta).timing(true, 16) == Scan::underscan);
+    assert(overscan::read(cta).timing(true, 0) == Scan::selectable);
+    cta[8] |= 0x10;   // the preferred timing has a rule of its own
+    assert(overscan::read(cta).timing(true, 16) == Scan::overscan && overscan::read(cta).timing(false, 16) == Scan::underscan);
+    cta[2] = 8;       // the block no longer fits
+    assert(overscan::read(cta).timing(false, 16) == Scan::overscan);
+    cta[2] = 255;
+    assert(overscan::read(cta).timing(false, 16) == Scan::overscan);
 }
 
 static void cursor_scaling() {
@@ -108,21 +165,27 @@ static void cursor_scaling() {
 static void cursor_plane() {
     using namespace pectin::display::cursor;
     uint32_t record[0x6e0 / 4]{};
+    // The surface and rectangle arrays of a swap record end at the update mask.
+    static_assert(0x9c + 4 * (layer + 1) == 0xac && 0x10c + 16 * (layer + 1) == 0x14c);
     record[0x14c / 4] = mask;
-    record[0xa0 / 4] = 37;
-    record[0xbc / 4] = 1;
-    record[0xc4 / 4] = 4;
-    record[0xc8 / 4] = 2;
-    record[0x11c / 4] = uint32_t(-2);
-    record[0x120 / 4] = 7;
-    record[0x124 / 4] = 4;
-    record[0x128 / 4] = 2;
+    record[0xa8 / 4] = 37;
+    record[0xdc / 4] = 1;
+    record[0xe4 / 4] = 4;
+    record[0xe8 / 4] = 2;
+    record[0x13c / 4] = uint32_t(-2);
+    record[0x140 / 4] = 7;
+    record[0x144 / 4] = 4;
+    record[0x148 / 4] = 2;
     const auto frame = Update::read(record);
     assert(frame.surface == 37 && frame.destination.x == -2);
     record[0x150 / 4] = mask;
     assert(!Update::read(record).surface);
 
-    uint32_t raw[12] = {99, 0, 0, 0x80665544, 0xff446688, 0, 99, 0, 4, 5, 6, 0};
+    // The white outline of the arrow at 90 of 255, and pixels that stay as they are.
+    static_assert(premultiply(0x5af1f1f1) == 0x5a555555 && premultiply(0x00ffffff) == 0);
+    static_assert(premultiply(0xff3377aa) == 0xff3377aa && premultiply(0x80000000) == 0x80000000);
+
+    uint32_t raw[12] = {99, 0, 0, 0x80665544, 0xff446688, 0, 99, 0, 4, 5, 0xff000006, 0};
     Image src{reinterpret_cast<uint8_t *>(raw), 5, 2, 24, sizeof(raw)};
     constexpr uint32_t bgra = 0x42475241;
     assert(frame.accepts(src, bgra) && !frame.accepts(src, 0));
@@ -135,11 +198,11 @@ static void cursor_plane() {
     move.destination.x += 8;
     assert(cache.refresh(move, src) == Snapshot::geometry);
     cache.upload(pixels);
-    assert(!pixels[0] && !pixels[1] && pixels[2] == 0x80665544 && pixels[16+3] == 6);
-    raw[3] = 7; // same surface, new frame
+    assert(!pixels[0] && !pixels[1] && pixels[2] == 0x80332b22 && pixels[16+3] == 0xff000006);
+    raw[3] = 0xff000007; // same surface, new frame
     assert(cache.refresh(move, src) == Snapshot::bitmap);
     cache.upload(pixels);
-    assert(pixels[2] == 7);
+    assert(pixels[2] == 0xff000007);
     src.bytes = 43;
     assert(!frame.accepts(src, bgra));
     src.bytes = sizeof(raw);
@@ -232,14 +295,14 @@ static void receipts() {
     assert(client.begin() == 1 && !client.begin());
     assert(!client.claim(0) && !client.claim(2) && !client.claim(0x100000001ULL));
     assert(client.claim(1));
-    client.complete();
+    client.complete(1);
     assert(client.ready(1, 1) && !client.ready(0x100000001ULL, poll));
     assert(!client.ready(1, 0x100000001ULL));
     assert(!client.claim(1));
     assert(client.begin() == 2 && !client.claim(1) && client.claim(2)); // cancel
     assert(!client.ready(2, poll) && client.ready(1, poll));
     assert(client.begin() == 3 && client.claim(3));
-    client.complete();
+    client.complete(3);
     assert(!client.ready(1, 1) && client.ready(1, 0x80000000ULL));
     for (unsigned i = 4; i <= 18; ++i) {
         assert(client.begin() == i);
@@ -251,7 +314,40 @@ static void receipts() {
     assert(!client.ready(3, poll) && client.ready(3, 1));
     SwapReceipts wrap{UINT32_MAX, UINT32_MAX, 0xffff, false};
     assert(wrap.begin() == 1 && !wrap.ready(UINT32_MAX, poll) && !wrap.ready(1, poll));
+    wrap.complete(UINT32_MAX);
     assert(!wrap.accepted && !wrap.history);
+    // A cursor swap overtakes the desktop swap that is still being presented.
+    SwapReceipts overlap{};
+    assert(overlap.begin() == 1 && overlap.claim(1) && overlap.begin() == 2);
+    assert(!overlap.ready(1, poll) && !overlap.ready(2, poll));
+    assert(overlap.claim(2));
+    overlap.complete(2);
+    assert(overlap.ready(2, poll) && !overlap.ready(1, poll));
+    overlap.complete(1);
+    assert(overlap.ready(1, poll) && overlap.ready(2, poll) && overlap.accepted == 2);
+}
+
+static void awaited_swaps() {
+    pectin::display::AwaitedSwaps swaps{};
+    bool swapped = true;
+    assert(!swaps.open(0) && !swaps.defer(7) && !swaps.close(1, swapped));
+    // Two parts of one update: the swap shows the second.
+    const auto first = swaps.open(7), second = swaps.open(7);
+    assert(first && second && first != second && swaps.defer(7) && !swaps.defer(6));
+    // The next update is recorded before the first one is drawn.
+    const auto next = swaps.open(6);
+    assert(!swaps.waiting(first) && swaps.waiting(second) && !swaps.waiting(next) && !swaps.waiting(0));
+    assert(swaps.close(first, swapped) && !swapped && !swaps.close(first, swapped));
+    assert(swaps.close(second, swapped) && swapped);
+    assert(!swaps.defer(7) && !swaps.waiting(second));   // drawn: an ordinary swap again
+    assert(swaps.defer(6) && swaps.defer(6));
+    assert(swaps.close(next, swapped) && swapped && !swaps.count);
+    uint32_t tickets[swaps.limit];
+    for (auto &ticket : tickets) assert((ticket = swaps.open(5)));
+    assert(!swaps.open(5) && swaps.defer(5));
+    for (auto ticket : tickets) assert(swaps.close(ticket, swapped) && swapped == (ticket == tickets[swaps.limit - 1]));
+    swaps.issued = UINT32_MAX;
+    assert(swaps.open(5) == 1);
 }
 
 static void conversion_history() {
@@ -369,8 +465,41 @@ static void observations() {
     assert(counters.armed == 4 && counters.confirmed == 2 && counters.uncertain == 2);
 }
 
+// A stand-in for XNU's console: what it believes about the screen.
+static void text_console() {
+    using pectin::display::TextConsole;
+    struct Screen { unsigned columns; };
+    struct { unsigned columns = 240, cleared = 0; bool acquired = true, enabled = true; } kernel;
+    unsigned video = kernel.columns, requests = 0;
+    const auto request = [&](Screen *screen, uint32_t operation) {
+        ++requests;
+        if (screen) video = screen->columns;
+        if (operation == TextConsole::ReleaseScreen) kernel.acquired = kernel.enabled = false;
+        if (operation == TextConsole::AcquireScreen && !kernel.acquired) {
+            kernel.acquired = kernel.enabled = true;
+            kernel.columns = video;
+            ++kernel.cleared;
+        }
+    };
+    TextConsole console;
+    console.stop(request);              // a graphical boot
+    assert(!requests && kernel.enabled);
+    Screen wide{320}, tall{135};
+    console.move(&wide, request);
+    assert(kernel.enabled && kernel.columns == 320 && kernel.cleared == 1);
+    console.move(&tall, request);       // a second framebuffer before the desktop
+    assert(kernel.enabled && kernel.columns == 135 && kernel.cleared == 2);
+    console.stop(request);
+    assert(!kernel.enabled);
+    const auto before = requests;
+    console.stop(request);              // every later swap
+    assert(requests == before);
+}
+
 int main() {
+    text_console();
     display_scaling();
+    underscan();
     cursor_scaling();
     cursor_plane();
     swap_timing();
@@ -378,6 +507,7 @@ int main() {
     observations();
     conversion_history();
     receipts();
+    awaited_swaps();
     compositing();
     alignas(8) uint32_t framebuffer[16]{};
     const Canvas target{reinterpret_cast<uint8_t *>(framebuffer), 5, 2, 32};

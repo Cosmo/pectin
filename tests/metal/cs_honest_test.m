@@ -1,4 +1,4 @@
-// Host test of 2h (application process, no V3D): a compute kernel with no V3D implementation
+// Host test of application process, no V3D: a compute kernel with no V3D implementation
 // is never faked. Before 2h a built-in-library function of any name made a pipeline, and its
 // dispatch copied the first non-empty texture into the next one (or ran a placeholder shader)
 // and completed. Now: no pipeline for a name the built-in library has no kernel for (nil +

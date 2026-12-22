@@ -323,16 +323,20 @@ class Tests(unittest.TestCase):
         section = source[source.index("login=$data/Library/Preferences/"):]
         # Exercise the actual Mac script and plutil on a disposable Data tree.
         script = "notice() { :; }\nchown() { :; }\n" + "data=Data\n" + section
-        for user, auto, ssh in [(False, False, False), (False, False, True),
-                                (True, False, False), (True, False, True),
-                                (True, True, False), (True, True, True)]:
-            with self.subTest(user=user, auto=auto, ssh=ssh), tempfile.TemporaryDirectory() as d:
+        for user, auto, ssh, ssh_key in [
+            (False, False, False, False), (False, False, True, False),
+            (True, False, False, False), (True, False, True, False),
+            (True, False, True, True), (True, True, False, False),
+            (True, True, True, False), (True, True, True, True),
+        ]:
+            with self.subTest(user=user, auto=auto, ssh=ssh, ssh_key=ssh_key), tempfile.TemporaryDirectory() as d:
                 stage = Path(d)
                 data = stage / "Data"
                 db = data / "private/var/db"
                 records = db / "dslocal/nodes/Default"
                 login = data / "Library/Preferences/com.apple.loginwindow.plist"
                 overrides = db / "com.apple.xpc.launchd/disabled.plist"
+                sample_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyMaterialForTestingOnly1234567890 test@mac"
                 for folder in [login.parent, overrides.parent, data / "private/etc", data / "Users",
                                records / "users", records / "groups", data / "Library/User Template/Non_localized"]:
                     folder.mkdir(parents=True)
@@ -343,6 +347,10 @@ class Tests(unittest.TestCase):
                         layout.account("testuser", stage / "account.plist", auto_login=auto)
                 if ssh:
                     (stage / "enable-ssh").touch()
+                if ssh_key:
+                    pub = stage / "test.pub"
+                    pub.write_text(sample_key + "\n")
+                    layout.authorized_keys(pub, stage / "authorized_keys")
                 if user and ssh:
                     overrides.write_bytes(plistlib.dumps({"example.other": True}))
                 if ssh:
@@ -355,6 +363,9 @@ class Tests(unittest.TestCase):
                 self.assertEqual(login.stat().st_mode & 0o777, 0o644)
                 if ssh:
                     self.assertIs(prefs["GuestEnabled"], False)
+                compositor = login.with_name("com.apple.WindowServer.plist")
+                self.assertEqual(plistlib.loads(compositor.read_bytes()), {"CAEnableIOSurfaceCompression": False})
+                self.assertEqual(compositor.stat().st_mode & 0o777, 0o644)
                 self.assertEqual(overrides.exists(), ssh)
                 key = data / "private/etc/kcpassword"
                 self.assertEqual(key.exists(), auto)
@@ -371,11 +382,115 @@ class Tests(unittest.TestCase):
                     if user:
                         expected["example.other"] = True
                     self.assertEqual(plistlib.loads(overrides.read_bytes()), expected)
+                ssh_dir = data / "Users/testuser/.ssh"
+                auth_keys = ssh_dir / "authorized_keys"
+                self.assertEqual(auth_keys.exists(), ssh_key)
+                if ssh_key:
+                    self.assertEqual(ssh_dir.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(auth_keys.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(auth_keys.read_text(), sample_key + "\n")
 
     def test_no_historical_programs_in_profile(self):
         profile = json.loads(Path(__file__).with_name("26B131.json").read_text())
         self.assertNotIn("records", profile)
         self.assertNotIn("amfi", profile["arguments"])
+
+    def test_boot_logging_and_uart_console(self):
+        root = uuid4()
+        uid = str(root).upper()
+        cmd_tpl = (prepare.ROOT / "config/cmdline.txt").read_text()
+        cfg_tpl = (prepare.ROOT / "config/config.txt").read_text()
+
+        cases = [
+            ("logo", "brief", f"console=serial0,115200 quiet root=PARTUUID={uid}\n"),
+            ("logo", "verbose", f"console=serial0,115200 root=PARTUUID={uid}\n"),
+            ("logo", "firmware", f"console=serial0,115200 quiet root=PARTUUID={uid}\n"),
+            ("logo", "off", f"root=PARTUUID={uid}\n"),
+            ("verbose", "brief", f"console=serial0,115200 quiet -v root=PARTUUID={uid}\n"),
+            ("verbose", "firmware", f"console=serial0,115200 quiet -v root=PARTUUID={uid}\n"),
+            ("verbose", "off", f"-v root=PARTUUID={uid}\n"),
+        ]
+        for hdmi, uart, expected in cases:
+            with self.subTest(hdmi=hdmi, uart=uart):
+                self.assertEqual(layout.boot_command(cmd_tpl, root, hdmi_boot=hdmi, uart_log=uart), expected)
+
+        for hdmi, uart in [("invalid", "brief"), ("logo", "invalid"), ("verbose", "verbose")]:
+            with self.subTest(bad=(hdmi, uart)), self.assertRaises(ValueError):
+                layout.boot_command(cmd_tpl, root, hdmi_boot=hdmi, uart_log=uart)
+
+        self.assertEqual(layout.boot_config(cfg_tpl, uart_log="brief", uart_console="debug"), cfg_tpl)
+        self.assertEqual(layout.boot_config(cfg_tpl, uart_log="off", uart_console="debug"), cfg_tpl)
+
+        for mode in ("verbose", "firmware"):
+            uart_cfg = layout.boot_config(cfg_tpl, uart_log=mode, uart_console="debug")
+            self.assertIn("\nuart_2ndstage=1\n", uart_cfg)
+            self.assertNotIn("\nuart_2ndstage=0\n", uart_cfg)
+            self.assertIn("\ndtparam=uart0=on\n", uart_cfg)
+            self.assertEqual(uart_cfg.count("\n#enable_rp1_uart=1\n"), 3)
+
+        hdr_cfg = layout.boot_config(cfg_tpl, uart_log="verbose", uart_console="header")
+        self.assertIn("\nuart_2ndstage=1\n", hdr_cfg)
+        self.assertIn("\n#dtparam=uart0=on\n", hdr_cfg)
+        self.assertNotIn("\ndtparam=uart0=on\n", hdr_cfg)
+        self.assertEqual(hdr_cfg.count("\nenable_rp1_uart=1\n"), 3)
+        self.assertEqual(hdr_cfg.count("\ndtparam=uart0_console=on\n"), 3)
+        self.assertNotIn("\n#enable_rp1_uart=1\n", hdr_cfg)
+        self.assertNotIn("\n#dtparam=uart0_console=on\n", hdr_cfg)
+
+        with self.assertRaises(ValueError):
+            layout.boot_config(cfg_tpl, uart_log="invalid")
+        with self.assertRaises(ValueError):
+            layout.boot_config(cfg_tpl, uart_console="invalid")
+        with self.assertRaises(ValueError):
+            layout.boot_config(cfg_tpl, uart_log="off", uart_console="header")
+        with self.assertRaises(ValueError):
+            layout.boot_config(cfg_tpl, fan_curve="invalid")
+
+        quiet_cfg = layout.boot_config(cfg_tpl, fan_curve="quiet")
+        self.assertTrue(quiet_cfg.startswith(cfg_tpl))
+        for line in layout.QUIET_FAN_CURVE:
+            self.assertIn(f"\n{line}\n", quiet_cfg)
+
+        combo_cfg = layout.boot_config(cfg_tpl, uart_log="firmware", uart_console="header", fan_curve="quiet")
+        self.assertIn("\nuart_2ndstage=1\n", combo_cfg)
+        self.assertEqual(combo_cfg.count("\ndtparam=uart0_console=on\n"), 3)
+        self.assertIn("\ndtparam=fan_temp0=55000\n", combo_cfg)
+        self.assertIn("\ndtparam=fan_temp3_speed=255\n", combo_cfg)
+
+        with self.assertRaisesRegex(ValueError, r"\[all\]"):
+            layout.boot_config("[pi500]\n#dtparam=spi=on\n", fan_curve="quiet")
+
+    def test_authorized_keys(self):
+        good_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyMaterialForTestingOnly1234567890 devran@mac"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pub = root / "id_ed25519.pub"
+            pub.write_text(f"# comment\n\n{good_key}\n")
+            dst = root / "authorized_keys"
+            layout.authorized_keys(pub, dst)
+            self.assertEqual(dst.read_text(), good_key + "\n")
+            self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
+
+            for name, content in [
+                ("empty.pub", "\n# only comments\n"),
+                ("private", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"),
+                ("bad_type.pub", "ssh-unknown AAAA\n"),
+                ("bad_b64.pub", "ssh-ed25519 !!!notbase64!!!\n"),
+                ("short.pub", "ssh-ed25519 AAAA\n"),
+                ("binary.pub", b"\x00\x01\x02"),
+            ]:
+                src = root / name
+                if isinstance(content, bytes):
+                    src.write_bytes(content)
+                else:
+                    src.write_text(content)
+                with self.subTest(bad=name), self.assertRaises(ValueError):
+                    layout.authorized_keys(src, root / f"out-{name}")
+
+            with self.assertRaisesRegex(ValueError, "--ssh-key requires"):
+                layout.assemble(root, None, root, 32_000_000_000, None, ssh=True, ssh_key=pub)
+            with self.assertRaisesRegex(ValueError, "--ssh-key requires"):
+                layout.assemble(root, None, root, 32_000_000_000, "devran", ssh=False, ssh_key=pub)
 
 
 if __name__ == "__main__":

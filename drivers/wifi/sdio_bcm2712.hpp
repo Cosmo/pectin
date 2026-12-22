@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sdio_protocol.hpp"
+#include "platform.hpp"
 #include "vma2_kpi.hpp"
 
 namespace pectin::sdio {
@@ -35,6 +36,9 @@ private:
     MmioRegion host_;
     MmioRegion pins_;
     MmioRegion gpio_;
+    platform::UncachedDmaRegion dma_buf_;
+    platform::UncachedDmaRegion dma_desc_;
+    bool dma_ready_ = false;
     uint64_t deadline_us_ = 0;
     uint32_t base_clock_hz_ = 0;
     uint32_t last_irq_ = 0;

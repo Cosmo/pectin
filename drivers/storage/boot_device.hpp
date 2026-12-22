@@ -23,7 +23,9 @@
 namespace pectin {
 struct OSDictionary;
 namespace fan { struct Config; }
+namespace led { struct Config; }
 namespace header { struct Config; }
+namespace xhci::host { struct Tuning; }
 }
 
 namespace pectin::bootdev {
@@ -33,11 +35,20 @@ namespace pectin::bootdev {
 void init() noexcept;
 
 // Bit i identifies an enabled RP1 host with verified MSI-X wiring.
-unsigned usb_interrupts() noexcept;
+// tuning[i] receives that host's DWC3 core settings.
+unsigned usb_interrupts(xhci::host::Tuning (&tuning)[2]) noexcept;
+
+// True when the firmware tree routes PCIe1's MSIs to MIP1.
+bool pcie1_msi() noexcept;
+
+// True when the firmware tree wires the RP1 Ethernet controller's interrupt.
+bool ethernet_interrupt() noexcept;
 
 // Resolved cooling configuration. No pointers into the temporary FDT copy.
 const header::Config &ports() noexcept;
 const fan::Config &cooling() noexcept;
+// ACT LED wiring and trigger; not valid when the tree describes another layout.
+const led::Config &activity_led() noexcept;
 
 /* Read an HDMI controller's compatible string and DMA40 request from the firmware FDT. */
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept;
@@ -49,9 +60,14 @@ bool ethernet_mac(uint8_t out_mac[6]) noexcept;
  * which config.txt sets with dtparam=pciex1_gen. Gen 2 when the tree does not say. */
 uint32_t pcie1_link_speed() noexcept;
 
+/* Backup battery charging voltage from trickle-charge-microvolt on the firmware's rpi_rtc node,
+ * which config.txt sets with dtparam=rtc_bbat_vchg. False when the tree does not say. */
+bool rtc_charge_microvolts(uint32_t &microvolts) noexcept;
+
 /* True if cmdline.txt on the boot partition named the startup partition (root=PARTUUID=...). */
 bool has_recorded_root() noexcept;
 bool booted_from_sd() noexcept;
+bool booted_from_usb() noexcept;
 
 /* True if this 128-byte-or-larger GPT partition entry is the recorded startup partition
  * (same unique partition GUID, Apple APFS partition type). */

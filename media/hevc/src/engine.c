@@ -26,11 +26,10 @@ struct job {
     bool soft, overlap;             // for the software decoder. overlap: for both, its picture is shown
 };
 struct mhe {
-    pthread_mutex_t feed;           // the parser and everything only mhe_decode touches
-    pthread_mutex_t lock;           // the rest
+    pthread_mutex_t lock;           // the rest (also guards feeding)
     pthread_cond_t change;
     pthread_t worker;
-    bool closing, dead;
+    bool closing, dead, feeding;    // feeding serializes the parser and mhe_decode/mhe_parameters
     unsigned references;            // owner, worker, calls in progress
     struct mhe_client client;
     struct mhk kernel;
@@ -425,7 +424,6 @@ static void release(struct mhe *e) {            // e->lock held, gone afterwards
     mhk_disconnect(&e->kernel);
     pthread_cond_destroy(&e->change);
     pthread_mutex_destroy(&e->lock);
-    pthread_mutex_destroy(&e->feed);
     free(e);
 }
 // Asks the software decoder before anybody relies on it. Sets that come only
@@ -444,7 +442,6 @@ static enum mhe_status create(const uint8_t *data, size_t size, const struct mhe
     if (!e) return MHE_UNSUPPORTED;
     e->client = *client;
     e->references = 1;
-    pthread_mutex_init(&e->feed, 0);
     pthread_mutex_init(&e->lock, 0);
     pthread_cond_init(&e->change, 0);
     hfe_init(&e->fe, &setup);
@@ -735,12 +732,12 @@ enum mhe_status mhe_decode(struct mhe *e, const uint8_t *data, size_t size, void
     }
     const bool inside = on_worker(e);       // asked under the lock: the worker may only just be starting
     // Another thread may hold the parser and wait for the worker, which is us.
-    while (inside && pthread_mutex_trylock(&e->feed)) {
-        if (e->count) finish_one(e);
-        else { pthread_mutex_unlock(&e->lock); usleep(200); pthread_mutex_lock(&e->lock); }
+    while (e->feeding) {
+        if (inside && e->count) finish_one(e);
+        else pthread_cond_wait(&e->change, &e->lock);
     }
+    e->feeding = true;
     pthread_mutex_unlock(&e->lock);
-    if (!inside) pthread_mutex_lock(&e->feed);
     struct kept *k = kept_new(data, size, e->length);
     enum mhe_status r = MHE_DAMAGED;
     if (k) {
@@ -776,7 +773,8 @@ enum mhe_status mhe_decode(struct mhe *e, const uint8_t *data, size_t size, void
         enqueue(e, &j);
         r = MHE_OK;
     } else if (r) kept_release(k);
-    pthread_mutex_unlock(&e->feed);
+    e->feeding = false;
+    pthread_cond_broadcast(&e->change);
     if (!(flags & MHE_ASYNCHRONOUS)) settle(e);
     release(e);
     return r;
@@ -784,17 +782,24 @@ enum mhe_status mhe_decode(struct mhe *e, const uint8_t *data, size_t size, void
 enum mhe_status mhe_parameters(struct mhe *e, const uint8_t *data, size_t size) {
     struct kept_sets *sets = 0;
     if (!keep_hvcc(&sets, data, size) || !sets) { kept_sets_release(sets); return MHE_UNSUPPORTED; }
-    pthread_mutex_lock(&e->feed);
+    pthread_mutex_lock(&e->lock);
+    while (e->feeding) pthread_cond_wait(&e->change, &e->lock);
+    e->feeding = true;
+    pthread_mutex_unlock(&e->lock);
     kept_sets_release(e->sets);
     e->sets = sets;
     // Sets only the software can use: the next sample goes there.
-    if (feed_hvcc(&e->fe, data, size, &e->length)) {
+    const bool bad = feed_hvcc(&e->fe, data, size, &e->length) != 0;
+    if (bad) {
         for (unsigned i = 0; i < sizeof e->fe.sps / sizeof *e->fe.sps; i++) e->fe.sps[i].valid = 0;
-        pthread_mutex_lock(&e->lock);
+    }
+    pthread_mutex_lock(&e->lock);
+    if (bad) {
         e->forever = true;
         if (!e->soft) fall(e, MHE_UNSUPPORTED);
-        pthread_mutex_unlock(&e->lock);
     }
-    pthread_mutex_unlock(&e->feed);
+    e->feeding = false;
+    pthread_cond_broadcast(&e->change);
+    pthread_mutex_unlock(&e->lock);
     return MHE_OK;
 }

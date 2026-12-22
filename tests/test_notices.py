@@ -11,6 +11,7 @@ class NoticeTests(unittest.TestCase):
         for path in [PROJECT / "LICENSE", *(PROJECT / "third_party/licenses").glob("*.txt")]:
             with self.subTest(path=path):
                 self.assertIn(path.read_bytes(), data)
+        self.assertIn(b"Copyright (c) 2026 Project Malum contributors", data)
         self.assertIn(b"Circuit Valley", data)
         self.assertIn(b"tinyVision.ai Inc.", data)
 

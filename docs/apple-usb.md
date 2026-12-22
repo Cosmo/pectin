@@ -1,11 +1,11 @@
 # Apple USB on RP1
 
-Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each controller appears as a PCI device. The [interrupt router](../platform/bcm2712/rp1_msi.cpp) combines [all event ring signals](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/include/dt-bindings/mfd/rp1.h#L131-L140) for each controller into one interrupt for the driver.
+Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each controller appears as a PCI device. The [interrupt router](../platform/bcm2712/rp1_msi.cpp) combines [all event ring signals](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/include/dt-bindings/mfd/rp1.h#L131-L140) for each controller into one level-triggered MSI-X vector and re-arms RP1 `IACK` after `AppleUSBXHCI::interruptOccurred` drains the event rings.
 
 ## USB startup
 
 - If the USB drive and an internal NVMe drive share APFS identifiers, macOS can fail to mount Preboot. Use one of those drives at a time.
-- When booting from USB, pectin keeps its keystore in memory. Credentials stored there are lost on restart.
+- When booting from USB, the startup keystore persists in the drive's keystore partition. pectin reads and writes it through Apple's `IOBlockStorageDriver`, below the mounted volumes. A drive without that partition keeps the keystore in memory, and credentials stored there are lost on restart.
 
 ## Source and credit
 

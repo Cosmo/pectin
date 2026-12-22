@@ -59,6 +59,8 @@ struct State {
     uint32_t poll_ms;
     uint32_t debounce_ms;
     MmioRegion gio;
+    MmioRegion l2;
+    IOService *irq_nub;
     Debouncer deb;
     PressStats stats;
     CustomMetaClass meta;
@@ -67,6 +69,7 @@ struct State {
     IOWorkLoop *wl;
     IOTimerEventSource *timer;
     bool started;
+    bool irq_enabled;
 };
 State g;
 
@@ -126,6 +129,53 @@ void report(Edge e, uint64_t edge_us) noexcept {
     }
 }
 
+constexpr uint64_t kGioL2Base = 0x107d508400ULL;
+constexpr uint32_t kGioL2MaskClear = 0x0cu;
+constexpr unsigned kGioIntId = 276u; /* BCM2712 gio L2 intc GIC SPI 244 */
+
+int64_t gio_relay(bool enable) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = kGioIntId;
+    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+void pwr_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    const uint32_t st = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegStat));
+    if (st & kPwrGpioBit) {
+        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
+        if (g.timer) (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1u);
+    }
+}
+
+void setup_pwr_irq() noexcept {
+    if (!g.l2.map(kGioL2Base, 0x10u)) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/gio-intc");
+    if (!entry) return;
+    g.irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!g.irq_nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(g.irq_nub);
+    if (kpi_IOService_registerInterrupt(g.irq_nub, 0, owner, pwr_irq_handler, nullptr) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(g.irq_nub, 0) != kIOReturnSuccess || gio_relay(true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(g.irq_nub, 0);
+        return;
+    }
+    const uint32_t ei = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)) & ~kPwrGpioBit;
+    const uint32_t ec = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc)) | kPwrGpioBit;
+    const uint32_t mk = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegMask)) | kPwrGpioBit;
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), ei);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), ec);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegMask), mk);
+    g.l2.wr32(kGioL2MaskClear, 1u);
+    g.irq_enabled = true;
+    klog("[pectin:power] PWR_GPIO edge interrupt enabled (GIC INTID=%u)\n", kGioIntId);
+}
+
 /* Runs on the service's own work loop, like AppleVirtualPlatformButtons' event sources. */
 void poll_tick(OSObject *, IOTimerEventSource *timer) noexcept {
     const uint32_t data = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegData));
@@ -137,7 +187,9 @@ void poll_tick(OSObject *, IOTimerEventSource *timer) noexcept {
         klog("[pectin:power] PWR_GPIO idle high: armed\n");
     }
     if (e != Edge::None) report(e, edge_us);
-    (void)kpi_IOTimerEventSource_setTimeoutMS(timer, g.poll_ms);
+    if (!g.irq_enabled || !g.deb.armed || g.deb.candidate_pressed != g.deb.reported_pressed) {
+        (void)kpi_IOTimerEventSource_setTimeoutMS(timer, g.poll_ms);
+    }
 }
 
 void log_pinctrl() noexcept {
@@ -265,6 +317,7 @@ bool start() noexcept {
         return false;
     }
     g.started = true;
+    setup_pwr_irq();
     (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, g.poll_ms);
     klog("[pectin:power] %s published (IOHIDEventService, usage page 0x%x/0x%x, key 0x%x/0x%x)\n", kClassName,
          kHidPageConsumer, kHidUsageConsumerControl, kHidPageConsumer, kHidUsagePower);

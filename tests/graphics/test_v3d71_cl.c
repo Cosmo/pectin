@@ -72,7 +72,7 @@ make_vs(struct mf_device *dev)
    return b.shader;
 }
 
-/* the quad VS that also writes the layer: the instance id (layered rendering, 2r2) */
+/* the quad VS that also writes the layer: the instance id (layered rendering) */
 static nir_shader *
 make_vs_layer(struct mf_device *dev)
 {
@@ -85,7 +85,7 @@ make_vs_layer(struct mf_device *dev)
    return s;
 }
 
-/* the quad VS that also writes [[point_size]] 7 (2t) */
+/* the quad VS that also writes [[point_size]] 7 */
 static nir_shader *
 make_vs_psiz(struct mf_device *dev, bool layer)
 {
@@ -317,7 +317,7 @@ main(int argc, char **argv)
       CHECK(e1 > 0, "validator missed a BO absent from the job");
       CHECK(e2 > 0, "validator missed a truncated RCL");
    }
-   /* ---------------- job C: the quad into a 4x target + resolve (2q) ---------------- */
+   /* ---------------- job C: the quad into a 4x target + resolve ---------------- */
    {
       /* the FS compiled for 4x passes; 64x48 RGBA8 samples (128x96 rows) and resolve, transient
        * Depth32Float 4x */
@@ -378,7 +378,7 @@ main(int argc, char **argv)
       mf_bo_destroy(&dev, ms_bo);
       mf_bo_destroy(&dev, rs_bo);
    }
-   /* ---------------- job D: the quad into 3 layers, one instance each (2r2) ---------------- */
+   /* ---------------- job D: the quad into 3 layers, one instance each ---------------- */
    {
       /* the vertex stage hands its layer to a pass-through geometry shader; the binner sorts
        * each instance into its layer's tile lists, the RCL renders the layers one after another */
@@ -458,7 +458,7 @@ main(int argc, char **argv)
       mf_pipeline_destroy(&dev, &lpipe);
       mf_bo_destroy(&dev, l_bo);
    }
-   /* ---------------- job E: points sized per vertex, without and with a layer GS (2t) ---------------- */
+   /* ---------------- job E: points sized per vertex, without and with a layer GS ---------------- */
    {
       /* the size goes into the VPM after the fixed-function outputs and the shader record says
        * so ("point size in shaded vertex data"); the POINT_SIZE packet's size is then unused */
@@ -567,7 +567,7 @@ main(int argc, char **argv)
       printf("job F: depth bias clamp, DEPTH_OFFSET Limit %s, %u validation error(s)\n", limit, ef);
       mf_job_destroy(&jf);
    }
-   /* ---------------- job G: sampler LOD clamps and anisotropy (2v) ---------------- */
+   /* ---------------- job G: sampler LOD clamps and anisotropy ---------------- */
    {
       /* lodMinClamp 1.5, lodMaxClamp 2.5 (u4.8) and maxAnisotropy 16 reach SAMPLER_STATE */
       struct mf_job jg;

@@ -24,6 +24,28 @@ struct Snapshot {
 
 enum class Change { invalid, deferred, stored, failed };
 
+// timed keeps the calendar as kern.monotonicclock_usecs plus the offset in
+// kern.monotoniclock_offset_usecs, which Apple's clocks provide and store.
+namespace offset {
+
+inline constexpr uint64_t kUsecPerSec = 1000000u;
+
+constexpr int64_t from_calendar(uint64_t seconds, uint32_t ns, uint64_t monotonic_usecs) noexcept {
+    return static_cast<int64_t>(seconds * kUsecPerSec + ns / 1000u - monotonic_usecs);
+}
+
+// False for a calendar time before 1970.
+constexpr bool to_calendar(int64_t offset_usecs, uint64_t monotonic_usecs,
+                           uint64_t &seconds, uint32_t &ns) noexcept {
+    const int64_t usecs = offset_usecs + static_cast<int64_t>(monotonic_usecs);
+    if (usecs < 0) return false;
+    seconds = static_cast<uint64_t>(usecs) / kUsecPerSec;
+    ns = static_cast<uint32_t>(static_cast<uint64_t>(usecs) % kUsecPerSec) * 1000u;
+    return true;
+}
+
+} // namespace offset
+
 // The service serialises writes. A failed mailbox operation must leave
 // the previous successful time and timestamp intact for the next retry.
 template<class Firmware>
@@ -49,6 +71,14 @@ public:
         b.chg_range_ok = low && high;
         state.alarm_known = Firmware::get(kRegAlarmEnable, state.alarm);
         return state;
+    }
+
+    // config.txt sets this with dtparam=rtc_bbat_vchg, in microvolts.
+    // Zero turns the backup battery charger off.
+    static bool charge(uint32_t microvolts) noexcept {
+        uint32_t current = 0;
+        if (Firmware::get(kRegBbatChgVolts, current) && current == microvolts) return true;
+        return Firmware::set(kRegBbatChgVolts, microvolts);
     }
 
     static void enable_alarm(bool on) noexcept {

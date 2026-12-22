@@ -1,12 +1,12 @@
-// dbt_capture: the depth bounds test (setDepthTestMinBound:maxBound:) on this Mac's GPU - the
-// reference for the V3D render back end's mfrp_draw_state.depth_bounds (2z; before, the selector
+// dbt_capture: the depth bounds test (setDepthTestMinBound:maxBound:) on the host Mac's GPU - the
+// reference for the V3D render back end's mfrp_draw_state.depth_bounds (before, the selector
 // fell to the plug-in's stub and did nothing). test_mfcs test_depth_bounds draws the same on V3D.
 // A 16x16 pass, RGBA8 colour cleared to black and Depth32Float cleared to 0.5 (not stored):
 //   two draws, compare Always with depth writes, store depth 0.2 in columns 0..7 and 0.8 in 8..15
 //   (black, no bounds test: bounds not set yet);
 //   then the case's bounds (or none), and two red draws with the case's compare function: depth
 //   <zb> in rows 8..15, <zt> in rows 0..7.
-// What this Mac's GPU does (measured): the bounds test the depth already in the attachment, not the
+// What the host Mac's GPU does (measured): the bounds test the depth already in the attachment, not the
 // incoming depth, both bounds inclusive; with compare Less the depth test applies as well.
 // Writes into the current directory:
 //   dbt_vs.bc, dbt_fs.bc   the functions' AIR (vs: buffer 0 float4 rect x0,y0,x1,y1 in NDC, buffer 1

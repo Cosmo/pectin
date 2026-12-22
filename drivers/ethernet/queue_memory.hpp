@@ -33,7 +33,7 @@ template<class Memory, class DescriptorType>
 bool allocate_pages(Memory &memory, DescriptorType *owners, void **mapped, uint64_t *addresses) {
     bool allocated = true;
     for (unsigned i = 0; i != page_count; ++i) {
-        owners[i] = memory.allocate();
+        owners[i] = memory.allocate(i != linear);
         if (!owners[i]) allocated = false;
     }
     if (!allocated) return false;

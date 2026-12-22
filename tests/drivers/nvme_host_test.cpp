@@ -89,7 +89,7 @@ static void commands() {
     assert(write.word[0] == 1 && write.word[1] == 1 && write.word[12] == 0);
     const auto cq = create(Queue::completion, 64, page);
     const auto sq = create(Queue::submission, 64, list);
-    assert(cq.word[0] == 5 && cq.word[10] == 0x3f0001 && cq.word[11] == 1);
+    assert(cq.word[0] == 5 && cq.word[10] == 0x3f0001 && cq.word[11] == 3);   // IEN on vector 0
     assert(sq.word[0] == 1 && sq.word[10] == cq.word[10] && sq.word[11] == 0x10001);
     assert(request_pair().word[10] == 7 && !request_pair().word[11]);
     assert(doorbell(0, Queue::submission, 4) == 0x1000);
@@ -132,7 +132,36 @@ struct Device {
         assert(phase == bool(entry.status & 1));
         return late ? nullptr : &entry;
     }
+    // The polled path looks without waiting; a late completion is simply not there yet.
+    const Completion *peek(unsigned slot, bool phase) {
+        if (late) return nullptr;
+        assert(step++ == 2 && slot == acknowledged % depth);
+        assert(phase == bool(entry.status & 1));
+        return &entry;
+    }
 };
+
+// IOPolledInterface's startIO posts a command, checkForWork reaps it, across the ring's wrap.
+static void polled(unsigned depth) {
+    Cursor cursor;
+    cursor.reset();
+    Device device{depth};
+    const auto c = transfer(true, 5, 1, 0x1000, 0);
+    for (unsigned i = 0; i < 4 * depth + 3; ++i) {
+        device.late = true;
+        const auto id = cursor.issue(device, depth, c);
+        uint16_t seen = 0;
+        Outcome result{};
+        assert(!cursor.reap(device, depth, seen, result));   // still running
+        device.late = false;
+        assert(cursor.reap(device, depth, seen, result) && seen == id && result == Outcome::success);
+    }
+    device.failed = true;
+    const auto id = cursor.issue(device, depth, c);
+    uint16_t seen = 0;
+    Outcome result{};
+    assert(cursor.reap(device, depth, seen, result) && seen == id && result == Outcome::device_error);
+}
 
 static void wrap(unsigned depth) {
     Cursor cursor;
@@ -251,9 +280,9 @@ static void startup() {
     struct Registers {
         unsigned count{};
         void wr32(unsigned offset, unsigned word) {
-            const unsigned offsets[] = {12, 20, 36, 40, 44, 48, 52, 20};
-            const unsigned values[] = {~0u, 0, 0x1f001f, 0x1000, 16, 0x2000, 17, 0x460001};
-            assert(count < 8 && offset == offsets[count] && word == values[count]);
+            const unsigned offsets[] = {20, 36, 40, 44, 48, 52, 20};   // no INTMS (12) with MSI-X
+            const unsigned values[] = {0, 0x1f001f, 0x1000, 16, 0x2000, 17, 0x460001};
+            assert(count < 7 && offset == offsets[count] && word == values[count]);
             ++count;
         }
     };
@@ -263,7 +292,7 @@ static void startup() {
         bool published = false;
         auto wait = [&](bool enabled) {
             assert(enabled == (steps == 1) && enabled == published);
-            assert(regs.count == (enabled ? 8u : 2u));
+            assert(regs.count == (enabled ? 7u : 1u));   // INTMS stays untouched with MSI-X
             return ++steps != fail;
         };
         auto prepare = [&](unsigned id) -> QueueAddresses {
@@ -272,11 +301,11 @@ static void startup() {
             return {0x1000001000, 0x1100002000};
         };
         auto barrier = [&] {
-            assert(regs.count == 7 && steps == 1 && allocations == 1);
+            assert(regs.count == 6 && steps == 1 && allocations == 1);
             published = true;
         };
         auto submit = [&](const Command &cmd) {
-            assert(published && regs.count == 8);
+            assert(published && regs.count == 7);
             if (steps == 2) {
                 assert(cmd.word[0] == 9 && cmd.word[10] == 7 && !cmd.word[11]);
             } else {
@@ -356,7 +385,16 @@ static void host_memory_buffer() {
     assert(plan_host_memory(69836, 0, 0, 0, 64 * mib + 100).target == 64 * mib);
 }
 
+static void features() {
+    static_assert(shutdown(0x00460001) == 0x00464001 && shutdown(0x0046c001) == 0x00464001);
+    static_assert(!shut_down(0x1) && !shut_down(0x5) && shut_down(0x9) && !shut_down(0xd));
+    static_assert(write_cache(true).word[0] == 9 && write_cache(true).word[10] == 6 && write_cache(true).word[11] == 1);
+    static_assert(!write_cache(false).word[11] && write_cache_state().word[0] == 10 && write_cache_state().word[10] == 6);
+    static_assert(shutdown_ms(0) == 5000 && shutdown_ms(8000001) == 8001 && shutdown_ms(90000000) == 60000);
+}
+
 int main() {
+    features();
     host_memory_buffer();
     smart_requests();
     smart_sampling();
@@ -366,6 +404,8 @@ int main() {
     mapping();
     commands();
     wrap(32);
+    polled(16);
+    polled(2);
     wrap(64);
     puts("PASS NVMe initialization, SMART requests and refresh, reports, physical pages, queue wrap, command IDs, DMA words, errors, late and mismatched completions");
 }

@@ -1,16 +1,4 @@
-// Host test of 2z (sweep P3: applications' command buffers and encoders). In an application:
-//  - a selector the plug-in does not implement fails the command buffer naming it (before, a stub
-//    returned zeros and the work vanished): mesh and tessellation draws, indirect command buffers,
-//    resource state / acceleration structure encoders - also through a recording (deferred) one;
-//  - fences, queue barriers, debug groups, layout hints, residency, protection options and
-//    dispatch types are kept or do nothing, without failing anything;
-//  - setDepthTestMinBound:maxBound: sets the render draw state's depth bounds (off for [0, 1]),
-//    and invalid bounds fail; setColorAttachmentMap: takes the identity and refuses others;
-//    setVertexAmplificationCount: takes one view and refuses more;
-//  - the device's sampleTimestamps:gpuTimestamp: reads the CLOCK_UPTIME_RAW clock into both.
-// (On this Mac nothing reaches the GPU - no V3D - so only the encoders' state and errors are seen. A
-// render pass cannot start here: newRE() clears that failure - the encoder's _failed, the command
-// buffer's _rvErr - so what the calls after it do is seen.)
+// Check encoder state, command buffer errors and deferred execution without V3D.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>

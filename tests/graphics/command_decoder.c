@@ -76,7 +76,7 @@ struct vctx {
    struct clif_dump *clif;
    struct mf_cl_stats *st;
    FILE *log;
-   /* binning state the draws see (2z): CFG_BITS' depth bounds test, DEPTH_BOUNDS_TEST_LIMITS seen */
+   /* binning state the draws see: CFG_BITS' depth bounds test, DEPTH_BOUNDS_TEST_LIMITS seen */
    bool depth_bounds_on, depth_bounds_set;
 };
 
@@ -563,6 +563,19 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
          int i_br = find_first(&g, V3D71_BRANCH_TO_IMPLICIT_TILE_LIST_opcode);
          int i_store = find_first(&g, V3D71_STORE_TILE_BUFFER_GENERAL_opcode);
          int i_eot = find_first(&g, V3D71_END_OF_TILE_MARKER_opcode);
+         for (uint32_t k = 0; k < g.n; k++) {
+            const uint8_t *packet = vaddr(&v, gtl_start[li] + g.offsets[k], 1);
+            if (g.ops[k] == V3D71_LOAD_TILE_BUFFER_GENERAL_opcode && v.st->loads < 8) {
+               struct V3D71_LOAD_TILE_BUFFER_GENERAL load;
+               V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(packet, &load);
+               v.st->load_addr[v.st->loads++] = load.address;
+            } else if (g.ops[k] == V3D71_STORE_TILE_BUFFER_GENERAL_opcode && v.st->stores < 8) {
+               struct V3D71_STORE_TILE_BUFFER_GENERAL store;
+               V3D71_STORE_TILE_BUFFER_GENERAL_unpack(packet, &store);
+               if (store.buffer_to_store != NONE)
+                  v.st->store_addr[v.st->stores++] = store.address;
+            }
+         }
          if (g.n == 0 || g.ops[0] != V3D71_TILE_COORDINATES_IMPLICIT_opcode)
             ERR(&v, "generic tile list must start with Tile Coordinates Implicit");
          if (i_eol < 0)

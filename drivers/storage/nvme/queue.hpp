@@ -29,12 +29,13 @@ constexpr Command request_pair() noexcept {
     return c;
 }
 
+// The completion queue signals MSI-X vector 0, which the admin queue shares.
 constexpr Command create(Queue kind, uint32_t depth, uint64_t address) noexcept {
     const bool sq = kind == Queue::submission;
     Command c{{sq ? 0x01u : 0x05u}};
     c.pair(6, address);
     c.word[10] = ((depth - 1) << 16) | 1;
-    c.word[11] = (sq ? 1u << 16 : 0) | 1; // CQ 1 for SQ 1, contiguous, polled
+    c.word[11] = sq ? (1u << 16) | 1 : 3u; // CQ 1 for SQ 1, contiguous, interrupts on
     return c;
 }
 
@@ -65,6 +66,20 @@ constexpr Command transfer(bool write, uint64_t lba, uint32_t blocks,
 
 constexpr Command flush() noexcept { return Command{{0, 1}}; }
 
+// Volatile Write Cache feature (FID 06h). Bit 0 of the value enables the cache.
+constexpr Command write_cache(bool enable) noexcept {
+    Command c{{0x09}};             // Set Features
+    c.word[10] = 6;
+    c.word[11] = enable;
+    return c;
+}
+
+constexpr Command write_cache_state() noexcept {
+    Command c{{0x0a}};             // Get Features, current value
+    c.word[10] = 6;
+    return c;
+}
+
 struct Range {
     uint32_t attributes;
     uint32_t blocks;
@@ -72,10 +87,11 @@ struct Range {
 };
 static_assert(sizeof(Range) == 16);
 
-constexpr Command deallocate(uint64_t range) noexcept {
+constexpr Command deallocate(uint64_t range, uint32_t count = 1) noexcept {
     Command c{{0x09, 1}};
     c.pair(6, range);
-    c.word[11] = 1u << 2; // AD for one range
+    c.word[10] = count > 0 ? count - 1u : 0u; // NR: 0-based number of ranges
+    c.word[11] = 1u << 2; // AD: Deallocate
     return c;
 }
 
@@ -116,6 +132,33 @@ struct Cursor {
     bool phase;
 
     void reset() noexcept { *this = {0, 0, 1, true}; }
+
+    // The polled path posts a command and returns; reap collects completions in order.
+    template<class Port>
+    uint16_t issue(Port &port, uint32_t depth, Command command) noexcept {
+        const auto id = next;
+        next = id == 0xffff ? 1 : uint16_t(id + 1);
+        command.tag(id);
+        port.store(tail, command);
+        tail = tail + 1u == depth ? 0 : uint16_t(tail + 1);
+        port.ring(Queue::submission, tail);
+        return id;
+    }
+
+    // Consume the next completion if the controller posted one.
+    template<class Port>
+    bool reap(Port &port, uint32_t depth, uint16_t &id, Outcome &result) noexcept {
+        const volatile Completion *entry = port.peek(head, phase);
+        if (!entry) return false;
+        id = entry->id;
+        result = decode_status(entry->status);
+        if (++head == depth) {
+            head = 0;
+            phase = !phase;
+        }
+        port.ring(Queue::completion, head);
+        return true;
+    }
 
     // Only one command can be outstanding under the driver's I/O lock.
     // A timeout leaves the completion pointer alone until controller reset.

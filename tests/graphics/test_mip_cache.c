@@ -1,9 +1,17 @@
 /* Drive the real raster-to-tiled cache against the V3D offline backend. */
 #define mf_iokit_finish_cl finish_for_test
 #define mf_iokit_submit_cl_async submit_for_test
+#define mf_iokit_submit_tfu_async copy_for_test
+#define mf_iokit_wait_seqno copied_for_test
+#define mf_iokit_note_write written_for_test
+#define mf_iokit_wait_writer writer_for_test
 #include "mfcs.c"
 #undef mf_iokit_finish_cl
 #undef mf_iokit_submit_cl_async
+#undef mf_iokit_submit_tfu_async
+#undef mf_iokit_wait_seqno
+#undef mf_iokit_note_write
+#undef mf_iokit_wait_writer
 #include "mfv3d_offline.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
@@ -56,6 +64,33 @@ bool finish_for_test(struct mf_iokit *io, const struct mf_submit_cl *cl, uint64_
 {
    CHECK(io == &g_kio && seq == ++completed);
    return seq != 3 && seq != failed_receipt;
+}
+
+static unsigned queued_copies, checked_copies, waited_writers;
+static uint32_t last_write, waited_handle;
+static bool copy_fails;
+uint64_t copy_for_test(struct mf_iokit *io, const struct mf_submit_tfu *tfu)
+{
+   CHECK(io == &g_kio && tfu->bo_handles[0]);
+   return 1000 + ++queued_copies;
+}
+bool copied_for_test(struct mf_iokit *io, uint64_t seq)
+{
+   CHECK(io == &g_kio && seq > 1000);
+   checked_copies++;
+   return !copy_fails;
+}
+void written_for_test(uint32_t handle, uint64_t seq)
+{
+   CHECK(handle && seq);
+   last_write = handle;
+}
+bool writer_for_test(struct mf_iokit *io, uint32_t handle)
+{
+   CHECK(io == &g_kio);
+   waited_writers++;
+   waited_handle = handle;
+   return true;
 }
 
 static void dependencies(void)
@@ -177,9 +212,13 @@ static void desktop(void)
    CHECK(completed == start + 1 && marks[1] == 2 && marks[2] == 1);
    struct mfrp_pass *next = desktop_pass(&ticket, 32, 2);
    CHECK(rp_wrap_buffer(next, &(struct mfcs_buffer){.handle=40, .surface_id=3}, true));
+   /* The same surface under a second handle: the queue keeps the order of two GPU-only targets. */
    CHECK(rp_submit_render(next, &cl));
-   CHECK(marks[2] == 3 && ticket.outstanding == 1);
+   CHECK(completed == start + 1 && marks[2] == 2 && ticket.outstanding == 2 && last_write == 40);
+   CHECK(waited_handle == 40);   /* the geometry step may read a buffer, whoever wrote it */
    CHECK(rp_submit_render(desktop_pass(&ticket, 41, 3), &cl));
+   CHECK(marks[2] == 2 && ticket.outstanding == 3);
+   mfrp_wait_resource(32);
    CHECK(marks[2] == 4 && ticket.outstanding == 1);
    failed_receipt = completed + 1;
    mfrp_desktop_barrier();
@@ -192,6 +231,111 @@ static void desktop(void)
    reject_submit = false;
    g_kio.queued_compute = false;
    g_kio_used = NULL;
+}
+
+/* Which memory of an earlier pass makes the next one wait, with the production submit path. */
+static void handover(void)
+{
+   enum { TARGET, TEXTURE, VERTEX_BUFFER, VERTEX_TEXTURE, CPU_SYNC };
+   struct mf_submit_cl cl = {0};
+   g_kio_used = &g_kio;
+   g_kio.queued_compute = true;
+   failed_receipt = 0;
+   for (int use = TARGET; use <= CPU_SYNC; ++use) {
+      struct mfrp_ticket ticket = {0};
+      CHECK(rp_submit_render(desktop_pass(&ticket, 50, 5), &cl));
+      struct mfrp_pass *next = desktop_pass(&ticket, use == TARGET ? 50 : 51, use == TARGET ? 5 : 6);
+      struct mf_bo *bo = NULL;
+      if (use == VERTEX_BUFFER)
+         bo = rp_wrap_buffer(next, &(struct mfcs_buffer){ .handle = 50, .owned_bo = true }, true);
+      else if (use != TARGET)
+         bo = rp_wrap_ex(next, 50, 50 * 16384, 8192, use != CPU_SYNC, true, true);
+      CHECK(use == TARGET || bo);
+      if (use == VERTEX_TEXTURE) bo->binning = true;
+      const unsigned before = waited_writers;
+      CHECK(rp_submit_render(next, &cl));
+      const bool waits = use >= VERTEX_BUFFER, binning = use == VERTEX_BUFFER || use == VERTEX_TEXTURE;
+      CHECK(ticket.outstanding == (waits ? 1 : 2) && waited_writers - before == binning);
+      mfrp_desktop_barrier();
+      CHECK(mfrp_finish(&ticket) && !ticket.outstanding);
+   }
+
+   /* One vertex buffer, read by two passes: neither the second pass nor the CPU's next use waits. A pass
+    * that writes it makes both wait. */
+   for (int writes = 0; writes < 2; ++writes) {
+      const struct mfcs_buffer vertices = { .handle = 60, .va = 60 * 16384, .owned_bo = true };
+      struct mfrp_ticket ticket = {0};
+      struct mfrp_pass *first = desktop_pass(&ticket, 50, 5), *second = desktop_pass(&ticket, 51, 6);
+      CHECK(rp_wrap_buffer(first, &vertices, !writes) && rp_wrap_buffer(second, &vertices, true));
+      CHECK(rp_submit_render(first, &cl));
+      mfrp_wait_writes(60, 60 * 16384);
+      CHECK(ticket.outstanding == !writes);
+      CHECK(rp_submit_render(second, &cl) && ticket.outstanding == 2 - writes);
+      mfrp_desktop_barrier();
+      CHECK(mfrp_finish(&ticket));
+   }
+
+   /* A texture drawn by a queued pass: its copy is queued too, and a failed copy fails the pass. */
+   for (int fail = 0; fail < 2; ++fail) {
+      struct mfrp_ticket ticket = {0};
+      CHECK(rp_submit_render(desktop_pass(&ticket, 50, 5), &cl));
+      struct mfcs_texture t = { .handle = 50, .va = 50 * 16384, .width = 32, .height = 16, .pitch = 128,
+                                .pixel_format = 70, .gpu_clean = 1, .owned_bo = 1 };
+      struct mfrp_pass *next = desktop_pass(&ticket, 51, 6);
+      char err[128];
+      const unsigned direct = gpu.tfu_count, queued = queued_copies, checked = checked_copies;
+      CHECK(rp_shadow(next, &t, fmt, err, sizeof(err)) && rp_copy_shadows(next, err, sizeof(err)));
+      CHECK(gpu.tfu_count == direct && queued_copies == queued + 1 && ticket.outstanding == 1);
+      CHECK(rp_submit_render(next, &cl) && ticket.outstanding == 2 && checked_copies == checked);
+      copy_fails = fail;
+      mfrp_desktop_barrier();
+      CHECK(checked_copies == checked + 1 && mfrp_finish(&ticket) == (fail ? 0 : 1));
+   }
+   copy_fails = false;
+
+   /* The compositor waits for a surface under any handle, and for no other pass. */
+   for (int same = 0; same < 2; ++same) {
+      struct mfrp_ticket ticket = {0};
+      CHECK(rp_submit_render(desktop_pass(&ticket, 50, 5), &cl) && ticket.outstanding == 1);
+      mfrp_wait_surface(99, same ? 5 : 6);
+      CHECK(ticket.outstanding == !same);
+      mfrp_desktop_barrier();
+      CHECK(mfrp_finish(&ticket));
+   }
+
+   /* Every level of a mip chain is copied in the queue, and a failed copy of one fails the pass. */
+   for (int fail = 0; fail < 2; ++fail) {
+      struct mfrp_ticket ticket = {0};
+      CHECK(rp_submit_render(desktop_pass(&ticket, 50, 5), &cl));
+      struct mfcs_texture t = { .handle = 50, .va = 50 * 16384, .width = 32, .height = 16, .pitch = 128,
+                                .pixel_format = 70, .gpu_clean = 1, .owned_bo = 1, .levels = 3,
+                                .level_offset = { 0, 2048, 2560 }, .level_pitch = { 128, 64, 64 } };
+      struct mfrp_pass *next = desktop_pass(&ticket, 51, 6);
+      char err[128];
+      const unsigned direct = gpu.tfu_count, queued = queued_copies, checked = checked_copies;
+      CHECK(rp_shadow(next, &t, fmt, err, sizeof(err)) && rp_copy_shadows(next, err, sizeof(err)));
+      CHECK(gpu.tfu_count == direct && queued_copies == queued + 3 && ticket.outstanding == 1);
+      CHECK(rp_submit_render(next, &cl) && checked_copies == checked);
+      copy_fails = fail;
+      mfrp_desktop_barrier();
+      CHECK(checked_copies == checked + 3 && mfrp_finish(&ticket) == (fail ? 0 : 1));
+   }
+   copy_fails = false;
+
+   /* A copy outside the queue waits for the pass that draws its source. */
+   struct mfrp_ticket ticket = {0};
+   CHECK(rp_submit_render(desktop_pass(&ticket, 50, 5), &cl));
+   struct mfcs_texture t = { .handle = 50, .va = 50 * 16384, .width = 32, .height = 16, .pitch = 128,
+                             .pixel_format = 70, .gpu_clean = 1, .owned_bo = 1 };
+   struct mfrp_pass *next = calloc(1, sizeof(*next));
+   char err[128];
+   const unsigned direct = gpu.tfu_count;
+   CHECK(next && rp_shadow(next, &t, fmt, err, sizeof(err)) && rp_copy_shadows(next, err, sizeof(err)));
+   CHECK(gpu.tfu_count == direct + 1 && ticket.outstanding == 0);
+   rp_pass_free_locked(next);
+   g_kio.queued_compute = false;
+   g_kio_used = NULL;
+   puts("PASS passes follow each other without a wait unless the CPU or the geometry step needs the memory");
 }
 
 static void joining(void)
@@ -239,8 +383,8 @@ static void separated_triangles(void)
    CHECK(dst);
    struct mf_rt_target rt = {.load = MF_LOAD_LOAD, .store = true};
    mf_surface_init_raster(&rt.surf, dst, 0, w, h, w*4, fmt);
-   enum { LIST, TWO, UNKNOWN, SHORT, BAD_W, STRIP, CLEAR, CLIPPED, MIXED, FULL };
-   for (unsigned mode = LIST; mode <= FULL; ++mode) {
+   enum { LIST, TWO, UNKNOWN, SHORT, BAD_W, STRIP, CLEAR, CLIPPED, MIXED, FULL, MANY, TOO_MANY };
+   for (unsigned mode = LIST; mode <= TOO_MANY; ++mode) {
       struct mfrp_pass *p = calloc(1, sizeof(*p));
       CHECK(p);
       p->width = w; p->height = h;
@@ -260,6 +404,10 @@ static void separated_triangles(void)
          p->qc[1] = p->qc[0];
          p->qc[1].ioff = 3*sizeof(uint16_t);
       }
+      if (mode == MANY || mode == TOO_MANY) {
+         j->draw_count = RP_BOUND_DRAWS + (mode == TOO_MANY);
+         for (unsigned i = 1; i < RP_BOUND_DRAWS; ++i) p->qc[i] = p->qc[0];
+      }
       if (mode == CLIPPED) j->bb_x1 = 64;
       if (mode == MIXED || mode == FULL) {
          p->qc[1] = p->qc[0];
@@ -271,7 +419,7 @@ static void separated_triangles(void)
       mfrp_ws_bound_draws(p, unmapped, NULL);
       struct mf_submit_cl cmd;
       CHECK(mf_job_end(j, &cmd));
-      if (mode == LIST || mode == TWO || mode == MIXED) {
+      if (mode == LIST || mode == TWO || mode == MIXED || mode == MANY) {
          CHECK(j->perf_st_emit == (mode == MIXED ? 3 : 2));
          CHECK(!j->store_bounds.x0 && !j->store_bounds.y0);
          CHECK(j->store_bounds.x1 == w && j->store_bounds.y1 == h);
@@ -337,6 +485,7 @@ int main(void)
    dependencies();
    readers();
    desktop();
+   handover();
    src = mf_bo_create(&g_dev, 16384, "mip_test");
    CHECK(src);
    astc_mips();

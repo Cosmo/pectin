@@ -90,7 +90,7 @@ enum {
    MFWS_FMT_BGRA8 = 0,        /* MTLPixelFormatBGRA8Unorm(_sRGB) 80/81 */
    MFWS_FMT_RGBA8 = 1,        /* RGBA8Unorm(_sRGB) 70/71 */
    MFWS_FMT_R8 = 2,           /* A8 (1), R8 (10/11): (v, v, v, v); textures only */
-   MFWS_FMT_RG8 = 3,          /* RG8 (30/31): (r, r, r, g); textures only */
+   MFWS_FMT_RG8 = 3,          /* RG8 (30/31): gray and alpha, read as (r, r, r, g); textures only */
    MFWS_FMT_XR10 = 4,         /* BGR10_XR(_sRGB) 554/555: 10:10:10 extended range, no alpha */
    MFWS_FMT_RGBA16F = 5,      /* RGBA16Float 115, linear -> sRGB 8-bit; textures only */
    MFWS_FMT_RGBA16F_RAW = 6,  /* RGBA16Float 115, raw linear fp16 (rv_sample_h4 / blur); textures only */
@@ -181,6 +181,9 @@ struct mfws_surface {
    int fmt;                   /* MFWS_FMT_* */
    int normalized;            /* textures: texcoords 0..1 (else texels) */
    int linear;                /* textures: bilinear */
+   /* textures: the next smaller mip level, next_offset bytes after this image, and how much of it to take (0 .. 1) */
+   uint32_t next_width, next_height, next_pitch, next_offset;
+   float next_mix;
    const void *cpu;           /* textures: CPU pointer for staging upload when handle == 0 */
    uint32_t alpha_off;        /* MFWS_FMT_XR10_2P / YCC_2P: plane-1 byte offset from plane 0 (in same BO) */
    uint32_t alpha_pitch;      /* MFWS_FMT_XR10_2P / YCC_2P: plane-1 row pitch in bytes */
@@ -197,7 +200,7 @@ struct mfws_surface {
    uint8_t gpu_clean;         /* 1 = no CPU writes since last V3D write/sync (skip pre-sync) */
    uint8_t no_post_sync;      /* 1 = WindowServer will not read on CPU next (skip post-sync) */
    uint64_t gen;              /* textures: content generation (changes on every CPU or GPU write; 0 = unknown).
-                               * 2z22b: once a submit has cache-synced the BO at this generation, later jobs
+                               * once a submit has cache-synced the BO at this generation, later jobs
                                * treat it as GPU-clean until the generation changes */
 };
 
@@ -273,19 +276,25 @@ int mfws_enabled(void);
  * pending GPU work has been flushed, so the caller can draw on the CPU.
  * 'conn' is the stand-in's io_connect_t to the V3D user client. */
 int mfws_draw(uint32_t conn, const struct mfws_draw *d);
-/* onepass: every RGBA16F display surface is also converted to a BGRA8 one of the same size. With the pair
- * known, a batch on 'src' carries 'bgra' as a second render target, and mfws_onepass converts in the open batch, from
- * the tile buffer, instead of a second job that reads the whole surface back.
+/* onepass: every display surface is also written to a BGRA8 scanout buffer of the same size. With the pair
+ * known, mfws_onepass does that in the open batch, from the tile buffer, instead of a second job that reads the surface
+ * back. An RGBA16F batch carries 'bgra' as a second render target and converts. A BGRA8 batch stores its tiles twice.
  * mfws_onepass_pair: remember the pair. mfws_onepass_forget: before the memory of a BGRA copy goes.
  * mfws_onepass: the rectangles {x0, y0, x1, y1} that changed, converted when the batch is flushed. 0: not done, nothing
  * has happened, convert the old way. */
 void mfws_onepass_pair(const struct mfws_surface *src, const struct mfws_surface *bgra);
 void mfws_onepass_forget(uint32_t bgra_handle);
 int mfws_onepass(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n);
+/* The same between two BGRA8 surfaces when the last batch is gone: a job of its own that copies tiles without a
+ * shader. 0: not done, draw the copy. */
+int mfws_copy_tiles(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n);
 
 /* Queue one fullscreen clear (fuses with following draws on the same target).
  * 1 = queued; 0 = declined (pending GPU work has been flushed). */
 int mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4]);
+/* Hands over a clear of 'dst' to transparent black that is not submitted yet. 1: the caller's next
+ * pass on 'dst' must start with that clear. */
+int mfws_take_clear(const struct mfws_surface *dst);
 
 /* Submit any active batch asynchronously (uAPI v2) without draining inflight slots.
  * Returns 1 if GPU work remains pending asynchronously, 0 if GPU is idle. */
@@ -293,6 +302,9 @@ int mfws_submit_async(void);
 
 /* Submit pending GPU work and wait for it. */
 void mfws_flush(void);
+/* Hands everything drawn so far to the GPU without waiting. GPU work submitted later sees the result, as
+ * the kernel runs the jobs in order. Before the CPU touches the memory, mfws_flush is still needed. */
+void mfws_submit(void);
 /* clearkeep: submit and wait for everything, like mfws_flush, except a held clear (clearfold) whose
  * target is none of 'handles': the caller runs GPU work that uses exactly these BOs. */
 void mfws_flush_for(const uint32_t *handles, unsigned n);

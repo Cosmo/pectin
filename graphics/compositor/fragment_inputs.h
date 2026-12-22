@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum { FRAGMENT_CONFIG_SIZE = 49 }; /* FragmentShaderConfig without its tail padding */
+
 /* FragmentShaderConfig at fragment buffer 0 has two 16-byte image records.
  * Only active records count. The other slot may still describe a previous draw. */
 static inline int fragment_requires_air(const uint8_t *config, size_t length) {

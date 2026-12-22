@@ -1,4 +1,6 @@
 """Produce partition-sized files. The privileged writer only copies and verifies byte ranges."""
+import base64
+import binascii
 import getpass
 import hashlib
 import json
@@ -90,6 +92,49 @@ def account(name, destination, *, auto_login=False):
             f.write(automatic_login_password(secret))
 
 
+SSH_KEY_TYPES = {
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+}
+
+
+def authorized_keys(source, destination):
+    """Validate and stage one or more OpenSSH public keys for authorized_keys."""
+    path = Path(source)
+    raw = path.read_bytes()
+    if b"\0" in raw:
+        raise ValueError(f"SSH public key must be text: {path}")
+    text = raw.decode("utf-8")
+    if "PRIVATE KEY" in text:
+        raise ValueError(f"Expected an SSH public key (.pub), not a private key: {path}")
+    keys = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        key_idx = next((i for i, word in enumerate(fields) if word in SSH_KEY_TYPES), None)
+        if key_idx is None or key_idx + 1 >= len(fields):
+            raise ValueError(f"Unrecognized OpenSSH public key line in {path}")
+        try:
+            blob = base64.b64decode(fields[key_idx + 1], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid base64 key data in {path}") from exc
+        if len(blob) < 16:
+            raise ValueError(f"Truncated SSH public key in {path}")
+        keys.append(line)
+    if not keys:
+        raise ValueError(f"No OpenSSH public keys found in {path}")
+    with destination.open("xb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(("\n".join(keys) + "\n").encode("utf-8"))
+
+
 def volume(source, image, name, filesystem, size):
     with progress.activity(f"Creating {name}"):
         subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-layout", "NONE", "-size", f"{size//MIB}m",
@@ -98,22 +143,126 @@ def volume(source, image, name, filesystem, size):
         raise ValueError(f"Unexpected {name} volume size")
 
 
-def boot_command(template, root):
+HDMI_BOOTS = ("logo", "verbose")
+UART_LOGS = ("brief", "verbose", "firmware", "off")
+UART_CONSOLES = ("debug", "header")
+FAN_CURVES = ("default", "quiet")
+QUIET_FAN_CURVE = (
+    "# Optional quieter fan curve",
+    "dtparam=fan_temp0=55000",
+    "dtparam=fan_temp0_hyst=5000",
+    "dtparam=fan_temp0_speed=75",
+    "dtparam=fan_temp1=65000",
+    "dtparam=fan_temp1_hyst=5000",
+    "dtparam=fan_temp1_speed=110",
+    "dtparam=fan_temp2=72000",
+    "dtparam=fan_temp2_hyst=5000",
+    "dtparam=fan_temp2_speed=160",
+    "dtparam=fan_temp3=78000",
+    "dtparam=fan_temp3_hyst=5000",
+    "dtparam=fan_temp3_speed=255",
+)
+
+
+def boot_command(template, root, *, hdmi_boot="logo", uart_log="brief"):
     """Bind the installer command line to the new system partition."""
+    if hdmi_boot not in HDMI_BOOTS:
+        raise ValueError(f"Unsupported HDMI boot mode: {hdmi_boot}")
+    if uart_log not in UART_LOGS:
+        raise ValueError(f"Unsupported UART log mode: {uart_log}")
+    if hdmi_boot == "verbose" and uart_log == "verbose":
+        raise ValueError("Verbose HDMI (-v) and verbose macOS UART logging cannot be enabled together")
     roots = [word for word in template.split() if word.startswith("root=")]
     if (len(template.splitlines()) != 1 or "\0" in template or
             roots != ["root=PARTUUID={root_uuid}"] or template.count("{root_uuid}") != 1):
         raise ValueError("Expected one line with a single root=PARTUUID={root_uuid} in config/cmdline.txt")
-    return template.replace("{root_uuid}", str(root).upper())
+    bound = template.replace("{root_uuid}", str(root).upper())
+    if hdmi_boot == "logo" and uart_log == "brief":
+        return bound
+    words = [word for word in bound.split() if word not in ("console=serial0,115200", "quiet", "-v")]
+    root_idx = next(i for i, word in enumerate(words) if word.startswith("root="))
+    prefix = []
+    if uart_log != "off":
+        prefix.append("console=serial0,115200")
+    if uart_log in ("brief", "firmware"):
+        prefix.append("quiet")
+    if hdmi_boot == "verbose":
+        prefix.append("-v")
+    words[root_idx:root_idx] = prefix
+    return " ".join(words) + ("\n" if template.endswith("\n") else "")
 
 
-def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False):
+def boot_config(template, *, uart_log="brief", uart_console="debug", fan_curve="default"):
+    """Apply optional per-drive firmware UART and fan settings to BOOT/config.txt."""
+    if uart_log not in UART_LOGS:
+        raise ValueError(f"Unsupported UART log mode: {uart_log}")
+    if uart_console not in UART_CONSOLES:
+        raise ValueError(f"Unsupported UART console connector: {uart_console}")
+    if fan_curve not in FAN_CURVES:
+        raise ValueError(f"Unsupported fan curve: {fan_curve}")
+    if uart_log == "off" and uart_console == "header":
+        raise ValueError("--uart-console header requires UART logging to be enabled")
+    want_firmware_log = uart_log in ("verbose", "firmware")
+    if not want_firmware_log and uart_console == "debug" and fan_curve == "default":
+        return template
+
+    lines = template.splitlines(keepends=True)
+    section = None
+    second_stage = 0
+    uart0_disabled = 0
+    rp1_enabled = 0
+    console_enabled = 0
+    out = []
+    for raw in lines:
+        nl = "\n" if raw.endswith("\n") else ""
+        line = raw[:-1] if nl else raw
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped
+        elif want_firmware_log and stripped == "uart_2ndstage=0":
+            line = "uart_2ndstage=1"
+            second_stage += 1
+        elif uart_console == "header":
+            if section == "[board-type=0x17]" and stripped == "dtparam=uart0=on":
+                line = "#dtparam=uart0=on"
+                uart0_disabled += 1
+            elif section in ("[board-type=0x17]", "[pi500]", "[cm5]"):
+                if stripped == "#enable_rp1_uart=1":
+                    line = "enable_rp1_uart=1"
+                    rp1_enabled += 1
+                elif stripped == "#dtparam=uart0_console=on":
+                    line = "dtparam=uart0_console=on"
+                    console_enabled += 1
+        out.append(line + nl)
+
+    if want_firmware_log and second_stage != 1:
+        raise ValueError("Expected a single uart_2ndstage=0 line in config/config.txt")
+    if uart_console == "header" and (uart0_disabled != 1 or rp1_enabled != 3 or console_enabled != 3):
+        raise ValueError("Expected board UART console lines in config/config.txt")
+    result = "".join(out)
+    if fan_curve == "quiet":
+        if section != "[all]":
+            raise ValueError("Expected config/config.txt to end in an [all] section")
+        sep = "\n" if result.endswith("\n") else "\n\n"
+        result += sep + "\n".join(QUIET_FAN_CURVE) + "\n"
+    return result
+
+
+def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
+             ssh_key=None, hdmi_boot="logo", uart_log="brief", uart_console="debug",
+             fan_curve="default"):
+    if ssh_key and (not user or not ssh):
+        raise ValueError("--ssh-key requires --account and --ssh")
     root = uuid4()
     primary, secondary, parts = partition_map(size, root)
     boot = work / "boot"
     shutil.copytree(runtime / "BOOT", boot)
     template = Path(__file__).resolve().parents[2] / "config/cmdline.txt"
-    (boot / "cmdline.txt").write_text(boot_command(template.read_text(), root))
+    (boot / "cmdline.txt").write_text(boot_command(template.read_text(), root,
+                                                   hdmi_boot=hdmi_boot, uart_log=uart_log))
+    config_path = boot / "config.txt"
+    config_path.write_text(boot_config(config_path.read_text(), uart_log=uart_log,
+                                       uart_console=uart_console, fan_curve=fan_curve))
     fat = work / "boot.cdr"
     volume(boot, fat, "BOOT", "MS-DOS FAT32", BOOT)
     isc = work / "isc.raw"
@@ -124,6 +273,8 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False)
         account(user, work / "account.plist", auto_login=auto_login)
     if ssh:
         (work / "enable-ssh").touch()
+    if ssh_key:
+        authorized_keys(ssh_key, work / "authorized_keys")
     image = apfs.system(work, release, parts[2][3] - parts[2][2])
     # Zero the persistent store even on reused media. Publish the primary GPT last.
     (work / "start").write_bytes(primary.ljust(2*MIB, b"\0"))

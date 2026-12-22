@@ -1,4 +1,5 @@
 #include "aes_accel.hpp"
+#include "keystore_identity.hpp"
 #include "bluetooth_cyw43455.hpp"
 #include "boot_device.hpp"
 #include "cam_rp1_csi.hpp"
@@ -7,12 +8,13 @@
 #include "fan_rp1.hpp"
 #include "header.hpp"
 #include "rp1.hpp"
-#include "freeze_probe.hpp"
+#include "nvram_controller.hpp"
 #include "hdmi_audio_bcm2712.hpp"
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
 #include "pwrbtn_bcm2712.hpp"
+#include "act_led.hpp"
 #include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
 #include "smc_pi5.hpp"
@@ -34,6 +36,7 @@ void unblock_matching() {
     eth::prepare_boot_mac();
     if (!eth::register_timesync_stub())
         klog("[pectin:platform] en0 unavailable for early clock discovery\n");
+    keystore::init();
     aes::register_service();
 }
 
@@ -42,7 +45,10 @@ void discover_board() {
     mbox::init();
     sysinfo::publish();
     nvstore::init();
+    // Before the SD driver, which shares the LED's GPIO bank.
+    if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
+    nvram::register_controller();
     sdhci::register_service();
     nvme::register_nvme();
 }
@@ -57,7 +63,6 @@ void connect_peripherals() {
     // Complete the WLAN probe before Bluetooth takes over the shared GPIO words.
     wifi::probe();
     bt::register_bluetooth();
-    freeze_probe::start();
 }
 
 // The serial BSD startup path can retry root selection. Consume the one

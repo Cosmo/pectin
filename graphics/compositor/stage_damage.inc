@@ -1,8 +1,8 @@
 /* stage_damage.inc - which parts of a scanout surface changed since it was last converted (stagedamage)
  *
- * The displays do not read WindowServer's RGBA16F surfaces: every commit converts the surface into a BGRA
- * buffer that belongs to that surface alone (pectin_stage_dual_scanout). The buffer still holds the previous
- * conversion of the same surface, so only what was written to the surface since then has to be converted again.
+ * The displays do not read WindowServer's surfaces: every commit copies the surface (RGBA16F is converted on the
+ * way) into a BGRA buffer, the display's back buffer or a stage (pectin_stage_dual_scanout). When that buffer
+ * still holds the previous picture of the same surface, only what was written since then has to be copied again.
  *
  * Writes the plug-in can place - draws through mfws and verified render stores - add their rectangles here. Every other write, known by
  * its mark (CPU, unknown pass, compute, blit, clear) or by the IOSurface seed, and every draw handed to a path

@@ -1,5 +1,5 @@
-// vst_capture: vertex buffer strides on this Mac's GPU - the reference for the V3D render back end's
-// MTLBufferLayoutStrideDynamic layouts (2w: the stride comes from the binding's attributeStride:;
+// vst_capture: vertex buffer strides on the host Mac's GPU - the reference for the V3D render back end's
+// MTLBufferLayoutStrideDynamic layouts (the stride comes from the binding's attributeStride:;
 // before, NSUIntegerMax went to the attribute record as 0xffffffff, and the attributeStride:
 // setters were not implemented). test_mfcs test_vertex_stride draws the same on V3D.
 // The pipeline reads float2 position (offset 0) and float4 colour (offset 8) of buffer 0 through a

@@ -55,23 +55,6 @@ def prepare_kernel(source, reference, platform):
     return linked
 
 
-def write_storage_header(fields):
-    # The format marker and domain separators must match existing version 1 disks.
-    # Reject incompatible data before compiling or opening a device.
-    digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-    if digest != "e9960fb5c6e728612b26fcaf26a2224c99e7c3d440596e216dd72bccdab573b2":
-        raise ValueError("Incompatible version 1 keystore metadata")
-    lines = ["#pragma once", "namespace pectin::store_v1 {"]
-    marker = ", ".join(repr(c) for c in fields["magic"])
-    lines.append(f"inline constexpr char magic[8] = {{{marker}}};")
-    for key in ("identity", "keycheck", "xart", "xart_noid"):
-        lines.append(f"inline constexpr char {key}[] = {json.dumps(fields[key])};")
-    lines.append("}")
-    directory = WORK / "objects"
-    directory.mkdir(exist_ok=True)
-    (directory / "keystore_v1.hpp").write_text("\n".join(lines) + "\n")
-
-
 def main():
     profile = json.loads((INPUT / "reference.json").read_text())
     if "pectin_pi5=1" not in profile["arguments"].split():
@@ -86,7 +69,6 @@ def main():
     subprocess.run(["codesign", "--verify", "--strict", "--all-architectures", BUNDLE], check=True)
     WORK.mkdir(parents=True, exist_ok=True)
     BOOT.mkdir(exist_ok=True)
-    write_storage_header(profile["store_v1"])
     translated = WORK / "vma2_arm64.img"
     shim = WORK / "vma2_arm64_e_shim.img"
     drivers = WORK / "vma2_arm64_e_kext.img"

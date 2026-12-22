@@ -5,6 +5,12 @@
     "kpi_clock_initialize_calendar": ["__TEXT_EXEC", "0xfffffe0009f1e070"],
     "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"]
   },
+  "sysctls": {
+    "kpi_pl031_sysctl_monotonicclock": ["0xfffffe000ad14950", "monotonicclock",
+      "__ZN13ApplePL031RTC21_sysctlSecondsHandlerEP10sysctl_oidPviP10sysctl_req"],
+    "kpi_pl031_sysctl_monotonicclock_usecs": ["0xfffffe000ad149a0", "monotonicclock_usecs",
+      "__ZN13ApplePL031RTC26_sysctlMicrosecondsHandlerEP10sysctl_oidPviP10sysctl_req"]
+  },
   "tables": {
     "__ZTV25IOGeneralMemoryDescriptor": {
       "count": 77,
@@ -204,6 +210,28 @@
         "kSlotSerDequeueData": [283, "__ZN18IOSerialStreamSync11dequeueDataEPhjPjj"]
       }
     },
+    "__ZTV17IOPolledInterface": {
+      "count": 61,
+      "constant": "kVtableSlotsIOPolledInterface",
+      "methods": {
+        "kSlotPolledProbe": [39, "___cxa_pure_virtual"],
+        "kSlotPolledOpen": [40, "___cxa_pure_virtual"],
+        "kSlotPolledClose": [41, "___cxa_pure_virtual"],
+        "kSlotPolledStartIO": [42, "___cxa_pure_virtual"],
+        "kSlotPolledCheckForWork": [43, "___cxa_pure_virtual"],
+        "kSlotPolledSetEncryptionKey": [44, "__ZN17IOPolledInterface16setEncryptionKeyEPKhm"]
+      }
+    },
+    "__ZTV17IONVRAMController": {
+      "count": 277,
+      "constant": "kVtableSlotsIONVRAMController",
+      "methods": {
+        "kSlotNvramRegisterService": [188, "__ZN17IONVRAMController15registerServiceEj"],
+        "kSlotNvramSync": [272, "__ZN17IONVRAMController4syncEv"],
+        "kSlotNvramRead": [275, "___cxa_pure_virtual"],
+        "kSlotNvramWrite": [276, "___cxa_pure_virtual"]
+      }
+    },
     "__ZTV5IORTC": {
       "count": 288,
       "constant": "kVtableSlotsIORTC",
@@ -219,6 +247,7 @@
         "kSlotGetMetaClass": [7, "__ZNK9IOService12getMetaClassEv"],
         "kSlotFree": [22, "__ZN9IOService4freeEv"],
         "kSlotConfigureReport": [137, "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"],
+        "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
         "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
         "kSlotStart": [190, "__ZN9IOService5startEPS_"],
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],

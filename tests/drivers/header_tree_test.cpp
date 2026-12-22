@@ -1,5 +1,7 @@
 #include "console.hpp"
 #include "header_config.hpp"
+#include "dwc3_tree.hpp"
+#include "rp1_interrupts.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -7,6 +9,7 @@
 
 using namespace pectin;
 using console::Route;
+using console::Boot;
 
 static void check_console(uint8_t *data, size_t length, Route route) {
     const uintptr_t limit=reinterpret_cast<uintptr_t>(data)+length;
@@ -14,15 +17,16 @@ static void check_console(uint8_t *data, size_t length, Route route) {
     assert(args.bytes && args.size>72);
     auto *line=data+(args.bytes-data);
     const auto initial=boot_console(data,limit);
-    assert(initial.route==route && !initial.verbose);
+    assert(initial.route==route && !initial.requests);
     assert(boot_console(data,limit-1).route==Route::silent);
-    auto check=[&](const char *text, Route expected, bool verbose=false) {
+    auto check=[&](const char *text, Route expected, bool verbose=false, bool video=false) {
         const auto n=strlen(text);
         assert(n<args.size);
         memset(line,' ',args.size-1);
         memcpy(line,text,n);
         auto result=boot_console(data,limit);
-        assert(result.route==expected && result.verbose==verbose);
+        assert(result.route==expected);
+        assert(result.requests==((verbose ? Boot::verboseUart : 0u) | (video ? Boot::textVideo : 0u)));
     };
     check("root=PARTUUID=11111111-2222-3333-4444-555555555555",Route::silent);
     check("quiet console=tty1 serial=3",Route::silent);
@@ -33,8 +37,18 @@ static void check_console(uint8_t *data, size_t length, Route route) {
     check("console=ttyAMA10,115200",route==Route::debug ? route : Route::silent,route==Route::debug);
     check("console=ttyAMA0,115200",route==Route::header ? route : Route::silent,route==Route::header);
     check("console=serial0,115200",route,route!=Route::silent);
+    check("-v",Route::silent,false,true);
+    check("-V -verbose x-v -v=1 serial=3",Route::silent);
+    check("console=serial0,115200 quiet\t-v -v",route,false,true);
+    check("-v\r\nconsole=serial0,115200",route,false,true);
+    check("console=serial0,115200 -v",route,false,true);
+    check("-v console=tty1",Route::silent,false,true);
+    line[3]=0;
+    assert(!boot_console(data,limit).requests);
+    line[3]='c';
     line[args.size-1]='x';
-    assert(boot_console(data,limit).route==Route::silent);
+    const auto malformed=boot_console(data,limit);
+    assert(malformed.route==Route::silent && !malformed.requests);
 }
 
 int main(int argc,char **argv) {
@@ -47,6 +61,12 @@ int main(int argc,char **argv) {
         fclose(f);
         firmware::Tree t(bytes.data(),len);
         assert(rp1::usbInterrupts(t)==3);
+        assert(rp1::ethInterrupt(t) && rp1::pcie1Msi(t));
+        for (auto *node : rp1::usbNodes) {
+            const auto u=xhci::tuning(t,node);
+            assert(u.pipe_limit==8 && u.tx_burst==8 && u.tx_packets==2);
+            assert(u.rx_detect_p3_off && u.nak_fs && u.park_ss && !u.park_hs && u.park_fsls);
+        }
         if (i==1) {
             const auto irq=t.get("/axi/pcie@1000120000/rp1/usb@200000","interrupts");
             assert(irq.size==8);
@@ -58,7 +78,7 @@ int main(int argc,char **argv) {
             assert(map.size==20);
             auto &vectors=bytes[map.bytes-bytes.data()+19];
             vectors=32;
-            assert(!rp1::usbInterrupts(t));
+            assert(!rp1::usbInterrupts(t) && !rp1::ethInterrupt(t));
             vectors=64;
         }
         const auto route=console::select(t);

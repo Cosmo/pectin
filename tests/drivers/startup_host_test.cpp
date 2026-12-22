@@ -48,11 +48,18 @@ void header::start() noexcept { record("pins"); }
 void eth::prepare_boot_mac() noexcept { record("mac"); }
 void rp1::initialize() noexcept { record("rp1"); }
 bool eth::register_timesync_stub() noexcept { return record("sync"); }
+const keystore::BoardKeys &keystore::init() noexcept {
+    static const keystore::BoardKeys k{};
+    record("keystore");
+    return k;
+}
 bool aes::register_service() noexcept { return record("aes"); }
 bool mbox::init() noexcept { return record("mailbox"); }
 void sysinfo::publish() noexcept { record("board"); }
 void nvstore::init() noexcept { record("store"); }
+bool led::start() noexcept { return record("led"); }
 bool rtc::register_rtc() noexcept { return record("rtc"); }
+bool nvram::register_controller() noexcept { return record("nvram"); }
 bool sdhci::register_service() noexcept { return record("sd"); }
 bool nvme::register_nvme() noexcept { return record("nvme"); }
 bool v3d::init() noexcept { return record("gpu"); }
@@ -62,7 +69,6 @@ bool eth::register_ethernet() noexcept { return record("ethernet"); }
 bool fan::init() noexcept { return record("fan"); }
 void wifi::probe() noexcept { record("wifi"); }
 bool bt::register_bluetooth() noexcept { return record("bt"); }
-bool freeze_probe::start() noexcept { return record("probe"); }
 uint64_t bootdev::root_resolved(const char *path) noexcept {
     assert(path == name && strcmp(path, "disk0s4") == 0);
     record("media");
@@ -89,10 +95,10 @@ int main(int argc, char **argv) {
     result = 17;
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
-        vector<string_view> once{"check", "tree", "console", "rp1", "mac", "sync", "aes", "mailbox", "board",
-                                 "store", "rtc", "sd", "nvme", "gpu"};
+        vector<string_view> once{"check", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
+                                 "board", "store", "led", "rtc", "nvram", "sd", "nvme", "gpu"};
         if (scenario == "normal") once.push_back("accelerator");
-        once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt", "probe"});
+        once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));
         events.erase(events.begin(), events.begin() + once.size());
     } else {

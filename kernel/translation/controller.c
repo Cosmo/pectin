@@ -110,8 +110,6 @@ static void signal_clock(uint32_t iar) {
 uint64_t pectin_gicv2_sleh_irq_hook(void) {
     const uint64_t controller = *(volatile uint64_t *)VMA2_G_INT_CTRL;
     if (has_gicv3_sysregs()) return controller;
-    register uint64_t ack __asm__("x0") = 0x77770007;
-    __asm__ volatile("hvc #0" : "+r"(ack) :: "memory");
 
     RegisterBank cpu = interface();
     if (!cpu) return controller;

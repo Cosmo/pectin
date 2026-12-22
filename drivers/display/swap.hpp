@@ -100,9 +100,12 @@ struct SwapReceipts {
 
     void cancel_all() noexcept { open = false; }
 
-    void complete() noexcept {
-        accepted = issued;
-        history |= 1;
+    // The client may begin another swap while this one is being presented.
+    void complete(uint32_t ticket) noexcept {
+        if (!ticket || ticket > issued) return;
+        if (ticket > accepted) accepted = ticket;
+        const uint32_t age = issued - ticket;
+        if (age < 16) history = static_cast<uint16_t>(history | (1u << age));
     }
 
     bool ready(uint64_t ticket, uint64_t mode) const noexcept {
@@ -110,6 +113,50 @@ struct SwapReceipts {
         if (mode != 0x80000000ULL && mode != 0x80000001ULL) return ticket == accepted;
         const uint32_t age = issued - static_cast<uint32_t>(ticket);
         return age < 16 && (history & (1u << age));
+    }
+};
+
+// Pictures that WindowServer's driver has recorded but not drawn yet. Their
+// swap can arrive first. It is accepted, and carried out when the driver
+// closes the picture's ticket.
+struct AwaitedSwaps {
+    static constexpr uint32_t limit = 8;
+    struct { uint32_t ticket, surface; bool swapped; } pictures[limit];
+    uint32_t count, issued;
+
+    // 0: no room, the driver has to draw before WindowServer can go on.
+    uint32_t open(uint32_t surface) noexcept {
+        if (!surface || count == limit) return 0;
+        if (++issued == 0) issued = 1;
+        pictures[count++] = {issued, surface, false};
+        return issued;
+    }
+
+    // A swap shows the newest picture of its surface.
+    bool defer(uint32_t surface) noexcept {
+        for (uint32_t i = count; i-- > 0;) {
+            if (pictures[i].surface != surface) continue;
+            pictures[i].swapped = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool waiting(uint32_t ticket) const noexcept {
+        for (uint32_t i = 0; i < count; ++i)
+            if (pictures[i].ticket == ticket) return pictures[i].swapped;
+        return false;
+    }
+
+    // The picture is in place, or will never be. Was its swap waiting?
+    bool close(uint32_t ticket, bool &swapped) noexcept {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (pictures[i].ticket != ticket) continue;
+            swapped = pictures[i].swapped;
+            for (--count; i < count; ++i) pictures[i] = pictures[i + 1];
+            return true;
+        }
+        return false;
     }
 };
 

@@ -7,6 +7,16 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#if __ARM_FEATURE_SHA512
+#include <arm_neon.h>
+
+static uint64_t next(uint64_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state;
+}
+#endif
 
 static void interrupts(void) {
     uint32_t bank[1024], cpu[8] = {0};
@@ -18,7 +28,7 @@ static void interrupts(void) {
         assert(bank[0] == 3 && bank[Group] == 0x55555555);
         for (unsigned line = 32; line < 1024; ++line) {
             assert(bank[Group + line/32] == (line < count ? UINT32_MAX : 0x55555555));
-            assert(bank[Priority + line/4] == (line < count ? 0 : 0x55555555));
+            assert(bank[Priority + line/4] == (line < count ? DefaultPriority : 0x55555555));
             assert(bank[Targets + line/4] == (line < count ? 0x01010101 : 0x55555555));
         }
     }
@@ -26,7 +36,7 @@ static void interrupts(void) {
     assert(bank[Enable] == 0x55555555 && bank[Targets + 256] == 0x55555555);
     gic_local(bank, cpu);
     assert(bank[Group] == UINT32_MAX && bank[Enable] == 0x800ffff);
-    assert(cpu[0] == 7 && cpu[PriorityMask] == 255 && cpu[BinaryPoint] == 3);
+    assert(cpu[0] == 1 && cpu[PriorityMask] == 0xf0 && cpu[BinaryPoint] == 0);
     assert(claim_locally(0, 40) && owner_of(0, 40) == Early);
     assert(!claim_locally(1, 40) && claim_locally(1, 27));
     assert(owner_of(1, 27) == Clock && owner_of(0, 27) == Clock);
@@ -43,19 +53,18 @@ static void interrupts(void) {
 }
 
 static void firmware(void) {
-    assert(power_request(0x84000000, 0, 4, 4).value == 0x10001);
+    assert(power_request(0x84000000, 0, 4).value == 0x10001);
     for (unsigned i = 0; i != 256; ++i) {
-        struct power_call c = power_request(CPU_ON64, i | 0x100, 4, 3);
-        if (i == 1 || i == 2) assert(c.action == Wake && c.value == i);
+        struct power_call c = power_request(CPU_ON64, i | 0x100, 4);
+        if (i >= 1 && i <= 3) assert(c.action == Wake && c.value == i);
         else assert(c.action == Reply && c.value == (uint64_t)-2);
     }
-    assert(power_request(CPU_ON64, 3, 4, 4).action == Wake);
     assert(wake_result(-4) == 0 && wake_result(-3) == (uint64_t)-3 && !wake_result(0));
     const uint64_t ids[] = {CPU_ON64, SYSTEM_RESET, SYSTEM_OFF, 0x84000003, 0x84000012};
     for (unsigned i = 0; i < 5; ++i) {
-        struct power_call f = power_request(0x8400000a, ids[i], 4, 4);
+        struct power_call f = power_request(0x8400000a, ids[i], 4);
         assert(f.action == Reply && f.value == (i < 3 ? 0 : UINT64_MAX));
-        if (i) assert(power_request(ids[i], 0, 4, 4).action == (i < 3 ? PowerDown : Unknown));
+        if (i) assert(power_request(ids[i], 0, 4).action == (i < 3 ? PowerDown : Unknown));
     }
     uint16_t cnt = 0;
     for (unsigned i = 1; i < 100000; ++i)
@@ -63,10 +72,42 @@ static void firmware(void) {
     assert(cnt == 256);
 }
 
+// Results of an Apple M5 Max. With the instructions, the host checks more values itself.
+static void sha512_vectors(void) {
+    static const uint64_t want[4][2] = {
+        {0x8a3082d37786c97fULL, 0x1a3b2280dfce9d19ULL}, {0xaa29ad798972771cULL, 0x80761c6d2971f138ULL},
+        {0x6f907deb1d5cb34dULL, 0x025f4455394160f3ULL}, {0xb7835d6115e3d26dULL, 0x4d59edfbab44c54dULL},
+    };
+    const uint64_t d[2] = {0x0123456789abcdefULL, 0xfedcba9876543210ULL};
+    const uint64_t n[2] = {0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL};
+    const uint64_t m[2] = {0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL};
+    const enum lane_op ops[4] = {HashFirst, HashSecond, ScheduleFirst, ScheduleSecond};
+    for (unsigned i = 0; i != 4; ++i) {
+        uint64_t got[2];
+        sha512_result(ops[i], d, n, m, got);
+        assert(got[0] == want[i][0] && got[1] == want[i][1]);
+    }
+#if __ARM_FEATURE_SHA512
+    uint64_t seed = 0x9e3779b97f4a7c15ULL;
+    for (unsigned k = 0; k != 100000; ++k) {
+        uint64_t x[2], y[2], z[2], got[2], hw[2];
+        for (unsigned i = 0; i != 2; ++i) { x[i] = next(&seed); y[i] = next(&seed); z[i] = next(&seed); }
+        const uint64x2_t vx = vld1q_u64(x), vy = vld1q_u64(y), vz = vld1q_u64(z);
+        const uint64x2_t results[4] = {vsha512hq_u64(vx, vy, vz), vsha512h2q_u64(vx, vy, vz),
+                                       vsha512su0q_u64(vx, vy), vsha512su1q_u64(vx, vy, vz)};
+        for (unsigned i = 0; i != 4; ++i) {
+            sha512_result(ops[i], x, y, z, got);
+            vst1q_u64(hw, results[i]);
+            assert(got[0] == hw[0] && got[1] == hw[1]);
+        }
+    }
+#endif
+}
+
 static void instructions(void) {
     assert(vector_op(0xce000000) == XorThree && vector_op(0xce008000) == Unsupported);
     assert(vector_op(0xce200000) == BitClearXor && vector_op(0xce608c00) == RotateXor);
-    assert(vector_op(0xce608800) == Unsupported && vector_op(0xce80fc00) == XorRotate);
+    assert(vector_op(0xce60a800) == Unsupported && vector_op(0xce80fc00) == XorRotate);
     assert(lane_result(XorThree, 5, 6, 9, 0) == 10);
     assert(lane_result(BitClearXor, 5, 6, 3, 0) == 1);
     assert(lane_result(RotateXor, 5, 1ULL << 63, 0, 0) == 4);
@@ -75,6 +116,12 @@ static void instructions(void) {
         assert(lane_result(XorRotate, 0x123456789abcdef1ULL, 1, 0, i) == expected);
         expected = (expected >> 1) | (expected << 63);
     }
+    // The SHA-512 encodings of BoringSSL's sha512_block_data_order_hw.
+    assert(vector_op(0xce6680a3) == HashFirst && vector_op(0xce608423) == HashSecond);
+    assert(vector_op(0xcec08230) == ScheduleFirst && vector_op(0xce678af0) == ScheduleSecond);
+    assert(vector_op(0xcec08630) == Unsupported && vector_op(0xcec18230) == Unsupported);
+    assert(vector_op(0xce609000) == Unsupported && whole_register(ScheduleFirst) && !whole_register(XorRotate));
+    sha512_vectors();
     assert(a76_instruction(0xd50342df, application) == 0xd50342df);
     assert(a76_instruction(0xd50342df, kernel_image) == 0xd50342df);
     assert(a76_instruction(0xd53be0c3, application) == 0xd53be043);

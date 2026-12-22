@@ -1,5 +1,5 @@
-// lnk_capture: a compute pipeline's statically linked visible functions on this Mac's GPU - the
-// reference for mfcs_pipeline_create_linked (2z2: MTLComputePipelineDescriptor.linkedFunctions;
+// lnk_capture: a compute pipeline's statically linked visible functions on the host Mac's GPU - the
+// reference for mfcs_pipeline_create_linked (MTLComputePipelineDescriptor.linkedFunctions;
 // before, the plug-in dropped them and the kernel could not be translated). test_mfcs
 // test_cs_linked runs the same on V3D.
 // Kernel lnk_k calls two extern [[visible]] functions: lnk_f (linkedFunctions.functions) and lnk_g

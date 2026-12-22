@@ -51,6 +51,121 @@ inline task_t &client_task(void *self) noexcept {
 using DtorFn = void (*)(void *);
 DtorFn g_uc_base_dtor = nullptr;
 
+struct SimpleReporter;
+extern "C" {
+SimpleReporter *kpi_IOSimpleReporter_with(IOService *, uint16_t, uint64_t);
+IOReturn kpi_IOSimpleReporter_setValue(SimpleReporter *, uint64_t, int64_t);
+IOReturn kpi_IOReporter_addChannel(SimpleReporter *, uint64_t, const char *);
+IOReturn kpi_IOReportLegend_addReporterLegend(IOService *, SimpleReporter *, const char *, const char *);
+IOReturn kpi_IOReporter_configureReport(SimpleReporter *, void *, uint32_t, void *, void *);
+IOReturn kpi_IOReporter_updateReport(SimpleReporter *, void *, uint32_t, void *, void *);
+}
+
+inline constexpr uint64_t kSwapChannelId = 0x494f4d4642553031ULL; // IOMFBU01
+inline constexpr uint16_t kSwapCategory  = 0x0002u;               // kIOReportCategoryPeripheral
+inline constexpr uint64_t kSwapUnit      = 0x6400000000000000ULL; // kIOReportUnitEvents
+SimpleReporter *g_swap_reporter = nullptr;
+
+IOReturn svc_configureReport(IOService *, void *list, uint32_t action, void *result,
+                             void *destination) noexcept {
+    auto *r = __atomic_load_n(&g_swap_reporter, __ATOMIC_ACQUIRE);
+    return r ? kpi_IOReporter_configureReport(r, list, action, result, destination)
+             : kIOReturnUnsupported;
+}
+
+IOReturn svc_updateReport(IOService *, void *list, uint32_t action, void *result,
+                          void *destination) noexcept {
+    auto *r = __atomic_load_n(&g_swap_reporter, __ATOMIC_ACQUIRE);
+    if (!r) return kIOReturnUnsupported;
+    const auto stats = display::primary_scanout_stats();
+    kpi_IOSimpleReporter_setValue(r, kSwapChannelId, static_cast<int64_t>(stats.confirmed));
+    return kpi_IOReporter_updateReport(r, list, action, result, destination);
+}
+
+inline constexpr uint32_t kMaxTrackedClients = 64u;
+struct ClientUsage {
+    IOService *svc;
+    uintptr_t owner;
+    uint64_t gpu_ns;
+    uint64_t last_ns;
+    bool dirty;
+};
+IOLock *g_client_lock = nullptr;
+ClientUsage *g_client_usage = nullptr;
+
+void track_client_add(void *self) noexcept {
+    if (!g_client_lock || !g_client_usage) return;
+    const uintptr_t owner = reinterpret_cast<uintptr_t>(self);
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        if (!g_client_usage[i].owner) {
+            g_client_usage[i] = {static_cast<IOService *>(self), owner, 0ULL, 0ULL, true};
+            break;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
+}
+
+void track_client_remove(void *self) noexcept {
+    if (!g_client_lock || !g_client_usage) return;
+    const uintptr_t owner = reinterpret_cast<uintptr_t>(self);
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        if (g_client_usage[i].owner == owner) {
+            g_client_usage[i] = {};
+            break;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
+}
+
+void publish_client_usage() noexcept {
+    if (!g_client_lock || !g_client_usage) return;
+    struct Snapshot {
+        IOService *svc;
+        uint64_t gpu_ns;
+        uint64_t last_ns;
+    };
+    Snapshot batch[kMaxTrackedClients];
+    uint32_t count = 0u;
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        auto &e = g_client_usage[i];
+        if (e.owner && e.dirty) {
+            kpi_OSObject_retain(reinterpret_cast<const OSObject *>(e.svc));
+            batch[count++] = {e.svc, e.gpu_ns, e.last_ns};
+            e.dirty = false;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (OSArray *arr = kpi_OSArray_withCapacity(1u)) {
+            if (batch[i].gpu_ns > 0ULL) {
+                if (OSDictionary *entry = kpi_OSDictionary_withCapacity(3u)) {
+                    if (OSObject *api = kpi_OSString_withCString("Metal")) {
+                        kpi_OSDictionary_setObject(entry, "API", api);
+                        kpi_OSObject_release(api);
+                    }
+                    if (OSObject *n = kpi_OSNumber_withNumber(batch[i].last_ns, 64u)) {
+                        kpi_OSDictionary_setObject(entry, "lastSubmittedTime", n);
+                        kpi_OSObject_release(n);
+                    }
+                    if (OSObject *n = kpi_OSNumber_withNumber(batch[i].gpu_ns, 64u)) {
+                        kpi_OSDictionary_setObject(entry, "accumulatedGPUTime", n);
+                        kpi_OSObject_release(n);
+                    }
+                    kpi_OSArray_setObject(arr, reinterpret_cast<OSObject *>(entry));
+                    kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+                }
+            }
+            kpi_IORegistryEntry_setPropObj(batch[i].svc, "AppUsage",
+                                           reinterpret_cast<OSObject *>(arr));
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(arr));
+        }
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(batch[i].svc));
+    }
+}
+
 const OSMetaClass *sgx_getMetaClass(const void *) noexcept { return profilerNode.type.as_meta(); }
 
 /* =========================================================================
@@ -74,6 +189,7 @@ void uc_release_bos(void *self, const char *why) noexcept {
 }
 
 void uc_dtor_d1(void *self) noexcept {
+    track_client_remove(self);
     uc_release_bos(self, "dtor");
     if (g_uc_base_dtor) g_uc_base_dtor(self);
 }
@@ -87,10 +203,12 @@ bool uc_initWithTask4(void *self, task_t task, void *security, uint32_t type,
                       OSDictionary *props) noexcept {
     if (!kpi_IOUserClient_initWithTask4(self, task, security, type, props)) return false;
     client_task(self) = task;
+    track_client_add(self);
     return true;
 }
 
 IOReturn uc_clientClose(void *self) noexcept {
+    track_client_remove(self);
     uc_release_bos(self, "clientClose");
     kpi_IOService_terminate(static_cast<IOService *>(self), 0u);
     return kIOReturnSuccess;
@@ -215,10 +333,12 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             } else {
                 v3d::query_queue(st);
             }
-            /* scalarOut: [0] completed, [1] submitted, [2] last_failed, [3] failed_jobs, [4] queued */
+            /* scalarOut: [0] completed, [1] submitted, [2] last_failed, [3] failed_jobs, [4] queued,
+             * [5] paired, [6] PectinJobFault of last_failed */
             if (args->scalarOutput) {
                 const uint64_t v[PECTIN_QUEUE_WORDS] = {
-                    st.completed, st.submitted, st.last_failed, st.failed_jobs, st.queued, st.paired
+                    st.completed, st.submitted, st.last_failed, st.failed_jobs, st.queued, st.paired,
+                    static_cast<uint64_t>(st.fault)
                 };
                 const uint32_t n = args->scalarOutputCount < PECTIN_QUEUE_WORDS
                     ? args->scalarOutputCount : PECTIN_QUEUE_WORDS;
@@ -318,7 +438,11 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
         }
         case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch) -> index, gpu va, size, handle
                      *                 (1, surface, index[, seqno]): drawn, or being drawn by that job.
-                     *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss. */
+                     *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss.
+                     *                 (3, surface, 0): has a new picture that its next swap must copy.
+                     *                 (4, surface, 0) -> ticket: its picture is drawn later, a swap has to wait.
+                     *                 (5, surface, ticket): drawn or given up. Carries out a swap that waited.
+                     *                 (6, surface, ticket) -> whether its swap waits. */
             if (!args->scalarInput || args->scalarInputCount < 3u) return kIOReturnBadArgument;
             const auto *in = args->scalarInput;
             for (uint32_t i = 0; i < args->scalarInputCount && i < 5u; ++i) {
@@ -331,6 +455,30 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 return display::direct_finish(task, owner, sid, static_cast<uint32_t>(in[2]), in[0] == 1u,
                                               args->scalarInputCount > 3u ? in[3] : 0ULL)
                     ? kIOReturnSuccess : kIOReturnUnsupported;
+            }
+            if (in[0] == 3u) {
+                if (!display::owns_dual_presentation(task, owner)) return kIOReturnUnsupported;
+                display::direct_forget(sid);
+                return kIOReturnSuccess;
+            }
+            if (in[0] == 4u) {
+                if (!args->scalarOutput || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+                const uint32_t ticket = display::awaited_open(task, owner, sid);
+                if (!ticket) return kIOReturnBusy;
+                args->scalarOutput[0] = ticket;
+                args->scalarOutputCount = 1u;
+                return kIOReturnSuccess;
+            }
+            if (in[0] == 6u) {
+                if (!args->scalarOutput || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+                args->scalarOutput[0] = display::awaited_swapped(task, owner, static_cast<uint32_t>(in[2]));
+                args->scalarOutputCount = 1u;
+                return kIOReturnSuccess;
+            }
+            if (in[0] == 5u) {
+                int32_t swap = kIOReturnSuccess;
+                return display::awaited_close(task, owner, sid, static_cast<uint32_t>(in[2]), swap) ? swap
+                                                                                                 : kIOReturnNotFound;
             }
             if (in[0] != 0u || args->scalarInputCount < 5u || !args->scalarOutput || args->scalarOutputCount < 4u) {
                 return kIOReturnBadArgument;
@@ -483,6 +631,12 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
 
 IOService *publish_accelerator() noexcept {
     (void)hevc::service::init();
+    if (!g_client_lock) g_client_lock = kpi_IOLockAlloc();
+    if (!g_client_usage) {
+        constexpr size_t bytes = sizeof(ClientUsage) * kMaxTrackedClients;
+        g_client_usage = static_cast<ClientUsage *>(kpi_IOMallocData(bytes));
+        if (g_client_usage) mem_zero(g_client_usage, bytes);
+    }
     const auto base = accelerator_base();
     bool hasNode = false;
     if (!define_classes(base.meta, hasNode)) return nullptr;
@@ -490,6 +644,8 @@ IOService *publish_accelerator() noexcept {
         permanent_methods(m, svc_getMetaClass);
         set_vslot(m, kpi::kSlotNewUserClient4, svc_newUserClient4);
         set_vslot(m, kpi::kSlotNewUserClient5, svc_newUserClient5);
+        set_vslot(m, kpi::kSlotConfigureReport, svc_configureReport);
+        set_vslot(m, kpi::kSlotUpdateReport, svc_updateReport);
     })) return nullptr;
     auto *svc = accelerator.create(base.construct);
     if (!svc || !kpi_IOService_init(svc, nullptr)) return nullptr;
@@ -499,7 +655,19 @@ IOService *publish_accelerator() noexcept {
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
-    return publish_node(svc, parent) ? svc : nullptr;
+    if (!kpi_IOService_attach(svc, parent)) return nullptr;
+    if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
+    if (SimpleReporter *r = kpi_IOSimpleReporter_with(svc, kSwapCategory, kSwapUnit)) {
+        if (kpi_IOReporter_addChannel(r, kSwapChannelId, "subframes(1)") == kIOReturnSuccess &&
+            kpi_IOSimpleReporter_setValue(r, kSwapChannelId, 0) == kIOReturnSuccess &&
+            kpi_IOReportLegend_addReporterLegend(svc, r, "DCP", "swap") == kIOReturnSuccess) {
+            __atomic_store_n(&g_swap_reporter, r, __ATOMIC_RELEASE);
+        } else {
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(r));
+        }
+    }
+    kpi_IOService_registerService(svc, 0);
+    return svc;
 }
 
 } // namespace
@@ -511,52 +679,27 @@ bool register_service() noexcept {
 }
 
 #if PECTIN_EL2_DIAGNOSTICS
-// Aggregate snapshots on the existing fan poll for 60 minutes.
-static void publish_latency(uint64_t now) noexcept {
+// EL2 entry counts by class, on the existing fan poll for 60 minutes.
+static void publish_entry_classes(uint64_t now) noexcept {
     static uint64_t stop = 0;
     if (stop && now > stop) return;
     if (!stop) stop = now + 3600000000ULL;
-    register uint64_t x0 __asm__("x0") = 0x7777000aULL;
+    register uint64_t x0 __asm__("x0") = 0x7777000cULL;
     register uint64_t x1 __asm__("x1"), x2 __asm__("x2"), x3 __asm__("x3");
     register uint64_t x4 __asm__("x4"), x5 __asm__("x5"), x6 __asm__("x6"), x7 __asm__("x7");
-    register uint64_t x8 __asm__("x8"), x9 __asm__("x9");
-    register uint64_t x10 __asm__("x10"), x11 __asm__("x11"), x12 __asm__("x12");
-    register uint64_t x13 __asm__("x13"), x14 __asm__("x14"), x15 __asm__("x15");
-    register uint64_t x16 __asm__("x16"), x17 __asm__("x17");
+    register uint64_t x8 __asm__("x8"), x9 __asm__("x9"), x10 __asm__("x10");
+    register uint64_t x11 __asm__("x11"), x12 __asm__("x12"), x13 __asm__("x13");
     __asm__ volatile("hvc #0" : "+r"(x0), "=r"(x1), "=r"(x2), "=r"(x3),
-                     "=r"(x4), "=r"(x5), "=r"(x6), "=r"(x7),
-                     "=r"(x8), "=r"(x9), "=r"(x10), "=r"(x11), "=r"(x12),
-                     "=r"(x13), "=r"(x14), "=r"(x15), "=r"(x16), "=r"(x17) : : "memory");
+                     "=r"(x4), "=r"(x5), "=r"(x6), "=r"(x7), "=r"(x8), "=r"(x9),
+                     "=r"(x10), "=r"(x11), "=r"(x12), "=r"(x13) : : "memory");
     if (x0 == ~0ULL) return;
-    const uint64_t sample[] = {now, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9};
-    const uint64_t families[] = {now, x10, x11, x12, x13, x14, x15, x16, x17};
-    if (OSData *data = kpi_OSData_withBytes(sample, sizeof(sample))) {
-        kpi_IORegistryEntry_setPropObj(live.current(), "PectinEL2Latency",
-                                       reinterpret_cast<OSObject *>(data));
-        kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
-    }
-    if (OSData *data = kpi_OSData_withBytes(families, sizeof(families))) {
-        kpi_IORegistryEntry_setPropObj(live.current(), "PectinEL2Families",
-                                       reinterpret_cast<OSObject *>(data));
-        kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
-    }
-    // At most one extra read-only HVC per fan poll. Keep D10 layouts intact.
-    const uint64_t stamp = now_usec();
-    x0 = 0x7777000cULL;
-    __asm__ volatile("hvc #0" : "+r"(x0), "=r"(x1), "=r"(x2), "=r"(x3),
-                     "=r"(x4), "=r"(x5), "=r"(x6), "=r"(x7),
-                     "=r"(x8), "=r"(x9), "=r"(x10), "=r"(x11), "=r"(x12),
-                     "=r"(x13), "=r"(x14), "=r"(x15), "=r"(x16), "=r"(x17) : : "memory");
-    if (x0 == ~0ULL) return;
-    const uint64_t classes[] = {stamp, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9,
-                             x10, x11, x12, x13, x14, x15, x16, x17};
+    const uint64_t classes[] = {now, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13};
     if (OSData *data = kpi_OSData_withBytes(classes, sizeof(classes))) {
         kpi_IORegistryEntry_setPropObj(live.current(), "PectinEL2Classes",
                                        reinterpret_cast<OSObject *>(data));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
     }
 }
-
 #endif
 
 void update_perf_stats() noexcept {
@@ -567,7 +710,7 @@ void update_perf_stats() noexcept {
     const uint64_t elapsed_us = prev_us ? now - prev_us : 0ULL;
     prev_us = now;
 #if PECTIN_EL2_DIAGNOSTICS
-    publish_latency(now);
+    publish_entry_classes(now);
 #endif
     static v3d::PerfStats s_prev{};
     v3d::PerfStats cur{};
@@ -590,7 +733,7 @@ void update_perf_stats() noexcept {
     const uint64_t til_pct = pct(d_cl + d_tfu);
 
     const auto display_stats = display::primary_scanout_stats();
-    OSDictionary *dict = kpi_OSDictionary_withCapacity(30u);
+    OSDictionary *dict = kpi_OSDictionary_withCapacity(36u);
     if (!dict) return;
     auto put_u64 = [dict](const char *key, uint64_t val) noexcept {
         if (OSObject *n = kpi_OSNumber_withNumber(val, 64u)) {
@@ -601,6 +744,10 @@ void update_perf_stats() noexcept {
     put_u64("Device Utilization %", dev_pct);
     put_u64("Renderer Utilization %", ren_pct);
     put_u64("Tiler Utilization %", til_pct);
+    mbox::Telemetry tel{};
+    mbox::query_telemetry(tel);
+    if (tel.temp_millic) put_u64("Temperature(C)", tel.temp_millic / 1000u);
+    if (tel.v3d_cur_hz) put_u64("Core Clock(MHz)", tel.v3d_cur_hz / 1000000u);
     put_u64("In use system memory", cur.alloc_bytes);
     put_u64("Alloc system memory", cur.alloc_bytes);
     put_u64("In use system memory (driver)", cur.alloc_bytes);
@@ -629,9 +776,34 @@ void update_perf_stats() noexcept {
     put_u64("PectinPrimaryRejectResolveUs", p.rejection.resolve_us);
     put_u64("recoveryCount", cur.recoveries);
     put_u64("V3DFailedResetCount", cur.failed_resets);
+    put_u64("V3DAddressBytes", cur.address_bytes);
+    put_u64("V3DAddressHoles", cur.address_holes);
+    put_u64("V3DAddressLostBytes", cur.address_lost_bytes);
+    put_u64("V3DDeadlineExtensions", cur.deadline_extensions);
+    put_u64("V3DJobTimeouts", cur.timeouts);
+    put_u64("V3DJobPageFaults", cur.page_faults);
+    put_u64("V3DJobOutOfMemory", cur.out_of_memory);
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));
+    publish_client_usage();
+}
+
+void account_gpu_time(uintptr_t owner, uint64_t busy_us) noexcept {
+    if (!owner || !busy_us || !g_client_lock || !g_client_usage) return;
+    const uint64_t now_ns = now_usec() * 1000ULL;
+    const uint64_t busy_ns = busy_us * 1000ULL;
+    kpi_IOLockLock(g_client_lock);
+    for (uint32_t i = 0u; i < kMaxTrackedClients; ++i) {
+        auto &e = g_client_usage[i];
+        if (e.owner == owner) {
+            e.gpu_ns += busy_ns;
+            e.last_ns = now_ns;
+            e.dirty = true;
+            break;
+        }
+    }
+    kpi_IOLockUnlock(g_client_lock);
 }
 
 }  // namespace pectin::v3d_svc

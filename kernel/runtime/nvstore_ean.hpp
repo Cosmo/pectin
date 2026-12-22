@@ -1,6 +1,6 @@
 #pragma once
 // The startup keystore stores xART images in a journaled partition on
-// NVMe or microSD. Without a verified provider it operates in memory.
+// NVMe, microSD or USB. Without a verified provider it operates in memory.
 // The board identity binds the store to the device and is public.
 
 #include <stdint.h>
@@ -19,10 +19,13 @@ void on_startup_disk_attached() noexcept;
  * IOMedia that actually became root (registry entry ID from bootdev::root_resolved). */
 void verify_root(uint64_t root_media_id, const char *root_name) noexcept;
 
+/* True once the persistent keystore partition is mounted and ready for non-blocking writes. */
+bool is_persistent() noexcept;
+
 }  // namespace pectin::nvstore
 
 /* Entry points that the kext builder branches to from the kernelcache
- * (AppleNVMeEAN::ean* and AppleVirtualPlatformXART::initialize_key, see kernel/interfaces/build.py). */
+ * (AppleNVMeEAN::ean*, see kernel/interfaces/build.py). */
 extern "C" {
 uint32_t pectin_nv_ean_get_size(void *self, uint32_t key) noexcept;
 uint32_t pectin_nv_ean_get_update_count(void *self, uint32_t key) noexcept;
@@ -34,5 +37,4 @@ pectin::IOReturn pectin_nv_ean_write_md(void *self, uint32_t key, pectin::IOMemo
                                       uint32_t len) noexcept;
 pectin::IOReturn pectin_nv_ean_swap(void *self, uint32_t key_a, uint32_t key_b) noexcept;
 pectin::IOReturn pectin_nv_ean_erase(void *self, uint32_t key) noexcept;
-void pectin_nv_xart_initialize_key(void *xart) noexcept;
 }

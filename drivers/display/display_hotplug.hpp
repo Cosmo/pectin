@@ -208,6 +208,19 @@ struct Monitor {
         return Event::kNone;
     }
 
+    // A confirmed presence probe does not supply a complete EDID. Keep the
+    // running firmware display and the normal removal debounce. Require a
+    // new pair of presence probes before trying the full read again.
+    void first_edid_failed() noexcept {
+        id = EdidId{};
+        pending = EdidId{};
+        ok_streak = 0u;
+    }
+
+    bool awaiting_first_edid() const noexcept {
+        return state == State::kConnected && !id.valid;
+    }
+
     /* Scanout is up for the monitor `now_id` and macOS was told so. */
     void connected(const EdidId &now_id) noexcept {
         state = State::kConnected;
@@ -278,6 +291,7 @@ inline bool needs_new_scanout(bool fb_is_firmware, uint32_t fb_w, uint32_t fb_h,
  * ------------------------------------------------------------------------------------------ */
 inline constexpr uint32_t kNotifyTypes = 12u;       /* IOMobileFramebufferUserClient: types 0..11 */
 inline constexpr uint32_t kNotifyHotPlug = 0u;
+inline constexpr uint32_t kNotifyVSync = 1u;
 inline constexpr uint32_t kMaxNotifyClients = 16u;   /* bss of the kext is small (24 KiB) */
 
 /* IOReturn values used by the table (iokit/IOKit/IOReturn.h) */
@@ -293,7 +307,9 @@ struct NotifyClient {
     uint64_t hotplug_callback;       /* userland callout (IOMobileFramebuffer.framework) */
     uint64_t hotplug_refcon;
     uint64_t hotplug_ref[8];         /* OSAsyncReference64 built in the client's own SetNotify call */
+    uint64_t vsync_ref[8];           /* OSAsyncReference64 for type 1 VSync/VBL notifications */
     bool hotplug_armed;
+    bool vsync_armed;
 };
 
 template <typename Port>
@@ -331,31 +347,41 @@ struct NotifyTable {
             if (e->ports[type]) release(e->ports[type]);
             /* the callout's async reference names the old port: SetNotify must arm it again */
             if (type == kNotifyHotPlug) e->hotplug_armed = false;
+            else if (type == kNotifyVSync) e->vsync_armed = false;
         }
         e->ports[type] = port;
         return kRetSuccess;
     }
 
-    /* SetNotify(callback, refcon, type, mask). callback == 0 removes the callout. Only hot-plug
-     * callouts are delivered; other types are accepted and ignored, as before.
+    /* SetNotify(callback, refcon, type, mask). callback == 0 removes the callout.
+     * Supports hot-plug (type 0) and VSync/VBL (type 1); other types are accepted and ignored.
      * make_ref(port, callback, refcon, ref[8]) builds the async reference (in the kernel:
      * IOUserClient::setAsyncReference64 with the calling task). */
     template <typename MakeRef>
     int32_t set_notify(const void *uc, uint64_t callback, uint64_t refcon, uint32_t type,
                        MakeRef make_ref) noexcept {
         if (type >= kNotifyTypes) return kRetBadArgument;
-        if (type != kNotifyHotPlug) return kRetSuccess;
+        if (type != kNotifyHotPlug && type != kNotifyVSync) return kRetSuccess;
         NotifyClient<Port> *e = find(uc);
         if (callback == 0u) {
-            if (e) e->hotplug_armed = false;
+            if (e) {
+                if (type == kNotifyHotPlug) e->hotplug_armed = false;
+                else e->vsync_armed = false;
+            }
             return kRetSuccess;
         }
-        if (!e || !e->ports[kNotifyHotPlug]) return kRetNotReady;  /* no port registered */
-        e->hotplug_callback = callback;
-        e->hotplug_refcon = refcon;
-        for (uint32_t i = 0; i < 8u; ++i) e->hotplug_ref[i] = 0u;
-        make_ref(e->ports[kNotifyHotPlug], callback, refcon, e->hotplug_ref);
-        e->hotplug_armed = true;
+        if (!e || !e->ports[type]) return kRetNotReady;  /* no port registered */
+        if (type == kNotifyHotPlug) {
+            e->hotplug_callback = callback;
+            e->hotplug_refcon = refcon;
+            for (uint32_t i = 0; i < 8u; ++i) e->hotplug_ref[i] = 0u;
+            make_ref(e->ports[kNotifyHotPlug], callback, refcon, e->hotplug_ref);
+            e->hotplug_armed = true;
+        } else {
+            for (uint32_t i = 0; i < 8u; ++i) e->vsync_ref[i] = 0u;
+            make_ref(e->ports[kNotifyVSync], callback, refcon, e->vsync_ref);
+            e->vsync_armed = true;
+        }
         return kRetSuccess;
     }
 
@@ -376,6 +402,19 @@ struct NotifyTable {
         uint32_t n = 0u;
         for (auto &e : c) {
             if (e.uc && e.hotplug_armed && e.ports[kNotifyHotPlug]) {
+                send(e);
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    /* Calls send(client) for every armed VSync/VBL callout; returns how many. */
+    template <typename Send>
+    uint32_t for_each_vsync(Send send) noexcept {
+        uint32_t n = 0u;
+        for (auto &e : c) {
+            if (e.uc && e.vsync_armed && e.ports[kNotifyVSync]) {
                 send(e);
                 ++n;
             }

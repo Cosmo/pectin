@@ -2,6 +2,7 @@
 #include "pmic_clock.hpp"
 #include "platform.hpp"
 #include "vc_mailbox.hpp"
+#include "boot_device.hpp"
 
 namespace pectin::rtc {
 namespace {
@@ -18,6 +19,26 @@ IOService *service{};
 IOLock *write_lock{};
 Clock<Firmware> clock{};
 unsigned rejected{};
+
+// timed reads the calendar as kern.monotonicclock_usecs plus the offset in
+// kern.monotoniclock_offset_usecs. It takes a monotonic clock that went back,
+// or a zero offset, for a reset. Apple's PL031 driver counts from zero at every
+// boot, so this clock counts from 2024 by the DA9091 instead, like a Mac's clock
+// that keeps counting across restarts. Both count mach_continuous_time.
+constexpr uint64_t clock_epoch_usecs = uint64_t{kMinValidEpoch} * offset::kUsecPerSec;
+struct Monotonic {
+    uint64_t base_usecs{};
+    uint64_t start{};
+} monotonic{};
+bool has_monotonic{};
+int64_t calendar_offset{};
+SysctlOid seconds_oid{}, usecs_oid{}, offset_oid{};
+
+uint64_t monotonic_usecs() noexcept {
+    uint64_t ns = 0;
+    kpi_absolutetime_to_nanoseconds(kpi_mach_continuous_time() - monotonic.start, &ns);
+    return monotonic.base_usecs + ns / 1000u;
+}
 
 void publish_time(IOService *target, Sample value) noexcept {
     if (!target || !value.readable) return;
@@ -59,11 +80,13 @@ void read_utc(void *self, unsigned long *seconds, unsigned int *ns) noexcept {
     if (ns) *ns = 0;
 }
 
-void store(uint64_t seconds, uint32_t ns) noexcept {
+void store(uint64_t seconds, uint32_t ns, bool keep_offset = false) noexcept {
     Change result;
     uint32_t written = 0;
     {
         platform::ScopedIoLock guard(write_lock);
+        if (has_monotonic && !keep_offset)
+            calendar_offset = offset::from_calendar(seconds, ns, monotonic_usecs());
         result = clock.update(seconds, ns, now_usec(), written);
         if (result == Change::stored) publish_time(service, {written, true});
         if (result == Change::invalid) {
@@ -83,6 +106,86 @@ void write_seconds(void *, long seconds) noexcept {
 
 void write_utc(void *, unsigned long seconds, unsigned int ns) noexcept {
     store(seconds, ns);
+}
+
+// timed adjusts the offset as it learns the time, and the clock follows it.
+int offset_handler(SysctlOid *oid, void *, int, SysctlReq *req) noexcept {
+    int64_t value;
+    {
+        platform::ScopedIoLock guard(write_lock);
+        value = calendar_offset;
+    }
+    const int error = kpi_sysctl_handle_quad(oid, &value, 0, req);
+    if (error || !req->newptr) return error;
+    uint64_t seconds = 0;
+    uint32_t ns = 0;
+    {
+        platform::ScopedIoLock guard(write_lock);
+        calendar_offset = value;
+        if (!offset::to_calendar(value, monotonic_usecs(), seconds, ns)) return 0;
+    }
+    store(seconds, ns, true);
+    return 0;
+}
+
+int seconds_handler(SysctlOid *oid, void *, int, SysctlReq *req) noexcept {
+    uint64_t seconds = monotonic_usecs() / offset::kUsecPerSec;
+    return kpi_sysctl_handle_opaque(oid, &seconds, sizeof seconds, req);
+}
+
+// A caller with room for both also gets the mach_absolute_time of the reading.
+int usecs_handler(SysctlOid *oid, void *, int, SysctlReq *req) noexcept {
+    uint64_t sample[2] = {monotonic_usecs(), kpi_mach_absolute_time()};
+    const size_t size = req->oldlen > sizeof sample[0] ? sizeof sample : sizeof sample[0];
+    return kpi_sysctl_handle_opaque(oid, sample, static_cast<int>(size), req);
+}
+
+void define(SysctlOid &oid, const char *name, int kind, SysctlHandler handler, const char *format,
+            const char *description) noexcept {
+    oid.parent = kpi_sysctl__kern_children;
+    oid.number = kSysctlAutoNumber;
+    oid.kind = kind | kSysctlKernel | kSysctlVersion2;
+    oid.name = name;
+    oid.handler = handler;
+    oid.format = format;
+    oid.description = description;
+    oid.version = kSysctlOidVersion;
+}
+
+// Takes the monotonic clock over from Apple's PL031 driver. Apple's virtual
+// platform clock offers the offset itself, and then it stays in charge. Like
+// in Apple's driver any user may write the offset: timed does not run as root.
+void register_calendar(const Sample &time) noexcept {
+    uint64_t current = 0;
+    size_t size = sizeof current;
+    if (!kpi_kernel_sysctlbyname("kern.monotoniclock_offset_usecs", &current, &size, nullptr, 0))
+        return;
+    size = sizeof current;
+    if (kpi_kernel_sysctlbyname("kern.monotonicclock_usecs", &current, &size, nullptr, 0)) {
+        klog("[pectin:rtc] no PL031 monotonic clock, calendar offset not offered\n");
+        return;
+    }
+    monotonic.start = kpi_mach_continuous_time();
+    if (time.valid()) {
+        monotonic.base_usecs = time.seconds() * offset::kUsecPerSec - clock_epoch_usecs;
+        calendar_offset = static_cast<int64_t>(clock_epoch_usecs);
+    } else {
+        monotonic.base_usecs = current;
+    }
+    has_monotonic = true;
+
+    kpi_sysctl_unregister_oid(&kpi_pl031_sysctl_monotonicclock);
+    kpi_sysctl_unregister_oid(&kpi_pl031_sysctl_monotonicclock_usecs);
+    define(seconds_oid, "monotonicclock", kSysctlTypeInt | kSysctlRead, seconds_handler, "IU",
+           "elapsed time");
+    define(usecs_oid, "monotonicclock_usecs", kSysctlTypeQuad | kSysctlRead, usecs_handler, "Q",
+           "elapsed time");
+    define(offset_oid, "monotoniclock_offset_usecs",
+           kSysctlTypeQuad | kSysctlRead | kSysctlWrite | kSysctlAnybody, offset_handler, "Q",
+           "calendar time offset");
+    kpi_sysctl_register_oid(&seconds_oid);
+    kpi_sysctl_register_oid(&usecs_oid);
+    kpi_sysctl_register_oid(&offset_oid);
 }
 
 void alarm(void *, IOOptionBits enabled) noexcept {
@@ -150,6 +253,9 @@ bool register_rtc() noexcept {
     int enabled = 1;
     if (kpi_PE_parse_boot_argn("pectin_rtc", &enabled, sizeof enabled) && !enabled) return false;
     if (!mbox::is_ready()) return false;
+    uint32_t charge = 0;
+    if (bootdev::rtc_charge_microvolts(charge) && !clock.charge(charge))
+        klog("[pectin:rtc] firmware did not set battery charging to %u uV\n", charge);
     const auto initial = clock.inspect();
     if (!initial.time.readable) return false;
 
@@ -170,6 +276,7 @@ bool register_rtc() noexcept {
     char status[64]{};
     format_battery_summary(initial.battery, status, sizeof status);
     klog("[pectin:rtc] DA9091 clock %u seconds, %s\n", initial.time.seconds(), status);
+    register_calendar(initial.time);
     if (initial.time.valid()) kpi_clock_initialize_calendar();
     return true;
 }

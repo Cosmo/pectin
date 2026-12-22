@@ -204,10 +204,7 @@ f32_to_f16(float f)
    return (uint16_t)(sign | h);
 }
 
-/* A clear colour channel (0..1) as UNorm8, as Apple's GPUs store it: the exact product rounded half
- * up (measured, q/subtexel/clr.m: 0.5 -> 128, 2.5/255 -> 3, 0.3f -> 77, 0.7f -> 178). lrintf(v *
- * 255.0f) rounded the float product, which is a tie for 0.3f (76.500003 -> 76.5) and 0.1f, and
- * then to even: a cleared 0.3 became 76 where Apple has 77 (2z2 hardware run, ms_fs_read). */
+/* Round the scaled value once. A float32 intermediate can turn 0.3f × 255 into a tie. */
 static uint32_t
 unorm8_clear(float v)
 {
@@ -1106,7 +1103,7 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
          sampler.wrap_s = tb->wrap_s;
          sampler.wrap_t = tb->wrap_t;
          sampler.mip_filter_nearest = tb->mip_filter != 2;
-         /* lodMinClamp / lodMaxClamp and maxAnisotropy (2v; v3dvx_device.c pack_sampler_state) */
+         /* lodMinClamp / lodMaxClamp and maxAnisotropy (v3dvx_device.c pack_sampler_state) */
          sampler.min_level_of_detail = tb->min_lod / 256.0f;
          sampler.max_level_of_detail = tb->max_lod / 256.0f;
          if (tb->max_aniso > 1) {
@@ -1136,7 +1133,7 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       rec.insert_primitive_id_as_first_varying_to_fragment_shader = _fs->uses_pid && !(p)->has_gs; \
       rec.do_scoreboard_wait_on_first_thread_switch = _fs->lock_scoreboard_on_first_thrsw;\
       rec.disable_implicit_point_line_varyings = !_fs->uses_implicit_point_line_varyings; \
-      /* [[point_size]] (2t): from the last geometry stage's VPM output, else POINT_SIZE */ \
+      /* [[point_size]]: from the last geometry stage's VPM output, else POINT_SIZE */ \
       rec.point_size_in_shaded_vertex_data = (p)->has_gs                                  \
          ? ((const struct v3d_gs_prog_data *)(p)->gs.prog_data)->writes_psiz : _vs->writes_psiz; \
       rec.enable_sample_rate_shading = (p)->sample_rate;                                  \
@@ -1303,7 +1300,7 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
    if (p->has_gs && (!write_uniforms(&dc, &p->gs, &gsu) || !write_uniforms(&dc, &p->gs_bin, &gsbu)))
       return false;
 
-   /* Shader state record + attribute records, 32-byte aligned; a layered pipeline's (2r2)
+   /* Shader state record + attribute records, 32-byte aligned; a layered pipeline's
     * starts with the geometry shader's record and parameters (v3dvx_cmd_buffer.c
     * cmd_buffer_emit_gl_shader_state: GL_SHADER_STATE_INCLUDING_GS points at them) */
    struct mf_cl *ind = &job->indirect;
@@ -1829,7 +1826,7 @@ zs_needs_tile_clear(const struct mf_job *job)
 }
 
 /* Generic tile list of a general pass: per target load / store; of layer 'layer' of a layered
- * pass (2r2: each target's memory layer_stride bytes per layer further on) */
+ * pass (each target's memory layer_stride bytes per layer further on) */
 static void
 emit_general_tile_list(struct mf_job *job, uint32_t layer)
 {
@@ -1972,17 +1969,32 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
 
    bool has_store = emit_zs_stores(job, cl, 0);
    if (job->has_color) {
-      mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
-         store.buffer_to_store = RENDER_TARGET_0;
-         store.address = mf_addr(s->bo, s->offset);
-         store.clear_buffer_being_stored = false;
-         store.output_image_format = img_fmt;
-         store.r_b_swap = swap;
-         store.memory_format = mem_format(s->tiling);
-         store.height_in_ub_or_stride = stride_or_ub;
-         store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+      if (!job->copy_only) {
+         mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+            store.buffer_to_store = RENDER_TARGET_0;
+            store.address = mf_addr(s->bo, s->offset);
+            store.clear_buffer_being_stored = false;
+            store.output_image_format = img_fmt;
+            store.r_b_swap = swap;
+            store.memory_format = mem_format(s->tiling);
+            store.height_in_ub_or_stride = stride_or_ub;
+            store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+         }
       }
       has_store = true;
+      if (job->has_copy) {
+         const struct mf_surface *c = &job->copy;
+         mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+            store.buffer_to_store = RENDER_TARGET_0;
+            store.address = mf_addr(c->bo, c->offset);
+            store.clear_buffer_being_stored = false;
+            store.output_image_format = img_fmt;
+            store.r_b_swap = swap;
+            store.memory_format = mem_format(c->tiling);
+            store.height_in_ub_or_stride = c->tiling == MF_TILING_RASTER ? c->stride : c->padded_height_ub;
+            store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+         }
+      }
       if (job->has_color1 && (!job->color1_out || job->color1_store)) {
          const struct mf_surface *s1 = &job->color1;
          mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
@@ -2028,7 +2040,8 @@ static bool
 cover_usable(const struct mf_job *job)
 {
    return job->tile_cover && job->render_bbox_only && !job->general && !job->has_zs && job->has_color &&
-          job->load == MF_LOAD_LOAD && job->draw_count > 0 && job->cover_draws == job->draw_count;
+          job->load == MF_LOAD_LOAD && (job->draw_count > 0 || job->copy_only) &&
+          job->cover_draws == job->draw_count;
 }
 
 static bool
@@ -2039,6 +2052,65 @@ rect_clip(const struct mf_job *job, const struct mf_rect *r, struct mf_rect *o)
    o->x1 = r->x1 < (int)job->width ? r->x1 : (int)job->width;
    o->y1 = r->y1 < (int)job->height ? r->y1 : (int)job->height;
    return o->x0 < o->x1 && o->y0 < o->y1;
+}
+
+static void
+touch_supertiles(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch)
+{
+   uint32_t st_w, st_h, fw, fh;
+   supertile_grid(job, &st_w, &st_h, &fw, &fh);
+   const int sw = (int)(st_w * job->tile_w), sh = (int)(st_h * job->tile_h);
+   struct mf_rect r;
+   for (uint32_t i = 0; i < ntouch; i++) {
+      if (!rect_clip(job, &touch[i], &r))
+         continue;
+      for (int y = r.y0 / sh; y <= (r.y1 - 1) / sh; y++)
+         for (int x = r.x0 / sw; x <= (r.x1 - 1) / sw; x++) {
+            const uint32_t b = (uint32_t)y * fw + (uint32_t)x;
+            job->cover_touch[b / 32] |= 1u << (b % 32);
+         }
+   }
+}
+
+static bool
+job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
+{
+   if (job->failed || job->general || job->has_zs || job->has_color1 || job->has_copy || !job->has_color ||
+       job->bo_count >= MF_MAX_JOB_BOS || copy->format != job->color.format ||
+       copy->width != job->width || copy->height != job->height || copy->bo->handle == job->color.bo->handle)
+      return false;
+   mf_job_add_bo(job, copy->bo);
+   job->copy = *copy;
+   job->has_copy = true;
+   /* The bounding box selects the tiles when some draw did not report its rectangles. */
+   for (uint32_t i = 0; i < n; i++) {
+      struct mf_rect r;
+      if (!rect_clip(job, &rects[i], &r))
+         continue;
+      const bool empty = job->bb_x1 <= job->bb_x0 || job->bb_y1 <= job->bb_y0;
+      if (empty || (uint32_t)r.x0 < job->bb_x0) job->bb_x0 = (uint32_t)r.x0;
+      if (empty || (uint32_t)r.y0 < job->bb_y0) job->bb_y0 = (uint32_t)r.y0;
+      if (empty || (uint32_t)r.x1 > job->bb_x1) job->bb_x1 = (uint32_t)r.x1;
+      if (empty || (uint32_t)r.y1 > job->bb_y1) job->bb_y1 = (uint32_t)r.y1;
+   }
+   if (job->tile_cover)
+      touch_supertiles(job, rects, n);
+   return true;
+}
+
+bool
+mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
+{
+   return job->draw_count && job_copy(job, copy, rects, n);
+}
+
+bool
+mf_job_copy_only(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
+{
+   if (job->draw_count || job->load != MF_LOAD_LOAD || !job_copy(job, copy, rects, n))
+      return false;
+   job->copy_only = true;
+   return true;
 }
 
 void
@@ -2052,15 +2124,7 @@ mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
    const int sw = (int)(st_w * job->tile_w), sh = (int)(st_h * job->tile_h);
    job->cover_draws++;
    struct mf_rect r;
-   for (uint32_t i = 0; i < ntouch; i++) {
-      if (!rect_clip(job, &touch[i], &r))
-         continue;
-      for (int y = r.y0 / sh; y <= (r.y1 - 1) / sh; y++)
-         for (int x = r.x0 / sw; x <= (r.x1 - 1) / sw; x++) {
-            const uint32_t b = (uint32_t)y * fw + (uint32_t)x;
-            job->cover_touch[b / 32] |= 1u << (b % 32);
-         }
-   }
+   touch_supertiles(job, touch, ntouch);
    if (!nfull)
       return;
    /* Rectangles of one region do not overlap, so their areas within a supertile add up. Without
@@ -2306,7 +2370,7 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
          sy1 = sy0 + 1;
       }
    }
-   /* layer 0's tile list was set up above; a layered pass (2r2) renders each further layer from
+   /* layer 0's tile list was set up above; a layered pass renders each further layer from
     * its own tile lists (64 bytes per tile and layer: v3dvx_cmd_buffer.c
     * cmd_buffer_emit_render_pass_layer_rcl) with its own generic tile list */
    const uint32_t nlayers = job->general && job->layers > 1 ? job->layers : 1;
@@ -2405,19 +2469,21 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
    submit->qma = job->tile_alloc->offset;
    submit->qms = job->tile_alloc->size;
    submit->qts = job->tile_state->offset;
+   mf_bo_wrote(job->bcl_bo, mf_cl_offset(&job->bcl));
+   mf_bo_wrote(job->rcl_bo, mf_cl_offset(rcl));
+   mf_bo_wrote(job->indirect_bo, mf_cl_offset(&job->indirect));
    uint64_t cl_sync_bytes = 0, cl_skip_bytes = 0;
    for (uint32_t i = 0; i < job->bo_count; i++) {
       struct mf_bo *b = job->bos[i];
       submit->bo_handles[i] = b->handle;
-      const uint64_t bsz = (b->size && b->size != ~0u) ? (uint64_t)b->size : 0;
+      submit->bo_upload_bytes[i] = b->upload_bytes;
+      const uint64_t bsz = b->upload_bytes ? b->upload_bytes : (b->size && b->size != ~0u) ? (uint64_t)b->size : 0;
       const bool mapped = b->map != NULL || b->client_mapped;
       if (b->no_sync && i < 64) {
          submit->bo_nosync_mask |= 1ull << i;
          if (mapped)
             cl_skip_bytes += bsz;
-         /* Only bypass kernel v2 K_V2_FLAG_CACHE_SYNC when a large CPU-mapped
-          * pre-synced / GPU-clean BO (e.g. mfws_big_cache or GPU-clean target/tex)
-          * is present; unmapped BOs are already skipped in-kernel by D4 (!cpu_mapped). */
+         /* Only large CPU-mapped buffers benefit from userspace sync. The kernel skips unmapped buffers. */
          if (mapped && b->size >= 65536u && b->size != ~0u)
             submit->prefer_userspace_sync = true;
       } else if (mapped) {
@@ -2655,7 +2721,7 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
             sampler.wrap_s = tb->wrap_s;
             sampler.wrap_t = tb->wrap_t;
             sampler.mip_filter_nearest = tb->mip_filter != 2;
-            /* lodMinClamp / lodMaxClamp and maxAnisotropy (2v; v3dvx_device.c pack_sampler_state) */
+            /* lodMinClamp / lodMaxClamp and maxAnisotropy (v3dvx_device.c pack_sampler_state) */
             sampler.min_level_of_detail = tb->min_lod / 256.0f;
             sampler.max_level_of_detail = tb->max_lod / 256.0f;
             if (tb->max_aniso > 1) {

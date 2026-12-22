@@ -30,7 +30,7 @@ static uint64_t pairs(void) {
     uint64_t stats[PECTIN_QUEUE_WORDS] = {};
     uint32_t n = PECTIN_QUEUE_WORDS;
     if (connection && IOConnectCallScalarMethod(connection, PECTIN_QUERY_QUEUE, NULL, 0, stats, &n)
-            == KERN_SUCCESS && n == PECTIN_QUEUE_WORDS)
+            == KERN_SUCCESS && n > PECTIN_QUEUE_PAIRED)
         return stats[PECTIN_QUEUE_PAIRED];
     return 0;
 }

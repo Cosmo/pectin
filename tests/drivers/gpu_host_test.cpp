@@ -5,6 +5,7 @@
 #include "conversion.hpp"
 #include "diagnostics.hpp"
 #include "address_index.hpp"
+#include "buffer_use.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -223,6 +224,20 @@ static void pages() {
     assert(full.first && !arena.take(1).first);
     arena.give(full);
     assert(arena.frontier == arena.base);
+
+    // Release every other buffer of a busy desktop. Each one leaves a hole.
+    static PageRange many[8192];
+    const auto churn = [](auto &table) {
+        table.reset(many);
+        PageRange live[1200];
+        for (auto &r : live) r = table.take(16 + 16 * (&r - live) % 48);
+        for (unsigned i = 0; i < 1200; i += 2) table.give(live[i]);
+        return table.used;
+    };
+    PageArena<1u << 20, 512> small;
+    assert(churn(small) == 512 && small.lost);
+    PageArena<1u << 20, 8192> enough;
+    assert(churn(enough) == 600 && !enough.lost);
 }
 
 static void jobs() {
@@ -351,6 +366,17 @@ static void completions() {
     assert(history.result(3) == JobOutcome::Cancelled);
     assert(history.result(999) == JobOutcome::Succeeded);
     assert(history.result(1000) == JobOutcome::Failed);
+
+    // A failure keeps its reason; cancelled, successful and expired jobs report none.
+    history.retire(1001, false, false, JobFault::Timeout);
+    history.retire(1002, false, false, JobFault::PageFault);
+    history.retire(1003, false, true, JobFault::Timeout);
+    assert(history.fault(1001) == JobFault::Timeout && history.fault(1002) == JobFault::PageFault);
+    assert(history.fault(1003) == JobFault::None && history.result(1003) == JobOutcome::Cancelled);
+    assert(history.fault(1000) == JobFault::None && history.fault(999) == JobFault::None);
+    assert(history.fault(1004) == JobFault::None && history.fault(0) == JobFault::None);
+    history.retire(1004, false, false);
+    assert(history.fault(1004) == JobFault::Other);
 }
 
 static void coherency() {
@@ -489,7 +515,28 @@ static void independence() {
     assert(!pectin_disjoint_jobs(a, n, b, 1));
 }
 
+static void releases() {
+    pectin::v3d::BufferUse idle{};
+    assert(!idle.released() && idle.release() && idle.released());
+
+    pectin::v3d::BufferUse busy{};
+    assert(busy.pin() && busy.pin());
+    assert(!busy.release() && busy.released());
+    assert(!busy.unpin());
+    assert(busy.unpin() && !busy.users());
+
+    pectin::v3d::BufferUse kept{};
+    assert(kept.pin() && !kept.unpin() && !kept.users());
+    for (unsigned i = 0; i < 255; ++i) assert(kept.pin());
+    assert(!kept.pin() && kept.users() == 255);
+}
+
 int main() {
+    releases();
+    // A full desktop leaves clients their slots, and the other way round.
+    assert(pectin_queue_room(256, 0, 0) && pectin_queue_room(256 + 63, 63, 0));
+    assert(!pectin_queue_room(64, 64, 0) && !pectin_queue_room(256 + 64, 64, 0));
+    assert(pectin_queue_room(64, 64, 1) && pectin_queue_room(255 + 64, 64, 1) && !pectin_queue_room(256, 0, 1));
     independence();
     converted_sources();
     completions();

@@ -737,8 +737,7 @@ cast_compute_sysval(nir_builder *b, nir_def *v, LLVMTypeRef ty)
    return v;
 }
 
-/* A tile function's threads, in the order Apple's GPUs run -dispatchThreadsPerTile: (measured on
- * this Mac for every even size up to 32x32 that was tried, tests/mfcs/tile_simdmap.m): threads
+/* Metal tile threads
  * come in 2x2 quads; thread_index_in_threadgroup numbers the quads row-major (4 per quad, quad lane
  * (y&1)*2 + (x&1)); SIMD-groups take the quads in bands of 8 quad columns, each band from the top
  * in rows of 2 quads, each such row in blocks of 4 quad columns, each block's upper quad row before
@@ -988,7 +987,7 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          new_val(c, arg, AV_VALUE)->def = v;
          c->info->fb_fetch_mask |= 1u << rt;
       } else if (!strcmp(kind, "air.render_target_array_index") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
-         /* the primitive's layer (2r2): a flat varying the geometry shader writes with it */
+         /* the primitive's layer: a flat varying the geometry shader writes with it */
          nir_variable *lv = nir_variable_create(b->shader, nir_var_shader_in, glsl_uint_type(),
                                                 "air.render_target_array_index");
          lv->data.location = VARYING_SLOT_LAYER;
@@ -1024,10 +1023,7 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
       } else if (!strcmp(kind, "air.base_vertex")) {
          new_val(c, arg, AV_VALUE)->def = nir_load_base_vertex(b);
       } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_grid")) {
-         /* (a tile function's thread positions and indices: tile_thread, below - these generic
-          * branches used to come first and shadowed it, so tile functions ran row-major threads
-          * against 2x2 quads: 2z3 hardware run, tile_downsample_4/8, tile_average_luma(_quad),
-          * qmap_t) */
+         /* Handle tile indices before generic compute indices to preserve 2×2 quad ordering. */
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_global_invocation_id(b, 32), ty);
       } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_threadgroup")) {
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_local_invocation_id(b), ty);
@@ -1240,7 +1236,7 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
          /* [[sample_mask]]: ANDed with the coverage (nir_to_vir.c emit_frag_end: SETMSF) */
          var->data.location = FRAG_RESULT_SAMPLE_MASK;
       } else if (!strcmp(kind, "air.render_target_array_index") && c->b.shader->info.stage == MESA_SHADER_VERTEX) {
-         /* the layer of a layered render pass (2r2): mfv3d hands it to the geometry shader it adds
+         /* the layer of a layered render pass: mfv3d hands it to the geometry shader it adds
           * (V3D's binner takes the layer from a GS's vertex header only) */
          var->data.location = VARYING_SLOT_LAYER;
          c->info->writes_layer = true;
@@ -2040,7 +2036,7 @@ sample_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
    }
    LLVMValueRef is_lod_v = idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
    LLVMValueRef bias_or_lod = idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
-   /* min_lod_clamp(m) (2v: was dropped), 0 without one */
+   /* min_lod_clamp(m), 0 without one */
    LLVMValueRef min_lod_v = idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
    const bool zero_mlc = !min_lod_v || LLVMGetTypeKind(LLVMTypeOf(min_lod_v)) != LLVMFloatTypeKind ||
                          (LLVMIsAConstantFP(min_lod_v) && LLVMConstRealGetDouble(min_lod_v, &(LLVMBool){0}) == 0.0);
@@ -2090,7 +2086,7 @@ sample_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
       t->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, getd(c, offset));
    if (use_txl) {
       /* kernels (no derivatives) sample at LOD 0: bias(b) adds to it (Apple's GPU, r2u/lod.m:
-       * bias and level give the same in a kernel; 2v: the bias was dropped) */
+       * bias and level give the same in a kernel) */
       nir_def *lod = !zero_bl ? getd(c, bias_or_lod) : nir_imm_float(b, 0.0f);
       if (lod && lod->bit_size == 16) lod = nir_f2f32(b, lod);
       t->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod ? lod : nir_imm_float(b, 0.0f));
@@ -2493,12 +2489,7 @@ emit_imageblock_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigne
          coord = nir_u2u32(b, coord);
       nir_def *origin = nir_imul(b, nir_trim_vector(b, nir_load_workgroup_id(b), 2), c->ib_size_def);
       nir_def *pos = nir_iadd(b, origin, coord);
-      /* a coordinate outside the tile (imageblock width x height) is no pixel of it: Apple's GPU
-       * reads (0, 0, 0, 0) there (tile_capture: QuartzCore's tile_downsample_1 reads up to twice
-       * the tile size; measured with the output texture set to 4 first, it writes 0) - here it
-       * would have been the next tile's pixel in memory (2z2 hardware run, 16365 values); a store
-       * there is dropped, as Apple's GPU drops it (measured: writes at x + 32 / y + 40 of a 32x32
-       * tile change no pixel of the render target, writes at x + 16 land in the tile) */
+      /* Out-of-bounds tile reads return zero and writes are discarded. Never access the adjacent tile. */
       nir_def *inside = nir_iand(b, nir_ult(b, nir_channel(b, coord, 0), nir_channel(b, c->ib_size_def, 0)),
                                  nir_ult(b, nir_channel(b, coord, 1), nir_channel(b, c->ib_size_def, 1)));
       c->info->texture_dim[slot] = (uint8_t)MF_AIR_TEX_2D;
@@ -2688,6 +2679,8 @@ emit_imageblock_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigne
 static nir_def *
 convert(nir_builder *b, nir_def *x, char k, char dk, unsigned bits)
 {
+   if (bits == 1 && x->bit_size == 1)
+      return x;
    if (bits == 1)
       return k == 'f' ? nir_fneu(b, x, nir_imm_floatN_t(b, 0, x->bit_size))
                       : nir_ine(b, x, nir_imm_intN_t(b, 0, x->bit_size));
@@ -4308,7 +4301,9 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       nir_def *s = OPD(0);
       if (!s)
          break;
-      if (s->bit_size == 1)
+      if (s->bit_size == 1 && bits == 1)
+         set_def(c, inst, s);   /* a NIR bool, whatever the AIR type it came from */
+      else if (s->bit_size == 1)
          set_def(c, inst, op == LLVMSExt ? nir_ineg(b, nir_b2iN(b, s, bits)) : nir_b2iN(b, s, bits));
       else if (bits == 1)
          set_def(c, inst, nir_ine_imm(b, nir_iand_imm(b, s, 1), 0));
@@ -5550,11 +5545,15 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
    LLVMValueRef node = NULL;
    int stage = -1;
    for (int s = 0; s < 3 && !node; s++) {
-      unsigned n = LLVMGetNamedMetadataNumOperands(c.mod, stages[s]);
-      LLVMValueRef nodes[64];
-      if (n > 64)
-         n = 64;
-      LLVMGetNamedMetadataOperands(c.mod, stages[s], nodes);
+      /* LLVM writes every operand. A library can have hundreds of kernels. */
+      const unsigned n = LLVMGetNamedMetadataNumOperands(c.mod, stages[s]);
+      LLVMValueRef *nodes = n ? malloc(n * sizeof(*nodes)) : NULL;
+      if (n && !nodes) {
+         snprintf(err, err_size, "out of memory");
+         goto out_mod;
+      }
+      if (n)
+         LLVMGetNamedMetadataOperands(c.mod, stages[s], nodes);
       for (unsigned i = 0; i < n; i++) {
          LLVMValueRef ops[4];
          if (md_ops(nodes[i], ops, 4) >= 3 && ops[0] == fn) {
@@ -5562,6 +5561,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
             stage = stage_ids[s];
          }
       }
+      free(nodes);
    }
    if (!node) {
       snprintf(err, err_size, "function is not vertex, fragment, or kernel");

@@ -1,5 +1,6 @@
 #include "hdmi_audio_bcm2712.hpp"
 #include "hdmi_audio_format.hpp"
+#include "hdmi_sink.hpp"
 #include "uart_log.hpp"
 #include "vma2_kpi.hpp"
 
@@ -201,7 +202,8 @@ IOReturn clip(AudioEngine *, const void *mix, void *pcm, uint32_t first, uint32_
         uint32_t left_bits, right_bits;
         mem_copy(&left_bits, bits + sample * sizeof(uint32_t), sizeof(left_bits));
         mem_copy(&right_bits, bits + (sample + 1) * sizeof(uint32_t), sizeof(right_bits));
-        const int16_t left = pcm16(left_bits), right = pcm16(right_bits);
+        const int16_t left = hdmi_packets::to_pcm16(left_bits);
+        const int16_t right = hdmi_packets::to_pcm16(right_bits);
         samples[sample] = left;
         samples[sample + 1] = right;
         write_frame(frame, left, right);
@@ -232,6 +234,13 @@ void stop_failed_stream(AudioEngine *engine, const char *why, bool hdmi_active) 
          ret, kpi_IOAudioEngine_getState(engine));
 }
 
+void on_dma_wrap(void *ctx, uint64_t ts) noexcept {
+    if (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE) == 0) return;
+    auto *engine = static_cast<AudioEngine *>(ctx);
+    __atomic_store_n(&g_last_progress, ts, __ATOMIC_RELAXED);
+    kpi_IOAudioEngine_takeTimeStamp(engine, true, &ts);
+}
+
 void timer_tick(OSObject *target, IOTimerEventSource *timer) noexcept {
     if (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE) == 0) return;
     auto *engine = reinterpret_cast<AudioEngine *>(target);
@@ -240,8 +249,8 @@ void timer_tick(OSObject *target, IOTimerEventSource *timer) noexcept {
     const bool present = link_ok() && link_clock_unchanged();
     const bool advanced = present && dma_frame(frame) && frame != g_last_polled_frame;
     if (advanced) {
-        g_last_progress = now;
-        if (frame < g_last_polled_frame) {
+        __atomic_store_n(&g_last_progress, now, __ATOMIC_RELAXED);
+        if (!irq_active() && frame < g_last_polled_frame) {
             uint64_t elapsed = 0;
             kpi_nanoseconds_to_absolutetime(static_cast<uint64_t>(frame) * 1000000000ULL / g_rate_hz, &elapsed);
             uint64_t timestamp = now >= elapsed ? now - elapsed : now;
@@ -250,11 +259,13 @@ void timer_tick(OSObject *target, IOTimerEventSource *timer) noexcept {
         g_last_polled_frame = frame;
         __atomic_store_n(&g_frame, frame, __ATOMIC_RELAXED);
     }
-    if (!present || now - g_last_progress >= g_stall_interval) {
+    const uint64_t last_prog = __atomic_load_n(&g_last_progress, __ATOMIC_RELAXED);
+    if (!present || (now > last_prog && now - last_prog >= g_stall_interval)) {
         stop_failed_stream(engine, present ? "DMA position stalled" : "HDMI link changed", present);
         return;
     }
-    if (kpi_IOTimerEventSource_setTimeoutMS(timer, kWatchdogIntervalMs) != kIOReturnSuccess) {
+    const uint32_t interval_ms = irq_active() ? 100u : kWatchdogIntervalMs;
+    if (kpi_IOTimerEventSource_setTimeoutMS(timer, interval_ms) != kIOReturnSuccess) {
         stop_failed_stream(engine, "could not rearm watchdog", present);
     }
 }
@@ -307,11 +318,13 @@ IOReturn start_engine(AudioEngine *engine) noexcept {
     g_last_polled_frame = 0;
     __atomic_store_n(&g_frame, 0, __ATOMIC_RELAXED);
     mem_zero(g_pcm, kPcmBytes);
+    set_wrap_callback(on_dma_wrap, engine);
     if (!start(g_rate_hz)) return kPlaybackOffline;
     kpi_IOAudioEngine_takeTimeStamp(engine, false, nullptr);
     g_last_progress = kpi_mach_absolute_time();
     kpi_nanoseconds_to_absolutetime(kStallIntervalNs, &g_stall_interval);
-    const IOReturn ret = kpi_IOTimerEventSource_setTimeoutMS(g_watchdog, kWatchdogIntervalMs);
+    const uint32_t interval_ms = irq_active() ? 100u : kWatchdogIntervalMs;
+    const IOReturn ret = kpi_IOTimerEventSource_setTimeoutMS(g_watchdog, interval_ms);
     if (ret != kIOReturnSuccess) {
         vlog("[pectin:audio] start rejected: could not arm DMA watchdog rc=0x%08x\n", ret);
         (void)stop();
@@ -329,7 +342,7 @@ IOReturn stop_engine(AudioEngine *) noexcept {
         kpi_IOTimerEventSource_cancelTimeout(g_watchdog);
         g_timer_armed = false;
     }
-    return stop() ? kIOReturnSuccess : kIOReturnIOError;
+    return stop_transport() ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 bool engine_init_hardware(AudioEngine *engine, IOService *provider) noexcept {

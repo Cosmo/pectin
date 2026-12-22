@@ -1,4 +1,4 @@
-// Host test of 2x (parallel render command encoders): -parallelRenderCommandEncoderWithDescriptor:
+// Host test of parallel render command encoders: -parallelRenderCommandEncoderWithDescriptor:
 // hands out an encoder whose sub-encoders (made from any thread) are replayed at -endEncoding on one
 // app render encoder of the pass, in the order they were made (not the order they were encoded),
 // each from a new encoder's draw state (rvResetDrawState between them), the parallel encoder's own

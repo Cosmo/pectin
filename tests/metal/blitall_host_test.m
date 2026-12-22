@@ -1,10 +1,4 @@
-// Host test of 2u: -copyFromTexture:toTexture: and the sliceCount/levelCount variant are copies,
-// not PECTIN_RESOLVE_FALLBACK's silent no-op (before: the command buffer Completed with nothing
-// copied). On this Mac (no V3D) each run of copies reaches the region copy, which ends the command
-// buffer in Error with its reason and leaves the destination untouched; counts past the textures
-// are errors naming the selector; texture sizes without a common level are errors. The pairing of
-// levels and slices is Apple's (r2u/cp.m: the common slices and levels, the destination's level 0
-// taking the source level of its size). The bytes are checked on V3D by test_mfcs test_copy_bytes.
+// Blit copies without V3D must report an error and leave the destination intact.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>

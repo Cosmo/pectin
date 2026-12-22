@@ -17,6 +17,8 @@
 #include "command.hpp"
 #include "card_layout.hpp"
 #include "boot_device.hpp"
+#include "act_led.hpp"
+#include "aon_gpio.hpp"
 #include "nvstore_ean.hpp"
 #include "platform.hpp"
 #include "storage_props.hpp"
@@ -29,7 +31,7 @@ namespace pectin::sdhci {
 namespace {
 
 inline constexpr uint64_t kSdhciPhys       = 0x1000fff000ULL;
-inline constexpr uint64_t kGioAonPhys      = 0x107d517c00ULL;
+inline constexpr uint64_t kGioAonPhys      = aon_gpio::kPhys;
 inline constexpr uint64_t kBlockSize = card::sector;
 inline constexpr size_t   kDmaBufBytes = card::dmaBytes;
 inline constexpr uint32_t kMaxAdmaDescs    = 128u;
@@ -58,8 +60,8 @@ inline constexpr uint32_t kCfgMax50MhzMode   = kCfgBase + 0x1ACu;
  * bcm2712-rpi-5-b.dts:
  *   pin 3: sd_io_1v8_reg (0 = 3.3V, 1 = 1.8V)
  *   pin 4: sd_vcc_reg    (0 = OFF,  1 = 3.3V ON) */
-inline constexpr uint32_t kGioData  = 0x04u;
-inline constexpr uint32_t kGioIoDir = 0x08u;
+inline constexpr uint32_t kGioData  = aon_gpio::kData;
+inline constexpr uint32_t kGioIoDir = aon_gpio::kIoDir;
 inline constexpr uint32_t kPinIo1v8 = (1u << 3);
 inline constexpr uint32_t kPinVccEn = (1u << 4);
 /*   pin 5: SD_CDET_N (cd-gpios = <&gio_aon 5 GPIO_ACTIVE_LOW>): 0 = card inserted */
@@ -160,6 +162,9 @@ struct Controller {
     uint64_t capacity_bytes;
     uint32_t base_clock_hz;
     uint32_t active_mhz;
+    uint32_t speed_limit; /* MHz after a step down, 0 for the fastest the card offers */
+    bus::Health health;
+    bool recovering;      /* setting the card up again; its own reads are not counted */
     uint32_t rca;
     uint32_t cid[4];   /* CMD2 R2 response words (CID[127:8] as SDHCI RESP[119:0]) */
     uint8_t scr[8];    /* ACMD51 64-bit SCR register */
@@ -184,6 +189,13 @@ struct Controller {
     bool publish_deferred;
     bool root_resolved;
     bool monitor_started;
+    bool irq_enabled;
+    bool cd_pending;
+    uint32_t wait_mask;
+    uint32_t wait_chan;
+    uint32_t cd_chan;
+    IOSimpleLock *irq_lock;
+    IOService *irq_nub;
     const char *mode_name;
 };
 
@@ -237,14 +249,9 @@ inline bool card_physically_absent_fast() noexcept {
 void gio_set_sd_rails(bool vcc_on, bool io_1v8) noexcept {
     if (!g_ctl.gio_aon.valid()) return;
     /* Configure pins 3 and 4 as outputs (IODIR bit = 0 means output on brcmstb-gpio) */
-    uint32_t dir = g_ctl.gio_aon.rd32(kGioIoDir);
-    dir &= ~(kPinIo1v8 | kPinVccEn);
-    g_ctl.gio_aon.wr32(kGioIoDir, dir);
-
-    uint32_t data = g_ctl.gio_aon.rd32(kGioData);
-    if (io_1v8) data |= kPinIo1v8; else data &= ~kPinIo1v8;
-    if (vcc_on) data |= kPinVccEn; else data &= ~kPinVccEn;
-    g_ctl.gio_aon.wr32(kGioData, data);
+    constexpr uint32_t rails = kPinIo1v8 | kPinVccEn;
+    aon_gpio::modify(g_ctl.gio_aon, kGioIoDir, rails, 0u);
+    aon_gpio::modify(g_ctl.gio_aon, kGioData, rails, (io_1v8 ? kPinIo1v8 : 0u) | (vcc_on ? kPinVccEn : 0u));
 }
 
 void cfg_init_2712(uint32_t base_mhz) noexcept {
@@ -321,14 +328,93 @@ bool wait_inhibit(uint32_t mask, uint32_t timeout_ms) noexcept {
     }
 }
 
-/* Generic bounded poll of NORMAL/ERROR_INT_STATUS: returns the status word that matched `mask`
- * or had the error summary bit set, or 0 on timeout. */
+constexpr unsigned kSdhciIntId = 305u;        /* BCM2712 mmc0 GIC SPI 273 */
+constexpr uint32_t kIntCdBits = (1u << 6) | (1u << 7); /* Card Insertion | Card Removal */
+
+int64_t sdhci_relay(bool enable) noexcept {
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = kSdhciIntId;
+    register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    return static_cast<int64_t>(x0);
+}
+
+void sdhci_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    if (!g_ctl.irq_lock) return;
+    kpi_IOSimpleLockLock(g_ctl.irq_lock);
+    const uint32_t st = g_ctl.mmio.rd32(command::interrupt);
+    if ((st & kIntCdBits) != 0u) {
+        g_ctl.mmio.wr32(command::interrupt, st & kIntCdBits);
+        g_ctl.cd_pending = true;
+        (void)kpi_thread_wakeup_prim(&g_ctl.cd_chan, false, 0);
+    }
+    if (g_ctl.wait_mask && (st & (g_ctl.wait_mask | 0x8000u)) != 0u) {
+        g_ctl.wait_mask = 0u;
+        g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+        (void)kpi_thread_wakeup_prim(&g_ctl.wait_chan, false, 0);
+    } else if (!g_ctl.wait_mask && (st & ~kIntCdBits) != 0u) {
+        g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    }
+    kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+}
+
+void setup_sdhci_irq() noexcept {
+    if (g_ctl.irq_enabled || !g_ctl.hw_ready) return;
+    g_ctl.irq_lock = kpi_IOSimpleLockAlloc();
+    if (!g_ctl.irq_lock) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/mmc0");
+    if (!entry) return;
+    g_ctl.irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!g_ctl.irq_nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(g_ctl.irq_nub);
+    if (kpi_IOService_registerInterrupt(g_ctl.irq_nub, 0, owner, sdhci_irq_handler, nullptr) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(g_ctl.irq_nub, 0) != kIOReturnSuccess || sdhci_relay(true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(g_ctl.irq_nub, 0);
+        return;
+    }
+    g_ctl.mmio.wr32(kRegIntStsEn, 0xFFFFFFFFu);
+    g_ctl.mmio.wr32(command::interrupt, kIntCdBits);
+    g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    g_ctl.irq_enabled = true;
+    klog("[pectin:sd] SDHCI interrupt enabled (GIC INTID=%u)\n", kSdhciIntId);
+}
+
+/* Wait for NORMAL/ERROR_INT_STATUS matching `mask` (or error summary bit 15):
+ * interrupt-driven when /arm-io/mmc0 IRQ is active, polled during early boot. */
 uint32_t poll_int(uint32_t mask, uint64_t timeout_us, uint32_t spin = 256u) noexcept {
-    const Deadline dl(timeout_us);
+    const uint64_t end_us = now_usec() + timeout_us;
     for (uint32_t i = 0;; ++i) {
         const uint32_t st = g_ctl.mmio.rd32(command::interrupt);
         if ((st & (mask | 0x8000u)) != 0u) return st;
-        if (dl.expired()) return 0u;
+        const uint64_t now = now_usec();
+        if (now >= end_us) return 0u;
+        if (i < 32u) {
+            __asm__ volatile("yield");
+            continue;
+        }
+        if (g_ctl.irq_enabled && g_ctl.irq_lock) {
+            uint64_t delta = 0;
+            kpi_nanoseconds_to_absolutetime((end_us - now) * 1000ULL, &delta);
+            const uint64_t abs_dl = kpi_mach_absolute_time() + delta;
+
+            const bool irq = kpi_ml_set_interrupts_enabled(false);
+            kpi_IOSimpleLockLock(g_ctl.irq_lock);
+            const uint32_t st2 = g_ctl.mmio.rd32(command::interrupt);
+            int ws = 0;
+            if ((st2 & (mask | 0x8000u)) == 0u) {
+                g_ctl.wait_mask = mask;
+                g_ctl.mmio.wr32(kRegIntSigEn, mask | 0xFFFF8000u | (g_ctl.cd_enabled ? kIntCdBits : 0u));
+                ws = kpi_assert_wait_deadline(&g_ctl.wait_chan, kThreadUnint, abs_dl);
+            }
+            kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+            kpi_ml_set_interrupts_enabled(irq);
+            if ((st2 & (mask | 0x8000u)) != 0u) return st2;
+            if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            continue;
+        }
         if (i < spin) __asm__ volatile("yield");
         else udelay(1u);
     }
@@ -472,18 +558,24 @@ void issue_transfer(uint64_t lba, uint32_t count, bool is_read, Transport path) 
     g_ctl.mmio.wr32(command::issue, request.command);
 }
 
-bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
+bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read,
+                         const Segment *segs = nullptr, uint32_t seg_count = 0u,
+                         void *cache_va = nullptr) noexcept {
     if (!g_ctl.use_adma2 || !g_ctl.desc_va || count == 0u || count > g_ctl.capacity.blocks()) return false;
+    if (!segs) {
+        segs = g_ctl.dma_segs;
+        seg_count = g_ctl.dma_seg_count;
+        cache_va = g_ctl.bounce;
+    }
     if (!wait_inhibit(0x03u, 1000u)) return false;
 
     const uint32_t total_bytes = count * kBlockSize;
-    const auto desc_cnt = describe(g_ctl.desc_va, kMaxAdmaDescs, g_ctl.dma_segs,
-                                   g_ctl.dma_seg_count, total_bytes);
+    const auto desc_cnt = describe(g_ctl.desc_va, kMaxAdmaDescs, segs, seg_count, total_bytes);
     if (!desc_cnt) return false;
 
     /* Ensure descriptor table & data buffer are coherent with SDHCI DMA master */
     cpu_cache_clean_inv(g_ctl.desc_va, static_cast<size_t>(desc_cnt) * sizeof(Descriptor));
-    cpu_cache_clean_inv(g_ctl.bounce, total_bytes);
+    if (cache_va) cpu_cache_clean_inv(cache_va, total_bytes);
 
     /* Select 64-bit ADMA2 in HOST_CTL1 bits [4:3] = 0b11 (0x18) */
     uint32_t hc1 = g_ctl.mmio.rd32(kRegHostCtl1);
@@ -495,10 +587,9 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
     g_ctl.mmio.wr32(kRegAdmaAddrHi, static_cast<uint32_t>(g_ctl.desc_pa >> 32));
     issue_transfer(lba, count, is_read, g_ctl.has_cmd23 ? Transport::adma_counted : Transport::adma);
 
+    const uint32_t st = poll_int(0x02u, kDataTimeoutUs, 4096u);
     bool xfer_ok = false;
-    const Deadline xfer_dl(kDataTimeoutUs);
-    for (uint32_t i = 0;; ++i) {
-        const uint32_t st = g_ctl.mmio.rd32(command::interrupt);
+    if (st != 0u) {
         if ((st & 0x8000u) != 0u) {
             const uint32_t aerr = g_ctl.mmio.rd32(kRegAdmaErr);
             const uint32_t cerr = g_ctl.mmio.rd32(kRegAutoCmdErr) & 0xFFFFu;
@@ -510,13 +601,6 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
         if ((st & 0x02u) != 0u) {
             g_ctl.mmio.wr32(command::interrupt, st);
             xfer_ok = true;
-            break;
-        }
-        if (xfer_dl.expired()) break;
-        if (i < 4096u) {
-            __asm__ volatile("yield");
-        } else {
-            udelay(1u);
         }
     }
     if (!xfer_ok) {
@@ -526,7 +610,7 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
     }
 
     if (is_read) {
-        cpu_cache_clean_inv(g_ctl.bounce, total_bytes);
+        if (cache_va) cpu_cache_clean_inv(cache_va, total_bytes);
     } else {
         return wait_inhibit(0x02u, 1000u);
     }
@@ -624,8 +708,7 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
     return is_read || wait_inhibit(0x02u, 1000u);
 }
 
-bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
-    if (buf == g_ctl.bounce && count > g_ctl.capacity.blocks()) return false;
+bool transfer_attempts(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
     const bool can_adma = g_ctl.use_adma2 && (buf == g_ctl.bounce);
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (can_adma && attempt < 2) {
@@ -643,11 +726,62 @@ bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept
             uint32_t r[4];
             send_cmd(12u, 0u, kResp48Busy, r);
         }
+        /* SDR50 and SDR104 sample with a tuned clock. Linux tunes again after a CRC error;
+         * this retries any failed attempt with a fresh tuning. */
+        if (g_ctl.uhs_1v8 && g_ctl.active_mhz >= 100u && attempt < 2) {
+            uint32_t loops = 0;
+            if (!execute_tuning(&loops)) klog("[pectin:sd] retuning failed (loops=%u)\n", loops);
+        }
         udelay(1000u);
     }
     klog("[pectin:sd] transfer failed after 3 attempts (lba=%llu cnt=%u rd=%d adma=%d)\n",
          static_cast<unsigned long long>(lba), count, is_read ? 1 : 0, can_adma ? 1 : 0);
     return false;
+}
+
+bool init_card_locked(bool skip_cd_detect) noexcept;
+
+/* AppleSDXC's StepDownClockSpeed: set the same card up again one speed lower, with up to five
+ * tries. A different card answering is left to card detection. */
+bool step_down_locked() noexcept {
+    const unsigned next = bus::slower(g_ctl.active_mhz);
+    if (!next) return false;
+    uint32_t cid[4];
+    for (uint32_t i = 0; i < 4u; ++i) cid[i] = g_ctl.cid[i];
+    const uint64_t blocks = g_ctl.block_count;
+    const bool read_only = g_ctl.read_only;
+    klog("[pectin:sd] %llu of %llu commands failed at %u MHz -> stepping down to %u MHz\n",
+         static_cast<unsigned long long>(g_ctl.health.failures),
+         static_cast<unsigned long long>(g_ctl.health.commands), g_ctl.active_mhz, next);
+    g_ctl.recovering = true;
+    g_ctl.speed_limit = next;
+    bool ok = false;
+    for (uint32_t attempt = 0; attempt < 5u && !ok; ++attempt) {
+        if (g_ctl.cd_enabled && card_physically_absent_fast()) break;
+        ok = init_card_locked(true);
+    }
+    g_ctl.recovering = false;
+    for (uint32_t i = 0; ok && i < 4u; ++i) ok = cid[i] == g_ctl.cid[i];
+    ok = ok && blocks == g_ctl.block_count;
+    g_ctl.read_only = read_only;
+    if (!ok) {
+        __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
+        klog("[pectin:sd] card did not come back at %u MHz -> offline\n", next);
+    }
+    return ok;
+}
+
+bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
+    if (buf == g_ctl.bounce && count > g_ctl.capacity.blocks()) return false;
+    led::sd_request(true);
+    bool ok = transfer_attempts(lba, count, is_read, buf);
+    if (!g_ctl.recovering) {
+        g_ctl.health.record(ok);
+        if (!ok && g_ctl.health.too_fast() && step_down_locked())
+            ok = transfer_attempts(lba, count, is_read, buf);
+    }
+    led::sd_request(false);
+    return ok;
 }
 
 /* =========================================================================
@@ -867,7 +1001,7 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     udelay(15000u);
 
     g_ctl.mmio.wr32(kRegIntStsEn, 0xFFFFFFFFu);
-    g_ctl.mmio.wr32(kRegIntSigEn, 0u);
+    g_ctl.mmio.wr32(kRegIntSigEn, (g_ctl.irq_enabled && g_ctl.cd_enabled) ? kIntCdBits : 0u);
     g_ctl.mmio.wr32(command::interrupt, 0xFFFFFFFFu);
 
     if (!set_clock(400000u)) return false;
@@ -989,38 +1123,23 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     if (!pass_budget_ok("bus speed switch")) return false;
     int max_mhz = 200;
     kpi_PE_parse_boot_argn("pectin_sdhci_mhz", &max_mhz, sizeof(max_mhz));
+    if (g_ctl.speed_limit && (max_mhz <= 0 || unsigned(max_mhz) > g_ctl.speed_limit)) max_mhz = int(g_ctl.speed_limit);
     CardBus port;
     const auto selected = bus::negotiate(port, g_ctl.uhs_1v8, max_mhz);
     if (selected.name) g_ctl.mode_name = selected.name;
     if (!selected.mhz) return false;
     g_ctl.active_mhz = selected.mhz;
 
-    /* Data cards stay read-only by default. Startup selection runs after the GPT read. */
-    g_ctl.read_only = true;
-    int rw_arg = 0;
-    if (kpi_PE_parse_boot_argn("pectin_sdhci_rw", &rw_arg, sizeof(rw_arg)) && rw_arg == 1) {
-        g_ctl.read_only = false;
+    g_ctl.read_only = false;
+    int rw_arg = 1;
+    if (kpi_PE_parse_boot_argn("pectin_sdhci_rw", &rw_arg, sizeof(rw_arg)) && rw_arg == 0) {
+        g_ctl.read_only = true;
     }
 
-    /* Optional 8 MiB sequential read self-benchmark (enable via pectin_sdhci_bench=1) */
-    uint32_t mbps = 0u;
-    int bench_arg = 0;
-    if (kpi_PE_parse_boot_argn("pectin_sdhci_bench", &bench_arg, sizeof(bench_arg)) &&
-        bench_arg == 1 && g_ctl.block_count >= 16384ULL) {
-        const uint64_t t0 = now_usec();
-        const auto bench = storage::issue(0, 16384, card::sector, g_ctl.capacity.blocks(),
-            [](storage::Chunk chunk) { return transfer(chunk.lba, chunk.blocks, true, g_ctl.bounce); });
-        const uint64_t dt = now_usec() - t0;
-        if (bench.complete && dt > 0ULL) {
-            /* 8 MiB = 8,388,608 bytes; MB/s = (8388608 / dt_us) */
-            mbps = static_cast<uint32_t>((8ULL * 1000000ULL) / dt);
-        }
-    }
-
-    klog("[pectin:sd] ONLINE! mode=%s clk=%uMHz dma=%s cmd23=%d bench=%uMB/s RCA=0x%04x "
+    klog("[pectin:sd] ONLINE! mode=%s clk=%uMHz dma=%s cmd23=%d RCA=0x%04x "
          "SDHC=%d CSDv%u CID=%08x:%08x ro=%d sectors=%llu (%llu MiB)\n",
          g_ctl.mode_name, g_ctl.active_mhz, g_ctl.use_adma2 ? "ADMA2-64" : "PIO",
-         g_ctl.has_cmd23 ? 1 : 0, mbps,
+         g_ctl.has_cmd23 ? 1 : 0,
          g_ctl.rca >> 16, g_ctl.sdhc ? 1 : 0, csd_ver + 1u, cid3, cid2,
          g_ctl.read_only ? 1 : 0,
          static_cast<unsigned long long>(g_ctl.block_count),
@@ -1029,6 +1148,11 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
 }
 
 bool init_card_locked(bool skip_cd_detect) noexcept {
+    /* New media starts at full speed with a clean record, as AppleSDXC's ResetState does. */
+    if (!g_ctl.recovering) {
+        g_ctl.speed_limit = 0;
+        g_ctl.health = {};
+    }
     /* Card detect before the rail power cycle: an empty slot is never powered or probed. */
     if (!skip_cd_detect && detect_card() == CardDetect::Absent) return false;
 
@@ -1215,6 +1339,8 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
     }
 
     const bool write = dir == kIODirectionOut;
+    IOMemoryMap *buf_map = g_ctl.use_adma2 ? kpi_IOMemoryDescriptor_map(buffer, 0u) : nullptr;
+    const uintptr_t buf_va = buf_map ? kpi_IOMemoryMap_getVirtualAddress(buf_map) : 0u;
     auto copy = [&](uint64_t offset, uint64_t bytes) {
         const auto copied = write
             ? kpi_IOMemoryDescriptor_readBytes(buffer, offset, g_ctl.bounce, bytes)
@@ -1227,8 +1353,31 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
     const auto result = storage::issue(block, count, kBlockSize, g_ctl.capacity.blocks(), [&](storage::Chunk chunk) {
         if (!is_active_instance(self) || !__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE)) return false;
+        if (g_ctl.use_adma2 && buf_va) {
+            Segment segs[kMaxAdmaDescs];
+            uint32_t seg_count = 0u;
+            uint64_t off = 0u;
+            bool direct_ok = true;
+            while (off < chunk.bytes) {
+                if (seg_count >= kMaxAdmaDescs) { direct_ok = false; break; }
+                IOByteCount slen = 0u;
+                const uint64_t spa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(
+                    buffer, chunk.offset + off, &slen, 0u);
+                if (!spa || !slen || (spa & 3u) != 0u) { direct_ok = false; break; }
+                const uint64_t rem = chunk.bytes - off;
+                if (slen > rem) slen = rem;
+                segs[seg_count++] = {spa, static_cast<uint32_t>(slen)};
+                off += slen;
+            }
+            if (direct_ok && seg_count > 0u &&
+                transfer_adma2_once(chunk.lba, chunk.blocks, !write, segs, seg_count,
+                                    reinterpret_cast<void *>(buf_va + static_cast<uintptr_t>(chunk.offset)))) {
+                return true;
+            }
+        }
         return storage::buffered(chunk, write, copy, card);
     });
+    if (buf_map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(buf_map));
     kpi_IOLockUnlock(g_ctl.lock);
     complete_storage(completion, result.complete ? kIOReturnSuccess : kIOReturnIOError, result.bytes);
     return kIOReturnSuccess;
@@ -1611,11 +1760,27 @@ static void hotplug_monitor_thread(void *) {
     bool card_in = __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
                    __atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE);
     bool failed_insert = false;
-    klog("[pectin:sd] hot-plug monitor started (SD_CDET_N active-low, 250ms poll, initial=%s)\n",
-         card_in ? "inserted" : "empty");
+    klog("[pectin:sd] hot-plug monitor started (SD_CDET_N active-low, %s, initial=%s)\n",
+         g_ctl.irq_enabled ? "IRQ-driven" : "250ms poll", card_in ? "inserted" : "empty");
 
     for (;;) {
-        kpi_IOSleep(250u);
+        if (g_ctl.irq_enabled && g_ctl.irq_lock) {
+            const bool irq = kpi_ml_set_interrupts_enabled(false);
+            kpi_IOSimpleLockLock(g_ctl.irq_lock);
+            int ws = 0;
+            if (g_ctl.cd_pending) {
+                g_ctl.cd_pending = false;
+            } else {
+                uint64_t delta = 0;
+                kpi_nanoseconds_to_absolutetime(60000000000ULL, &delta);
+                ws = kpi_assert_wait_deadline(&g_ctl.cd_chan, kThreadUnint, kpi_mach_absolute_time() + delta);
+            }
+            kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+            kpi_ml_set_interrupts_enabled(irq);
+            if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
+        } else {
+            kpi_IOSleep(250u);
+        }
 
         const bool raw_present = card_physically_present_fast();
 
@@ -1757,11 +1922,6 @@ bool register_service() noexcept {
         return true;
     }
     g_ctl.is_root_card = true;
-    // During restore the RAM disk is root. Firmware still identifies the
-    // installation card. Never infer write permission from APFS alone.
-    int rw = 0;
-    if (bootdev::booted_from_sd() && !kpi_PE_parse_boot_argn("pectin_sdhci_rw", &rw, sizeof rw))
-        g_ctl.read_only = false;
     klog("[pectin:sd] card holds the startup partition -> publishing now (root candidate)\n");
     return publish_block_device();
 }
@@ -1886,6 +2046,7 @@ void root_device_resolved() noexcept {
         (void)publish_block_device();
     }
 
+    setup_sdhci_irq();
     int hp = 1;
     kpi_PE_parse_boot_argn("pectin_sdhci_hotplug", &hp, sizeof(hp));
     if (!hp || !g_ctl.hw_ready || g_ctl.is_root_card) return;

@@ -12,8 +12,14 @@
 #include "swap.hpp"
 #include "cursor.hpp"
 #include "hvs_plane.hpp"
+#include "board_planes.hpp"
+#include "board_timing.hpp"
+#include "scanout_storage.hpp"
+#include "text_console.hpp"
 #include "display_firmware_scanout.hpp"
 #include "hdmi_kms_bcm2712.hpp"
+#include "receiver_gate.hpp"
+#include "bcm2712_resources.hpp"
 #include "hdmi_audio_bcm2712.hpp"
 #include "display_hotplug.hpp"
 #include "vc_mailbox.hpp"
@@ -70,6 +76,8 @@ struct DisplayState {
     uint64_t vsync_flips = 0ULL;
     uint64_t last_flip_us = 0ULL;
     uint64_t frame_dt_accum_us = 0ULL;
+    uint64_t vbl_ts_ticks = 0ULL;
+    uint64_t vbl_seq = 0ULL;
     uint8_t edid_raw[256]{};
     uint32_t edid_len = 0u;
     bool has_edid = false;
@@ -86,6 +94,13 @@ struct DisplayState {
     bool fb_is_firmware = false;
     bool fb_dram = false;
     bool kms_active = false;
+    bool unused_boot_target = false;
+    bool mode_busy = false;
+    bool kms_uncertain = false;
+    bool blocked() const noexcept { return __atomic_load_n(&kms_uncertain, __ATOMIC_ACQUIRE); }
+    // A late failure cannot prove which address the hardware still reads.
+    ScanoutStorage held_candidate{};
+    ScanoutStorage retired_scan{};
     mbox::EdidTiming active_kms_timing{};
     uint32_t active_refresh_mhz = 60000u;
     uint32_t fb_phys_gen = 1u;            /* bumped whenever g_primary.fb moves or changes size */
@@ -97,17 +112,19 @@ struct DisplayState {
     uint8_t *gamma_table = nullptr;
     bool gamma_valid = false;
     bool hvs_cursor_ready = false;
+    bool blanked = false;
     uint32_t hvs_ch = 0u;
     uint32_t hvs_orig_dl = 0u;
     uint32_t hvs_active_slot = 0u;
     uint32_t hvs_primary[8]{};
     Raster scan_layout{}; // shared by the desktop flip and later cursor-only lists
+    scanout::Rect desktop_area{}; // underscan or borders, empty for the whole output
     platform::UncachedDmaRegion cursor_memory{};
     cursor::Storage cursor_storage{};
     cursor::Snapshot pointer{};
     void *mfb_instance = nullptr;
     uint32_t mfb_display_id = 1u;
-    platform::UncachedDmaRegion scan1{};
+    ScanoutStorage scan1{};
     uint32_t scan_front = 0u;      /* buffer the newest armed display list scans out */
     uint64_t scan_address = 0;    // expected primary plane address
     uint32_t scan_arm_frcnt = 0u;  /* SCALER6_DISPX_STATUS.FRCNT when it was armed */
@@ -130,14 +147,20 @@ struct DisplayState {
     uint32_t direct_sid = 0u;
     uint32_t direct_index = 0u;
     uint32_t direct_gen = 0u;
+    Raster direct_layout{};        /* of a picture that the HVS scales, empty at the display's own size */
     uint32_t direct_shown = 0u;    /* the surface of the last flip, if it came this way */
     uint64_t direct_time = 0ULL;
     uint64_t direct_flips = 0ULL;
     uint64_t direct_skips = 0ULL;
     IOLock *present_lock = nullptr;
+    /* never held while something waits: WindowServer's main thread takes it for every swap */
+    IOLock *awaited_lock = nullptr;
+    AwaitedSwaps awaited{};
 };
 
 DisplayState g_primary;
+TextConsole g_text_console;
+bool g_text_boot = false;   /* the booter selected the text console */
 DisplayState g_secondary;
 IOLock *g_dual_lock = nullptr;
 uintptr_t g_dual_owner = 0;
@@ -163,9 +186,9 @@ DisplayState &mfb_display(const void *self) noexcept {
 
 // Each output owns three HVS lists. A list always includes the desktop
 // and can also reference a premultiplied BGRA cursor.
-inline constexpr uint64_t kHvs6PhysBase   = 0x107c580000ULL;
-inline constexpr uint32_t kHvs6MmioSize   = 0x1a000u;
-inline constexpr uint32_t kHvs6DlistOff   = 0x4000u;
+inline constexpr uint64_t kHvs6PhysBase   = bcm2712_resources::hvs.base;
+inline constexpr uint32_t kHvs6MmioSize   = bcm2712_resources::hvs.size;
+inline constexpr uint32_t kHvs6DlistOff   = scanout_image::list_base_bytes;
 // Three lists and one immutable filter per output. Each list must hold
 // two independently scaled planes plus the final list terminator.
 constexpr unsigned kListBase = 0x600u;
@@ -177,24 +200,158 @@ constexpr unsigned list_base(bool secondary) noexcept {
 constexpr unsigned filter_address(bool secondary) noexcept {
     return list_base(secondary) + cursor::banks * kListWords;
 }
+// Both native modeset slots must contain the complete unscaled list.
+static_assert(scanout_image::fits(list_base(false)) && scanout_image::fits(list_base(true)));
+static_assert(sizeof(scanout_image::Image::words) <= kListWords * sizeof(uint32_t));
 static_assert(2 * hvs::Plane::limit + 1 <= kListWords);
 static_assert(filter_address(false) + hvs::filter_words <= list_base(true));
 static_assert(filter_address(true) + hvs::filter_words <= 4096);
 
 MmioRegion g_hvs{};
 bool g_hvs_d0 = false;
-platform::UncachedDmaRegion g_kms_fb0{};
-platform::UncachedDmaRegion g_kms_fb0_retired{};
-platform::UncachedDmaRegion g_kms_fb1{};
-platform::UncachedDmaRegion g_kms_fb1_retired{};
-platform::UncachedDmaRegion g_scan1_retired{};
+MmioRegion g_hvs_intc{};
+MmioRegion g_hpd_intc{};
+bool g_hvs_irq_enabled = false;
+bool g_hpd_irq_enabled = false;
+bool g_hpd_irq_pending = false;
+uint32_t g_vsync_eof_mask = 0u;
+uint32_t g_vsync_wake = 0u;
+bool g_vsync_thread_started = false;
 
-inline uint32_t hvs_ctrl0_reg(uint32_t ch) noexcept  { return g_hvs_d0 ? (0x100u + ch * 0x40u) : (0x30u + ch * 0x20u); }
-inline uint32_t hvs_lptrs_reg(uint32_t ch) noexcept  { return g_hvs_d0 ? (0x110u + ch * 0x40u) : (0x3cu + ch * 0x20u); }
-inline uint32_t hvs_status_reg(uint32_t ch) noexcept { return g_hvs_d0 ? (0x118u + ch * 0x40u) : (0x44u + ch * 0x20u); }
-inline uint32_t hvs_dl_reg(uint32_t ch) noexcept     { return g_hvs_d0 ? (0x11cu + ch * 0x40u) : (0x48u + ch * 0x20u); }
+inline constexpr uint64_t kHvsIntcPhys    = 0x107c502000ULL;
+inline constexpr uint64_t kHdmiIntcPhys   = 0x107d510600ULL;
+inline constexpr uint32_t kL2CpuStatus    = 0x00u;
+inline constexpr uint32_t kL2CpuClear     = 0x08u;
+inline constexpr uint32_t kL2CpuMaskStat  = 0x0cu;
+inline constexpr uint32_t kL2CpuMaskSet   = 0x10u;
+inline constexpr uint32_t kL2CpuMaskClear = 0x14u;
+inline constexpr uint32_t kHvsEofAllMask  = (1u << 2) | (1u << 9) | (1u << 16);
+inline constexpr uint32_t kHdmiHpdAllMask = (1u << 7) | (1u << 8) | (1u << 14) | (1u << 15);
+inline constexpr unsigned kHvsIntId       = 129u; /* GIC SPI 97 */
+inline constexpr unsigned kHdmiHpdIntId   = 271u; /* GIC SPI 239 */
+
+inline uint32_t hvs_eof_bit(uint32_t ch) noexcept {
+    return ch == 0u ? (1u << 2) : (ch == 1u ? (1u << 9) : (1u << 16));
+}
+
+bool register_l2_intc(const char *dt_path, uint64_t phys, unsigned intid,
+                      uint32_t, IOInterruptHandlerFn handler,
+                      MmioRegion &reg) noexcept {
+    if (!reg.valid() && !reg.map(phys, 0x30u)) return false;
+    /* Mask and clear all 32 L2 lines so firmware-enabled display/HDMI sources
+     * outside our handled bits cannot hold the shared level GIC SPI asserted. */
+    reg.wr32(kL2CpuMaskSet, 0xFFFFFFFFu);
+    reg.wr32(kL2CpuClear, 0xFFFFFFFFu);
+    (void)reg.rd32(kL2CpuMaskStat);
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree(dt_path);
+    if (!entry) return false;
+    auto *nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!nub) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+        return false;
+    }
+    auto *owner = reinterpret_cast<OSObject *>(nub);
+    if (kpi_IOService_registerInterrupt(nub, 0, owner, handler, nullptr) != kIOReturnSuccess) return false;
+    register uint64_t x0 __asm__("x0") = 0x77770008ULL;
+    register uint64_t x1 __asm__("x1") = intid;
+    register uint64_t x2 __asm__("x2") = 1u;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
+    if (kpi_IOService_enableInterrupt(nub, 0) != kIOReturnSuccess || static_cast<int64_t>(x0) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(nub, 0);
+        return false;
+    }
+    return true;
+}
+
+void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    const uint32_t raw = g_hvs_intc.rd32(kL2CpuStatus);
+    const uint32_t stray = raw & ~kHvsEofAllMask;
+    if (stray) {
+        g_hvs_intc.wr32(kL2CpuMaskSet, stray);
+        g_hvs_intc.wr32(kL2CpuClear, stray);
+    }
+    const uint32_t st = raw & kHvsEofAllMask;
+    if (!st) return;
+    const uint32_t keep_mask = __atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE);
+    const uint32_t to_mask = st & ~keep_mask;
+    if (to_mask) g_hvs_intc.wr32(kL2CpuMaskSet, to_mask);
+    g_hvs_intc.wr32(kL2CpuClear, st);
+    uint64_t now_ticks = 0ULL;
+    if (st & keep_mask) __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now_ticks));
+    const uint32_t pri_bit = hvs_eof_bit(g_primary.hvs_ch);
+    const uint32_t sec_bit = (g_secondary.hvs_ch != g_primary.hvs_ch)
+        ? hvs_eof_bit(g_secondary.hvs_ch) : 0u;
+    if (st & pri_bit) {
+        kpi_thread_wakeup_prim(&g_primary.scan_pending, false, kThreadAwakened);
+        if (keep_mask & pri_bit) {
+            __atomic_store_n(&g_primary.vbl_ts_ticks, now_ticks, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_primary.vbl_seq, 1ULL, __ATOMIC_ACQ_REL);
+        }
+    }
+    if (st & sec_bit) {
+        kpi_thread_wakeup_prim(&g_secondary.scan_pending, false, kThreadAwakened);
+        if (keep_mask & sec_bit) {
+            __atomic_store_n(&g_secondary.vbl_ts_ticks, now_ticks, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_secondary.vbl_seq, 1ULL, __ATOMIC_ACQ_REL);
+        }
+    }
+    if (st & keep_mask) kpi_thread_wakeup_prim(&g_vsync_wake, false, kThreadAwakened);
+}
+
+void hdmi_hpd_irq_handler(OSObject *, void *, IOService *, int) noexcept {
+    const uint32_t raw = g_hpd_intc.rd32(kL2CpuStatus);
+    const uint32_t stray = raw & ~kHdmiHpdAllMask;
+    if (stray) {
+        g_hpd_intc.wr32(kL2CpuMaskSet, stray);
+        g_hpd_intc.wr32(kL2CpuClear, stray);
+    }
+    const uint32_t st = raw & kHdmiHpdAllMask;
+    if (!st) return;
+    g_hpd_intc.wr32(kL2CpuClear, st);
+    __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
+    kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
+}
+
+void setup_hvs_eof_irq() noexcept {
+    if (g_hvs_irq_enabled) return;
+    if (register_l2_intc("/arm-io/hvs-intc", kHvsIntcPhys, kHvsIntId,
+                         kHvsEofAllMask, hvs_eof_irq_handler, g_hvs_intc)) {
+        g_hvs_irq_enabled = true;
+        const uint32_t armed = __atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE);
+        if (armed) g_hvs_intc.wr32(kL2CpuMaskClear, armed);
+        klog("[pectin:hvs] HVS6 EOF interrupt enabled (GIC INTID=%u)\n", kHvsIntId);
+    }
+}
+
+void setup_hdmi_hpd_irq() noexcept {
+    if (g_hpd_irq_enabled) return;
+    if (register_l2_intc("/arm-io/hdmi-intc", kHdmiIntcPhys, kHdmiHpdIntId,
+                         kHdmiHpdAllMask, hdmi_hpd_irq_handler, g_hpd_intc)) {
+        g_hpd_intc.wr32(kL2CpuMaskClear, kHdmiHpdAllMask);
+        g_hpd_irq_enabled = true;
+        klog("[pectin:hotplug] HDMI HPD interrupt enabled (GIC INTID=%u)\n", kHdmiHpdIntId);
+    }
+}
+ScanoutStorage g_kms_fb0{};
+ScanoutStorage g_kms_fb0_retired{};
+ScanoutStorage g_kms_fb1{};
+ScanoutStorage g_kms_fb1_retired{};
+
+inline uint32_t hvs_ctrl0_reg(uint32_t ch) noexcept {
+    return scanout_image::channel(g_hvs_d0, ch).control0;
+}
+inline uint32_t hvs_lptrs_reg(uint32_t ch) noexcept {
+    return scanout_image::channel(g_hvs_d0, ch).head;
+}
+inline uint32_t hvs_status_reg(uint32_t ch) noexcept {
+    return scanout_image::channel(g_hvs_d0, ch).status;
+}
+inline uint32_t hvs_dl_reg(uint32_t ch) noexcept {
+    return scanout_image::channel(g_hvs_d0, ch).active;
+}
 
 void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
+    if (d.blocked()) return;
     if (!d.hvs_cursor_ready || !d.cursor_memory.valid()) return;
     // Do not write either the active list or the next list armed for vblank.
     const uint32_t lact = g_hvs.rd32(hvs_dl_reg(d.hvs_ch)) & 0xfffu;
@@ -206,22 +363,26 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
                         : (slot_b != lact && slot_b != armed) ? slot_b
                         : slot_c;
     const uint32_t base = kHvs6DlistOff + slot * 4u;
+    if (d.blanked) {
+        g_hvs.wr32(base, hvs::end);
+    } else {
+        const unsigned filter = filter_address(d.secondary);
+        const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter,
+                                   d.desktop_area);
+        for (unsigned i = 0; i < desktop.size; ++i) g_hvs.wr32(base + 4 * i, desktop.words[i]);
 
-    const unsigned filter = filter_address(d.secondary);
-    const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter);
-    for (unsigned i = 0; i < desktop.size; ++i) g_hvs.wr32(base + 4 * i, desktop.words[i]);
-
-    auto &storage = d.cursor_storage;
-    if (upload) {
-        storage.current = storage.available((lact - slot_a) / kListWords, (armed - slot_a) / kListWords);
-        d.pointer.upload(d.cursor_memory.as<volatile uint32_t>() + storage.current * cursor::bank_bytes / sizeof(uint32_t));
+        auto &storage = d.cursor_storage;
+        if (upload) {
+            storage.current = storage.available((lact - slot_a) / kListWords, (armed - slot_a) / kListWords);
+            d.pointer.upload(d.cursor_memory.as<volatile uint32_t>() + storage.current * cursor::bank_bytes / sizeof(uint32_t));
+        }
+        storage.images[(slot - slot_a) / kListWords] = storage.current;
+        const auto address = d.cursor_memory.phys + storage.current * cursor::bank_bytes;
+        const cursor::Plane pointer(d.pointer, d.fb.width, d.fb.height, address, d.hvs_primary[0], d.port, filter);
+        const uint32_t overlay = base + 4 * desktop.size;
+        for (unsigned i = 0; i < pointer.size; ++i) g_hvs.wr32(overlay + 4 * i, pointer.words[i]);
+        g_hvs.wr32(overlay + 4 * pointer.size, hvs::end);
     }
-    storage.images[(slot - slot_a) / kListWords] = storage.current;
-    const auto address = d.cursor_memory.phys + storage.current * cursor::bank_bytes;
-    const cursor::Plane pointer(d.pointer, d.fb.width, d.fb.height, address, d.hvs_primary[0], d.port, filter);
-    const uint32_t overlay = base + 4 * desktop.size;
-    for (unsigned i = 0; i < pointer.size; ++i) g_hvs.wr32(overlay + 4 * i, pointer.words[i]);
-    g_hvs.wr32(overlay + 4 * pointer.size, hvs::end);
 
     asm volatile("dsb sy" ::: "memory");
     /* SCALER6_DISPX_LPTRS is the writable dlist head pointer (bits 11:0);
@@ -233,8 +394,10 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
 /* Runs at boot and again after every hot-plug framebuffer change (the HVS6 is mapped and the
  * cursor buffer allocated only once). */
 void hvs_cursor_init(DisplayState &d) noexcept {
+    if (d.blocked()) return;
     if (d.hvs_cursor_ready || d.fb.phys_addr == 0ULL || d.fb.width == 0u || d.fb.height == 0u) return;
     if (!g_hvs.valid() && !g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) return;
+    setup_hvs_eof_irq();
     const uint32_t ver = g_hvs.rd32(0x00u);
     const uint32_t ver_id = ver & 0xFFu;
     klog("[pectin:hvs] SCALER6_VERSION=0x%08x (id=0x%02x %s)\n",
@@ -279,6 +442,7 @@ void hvs_cursor_init(DisplayState &d) noexcept {
                     d.hvs_ch = ch;
                     d.hvs_orig_dl = dl;
                     d.scan_layout = {};
+                    d.desktop_area = {};
                     for (uint32_t i = 0; i < 8u; ++i) d.hvs_primary[i] = w[i];
                     if (match_s1 && !match_fb) {
                         /* HVS6 was still scanning our two-buffer scan1 after a no-op hotplug alloc:
@@ -404,6 +568,79 @@ uint32_t g_notify_logs = 0u;
 
 void release_port(void *port) noexcept { kpi_ipc_port_release_send(port); }
 
+void send_vsync(DisplayState &d, uint64_t ts_ticks, uint64_t vbl_seq) noexcept {
+    if (!g_notify_lock) return;
+    uint64_t freq = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (!freq) freq = 54000000ULL;
+    uint32_t refresh_mhz = d.has_edid && d.edid_mode.refresh_mhz ? d.edid_mode.refresh_mhz : 60000u;
+    const uint64_t delta_ticks = (freq * 1000ULL) / refresh_mhz;
+    uint64_t a[6] = {
+        ts_ticks & 0xffffffffULL, ts_ticks >> 32,
+        delta_ticks & 0xffffffffULL, delta_ticks >> 32,
+        vbl_seq & 0xffffffffULL, vbl_seq >> 32,
+    };
+    kpi_IOLockLock(g_notify_lock);
+    (void)g_notify.for_each_vsync([&](hotplug::NotifyClient<void> &e) {
+        if (uc_state(const_cast<void *>(e.uc))->display != &d) return;
+        (void)kpi_IOUserClient_sendAsyncResult64WithOptions(e.vsync_ref, kIOReturnSuccess, a, 6u,
+                                                            1u /* kIOUserNotifyOptionCanDrop */);
+    });
+    kpi_IOLockUnlock(g_notify_lock);
+}
+
+void vsync_notify_thread(void *) {
+    uint64_t last_pri = __atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE);
+    uint64_t last_sec = __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint64_t cur_pri = __atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE);
+        const uint64_t cur_sec = __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE);
+        if (cur_pri != last_pri) {
+            last_pri = cur_pri;
+            send_vsync(g_primary, __atomic_load_n(&g_primary.vbl_ts_ticks, __ATOMIC_ACQUIRE), cur_pri);
+        }
+        if (cur_sec != last_sec) {
+            last_sec = cur_sec;
+            send_vsync(g_secondary, __atomic_load_n(&g_secondary.vbl_ts_ticks, __ATOMIC_ACQUIRE), cur_sec);
+        }
+        if (__atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE) == last_pri &&
+            __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE) == last_sec) {
+            const int w = kpi_assert_wait_deadline(&g_vsync_wake, 0, UINT64_MAX);
+            if (__atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE) == last_pri &&
+                __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE) == last_sec &&
+                w == kThreadWaiting) {
+                (void)kpi_thread_block(nullptr);
+            } else {
+                kpi_thread_wakeup_prim(&g_vsync_wake, false, kThreadAwakened);
+            }
+        }
+    }
+}
+
+void sync_vsync_irq_mask_locked() noexcept {
+    uint32_t mask = 0u;
+    (void)g_notify.for_each_vsync([&](hotplug::NotifyClient<void> &e) {
+        if (auto *disp = uc_state(const_cast<void *>(e.uc))->display) {
+            if (disp->secondary && disp->hvs_ch == g_primary.hvs_ch) return;
+            mask |= hvs_eof_bit(disp->hvs_ch);
+        }
+    });
+    const uint32_t prev = __atomic_exchange_n(&g_vsync_eof_mask, mask, __ATOMIC_ACQ_REL);
+    if (g_hvs_irq_enabled && prev != mask) {
+        const uint32_t added = mask & ~prev;
+        const uint32_t removed = prev & ~mask;
+        if (removed) g_hvs_intc.wr32(kL2CpuMaskSet, removed);
+        if (added) {
+            g_hvs_intc.wr32(kL2CpuClear, added);
+            g_hvs_intc.wr32(kL2CpuMaskClear, added);
+        }
+    }
+    if (mask && !g_vsync_thread_started) {
+        g_vsync_thread_started = true;
+        kpi_IOCreateThread(vsync_notify_thread, nullptr);
+    }
+}
+
 /* Drops every port `uc` registered (client closed or freed). */
 void notify_forget(void *uc) noexcept {
     if (!g_notify_lock) return;
@@ -411,6 +648,7 @@ void notify_forget(void *uc) noexcept {
     uint32_t n = 0u;
     kpi_IOLockLock(g_notify_lock);
     g_notify.remove(uc, [&](void *p) { if (n < hotplug::kNotifyTypes) drop[n++] = p; });
+    sync_vsync_irq_mask_locked();
     kpi_IOLockUnlock(g_notify_lock);
     for (uint32_t i = 0; i < n; ++i) release_port(drop[i]);
 }
@@ -424,6 +662,7 @@ IOReturn mfb_uc_registerNotificationPort(void *self, void *port, uint32_t type, 
     void *old = nullptr;
     kpi_IOLockLock(g_notify_lock);
     const IOReturn rc = g_notify.register_port(self, type, port, [&](void *p) { old = p; });
+    if (type == hotplug::kNotifyVSync) sync_vsync_irq_mask_locked();
     const bool log = g_notify_logs < 24u;
     if (log) ++g_notify_logs;
     kpi_IOLockUnlock(g_notify_lock);
@@ -445,12 +684,14 @@ IOReturn mfb_uc_set_notify(void *self, task_t task, uint64_t callback, uint64_t 
         self, callback, refcon, type, [&](void *port, uint64_t cb, uint64_t rf, uint64_t ref[8]) {
             kpi_IOUserClient_setAsyncReference64(ref, port, cb, rf, task);
         });
-    const bool log = type == hotplug::kNotifyHotPlug && g_notify_logs < 24u;
+    if (type == hotplug::kNotifyVSync) sync_vsync_irq_mask_locked();
+    const bool log = (type == hotplug::kNotifyHotPlug || type == hotplug::kNotifyVSync) && g_notify_logs < 24u;
     if (log) ++g_notify_logs;
     kpi_IOLockUnlock(g_notify_lock);
     if (log) {
-        klog("[pectin:hotplug] IOMFB client 0x%llx: hot-plug callout %s (rc=0x%x)\n",
+        klog("[pectin:hotplug] IOMFB client 0x%llx: %s callout %s (rc=0x%x)\n",
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(self) & 0xffffu),
+             type == hotplug::kNotifyVSync ? "vsync" : "hot-plug",
              callback ? "armed" : "removed", static_cast<uint32_t>(rc));
     }
     return rc;
@@ -553,6 +794,14 @@ OSDictionary *make_color_point_dict(uint32_t x16, uint32_t y16, uint32_t gamma16
 void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_mhz, bool preferred,
                       const mbox::EdidTiming *dtd = nullptr) noexcept {
     if (w < 640u || w > 4096u || h < 480u || h > 2160u) return;
+    // Never hide the active scanout. Check optional modes on initial
+    // publication and on later extensions of the same EDID base.
+    if (!preferred && dtd && dtd->pclk_hz) {
+        if ((dtd->flags & mbox::kEdidFlagHasDtd) &&
+            !raster_image::fits_vertical({dtd->height, dtd->v_blank, dtd->v_fp, dtd->v_sw})) return;
+        if (d.has_edid && !display_guard::permits(dtd->pclk_hz, d.edid_mode.max_tmds_mhz,
+                                                  d.edid_mode.scdc_supported)) return;
+    }
     if (refresh_mhz < 23000u || refresh_mhz > 240000u) refresh_mhz = 60000u;
     for (uint32_t i = 0; i < d.mode_count; ++i) {
         const uint32_t diff = (d.modes[i].refresh_mhz > refresh_mhz)
@@ -584,14 +833,20 @@ void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_
     d.mode_count = 0u;
     const mbox::EdidTiming *pref_dtd = nullptr;
     uint32_t pref_hz = 60000u;
-    if (d.has_edid) {
+    if (d.kms_active && d.active_kms_timing.width == d.fb.width &&
+        d.active_kms_timing.height == d.fb.height && d.active_kms_timing.pclk_hz) {
+        pref_dtd = &d.active_kms_timing;
+        pref_hz = pref_dtd->refresh_mhz;
+    } else if (d.has_edid) {
         if (d.edid_mode.width == d.fb.width && d.edid_mode.height == d.fb.height &&
             d.edid_mode.refresh_mhz >= 23000u) {
             pref_hz = d.edid_mode.refresh_mhz;
         }
         for (uint32_t i = 0; i < d.edid_mode.timing_count; ++i) {
             const auto &t = d.edid_mode.timings[i];
-            if (t.width == d.fb.width && t.height == d.fb.height) {
+            if (t.width == d.fb.width && t.height == d.fb.height &&
+                (!t.pclk_hz || display_guard::permits(t.pclk_hz, d.edid_mode.max_tmds_mhz,
+                                                     d.edid_mode.scdc_supported))) {
                 pref_dtd = &t;
                 if (t.refresh_mhz >= 23000u) pref_hz = t.refresh_mhz;
                 break;
@@ -665,6 +920,24 @@ bool alloc_vc_fb_safe(uint32_t w, uint32_t h, mbox::FramebufferInfo &fbi) noexce
     return true;
 }
 
+void set_boot_console(IOService *platform, PE_Video &video) noexcept {
+    if (!g_text_boot) {
+        kpi_IOPlatformExpert_setConsoleInfo(platform, &video, kPEGraphicsMode);
+        return;
+    }
+    g_text_console.move(&video, [platform](PE_Video *info, uint32_t operation) {
+        kpi_IOPlatformExpert_setConsoleInfo(platform, info, operation);
+    });
+}
+
+void stop_text_console() noexcept {
+    g_text_console.stop([](PE_Video *info, uint32_t operation) {
+        if (auto *platform = kpi_IOService_getPlatform())
+            kpi_IOPlatformExpert_setConsoleInfo(platform, info, operation);
+    });
+}
+
+// Not for the text console, which starts on an empty screen.
 bool prepare_boot_frame(const DisplayState &d, scanout::Canvas target) noexcept {
     const auto &fb = d.fb;
     const uint64_t bytes = uint64_t(fb.stride) * fb.height;
@@ -678,45 +951,80 @@ bool prepare_boot_frame(const DisplayState &d, scanout::Canvas target) noexcept 
     return copied;
 }
 
-enum class ModeChange { Runtime, Boot, AdoptStage1 };
+// Do not queue a stale hotplug or mode request across another publication.
+// Admission spans the outer operation, including the final audio notification.
+struct DisplayChange {
+    DisplayState &d;
+    bool owned;
+    explicit DisplayChange(DisplayState &display) noexcept
+        : d(display), owned(!__atomic_exchange_n(&d.mode_busy, true, __ATOMIC_ACQUIRE)) {}
+    // A client may immediately acquire the display after a connected event.
+    // Once released, this object must never clear a later owner's admission.
+    void finish() noexcept {
+        if (!owned) return;
+        owned = false;
+        __atomic_store_n(&d.mode_busy, false, __ATOMIC_RELEASE);
+    }
+    ~DisplayChange() { finish(); }
+    DisplayChange(const DisplayChange &) = delete;
+    DisplayChange &operator=(const DisplayChange &) = delete;
+};
+
+enum class ModeChange { Runtime, Boot, AdoptStage1, Hotplug };
 
 /* Native BCM2712 HDMI0/HDMI1 KMS mode switch: allocates/reuses a contiguous XNU DRAM
  * framebuffer (supporting up to 4K 3840x2160 / 4096x2160 without VideoCore's 16 MiB FB cap),
  * reprograms PHY/PLL/SCDC/PV/HVS6 directly, re-arms the hardware cursor & two-buffer scanout,
  * and bumps fb_phys_gen so WindowServer seamlessly re-maps the new scanout geometry. */
 bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
-                    ModeChange change = ModeChange::Runtime) noexcept {
-    const bool is_boot = change != ModeChange::Runtime;
-    if (!hdmi_kms::is_supported()) return false;
+                    ModeChange change = ModeChange::Runtime, const mbox::EdidMode *incoming = nullptr,
+                    const hdmi_kms::ModeSetResult *completed = nullptr) noexcept {
+    const bool is_boot = change == ModeChange::Boot || change == ModeChange::AdoptStage1;
+    if (d.blocked() || (!completed && !hdmi_kms::is_supported())) return false;
+    // Validate the arriving display before allocating or disturbing either
+    // output. Paired starts also check both receivers before their first stop.
+    const auto *sink = incoming ? incoming : (d.has_edid ? &d.edid_mode : nullptr);
+    const bool is_hdmi = !sink || sink->is_hdmi;
+    const bool scdc_ok = sink && sink->scdc_supported;
     if (timing.width < 640u || timing.width > 4096u ||
-        timing.height < 480u || timing.height > 2160u ||
-        timing.pclk_hz < 25000000u || timing.pclk_hz > 600000000u) {
+        timing.height < 480u || timing.height > 2160u || timing.pclk_hz < 25000000u ||
+        !display_guard::permits(timing.pclk_hz, sink ? sink->max_tmds_mhz : 0u, scdc_ok)) {
         return false;
     }
     const uint32_t stride = (timing.width * 4u + 63u) & ~63u;
     const uint32_t frame_bytes = stride * timing.height;
     if (frame_bytes == 0u || frame_bytes > (36u * 1024u * 1024u)) return false;
 
-    platform::UncachedDmaRegion &kms_fb = d.secondary ? g_kms_fb1 : g_kms_fb0;
-    platform::UncachedDmaRegion &kms_fb_retired = d.secondary ? g_kms_fb1_retired : g_kms_fb0_retired;
-    platform::UncachedDmaRegion next_fb{};
+    ScanoutStorage &kms_fb = d.secondary ? g_kms_fb1 : g_kms_fb0;
+    ScanoutStorage &kms_fb_retired = d.secondary ? g_kms_fb1_retired : g_kms_fb0_retired;
+    // The descriptor owns the mapping until the scanout buffer is released.
+    ScanoutStorage next_fb{};
     bool allocated_new = false;
     uint64_t target_pa = 0ULL;
     uintptr_t target_va = 0u;
     size_t target_size = 0u;
     IOBufferMemoryDescriptor *target_desc = nullptr;
 
-    if (kms_fb.valid() && kms_fb.size_bytes >= frame_bytes) {
+    // The secondary can reuse its boot buffer until the first native scanout.
+    // A live resize needs a separate target until the old scanout stops.
+    const bool standby = change == ModeChange::Hotplug && incoming && d.secondary &&
+        !d.kms_active && !d.has_edid && !d.fixed_timing &&
+        __atomic_load_n(&d.fb_dram, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) &&
+        d.fb.phys_addr == kms_fb.phys && d.fb_md == reinterpret_cast<IOMemoryDescriptor *>(kms_fb.desc) &&
+        d.fb_pixels == reinterpret_cast<uint8_t *>(kms_fb.pixels);
+    // Reuse a rejected boot allocation only while the live scanout still uses a different buffer.
+    const bool retry = change == ModeChange::Runtime && !d.secondary && d.unused_boot_target &&
+        !d.kms_active && d.fb_is_firmware && !d.fb_dram && !d.held_candidate.valid() &&
+        !kms_fb_retired.valid() && d.fb.phys_addr != kms_fb.phys &&
+        d.fb_md != reinterpret_cast<IOMemoryDescriptor *>(kms_fb.desc) &&
+        d.fb_pixels != reinterpret_cast<uint8_t *>(kms_fb.pixels);
+    const bool same_layout = timing.width == d.fb.width && timing.height == d.fb.height;
+    if (kms_fb.valid() && kms_fb.size_bytes >= frame_bytes && (is_boot || same_layout || standby || retry)) {
         target_pa = kms_fb.phys;
-        target_va = kms_fb.uncached_va;
+        target_va = kms_fb.pixels;
         target_size = kms_fb.size_bytes;
         target_desc = kms_fb.desc;
-        if (!is_boot && (timing.width != d.fb.width || timing.height != d.fb.height)) {
-            if (void *cached_va = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(kms_fb.desc)) {
-                mem_zero(cached_va, frame_bytes);
-                cpu_cache_clean_inv(cached_va, frame_bytes);
-            }
-        }
     } else {
         if (!next_fb.alloc(frame_bytes, 65536u)) {
             klog("[pectin:kms] DRAM fb%u alloc (%u bytes for %ux%u) failed\n",
@@ -725,12 +1033,12 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
         }
         allocated_new = true;
         target_pa = next_fb.phys;
-        target_va = next_fb.uncached_va;
+        target_va = next_fb.pixels;
         target_size = next_fb.size_bytes;
         target_desc = next_fb.desc;
     }
 
-    if (change == ModeChange::AdoptStage1) {
+    if (!completed && change == ModeChange::AdoptStage1 && !g_text_boot) {
         auto *pixels = static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(target_desc));
         const bool copied = prepare_boot_frame(d, {pixels, timing.width, timing.height, stride});
         if (copied) cpu_cache_clean_inv(pixels, frame_bytes);
@@ -738,36 +1046,45 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
              d.fb.width, d.fb.height, timing.width, timing.height, copied ? 1u : 0u);
     }
 
-    if (!is_boot && !d.secondary) hdmi_audio::invalidate_link();
-
     if (d.present_lock) kpi_IOLockLock(d.present_lock);
     bool cursor_was_ready = false;
+    bool was_broken = false;
     if (d.fb_lock) {
         kpi_IOLockLock(d.fb_lock);
         cursor_was_ready = d.hvs_cursor_ready;
         d.hvs_cursor_ready = false;
-        d.scan_stats.settle();
-        d.scan_pending = false;
-        d.scan_front = 0u;
+        was_broken = d.scan_broken;
         d.scan_broken = true;
         kpi_IOLockUnlock(d.fb_lock);
     }
 
     const uint32_t dlist_slot = list_base(d.secondary);
-    const bool is_hdmi = !d.has_edid || d.edid_mode.is_hdmi;
-    const bool scdc_ok = d.has_edid && d.edid_mode.scdc_supported;
     hdmi_kms::ModeSetResult res{};
-    if (!hdmi_kms::set_mode(d.port, timing, target_pa, stride, dlist_slot, is_hdmi, scdc_ok, res)) {
-        if (allocated_new) next_fb.release();
-        if (d.fb_lock) {
-            kpi_IOLockLock(d.fb_lock);
+    // A rejected request leaves the previous primary link usable.
+    const auto notify = !is_boot && !d.secondary ? hdmi_audio::invalidate_link : nullptr;
+    if (completed) res = *completed;
+    const bool started = completed || hdmi_kms::set_mode(d.port, timing, target_pa, stride, dlist_slot,
+                                            is_hdmi, scdc_ok, res, notify);
+    if (!started || !res.ok) {
+        // Once programming may have started, pin both buffers and block retries.
+        const bool uncertain = started || res.waits.checked || res.waits.expired || res.ok;
+        if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
+        if (is_boot && !d.secondary)
+            d.unused_boot_target = !uncertain && !allocated_new;
+        if (uncertain) {
+            if (allocated_new) d.held_candidate = next_fb;
+            d.hvs_cursor_ready = false;
+            d.scan_broken = true;
+            __atomic_store_n(&d.kms_uncertain, true, __ATOMIC_RELEASE);
+        } else {
             d.hvs_cursor_ready = cursor_was_ready;
-            d.scan_broken = false;
-            kpi_IOLockUnlock(d.fb_lock);
+            d.scan_broken = was_broken;
         }
+        if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
         if (d.present_lock) kpi_IOLockUnlock(d.present_lock);
-        klog("[pectin:kms] HDMI%u set_mode %ux%u@%u.%03uHz failed\n",
-             d.port, timing.width, timing.height, timing.refresh_mhz / 1000u, timing.refresh_mhz % 1000u);
+        if (!uncertain && allocated_new) next_fb.release();
+        klog("[pectin:kms] HDMI%u unconfirmed=%u checked=%u expired=%u\n",
+             d.port, unsigned(uncertain), unsigned(res.waits.checked), unsigned(res.waits.expired));
         return false;
     }
 
@@ -777,8 +1094,8 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
 
     IOMemoryDescriptor *free_md = nullptr;
     IOMemoryMap *free_map = nullptr;
-    platform::UncachedDmaRegion free_kms{};
-    platform::UncachedDmaRegion free_scan{};
+    ScanoutStorage free_kms{};
+    ScanoutStorage free_scan{};
 
     if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
     free_md = d.fb_md_retired;
@@ -801,6 +1118,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
     d.fb_back_idx = 0u;
     d.fb_is_firmware = true;
     __atomic_store_n(&d.fb_dram, true, __ATOMIC_RELEASE);
+    d.unused_boot_target = false;
     d.kms_active = true;
     d.active_kms_timing = timing;
     d.active_refresh_mhz = timing.refresh_mhz;
@@ -809,14 +1127,15 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
     d.hvs_ch = d.port;
     d.hvs_orig_dl = dlist_slot;
     d.scan_layout = {};
+    d.desktop_area = {};
     d.hvs_active_slot = dlist_slot;
     for (uint32_t i = 0u; i < 8u; ++i) d.hvs_primary[i] = res.hvs_primary[i];
 
-    free_scan = g_scan1_retired;
-    g_scan1_retired = platform::UncachedDmaRegion{};
+    free_scan = d.retired_scan;
+    d.retired_scan = ScanoutStorage{};
     if (d.scan1.valid() && d.scan1.size_bytes < static_cast<size_t>(frame_bytes)) {
-        g_scan1_retired = d.scan1;
-        d.scan1 = platform::UncachedDmaRegion{};
+        d.retired_scan = d.scan1;
+        d.scan1 = ScanoutStorage{};
     }
     d.scan_front = 0u;
     d.scan_stats.settle();
@@ -836,6 +1155,11 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
     ++d.fb_generation;
     if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
     if (d.present_lock) kpi_IOLockUnlock(d.present_lock);
+    if (g_notify_lock) {
+        kpi_IOLockLock(g_notify_lock);
+        sync_vsync_irq_mask_locked();
+        kpi_IOLockUnlock(g_notify_lock);
+    }
 
     free_scan.release();
     free_kms.release();
@@ -868,7 +1192,9 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
             }
         }
     }
-    if (!is_boot && !d.secondary && d.has_edid) {
+    // A single-display hotplug still has the outgoing EDID here. Its caller
+    // reconnects audio only after publishing the newly acquired bytes.
+    if (change == ModeChange::Runtime && !d.secondary && d.has_edid) {
         hdmi_audio::reconnect_sink(d.port, d.edid_raw, d.edid_len);
     }
     return true;
@@ -877,6 +1203,9 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
 /* IOMobileFramebufferSetDigitalOutMode (sel=23) passes (color_id, timing_id).
  * Also accept (timing_id, color_id) if a caller swaps the argument order. */
 IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) noexcept {
+    DisplayChange admission(d);
+    if (!admission.owned) return kIOReturnBusy;
+    if (d.blocked()) return kIOReturnIOError;
     uint32_t color_id = arg0;
     uint32_t timing_id = arg1;
     const DisplayModeEntry *chosen = nullptr;
@@ -938,10 +1267,10 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
                 chosen->width, chosen->height, (chosen->refresh_mhz + 500u) / 1000u, t);
             have_timing = (t.pclk_hz >= 25000000u && t.pclk_hz <= 600000000u);
         }
-        const bool scdc_ok = !d.has_edid || d.edid_mode.scdc_supported;
-        if (have_timing && t.pclk_hz <= 600000000u && (t.pclk_hz <= 340000000u || scdc_ok)) {
-            (void)kms_apply_mode(d, t);
-        }
+        if (have_timing && display_guard::permits(t.pclk_hz, d.has_edid ? d.edid_mode.max_tmds_mhz : 0u,
+                                                  d.has_edid && d.edid_mode.scdc_supported)) {
+            if (!kms_apply_mode(d, t)) return kIOReturnIOError;
+        } else return kIOReturnUnsupported;
     }
 
     if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
@@ -1047,12 +1376,13 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
      * Match real Apple Silicon IOMobileFramebufferShim units: MinScaleFraction=2 (0.5x downscale,
      * unlocking 2x Retina HiDPI scaled modes) and MaxScale=4 (4x upscale), capped at V3D 7.1.7's
      * 4096px max 2D texture width so every HiDPI canvas stays GPU-accelerated. */
-    if (OSDictionary *max_src = kpi_OSDictionary_withCapacity(5u)) {
+    if (OSDictionary *max_src = kpi_OSDictionary_withCapacity(6u)) {
         dict_set_u32(max_src, "MaxSrcBufferWidth", 4096u);
         dict_set_u32(max_src, "MaxSrcBufferHeight", 2560u);
         dict_set_u32(max_src, "MaxSrcRectWidth", 4096u);
         dict_set_u32(max_src, "MaxSrcRectTotal", 4096u * 2560u);
         dict_set_u32(max_src, "IOMFBMaxCompressedSizeInBytes", 0u);
+        dict_set_u32(max_src, "IOMFBCompressionSupport", 0u);
         kpi_IORegistryEntry_setPropObj(mfb, "IOMFBMaxSrcPixels", reinterpret_cast<OSObject *>(max_src));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(max_src));
     }
@@ -1131,6 +1461,8 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
             tw[15] = (has_dtd && (m.flags & mbox::kEdidFlagVPos)) ? 1u : 0u;
             tw[16] = 0u;      /* v_pixel_rep */
             tw[17] = pclk_hz;
+            if (d.has_edid)
+                tw[19] = uint32_t(d.edid_mode.scan.timing((m.flags & mbox::kEdidFlagPreferred) != 0u, m.vic));
             IOAVVideoTimingElement *te = kpi_IOAVVideoTimingElement_withData(&td, 2u, 4u);
             if (!te) continue;
             auto *raw = reinterpret_cast<uint8_t *>(te);
@@ -1208,9 +1540,21 @@ IOSurfaceRoot *get_surface_root() noexcept {
     return g_surface_root;
 }
 
-bool set_display_blank(const DisplayState &d, bool blank) noexcept {
-    if (dual_displays_published()) return mbox::blank_screen_on_display(d.firmware_index, blank);
-    return mbox::blank_screen(blank);
+bool set_display_blank(DisplayState &d, bool blank) noexcept {
+    bool hvs_blanked = false;
+    if (d.fb_lock) {
+        kpi_IOLockLock(d.fb_lock);
+        d.blanked = blank;
+        if (d.hvs_cursor_ready && d.cursor_memory.valid()) {
+            commit_planes_locked(d);
+            hvs_blanked = true;
+        }
+        kpi_IOLockUnlock(d.fb_lock);
+    }
+    const bool mbox_ok = dual_displays_published()
+        ? mbox::blank_screen_on_display(d.firmware_index, blank)
+        : mbox::blank_screen(blank);
+    return hvs_blanked || mbox_ok;
 }
 
 /* =========================================================================
@@ -1321,15 +1665,31 @@ static void submit_cursor(MfbUcState &client, const cursor::Update &update) noex
     if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
 }
 
-IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size) noexcept {
+// macOS keeps the desktop's size for underscan and leaves the scaling to the display.
+static void place_desktop(DisplayState &d, scanout::Rect area) noexcept {
+    if (!d.fb_lock) return;
+    kpi_IOLockLock(d.fb_lock);
+    // The rectangle is in pixels of the mode, which firmware modes do not scan out 1:1.
+    const bool native = d.logical_w == d.fb.width && d.logical_h == d.fb.height;
+    area = native ? hvs::inset(area, d.fb.width, d.fb.height) : scanout::Rect{};
+    const auto &old = d.desktop_area;
+    if (area.x != old.x || area.y != old.y || area.width != old.width || area.height != old.height) {
+        d.desktop_area = area;
+        commit_planes_locked(d);
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+}
+
+IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size, uint32_t &ticket) noexcept {
     auto &d = *st->display;
     if (!in || in_size < 0x108u) return kIOReturnBadArgument;
     const bool routed = dual_swaps_active();
     if (routed && in_size != 0x6e0u) return kIOReturnUnsupported;
     // 26B131 SwapBegin stores the returned ticket at +0x98. Older clients
     // are serialized by the connection, with no verified ticket contract.
-    const uint32_t ticket = in_size == 0x6e0u ? in[0x98u / 4u] : st->swaps.issued;
+    ticket = in_size == 0x6e0u ? in[0x98u / 4u] : st->swaps.issued;
     if (!st->swaps.claim(ticket)) return kIOReturnNotReady;
+    stop_text_console();
     if (st->display->secondary && !routed) return kIOReturnNotReady;
     if (routed && __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != st->owner) {
         return kIOReturnUnsupported;
@@ -1342,15 +1702,25 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
         const uint32_t disabled   = in[0x150u / 4u];
         const uint32_t sids[4]    = {in[0x9cu / 4u], in[0xa0u / 4u], in[0xa4u / 4u], in[0xa8u / 4u]};
         if (routed) {
-            for (uint32_t layer = 2u; layer < 4u; ++layer) {
+            // Only the desktop and the cursor have a hardware plane.
+            for (uint32_t layer = 1u; layer < cursor::layer; ++layer) {
                 if ((updates & ~disabled & (1u << layer)) && sids[layer]) return kIOReturnUnsupported;
             }
-            if ((updates & 1u) != 0u && (disabled & 1u) == 0u && sids[0] != 0u && st->powered) {
-                const IOReturn ret = present_display_swap(st, sids[0]);
-                if (ret != kIOReturnSuccess) return ret;
-            }
         }
+        if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) place_desktop(d, scanout::destination(in, 0u));
+        // Commit the hardware cursor plane before any blocking desktop VBlank/GPU wait
+        // so cursor movement stays immediate even when a desktop frame waits for scanout.
         if (updates & cursor::mask) submit_cursor(*st, cursor::Update::read(in));
+        if (routed && (updates & 1u) != 0u && (disabled & 1u) == 0u && sids[0] != 0u && st->powered) {
+            // Drop st->lock across the blocking desktop present so other client queries
+            // (SwapWait, display properties, close) do not stall behind VBlank/GPU waits.
+            // The ticket is already claimed, so externalMethod completes it by number.
+            kpi_IOLockUnlock(st->lock);
+            const IOReturn ret = present_display_swap(st, sids[0]);
+            kpi_IOLockLock(st->lock);
+            if (st->closed) return kIOReturnNotOpen;
+            if (ret != kIOReturnSuccess) return ret;
+        }
         for (uint32_t i = 0; i < 4u; ++i) {
             if (updates & (1u << i)) st->last_surface_id[i] = (disabled & (1u << i)) ? 0u : sids[i];
         }
@@ -1429,10 +1799,11 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             break;
         }
         case 5u: {  /* SwapSubmit */
+            uint32_t ticket = 0u;
             ret = handle_swap_submit(st, static_cast<const uint32_t *>(args->structureInput),
-                                     args->structureInputSize);
+                                     args->structureInputSize, ticket);
             if (ret == kIOReturnSuccess) {
-                st->swaps.complete();
+                st->swaps.complete(ticket);
             }
             break;
         }
@@ -1470,11 +1841,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
                 ret = kIOReturnBadArgument;
             } else {
                 const bool on = args->scalarInput[0] != 0ULL;
-                if (!dual_displays_published()) {
-                    st->powered = on;
-                    (void)mbox::blank_screen(!on);
-                    ret = kIOReturnSuccess;
-                } else if (on == st->powered || set_display_blank(d, !on)) {
+                if (on == st->powered || set_display_blank(d, !on) || !dual_displays_published()) {
                     st->powered = on;
                     ret = kIOReturnSuccess;
                 } else {
@@ -1874,12 +2241,15 @@ bool create_mobile_framebuffer(DisplayState &d, IOService *prov) noexcept {
     kpi_IORegistryEntry_setPropBool(mfb, "NormalModeActive", true);
     // QuartzCore composites into a single BGRA8 scanout surface.
     kpi_IORegistryEntry_setPropBool(mfb, "IOMFBRGBMultiPlaneSupportKey", false);
-    // 26B131 QuartzCore reads CursorPlane as a layer index on virtual
-    // displays. Reserve one plane for it without splitting desktop content.
-    kpi_IORegistryEntry_setPropU64(mfb, "CursorPlane", cursor::layer, 32u);
+    // The HVS cursor plane is separate from the composited layers. With one
+    // composited layer 26B131 QuartzCore never moves desktop content to a plane.
+    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsGPLite", true);
+    // The HVS path applies no ICC profiles. If this is absent, 26B131 QuartzCore
+    // assumes support and composites in 64-bit w40a, which the scanout rejects.
+    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsICC", false);
     if (auto *layers = kpi_OSDictionary_withCapacity(2u)) {
         dict_set_u32(layers, "FullFrameRequired", 0u);
-        dict_set_u32(layers, "MaxNumLayers", 2u);
+        dict_set_u32(layers, "MaxNumLayers", 1u);
         kpi_IORegistryEntry_setPropObj(mfb, "IOMFBNumLayers", reinterpret_cast<OSObject *>(layers));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(layers));
     }
@@ -1914,7 +2284,7 @@ void register_mobile_framebuffer(IOService *prov) noexcept {
          krc, has_mfb ? 1u : 0u);
     if (!has_mfb) return;
 
-    g_primary.fb_lock = kpi_IOLockAlloc();
+    if (!g_primary.fb_lock) g_primary.fb_lock = kpi_IOLockAlloc();
     g_primary.fb_map = kpi_IOMemoryDescriptor_map(g_primary.fb_md, 0u);
     if (g_primary.fb_map) {
         g_primary.fb_pixels = reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(g_primary.fb_map));
@@ -1970,7 +2340,7 @@ void start_hotplug_monitor(uint32_t mode_arg, bool edid_from_ddc, uint32_t ddc_p
 
 namespace {
 
-constexpr uint32_t kHvsListAddressMask = 0xfffu;
+constexpr uint32_t kHvsListAddressMask = scanout_image::capacity - 1;
 constexpr uint32_t kHvsAxisMask = 0x1fffu;
 
 struct HvsChannelSnapshot {
@@ -1981,9 +2351,9 @@ struct HvsChannelSnapshot {
 };
 
 HvsChannelSnapshot c0_channel_snapshot(uint32_t channel) noexcept {
-    const uint32_t regs = channel * 0x20u;
-    return {g_hvs.rd32(0x30u + regs), g_hvs.rd32(0x3cu + regs) & kHvsListAddressMask,
-            g_hvs.rd32(0x44u + regs), g_hvs.rd32(0x48u + regs) & kHvsListAddressMask};
+    const auto regs = scanout_image::channel(false, channel);
+    return {g_hvs.rd32(regs.control0), g_hvs.rd32(regs.head) & kHvsListAddressMask,
+            g_hvs.rd32(regs.status), g_hvs.rd32(regs.active) & kHvsListAddressMask};
 }
 
 bool read_c0_linear_plane(uint32_t channel, uint32_t list, HvsPlane &plane, uint32_t &ctl0) noexcept {
@@ -2062,6 +2432,7 @@ void capture_boot_hdmi_scanouts(uint32_t primary_port) noexcept {
         klog("[pectin:disp] Boot scanout HDMI0 and HDMI1 overlap\n");
         return;
     }
+    hdmi_kms::retain_firmware_clocks();
     mem_copy(g_boot_scanouts, scanouts, sizeof(g_boot_scanouts));
     __atomic_store_n(&g_boot_scanouts_valid, true, __ATOMIC_RELEASE);
 }
@@ -2074,74 +2445,58 @@ bool boot_hdmi_scanout(uint32_t port, BootHdmiScanout &out) noexcept {
     return true;
 }
 
-[[gnu::cold, clang::minsize]] static void log_hdmi_topology() noexcept {
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pi5_hdmi_probe", &enabled, sizeof(enabled)) || enabled != 1u) return;
-
-    for (uint32_t port = 0; port < 2u; ++port) {
-        uint8_t raw[256];
-        uint32_t status = 0u;
-        uint32_t len = 0u;
-        mbox::EdidMode mode;
-        const auto probe = mbox::probe_ddc(port, raw, &status);
-        if (probe == mbox::DdcProbe::kEdid && mbox::read_ddc_edid_on_port(port, raw, &len) &&
-            mbox::parse_edid_full(raw, len, mode)) {
-            klog("[pectin:hdmi-probe] HDMI%u EDID: %s 0x%04x '%s' %ux%u @ %u mHz (%u bytes)\n",
-                 port, mode.manufacturer, mode.product_id, mode.monitor_name,
-                 mode.width, mode.height, mode.refresh_mhz, len);
-        } else {
-            klog("[pectin:hdmi-probe] HDMI%u: full EDID unavailable (probe=%u DDC status=0x%x)\n",
-                 port, static_cast<uint32_t>(probe), status);
-        }
+// Only for two verified firmware scanouts before either framebuffer is
+// registered. Both output reservations stay alive for the entire transaction.
+static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept {
+    const auto &second = g_secondary.edid_mode.timings[0];
+    if (g_secondary.port != (g_primary.port ^ 1u)) return false;
+    hdmi_kms::BootTarget targets[2];
+    for (unsigned i = 0; i != 2u; ++i) {
+        auto &d = i ? g_secondary : g_primary;
+        auto &storage = i ? g_kms_fb1 : g_kms_fb0;
+        const auto &t = i ? second : first;
+        const auto stride = (t.width * 4u + 63u) & ~63u;
+        const uint64_t bytes = uint64_t(stride) * t.height;
+        if (!(t.flags & mbox::kEdidFlagHasDtd) || d.blocked() || d.kms_active ||
+            !storage.valid() || storage.size_bytes < bytes ||
+            !d.scan1.valid() || d.scan1.size_bytes < bytes ||
+            !display_guard::permits(t.pclk_hz, d.edid_mode.max_tmds_mhz, d.edid_mode.scdc_supported)) return false;
+        if (!d.fb_lock) d.fb_lock = kpi_IOLockAlloc();
+        if (!d.fb_lock) return false;
+        // The primary reservation remains unused if the peer or console
+        // fails preparation. Recheck all live ownership at runtime.
+        if (!i) d.unused_boot_target = true;
+        targets[i] = {t, storage.phys, stride, list_base(i != 0),
+                      d.edid_mode.is_hdmi, d.edid_mode.scdc_supported};
     }
-
-    uint32_t count = 0u;
-    if (mbox::query_display_count(count)) {
-        klog("[pectin:hdmi-probe] firmware display count=%u\n", count);
-        for (uint32_t index = 0; index < count && index < 2u; ++index) {
-            uint32_t id = 0u;
-            if (mbox::get_display_id(index, id)) {
-                klog("[pectin:hdmi-probe] firmware display %u ID=%u\n", index, id);
-            } else {
-                klog("[pectin:hdmi-probe] firmware display %u ID unavailable\n", index);
+    if (copy_console && !g_text_boot) {
+        auto *pixels = reinterpret_cast<uint8_t *>(g_kms_fb0.pixels);
+        if (!prepare_boot_frame(g_primary, {pixels, first.width, first.height, targets[0].stride}))
+            return false;
+        cpu_cache_clean_inv(pixels, targets[0].stride * first.height);
+    }
+    hdmi_kms::ModeSetResult results[2]{};
+    g_primary.unused_boot_target = false;
+    const bool began = hdmi_kms::set_boot_pair(g_primary.port, targets, results);
+    if (!began || !results[0].ok || !results[1].ok) {
+        if (began) {
+            for (unsigned i = 0; i != 2; ++i) {
+                auto *d = i ? &g_secondary : &g_primary;
+                d->scan_broken = true;
+                __atomic_store_n(&d->kms_uncertain, true, __ATOMIC_RELEASE);
             }
-            mbox::DisplaySettings settings{};
-            if (mbox::get_display_settings(index, settings)) {
-                klog("[pectin:hdmi-probe] firmware display %u: %ux%u virtual=%ux%u pitch=%u depth=%u\n",
-                     index, settings.width, settings.height, settings.virtual_width,
-                     settings.virtual_height, settings.pitch, settings.depth);
-            } else {
-                klog("[pectin:hdmi-probe] firmware display %u settings unavailable\n", index);
-            }
         }
-    } else {
-        klog("[pectin:hdmi-probe] firmware display count unavailable\n");
+        g_primary.unused_boot_target = !began;
+        return false;
     }
-
-    if (!g_hvs.valid() && !g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) return;
-    const uint32_t version = g_hvs.rd32(0u) & 0xffu;
-    if (version != 0x53u) {
-        klog("[pectin:hdmi-probe] HVS revision=0x%x, C0 channel probe unavailable\n", version);
-        return;
+    // Both ports are already programmed. Publish the descriptors without restarting either output.
+    if (!kms_apply_mode(g_primary, first, ModeChange::Boot, nullptr, &results[0]) ||
+        !kms_apply_mode(g_secondary, second, ModeChange::Boot, nullptr, &results[1])) {
+        g_primary.kms_uncertain = g_secondary.kms_uncertain = true;
+        return false;
     }
-    for (uint32_t channel = 0; channel < 3u; ++channel) {
-        if (g_secondary.fb_dram && channel == g_secondary.port) continue;
-        const auto snapshot = c0_channel_snapshot(channel);
-        const uint32_t width = snapshot.enabled() ? ((snapshot.ctrl >> 16) & kHvsAxisMask) + 1u : 0u;
-        const uint32_t height = snapshot.enabled() ? (snapshot.ctrl & kHvsAxisMask) + 1u : 0u;
-        klog("[pectin:hdmi-probe] HVS C0 ch%u: ctrl=0x%08x status=0x%08x %ux%u head=0x%x list=0x%x\n",
-             channel, snapshot.ctrl, snapshot.status, width, height, snapshot.head, snapshot.list);
-        if (!snapshot.enabled()) continue;
-
-        HvsPlane plane{};
-        uint32_t ctl0 = 0u;
-        if (!read_c0_linear_plane(channel, snapshot.list, plane, ctl0)) {
-            klog("[pectin:hdmi-probe] HVS C0 ch%u: first plane layout unavailable (ctl0=0x%08x)\n", channel, ctl0);
-            continue;
-        }
-        klog("[pectin:hdmi-probe] HVS C0 ch%u first plane: addr=0x%llx %ux%u pitch=%u ctl0=0x%08x\n",
-             channel, static_cast<unsigned long long>(plane.address), plane.width, plane.height, plane.pitch, ctl0);
-    }
+    g_boot_scanouts[g_secondary.port].fb = g_secondary.fb;
+    return true;
 }
 
 bool register_display() noexcept {
@@ -2149,7 +2504,7 @@ bool register_display() noexcept {
 
     IOService *resources = kpi_IOService_getResourceService();
     g_display_count = mbox::get_num_displays();
-    log_hdmi_topology();
+    if (g_hvs.valid() || g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) setup_hvs_eof_irq();
     uint32_t firmware_id = 0u;
     const int firmware_port = mbox::get_display_id(0u, firmware_id)
         ? hotplug::hdmi_port_for_display_id(firmware_id) : -1;
@@ -2193,6 +2548,9 @@ bool register_display() noexcept {
 
     PE_Video vid{};
     const IOReturn kr = kpi_IOPlatformExpert_getConsoleInfo(platform, &vid);
+    // Preserve the booter's selection across both framebuffer replacements.
+    // PE_Video uses a boolean, while setConsoleInfo takes an operation code.
+    g_text_boot = kr == kIOReturnSuccess && vid.v_display == 0;
 
     /* Choose boot resolution: pi5_res=WxH > EDID preferred > VC 0x00040003 > Stage-1 PE_Video > 1920x1080 */
     uint32_t req_w = 1920u, req_h = 1080u;
@@ -2248,12 +2606,12 @@ bool register_display() noexcept {
         vid.v_width    = static_cast<unsigned long>(fbi.width);
         vid.v_height   = static_cast<unsigned long>(fbi.height);
         vid.v_depth    = static_cast<unsigned long>(fbi.depth);
-        vid.v_display  = 1ul; /* kPEGraphicsMode */
+        vid.v_display  = g_text_boot ? 0ul : 1ul;
         vid.v_length   = static_cast<unsigned long>(fbi.size);
         // XNU initialize_screen uses bit 0 to identify a physical address after VM startup.
         auto console = vid;
         console.v_baseAddr |= 1ul;
-        kpi_IOPlatformExpert_setConsoleInfo(platform, &console, kPEGraphicsMode);
+        set_boot_console(platform, console);
         g_primary.fb_frame_bytes = fbi.pitch * fbi.height;
         g_primary.fb_double_buffered = (fbi.virtual_height >= fbi.height * 2u) &&
                                (fbi.size >= g_primary.fb_frame_bytes * 2u);
@@ -2331,15 +2689,15 @@ bool register_display() noexcept {
                      mbox::parse_edid_full(d.edid_raw, d.edid_len, d.edid_mode);
         g_secondary_prepared = d.has_edid;
     } else if (hdmi_kms::is_supported()) {
-        uint32_t dual_en = 0u;
-        if (kpi_PE_parse_boot_argn("pectin_dual_hdmi", &dual_en, sizeof(dual_en)) && dual_en == 1u) {
+        uint32_t dual_en = 1u;
+        (void)kpi_PE_parse_boot_argn("pectin_dual_hdmi", &dual_en, sizeof(dual_en));
+        if (dual_en != 0u) {
             auto &d = g_secondary;
             const uint32_t sec_port = ddc_port ^ 1u;
             d.port = sec_port;
             d.firmware_index = 1u;
             d.secondary = true;
             d.fixed_timing = false;
-            d.fb_dram = true;
             if (mbox::read_ddc_edid_on_port(sec_port, d.edid_raw, &d.edid_len) &&
                 mbox::parse_edid_full(d.edid_raw, d.edid_len, d.edid_mode) &&
                 d.edid_mode.timing_count > 0u) {
@@ -2402,7 +2760,7 @@ bool register_display() noexcept {
                     constexpr uint32_t kStandbyStride = kStandbyW * 4u;
                     g_secondary.fb = {g_kms_fb1.phys, kStandbyW, kStandbyH, kStandbyStride,
                                       static_cast<uint32_t>(g_kms_fb1.size_bytes)};
-                    g_secondary.fb_pixels = reinterpret_cast<uint8_t *>(g_kms_fb1.uncached_va);
+                    g_secondary.fb_pixels = reinterpret_cast<uint8_t *>(g_kms_fb1.pixels);
                     g_secondary.fb_frame_bytes = kStandbyStride * kStandbyH;
                     g_secondary.fb_md = reinterpret_cast<IOMemoryDescriptor *>(g_kms_fb1.desc);
                     kpi_OSObject_retain(reinterpret_cast<const OSObject *>(g_secondary.fb_md));
@@ -2421,6 +2779,7 @@ bool register_display() noexcept {
         }
     }
 
+    bool paired = false;
     /* Native BCM2712 HDMI KMS boot modeset (primary HDMI, and secondary HDMI when dual-display):
      * upgrades each connected display from the bootloader's 1080p cap to its real preferred EDID
      * mode (e.g. 2560x1080, dual 2560x2160 PBP = 5120x2160 5K2K, 3840x2160 4K60, or >60 Hz). */
@@ -2452,12 +2811,17 @@ bool register_display() noexcept {
                                                                : (60000u - target.refresh_mhz);
         const bool force_dual_kms = g_secondary_prepared;
         const bool need_boot_kms = have_target &&
-            (force_dual_kms || target.width != g_primary.fb.width || target.height != g_primary.fb.height || hz_diff >= 500u) &&
-            (target.pclk_hz <= 340000000u || g_primary.edid_mode.scdc_supported);
+            (force_dual_kms || target.width != g_primary.fb.width || target.height != g_primary.fb.height || hz_diff >= 500u);
+        // Rate admission belongs in boot_pair or kms_apply_mode. Both
+        // firmware outputs must stay reserved if either target is denied.
         if (need_boot_kms) {
             if (!g_primary.fb_lock) g_primary.fb_lock = kpi_IOLockAlloc();
             const auto change = stage1_matches ? ModeChange::AdoptStage1 : ModeChange::Boot;
-            if (kms_apply_mode(g_primary, target, change)) {
+            uint32_t dual = 1u;
+            (void)kpi_PE_parse_boot_argn("pectin_dual_hdmi", &dual, sizeof(dual));
+            paired = g_boot_scanouts_valid && g_secondary_prepared && g_secondary.has_edid &&
+                     g_secondary.edid_mode.timing_count && dual != 0u;
+            if (paired ? boot_pair(target, stage1_matches) : kms_apply_mode(g_primary, target, change)) {
                 if (g_boot_scanouts_valid && g_primary.port < 2u) {
                     g_boot_scanouts[g_primary.port].fb = g_primary.fb;
                 }
@@ -2467,9 +2831,9 @@ bool register_display() noexcept {
                 vid.v_width    = static_cast<unsigned long>(g_primary.fb.width);
                 vid.v_height   = static_cast<unsigned long>(g_primary.fb.height);
                 vid.v_depth    = 32ul;
-                vid.v_display  = 1ul;
+                vid.v_display  = g_text_boot ? 0ul : 1ul;
                 vid.v_length   = g_primary.fb_frame_bytes;
-                kpi_IOPlatformExpert_setConsoleInfo(platform, &vid, kPEGraphicsMode);
+                set_boot_console(platform, vid);
                 klog("[pectin:disp] Native KMS boot mode active (HDMI%u): %ux%u@%u.%03uHz pa=0x%llx stride=%u\n",
                      g_primary.port, g_primary.fb.width, g_primary.fb.height,
                      g_primary.active_refresh_mhz / 1000u, g_primary.active_refresh_mhz % 1000u,
@@ -2477,14 +2841,20 @@ bool register_display() noexcept {
             }
         }
     }
-    if (g_secondary_prepared && hdmi_kms::is_supported() && g_secondary.has_edid &&
+    if (paired) {
+        if (g_primary.blocked() || g_secondary.blocked()) return false;
+        // The secondary builds its table before the dual publisher clears
+        // fixed_timing. Keep the actual active mode first even on rejection.
+        g_secondary.fixed_timing = false;
+    }
+    if (!paired && g_secondary_prepared && hdmi_kms::is_supported() && g_secondary.has_edid &&
         g_secondary.edid_mode.timing_count > 0u) {
         const auto &pref = g_secondary.edid_mode.timings[0];
         const uint32_t hz_diff = (pref.refresh_mhz > 60000u) ? (pref.refresh_mhz - 60000u)
                                                              : (60000u - pref.refresh_mhz);
         const bool need_sec_kms = (pref.flags & mbox::kEdidFlagHasDtd) &&
             pref.pclk_hz >= 25000000u && pref.pclk_hz <= 600000000u &&
-            (pref.pclk_hz <= 340000000u || g_secondary.edid_mode.scdc_supported) &&
+            display_guard::permits(pref.pclk_hz, g_secondary.edid_mode.max_tmds_mhz, g_secondary.edid_mode.scdc_supported) &&
             (!g_boot_scanouts_valid || pref.width != g_secondary.fb.width || pref.height != g_secondary.fb.height || hz_diff >= 500u);
         if (need_sec_kms) {
             if (!g_secondary.fb_lock) g_secondary.fb_lock = kpi_IOLockAlloc();
@@ -2524,7 +2894,7 @@ bool register_display() noexcept {
         }
     }
     /* Share the boot EDID before the hot-plug thread starts owning the DDC bus. */
-    if (g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd' &&
+    if (!g_primary.blocked() && g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd' &&
         g_hvs.valid() && hdmi_audio::enabled()) {
         hdmi_audio::capture_boot_sink(ddc_port, g_primary.edid_raw, g_primary.edid_len, g_hvs.rd32(0) & 0xff,
                                       g_primary.edid_mode.monitor_name);
@@ -2615,6 +2985,7 @@ bool scanout_latched_locked(DisplayState &d) noexcept {
 }
 
 void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexcept {
+    if (d.blocked()) return;
     d.scan_layout = layout;
     const uint64_t pa = scan_phys(d, idx);
     d.hvs_primary[5] = (d.hvs_primary[5] & ~0xffu) | static_cast<uint32_t>((pa >> 32) & 0xffu); /* PTR0 upper addr */
@@ -2628,9 +2999,16 @@ void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexc
     d.scan_pending = true;
 }
 
+// Retained firmware geometry can exceed the smaller boot reservation.
+static bool scanout_capacity(const DisplayState &d) noexcept {
+    const auto bytes = uint64_t(d.fb.stride) * d.fb.height;
+    return bytes && bytes <= d.fb.size && bytes <= d.scan1.size_bytes;
+}
+
 bool scanout_setup(DisplayState &d) noexcept {
+    if (d.blocked()) return false;
     if (d.scan_broken) return false;
-    if (d.scan1.valid()) return true;
+    if (d.scan1.valid()) return scanout_capacity(d);
     if (!d.hvs_cursor_ready && d.fb.phys_addr != 0ULL) hvs_cursor_init(d);
     if (!d.hvs_cursor_ready || !d.cursor_memory.valid() || d.fb_double_buffered || !d.fb_lock || !d.fb_pixels ||
         d.fb.phys_addr == 0ULL || (d.hvs_primary[6] & 0x3FFFFFFFu) != static_cast<uint32_t>(d.fb.phys_addr & 0x3FFFFFFFu)) {
@@ -2647,24 +3025,25 @@ bool scanout_setup(DisplayState &d) noexcept {
     const uint32_t gen = d.fb_phys_gen;
     kpi_IOLockUnlock(d.fb_lock);
     const size_t bytes = static_cast<size_t>(fb.stride) * fb.height;
-    platform::UncachedDmaRegion r{};
+    ScanoutStorage r{};
     if (bytes == 0u || bytes > fb.size || !r.alloc(bytes, 65536u)) {
         d.scan_broken = true;
         klog("[pectin:scanout] second scanout buffer (%lu bytes) could not be allocated: single buffer\n",
              static_cast<unsigned long>(bytes));
         return false;
     }
-    /* start with what is on screen, so the first flip never shows an empty frame (the V3D wrote
-     * buffer 0 behind the CPU cache: drop any stale lines of the cached mapping first) */
-    cpu_cache_clean_inv(fb_pixels, bytes);
-    mem_copy(reinterpret_cast<void *>(r.uncached_va), fb_pixels, bytes);
-    asm volatile("dsb sy" ::: "memory");
+    // Allocate unlocked, but validate before touching a possibly retired source.
     kpi_IOLockLock(d.fb_lock);
-    if (gen != d.fb_phys_gen) {
+    if (gen != d.fb_phys_gen || d.blocked() || d.scan_broken || d.scan1.valid()) {
+        const bool ready = !d.blocked() && !d.scan_broken && d.scan1.valid() && scanout_capacity(d);
         kpi_IOLockUnlock(d.fb_lock);
         r.release();
-        return false;   /* the framebuffer changed: set up again on the next acquire */
+        return ready;
     }
+    // V3D can bypass the CPU cache. Invalidate stale lines before copying the live frame.
+    cpu_cache_clean_inv(fb_pixels, bytes);
+    mem_copy(reinterpret_cast<void *>(r.pixels), fb_pixels, bytes);
+    asm volatile("dsb sy" ::: "memory");
     d.scan1 = r;
     d.scan_front = 0u;
     d.scan_stats.settle();
@@ -2681,9 +3060,10 @@ bool scanout_setup(DisplayState &d) noexcept {
 static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owner, uint64_t timeout_us, ScanoutBuffer &out) noexcept {
     if (!scanout_setup(d)) return ScanoutResult::kUnavailable;
     kpi_IOLockLock(d.fb_lock);
-    if (d.scan_broken) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kUnavailable; }
+    if (d.scan_broken || d.blocked() || !d.scan1.valid() || !scanout_capacity(d)) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kUnavailable; }
     if (d.scan_owner != 0u && d.scan_owner != owner) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kBusy; }
     d.scan_owner = owner;
+    const uint32_t generation = d.fb_phys_gen;
     const uint64_t start = now_usec();
     bool waited = false;
     while (!scanout_latched_locked(d)) {
@@ -2699,7 +3079,7 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             const uint32_t front = d.scan_front;
             d.scan_broken = true;
             if (front != 0u) {
-                mem_copy(d.fb_pixels, reinterpret_cast<const void *>(d.scan1.uncached_va),
+                mem_copy(d.fb_pixels, reinterpret_cast<const void *>(d.scan1.pixels),
                          static_cast<size_t>(d.fb.stride) * d.fb.height);
                 cpu_cache_clean_inv(d.fb_pixels, static_cast<size_t>(d.fb.stride) * d.fb.height);
                 scanout_arm_locked(d, 0u);
@@ -2712,9 +3092,32 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             return ScanoutResult::kUnavailable;
         }
         waited = true;
-        kpi_IOLockUnlock(d.fb_lock);
-        kpi_IOSleep(1u);
+        if (g_hvs_irq_enabled) {
+            const uint64_t elapsed = now_usec() - start;
+            const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;
+            const uint64_t cap_us = (rem_us < 20000u) ? rem_us : 20000u;
+            const uint32_t eof_bit = hvs_eof_bit(d.hvs_ch);
+            g_hvs_intc.wr32(kL2CpuClear, eof_bit);
+            if (scanout_latched_locked(d)) break;
+            uint64_t now_abs = 0, delta_abs = 0;
+            kpi_clock_get_uptime(&now_abs);
+            kpi_nanoseconds_to_absolutetime(cap_us * 1000ull, &delta_abs);
+            const int wres = kpi_assert_wait_deadline(&d.scan_pending, 0, now_abs + delta_abs);
+            g_hvs_intc.wr32(kL2CpuMaskClear, eof_bit);
+            kpi_IOLockUnlock(d.fb_lock);
+            if (wres == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            if ((__atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE) & eof_bit) == 0u)
+                g_hvs_intc.wr32(kL2CpuMaskSet, eof_bit);
+        } else {
+            kpi_IOLockUnlock(d.fb_lock);
+            kpi_IOSleep(1u);
+        }
         kpi_IOLockLock(d.fb_lock);
+        if (d.blocked() || d.scan_broken || !d.scan1.valid() || !scanout_capacity(d) ||
+            d.scan_owner != owner || d.fb_phys_gen != generation) {
+            kpi_IOLockUnlock(d.fb_lock);
+            return ScanoutResult::kUnavailable;
+        }
     }
     if (waited) ++d.scan_waits;
     out.index = d.scan_front ^ 1u;
@@ -2729,7 +3132,7 @@ static ScanoutResult scanout_flip_for_display(DisplayState &d, uintptr_t owner, 
                                               uint32_t *out_frame, Raster layout = {}) noexcept {
     if (index > 1u || !d.scan1.valid() || !d.fb_lock) return ScanoutResult::kUnavailable;
     kpi_IOLockLock(d.fb_lock);
-    if (d.scan_broken) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kUnavailable; }
+    if (d.scan_broken || d.blocked() || !d.scan1.valid()) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kUnavailable; }
     if (d.scan_owner != owner) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kBusy; }
     /* only the buffer handed out by scanout_acquire may be flipped to */
     if (index == d.scan_front || !scanout_latched_locked(d)) {
@@ -2753,6 +3156,8 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
     if (!d.fb_lock || owner == 0u) return;
     kpi_IOLockLock(d.fb_lock);
     if (d.scan_owner == owner) {
+        const bool placed = d.desktop_area.width != 0;
+        d.desktop_area = {};
         /* the flipping client is gone: put its last frame into buffer 0 and scan that out again,
          * so every other writer of the firmware framebuffer is visible */
         if (d.scan_layout.width && !d.scan_broken) {
@@ -2761,10 +3166,12 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
             cpu_cache_clean_inv(d.fb_pixels, d.fb_frame_bytes);
             scanout_arm_locked(d, 0u);
         } else if (d.scan_front != 0u && !d.scan_broken && d.scan1.valid()) {
-            mem_copy(d.fb_pixels, reinterpret_cast<const void *>(d.scan1.uncached_va),
+            mem_copy(d.fb_pixels, reinterpret_cast<const void *>(d.scan1.pixels),
                      static_cast<size_t>(d.fb.stride) * d.fb.height);
             cpu_cache_clean_inv(d.fb_pixels, static_cast<size_t>(d.fb.stride) * d.fb.height);
             scanout_arm_locked(d, 0u);
+        } else if (placed) {
+            commit_planes_locked(d);
         }
         d.scan_owner = 0u;
     }
@@ -2795,16 +3202,25 @@ void scanout_release(uintptr_t owner) noexcept {
 
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index) noexcept {
     if (index == 0u) return retain_fb_memory();
-    if (index != 1u || !g_primary.scan1.valid()) return nullptr;
+    if (index != 1u || !g_primary.fb_lock) return nullptr;
+    kpi_IOLockLock(g_primary.fb_lock);
+    if (!g_primary.scan1.valid() || g_primary.blocked() || g_primary.scan_broken) {
+        kpi_IOLockUnlock(g_primary.fb_lock);
+        return nullptr;
+    }
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(g_primary.scan1.desc);
     kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
+    kpi_IOLockUnlock(g_primary.fb_lock);
     return md;
 }
 
 namespace {
 
 bool prepare_dual_scanout(DisplayState &d) noexcept {
+    // A prepared secondary may have EDID but no usable firmware or native buffer.
+    if (!d.fb.phys_addr || !d.fb.size) return false;
     if (!d.present_lock) d.present_lock = kpi_IOLockAlloc();
+    if (!d.awaited_lock) d.awaited_lock = kpi_IOLockAlloc();
     if (!d.fb_lock) d.fb_lock = kpi_IOLockAlloc();
     if (!d.fb_md) d.fb_md = kpi_IOMemoryDescriptor_withPhysicalAddress(d.fb.phys_addr, d.fb.size, kIODirectionInOut);
     if (!d.fb_map && d.fb_md) d.fb_map = kpi_IOMemoryDescriptor_map(d.fb_md, 0u);
@@ -2843,7 +3259,7 @@ void direct_show_locked(DisplayState &d, bool good) noexcept {
     d.direct_state = 0u;
     __atomic_store_n(&d.direct_seq, 0ULL, __ATOMIC_SEQ_CST);
     if (!good) d.conversions.failed();
-    if (good && current && owner && scanout_flip_for_display(d, owner, d.direct_index, nullptr) == ScanoutResult::kOk) {
+    if (good && current && owner && scanout_flip_for_display(d, owner, d.direct_index, nullptr, d.direct_layout) == ScanoutResult::kOk) {
         d.direct_shown = d.direct_sid;
         if (++d.direct_flips <= 3u || (d.direct_flips % 36000u) == 0u) {
             klog("[pectin:direct] flip #%llu surface=%u buffer=%u, left out %llu\n",
@@ -2867,8 +3283,7 @@ void direct_settle_locked(DisplayState &d) noexcept {
     if (d.direct_state == 3u && d.direct_seq == seq) direct_show_locked(d, done && st.outcome == v3d::JobOutcome::Succeeded);
 }
 
-IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
-    auto &d = *st->display;
+IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid) noexcept {
     const auto owner = __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE);
     if (!owner || !d.present_lock || !__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
@@ -2887,7 +3302,7 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
     ScanoutBuffer back{};
     IOReturn ret = kIOReturnNotReady;
     if (d.present_failed || __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) != owner ||
-        __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != st->owner) {
+        __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != task) {
         kpi_IOLockUnlock(d.present_lock);
         return ret;
     }
@@ -2902,7 +3317,7 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
         const bool active = d.scan_owner == owner && !d.scan_broken && d.scan1.valid();
         kpi_IOLockUnlock(d.fb_lock);
         CopyTiming waits{};
-        if (active && v3d::missing_conversion(sid, st->owner, owner, waits)) {
+        if (active && v3d::missing_conversion(sid, task, owner, waits)) {
             d.conversions.reject_before_acquire(locked - begin, waits, now_usec() - start);
             kpi_IOLockUnlock(d.present_lock);
             return kIOReturnUnsupported;
@@ -2951,7 +3366,7 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
                             ? static_cast<uint32_t>(allocation.size_bytes) : back.size;
         const Raster output{d.fb.width, d.fb.height, d.fb.stride};
         Raster layout{};
-        const auto blit = v3d::present_iosurface_on_scanout(sid, st->owner, owner, d.port, back.index,
+        const auto blit = v3d::present_iosurface_on_scanout(sid, task, owner, d.port, back.index,
                                                           back.phys, capacity, output, layout, waits);
         const bool rejected = blit != CopyResult::Done && blit != CopyResult::Fault;
         if (rejected) d.conversions.stats.rejection.record(blit, locked - begin, acquired - acquiring,
@@ -2981,6 +3396,17 @@ IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
     }
     kpi_IOLockUnlock(d.present_lock);
     return ret;
+}
+
+IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
+    auto &d = *st->display;
+    if (d.awaited_lock) {
+        kpi_IOLockLock(d.awaited_lock);
+        const bool awaited = d.awaited.defer(sid);
+        kpi_IOLockUnlock(d.awaited_lock);
+        if (awaited) return kIOReturnSuccess;
+    }
+    return present_surface(d, st->owner, sid);
 }
 
 } // namespace
@@ -3040,18 +3466,21 @@ bool publish_secondary_display_node() noexcept {
 }
 
 void register_dual_boot_display() noexcept {
-    uint32_t enabled = 0u;
-    if (!kpi_PE_parse_boot_argn("pectin_dual_hdmi", &enabled, sizeof(enabled)) || enabled != 1u ||
+    if (g_primary.blocked() || g_secondary.blocked()) return;
+    uint32_t enabled = 1u;
+    (void)kpi_PE_parse_boot_argn("pectin_dual_hdmi", &enabled, sizeof(enabled));
+    if (enabled == 0u ||
         !g_dual_lock || !g_secondary_prepared || !g_primary.mfb_instance || !v3d::is_online()) return;
 
     BootHdmiScanout primary;
     const bool scanouts_ok =
         (boot_hdmi_scanout(g_primary.port, primary) && primary.fb.phys_addr == g_primary.fb.phys_addr) ||
         (g_primary.fb_dram && g_secondary.fb_dram);
-    if (!scanouts_ok || !secondary_cursor_slots_free()) return;
+    if (!scanouts_ok || !g_hvs.valid() || !secondary_cursor_slots_free()) return;
     const bool pri_ready = g_primary.has_edid ? prepare_dual_scanout(g_primary)
                                               : (g_primary.fb_lock != nullptr &&
                                                  (g_primary.present_lock || (g_primary.present_lock = kpi_IOLockAlloc()) != nullptr));
+    if (!g_primary.awaited_lock) g_primary.awaited_lock = kpi_IOLockAlloc();
     const bool sec_ready = g_secondary.has_edid ? prepare_dual_scanout(g_secondary)
                                                 : (g_secondary.fb_lock != nullptr && g_secondary.present_lock != nullptr &&
                                                    g_secondary.fb_pixels != nullptr);
@@ -3095,6 +3524,7 @@ IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
 
 /* with one monitor, WindowServer's driver converts a finished frame straight into the back buffer and the
  * swap only flips to it, instead of converting into a buffer of its own that the swap then copies (8 MB, 5.7 ms).
+ * A picture of another size goes there with its own row layout, and the HVS scales it.
  * kUnavailable / kBusy: the driver uses the copying way for this frame. */
 ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_t width, uint32_t height,
                              uint32_t pitch, ScanoutBuffer &out, bool &lost) noexcept {
@@ -3107,9 +3537,11 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
     direct_settle_locked(d);
     ScanoutResult r = ScanoutResult::kUnavailable;
     const bool held = direct_held_locked(d);
+    const Raster output{d.fb.width, d.fb.height, d.fb.stride};
+    const Raster layout = Raster::for_direct(width, height, output);
     if (held && d.direct_sid != sid) {
         r = ScanoutResult::kBusy;   /* a finished picture still waits for its swap */
-    } else if (!d.present_failed && d.fb.width == width && d.fb.height == height && d.fb.stride == pitch) {
+    } else if (!d.present_failed && layout.width && layout.pitch == pitch) {
         const uint32_t gen = d.fb_phys_gen;
         if (!held && d.direct_state != 0u) d.conversions.expire();
         if (held && d.direct_state == 2u) d.conversions.supersede();
@@ -3120,6 +3552,7 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
             d.direct_sid = sid;
             d.direct_index = out.index;
             d.direct_gen = gen;
+            d.direct_layout = layout.scaled(output) ? layout : Raster{};
             d.direct_seq = 0ULL;
             d.direct_time = now_usec();
             lost = d.conversions.acquire();
@@ -3129,12 +3562,50 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
     return r;
 }
 
-/* The surface has a new picture in a buffer of the driver's: its next swap has to copy that. */
+uint32_t awaited_open(task_t task, uintptr_t owner, uint32_t sid) noexcept {
+    auto &d = g_primary;
+    if (!owns_dual_presentation(task, owner) || !d.present_lock || !d.awaited_lock || d.present_failed ||
+        __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&g_secondary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) return 0u;
+    kpi_IOLockLock(d.awaited_lock);
+    const uint32_t ticket = d.awaited.open(sid);
+    kpi_IOLockUnlock(d.awaited_lock);
+    return ticket;
+}
+
+bool awaited_swapped(task_t task, uintptr_t owner, uint32_t ticket) noexcept {
+    auto &d = g_primary;
+    if (!owns_dual_presentation(task, owner) || !d.awaited_lock) return false;
+    kpi_IOLockLock(d.awaited_lock);
+    const bool swapped = d.awaited.waiting(ticket);
+    kpi_IOLockUnlock(d.awaited_lock);
+    return swapped;
+}
+
+bool awaited_close(task_t task, uintptr_t owner, uint32_t sid, uint32_t ticket, int32_t &swap) noexcept {
+    auto &d = g_primary;
+    swap = kIOReturnSuccess;
+    if (!owns_dual_presentation(task, owner) || !d.awaited_lock) return false;
+    bool swapped = false;
+    kpi_IOLockLock(d.awaited_lock);
+    const bool open = d.awaited.close(ticket, swapped);
+    kpi_IOLockUnlock(d.awaited_lock);
+    if (swapped) swap = present_surface(d, task, sid);
+    return open;
+}
+
+/* The surface has a new picture outside the scanout buffers: its next swap has to copy that. */
 void direct_forget(uint32_t sid) noexcept {
     auto &d = g_primary;
     if (!d.present_lock) return;
     kpi_IOLockLock(d.present_lock);
-    if (d.direct_sid == sid) direct_settle_locked(d);
+    if (d.direct_sid == sid) {
+        direct_settle_locked(d);
+        if (d.direct_sid == sid && d.direct_state != 0u) {   // an older picture that was never swapped
+            d.conversions.expire();
+            d.direct_state = 0u;
+        }
+    }
     if (d.direct_shown == sid) d.direct_shown = 0u;
     kpi_IOLockUnlock(d.present_lock);
 }
@@ -3163,8 +3634,12 @@ void direct_job_done(uint64_t seqno, bool ok) noexcept {
     kpi_IOLockUnlock(d.present_lock);
 }
 
+bool owns_dual_presentation(uintptr_t owner) noexcept {
+    return owner && __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) == owner;
+}
+
 bool owns_dual_presentation(task_t task, uintptr_t owner) noexcept {
-    return owner && task && __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) == owner &&
+    return task && owns_dual_presentation(owner) &&
            __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) == task;
 }
 
@@ -3176,6 +3651,11 @@ void release_dual_presentation(uintptr_t owner) noexcept {
         __atomic_store_n(&g_dual_task, static_cast<task_t>(nullptr), __ATOMIC_RELEASE);
         DisplayState *displays[2] = {&g_primary, &g_secondary};
         for (auto *d : displays) {
+            if (d->awaited_lock) {
+                kpi_IOLockLock(d->awaited_lock);
+                d->awaited = {};
+                kpi_IOLockUnlock(d->awaited_lock);
+            }
             if (!d->present_lock) continue;
             kpi_IOLockLock(d->present_lock);
             d->conversions.invalid = true;
@@ -3223,11 +3703,10 @@ void hp_log_id(const char *what, uint32_t port, const hotplug::EdidId &id) noexc
          id.valid ? m : "---", id.b[3], id.b[2], id.b[7], id.b[6], id.b[5], id.b[4]);
 }
 
-/* Before the first DDC answer, a firmware-driven monitor can acquire EDID
+/* Before the first successful full DDC read, a firmware-driven monitor can acquire EDID
  * only from its known connector. Otherwise probe the last port first. */
 bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept {
-    const bool first_edid_on_known_port = g_hp_boot_port_known && !g_mon.ddc_seen &&
-                                          g_mon.state == hotplug::State::kConnected;
+    const bool first_edid_on_known_port = g_hp_boot_port_known && g_mon.awaiting_first_edid();
     const uint32_t port_count = first_edid_on_known_port ? 1u : 2u;
     for (uint32_t k = 0; k < port_count; ++k) {
         const uint32_t p = (g_hp_port + k) & 1u;
@@ -3290,13 +3769,13 @@ bool hp_switch_fb(const mbox::FramebufferInfo &fbi) noexcept {
     g_primary.scan_pending = false;
     g_primary.scan_front = 0u;
     g_primary.scan_broken = true;
-    platform::UncachedDmaRegion free_scan = g_scan1_retired;
-    g_scan1_retired = platform::UncachedDmaRegion{};
+    ScanoutStorage free_scan = g_primary.retired_scan;
+    g_primary.retired_scan = ScanoutStorage{};
     bool scan_realloc = false;
     if (g_primary.scan1.valid() && g_primary.scan1.size_bytes < static_cast<size_t>(frame)) {
         /* too small for the new mode: scanout_setup(g_primary) allocates a new one on the next acquire */
-        g_scan1_retired = g_primary.scan1;
-        g_primary.scan1 = platform::UncachedDmaRegion{};
+        g_primary.retired_scan = g_primary.scan1;
+        g_primary.scan1 = ScanoutStorage{};
         scan_realloc = true;
     }
     kpi_IOLockUnlock(g_primary.fb_lock);
@@ -3364,9 +3843,15 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
 /* Reads the EDID and (re)configures scanout for it. Returns false if the monitor cannot be
  * driven yet (no EDID, or the firmware gave no framebuffer): macOS stays at "no display". */
 bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexcept {
+    if (g_primary.blocked() || (g_secondary.blocked() && port == g_secondary.port)) return false;
     uint8_t raw[256];
     uint32_t len = 0u;
-    static mbox::EdidMode mode;   /* hot-plug thread only; parse_edid_full clears it */
+    // Sole hot-plug thread. Reuse its parser scratch for the life of the thread.
+    static mbox::EdidMode *workspace = nullptr;
+    if (!workspace) workspace = static_cast<mbox::EdidMode *>(kpi_IOMallocData(sizeof(mbox::EdidMode)));
+    if (!workspace) return false;
+    auto &mode = *workspace; // parse_edid_full clears its destination
+
     if (!mbox::read_ddc_edid_on_port(port, raw, &len) || !mbox::parse_edid_full(raw, len, mode)) {
         klog("[pectin:hotplug] DDC%u full EDID read failed: monitor not driven yet\n", port);
         out_id = hotplug::EdidId{};
@@ -3389,6 +3874,13 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
     /* the firmware chose the mode of a display it brought up itself: keep it */
     bool realloc = port_switched || (kind != ConnectKind::kFirstEdid && n > 0u &&
                    hotplug::needs_new_scanout(g_primary.fb_is_firmware, g_primary.fb.width, g_primary.fb.height, cand[0]));
+    // Matching dimensions alone cannot authorize the old refresh rate.
+    // Use the existing EDID timing selection when the link limit changed.
+    if (!realloc && kind != ConnectKind::kFirstEdid && g_primary.fb_dram && g_primary.kms_active &&
+        !display_guard::permits(g_primary.active_kms_timing.pclk_hz, mode.max_tmds_mhz, mode.scdc_supported)) {
+        if (!mode.timing_count) return false;
+        realloc = true;
+    }
     if (!realloc && kind != ConnectKind::kFirstEdid && g_primary.fb_is_firmware && !hvs_output_running()) {
         /* same size, but the firmware stopped its HDMI output while the monitor was away */
         klog("[pectin:hotplug] framebuffer %ux%u is the right size but no HVS6 channel runs: new framebuffer\n",
@@ -3409,11 +3901,27 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
             if (port_switched && !dual_displays_published()) {
                 /* Disable the previous HVS6 channel + PV + PHY before re-using dlist slot 0x600
                  * on the new port; otherwise both channels collide on the same display list & UPM! */
-                hdmi_kms::disable_port(old_port);
+                // Do not arm the old display while its shutdown is in flight.
+                if (g_primary.fb_lock) kpi_IOLockLock(g_primary.fb_lock);
+                const bool ready = g_primary.hvs_cursor_ready;
+                const bool broken = g_primary.scan_broken;
+                g_primary.hvs_cursor_ready = false;
+                g_primary.scan_broken = true;
+                if (g_primary.fb_lock) kpi_IOLockUnlock(g_primary.fb_lock);
+                bool began = false;
+                if (!hdmi_kms::disable_port(old_port, &began)) {
+                    if (g_primary.fb_lock) kpi_IOLockLock(g_primary.fb_lock);
+                    if (began) {
+                        __atomic_store_n(&g_primary.kms_uncertain, true, __ATOMIC_RELEASE);
+                    } else {
+                        g_primary.hvs_cursor_ready = ready;
+                        g_primary.scan_broken = broken;
+                    }
+                    if (g_primary.fb_lock) kpi_IOLockUnlock(g_primary.fb_lock);
+                    return false;
+                }
             }
             g_primary.port = port;
-            g_primary.edid_mode.is_hdmi = mode.is_hdmi;
-            g_primary.edid_mode.scdc_supported = mode.scdc_supported;
             mbox::EdidTiming target;
             mem_zero(&target, sizeof(target));
             if (boot_w >= 640u && boot_h >= 480u) {
@@ -3430,22 +3938,26 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
                     mbox::compute_cvt_rb_timing(boot_w, boot_h, 60u, target);
                     have_target = (target.pclk_hz >= 25000000u && target.pclk_hz <= 600000000u);
                 }
-                if (have_target && (target.pclk_hz <= 340000000u || mode.scdc_supported)) {
-                    kms_ok = kms_apply_mode(g_primary, target);
+                if (have_target && display_guard::permits(target.pclk_hz, mode.max_tmds_mhz, mode.scdc_supported)) {
+                    kms_ok = kms_apply_mode(g_primary, target, ModeChange::Hotplug, &mode);
                 }
             } else {
                 /* Try preferred EDID timing first, then lower valid EDID timings, then 1920x1080 CVT-RB. */
                 for (uint32_t i = 0u; i < mode.timing_count && !kms_ok; ++i) {
                     const auto &t = mode.timings[i];
                     if ((t.flags & mbox::kEdidFlagHasDtd) && t.pclk_hz >= 25000000u && t.pclk_hz <= 600000000u &&
-                        (t.pclk_hz <= 340000000u || mode.scdc_supported)) {
-                        kms_ok = kms_apply_mode(g_primary, t);
+                        display_guard::permits(t.pclk_hz, mode.max_tmds_mhz, mode.scdc_supported)) {
+                        kms_ok = kms_apply_mode(g_primary, t, ModeChange::Hotplug, &mode);
                     }
                 }
             }
+            if (g_primary.blocked()) return false;
             if (!kms_ok && g_primary.fb_dram) {
                 mbox::compute_cvt_rb_timing(1920u, 1080u, 60u, target);
-                kms_ok = kms_apply_mode(g_primary, target);
+                kms_ok = kms_apply_mode(g_primary, target, ModeChange::Hotplug, &mode);
+                // Do not publish a rejected replacement or reauthorize audio.
+                // The monitor will retry through its existing no-scanout state.
+                if (!kms_ok) return false;
             }
             if (kms_ok && !g_primary.cursor_memory.valid()) hvs_cursor_init(g_primary);
         }
@@ -3470,6 +3982,7 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
                 kpi_IOLockUnlock(g_primary.fb_lock);
                 if (armed_buf0) kpi_IOSleep(25u);
             }
+            g_primary.blanked = false;
             mbox::blank_screen(false);
             mbox::FramebufferInfo fbi{};
             if (!hp_bring_up(mode, fbi) || !hp_switch_fb(fbi)) {
@@ -3488,9 +4001,7 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
          * re-train PHY/PLL, AVI InfoFrame, and HDMI 2.0 SCDC scrambling (>340 MHz) so
          * active DP adapters that lost power/SCDC state on unplug recover immediately. */
         g_primary.port = port;
-        g_primary.edid_mode.is_hdmi = mode.is_hdmi;
-        g_primary.edid_mode.scdc_supported = mode.scdc_supported;
-        (void)kms_apply_mode(g_primary, g_primary.active_kms_timing);
+        if (!kms_apply_mode(g_primary, g_primary.active_kms_timing, ModeChange::Hotplug, &mode)) return false;
     }
 
     if (g_primary.fb_lock) kpi_IOLockLock(g_primary.fb_lock);
@@ -3522,13 +4033,60 @@ bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexce
 }
 
 void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t interval) noexcept {
+    DisplayChange admission(d);
+    if (!admission.owned || d.blocked()) return;
     uint8_t head[32];
     const bool present = mbox::probe_ddc(d.port, head) == mbox::DdcProbe::kEdid;
     const auto id = present ? hotplug::edid_id_from(head, d.port) : hotplug::EdidId{};
-    const auto event = monitor.on_probe(present, id, interval);
-    if (event == hotplug::Event::kNone) return;
+    auto event = monitor.on_probe(present, id, interval);
+    const bool confirm_base = event == hotplug::Event::kNone && present && !d.secondary &&
+                              !g_edid_from_ddc && d.has_edid && d.edid_len == 128u &&
+                              monitor.state == hotplug::State::kConnected &&
+                              monitor.ok_streak >= hotplug::Monitor::kConnectConfirm;
+    if (event == hotplug::Event::kNone && !confirm_base) return;
     auto *service = static_cast<IOService *>(d.mfb_instance);
+    uint8_t raw[256];
+    uint32_t len = 0u;
+    mbox::EdidMode mode;
+    const auto read = [&]() noexcept {
+        return mbox::read_ddc_edid_on_port(d.port, raw, &len) &&
+               mbox::parse_edid_full(raw, len, mode);
+    };
+    if (confirm_base) {
+        // A mailbox base alone can hide a directly readable extension.
+        // Confirm on this port without disturbing the live scanout.
+        if (!read()) {
+            monitor.ok_streak = 0u;
+            return;
+        }
+        bool same_base = len >= 128u;
+        for (uint32_t i = 0; same_base && i < 128u; ++i) same_base = d.edid_raw[i] == raw[i];
+        if (same_base) {
+            g_edid_from_ddc = true;
+            monitor.connected(id);
+            if (len == 128u) return;
+            kpi_IOLockLock(d.fb_lock);
+            mem_copy(d.edid_raw, raw, len);
+            d.edid_len = len;
+            mem_copy(&d.edid_mode, &mode, sizeof(mode));
+            // Append only. Rebuilding the table would reset the selected
+            // logical size and IDs even though the base did not change.
+            if (!d.fixed_timing) {
+                for (uint32_t i = 0; i < mode.timing_count; ++i) {
+                    const auto &t = mode.timings[i];
+                    add_display_mode(d, t.width, t.height, t.refresh_mhz, false, &t);
+                }
+            }
+            kpi_IOLockUnlock(d.fb_lock);
+            publish_mode_properties(d, service);
+            admission.finish();
+            send_hotplug(d, 1u);
+            return;
+        }
+        event = hotplug::Event::kChanged;
+    }
     if (event == hotplug::Event::kDisconnect || event == hotplug::Event::kChanged) {
+        hdmi_kms::receiver_detached(d.port);
         __atomic_store_n(&d.digital_out_state, 0u, __ATOMIC_RELEASE);
         kpi_IORegistryEntry_setPropBool(service, "PectinDisplayConnected", false);
         if (!d.secondary) hdmi_audio::invalidate_link();
@@ -3536,14 +4094,11 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
         if (event == hotplug::Event::kDisconnect) return;
     }
 
-    uint8_t raw[256];
-    uint32_t len = 0u;
-    mbox::EdidMode mode;
-    if (!mbox::read_ddc_edid_on_port(d.port, raw, &len) ||
-        !mbox::parse_edid_full(raw, len, mode)) {
+    if (!confirm_base && !read()) {
         monitor.scanout_failed(id);
         return;
     }
+    const auto incoming_id = hotplug::edid_id_from(raw, d.port);
 
     if (d.fb_dram && hdmi_kms::is_supported()) {
         /* KMS-owned output (works identically on C0 and D0, including standby port first-connect):
@@ -3554,10 +4109,6 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
         const uint32_t old_w = d.fb.width;
         const uint32_t old_h = d.fb.height;
         const bool was_kms = d.kms_active;
-        mem_copy(d.edid_raw, raw, len);
-        mem_copy(&d.edid_mode, &mode, sizeof(mode));
-        d.edid_len = len;
-        d.has_edid = true;
 
         bool keep_current = was_kms && !new_edid;
         if (was_kms && !keep_current) {
@@ -3570,27 +4121,31 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
             }
         }
         bool kms_ok = false;
-        if (keep_current && (d.active_kms_timing.pclk_hz <= 340000000u || mode.scdc_supported)) {
-            kms_ok = kms_apply_mode(d, d.active_kms_timing);
+        if (keep_current && display_guard::permits(d.active_kms_timing.pclk_hz, mode.max_tmds_mhz, mode.scdc_supported)) {
+            kms_ok = kms_apply_mode(d, d.active_kms_timing, ModeChange::Hotplug, &mode);
         }
         if (!kms_ok) {
             for (uint32_t i = 0u; i < mode.timing_count && !kms_ok; ++i) {
                 const auto &t = mode.timings[i];
                 if ((t.flags & mbox::kEdidFlagHasDtd) && t.pclk_hz >= 25000000u && t.pclk_hz <= 600000000u &&
-                    (t.pclk_hz <= 340000000u || mode.scdc_supported)) {
-                    kms_ok = kms_apply_mode(d, t);
+                    display_guard::permits(t.pclk_hz, mode.max_tmds_mhz, mode.scdc_supported)) {
+                    kms_ok = kms_apply_mode(d, t, ModeChange::Hotplug, &mode);
                 }
             }
         }
         if (!kms_ok) {
             mbox::EdidTiming fb_t{};
             mbox::compute_cvt_rb_timing(1920u, 1080u, 60u, fb_t);
-            kms_ok = kms_apply_mode(d, fb_t);
+            kms_ok = kms_apply_mode(d, fb_t, ModeChange::Hotplug, &mode);
         }
         if (!kms_ok) {
-            monitor.scanout_failed(id);
+            monitor.scanout_failed(incoming_id);
             return;
         }
+        mem_copy(d.edid_raw, raw, len);
+        mem_copy(&d.edid_mode, &mode, sizeof(mode));
+        d.edid_len = len;
+        d.has_edid = true;
         if (!d.cursor_memory.valid() || !d.hvs_cursor_ready) {
             hvs_cursor_init(d);
         }
@@ -3611,7 +4166,7 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
                                 plane.width == d.fb.width && plane.height == d.fb.height;
         kpi_IOLockUnlock(d.fb_lock);
         if (!has_buffer) {
-            monitor.scanout_failed(id);
+            monitor.scanout_failed(incoming_id);
             return;
         }
         mem_copy(d.edid_raw, raw, len);
@@ -3623,7 +4178,9 @@ void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t in
     __atomic_store_n(&d.digital_out_state, 1u, __ATOMIC_RELEASE);
     kpi_IORegistryEntry_setPropBool(service, "PectinDisplayConnected", true);
     if (!d.secondary) hdmi_audio::reconnect_sink(d.port, raw, len);
-    monitor.connected(hotplug::edid_id_from(raw, d.port));
+    if (!d.secondary) g_edid_from_ddc = true;
+    monitor.connected(incoming_id);
+    admission.finish();
     send_hotplug(d, 1u);
 }
 
@@ -3632,17 +4189,49 @@ struct DisplayWatchGuard {
     ~DisplayWatchGuard() { if (g_dual_lock) kpi_IOLockUnlock(g_dual_lock); }
 };
 
+uint32_t hp_sleep_or_hpd(uint32_t ms) noexcept {
+    if (!g_hpd_irq_enabled) {
+        kpi_IOSleep(ms);
+        return ms;
+    }
+    const uint64_t t0 = now_usec();
+    uint64_t now_abs = 0, delta_abs = 0;
+    kpi_clock_get_uptime(&now_abs);
+    kpi_nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000ull, &delta_abs);
+    const int wres = kpi_assert_wait_deadline(&g_hpd_irq_pending, 0, now_abs + delta_abs);
+    if (__atomic_exchange_n(&g_hpd_irq_pending, false, __ATOMIC_ACQ_REL)) {
+        kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
+    }
+    if (wres == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    __atomic_store_n(&g_hpd_irq_pending, false, __ATOMIC_RELEASE);
+    const uint64_t dt_ms = (now_usec() - t0) / 1000ull;
+    return dt_ms ? static_cast<uint32_t>(dt_ms) : 1u;
+}
+
+bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
+    if (m.state == hotplug::State::kNoScanout) return false;
+    if (m.fail_streak != 0u) return false;
+    if (m.state == hotplug::State::kAbsent && m.ok_streak != 0u) return false;
+    return true;
+}
+
 void hp_thread(void *) noexcept {
-    klog("[pectin:hotplug] monitor watch started: %s, DDC seen=%u, polling every %u ms (%u ms with a display)\n",
+    setup_hdmi_hpd_irq();
+    klog("[pectin:hotplug] monitor watch started: %s, DDC seen=%u, HPD IRQ=%u\n",
          g_mon.state == hotplug::State::kConnected ? "display connected"
          : g_mon.state == hotplug::State::kNoScanout ? "monitor present, no framebuffer yet" : "no display",
-         g_mon.ddc_seen ? 1u : 0u, hotplug::Monitor::kPollAbsentMs, hotplug::Monitor::kPollConnectedMs);
+         g_mon.ddc_seen ? 1u : 0u, g_hpd_irq_enabled ? 1u : 0u);
     bool last_answer = g_mon.ddc_seen;
     hotplug::Monitor per_port[2];
     bool dual_started = false;
     for (;;) {
-        const uint32_t interval = dual_started ? hotplug::Monitor::kPollAbsentMs : g_mon.poll_interval_ms();
-        kpi_IOSleep(interval);
+        const bool settled = dual_started
+            ? (hp_monitor_settled(per_port[0]) && hp_monitor_settled(per_port[1]))
+            : hp_monitor_settled(g_mon);
+        const uint32_t interval = (g_hpd_irq_enabled && settled)
+            ? 15000u
+            : (dual_started ? hotplug::Monitor::kPollAbsentMs : g_mon.poll_interval_ms());
+        const uint32_t elapsed = hp_sleep_or_hpd(interval);
         DisplayWatchGuard guard;
         if (dual_displays_published()) {
             if (!dual_started) {
@@ -3651,13 +4240,17 @@ void hp_thread(void *) noexcept {
                 per_port[g_primary.port].boot(
                     pri_conn, g_primary.has_edid,
                     g_primary.has_edid ? hotplug::edid_id_from(g_primary.edid_raw, g_primary.port) : hotplug::EdidId{});
+                if (pri_conn && g_primary.has_edid && !g_edid_from_ddc) {
+                    // Require fresh confirmations before acquiring the first direct record.
+                    per_port[g_primary.port].ok_streak = 0u;
+                }
                 per_port[g_secondary.port].boot(
                     sec_conn, g_secondary.has_edid,
                     g_secondary.has_edid ? hotplug::edid_id_from(g_secondary.edid_raw, g_secondary.port) : hotplug::EdidId{});
                 dual_started = true;
             }
-            poll_dual_connector(g_primary, per_port[g_primary.port], interval);
-            poll_dual_connector(g_secondary, per_port[g_secondary.port], interval);
+            poll_dual_connector(g_primary, per_port[g_primary.port], elapsed);
+            poll_dual_connector(g_secondary, per_port[g_secondary.port], elapsed);
             continue;
         }
         hotplug::EdidId seen{};
@@ -3669,7 +4262,9 @@ void hp_thread(void *) noexcept {
             else klog("[pectin:hotplug] DDC silent (DDC0 st=0x%x, DDC1 st=0x%x)\n", st[0], st[1]);
             last_answer = answered;
         }
-        const hotplug::Event ev = g_mon.on_probe(answered, seen, interval);
+        DisplayChange admission(g_primary);
+        if (!admission.owned || g_primary.blocked()) continue;
+        const hotplug::Event ev = g_mon.on_probe(answered, seen, elapsed);
         if (ev == hotplug::Event::kNone) continue;
         if (ev != hotplug::Event::kRetry || g_hp_quiet_logs < 6u) {
             klog("[pectin:hotplug] event %s\n", hotplug::event_name(ev));
@@ -3693,6 +4288,7 @@ void hp_thread(void *) noexcept {
             case hotplug::Event::kChanged: {
                 g_hp_port = port;
                 const bool first_edid = !g_primary.has_edid || !g_edid_from_ddc;
+                if (!first_edid) hdmi_kms::receiver_detached(g_primary.port);
                 const ConnectKind kind = first_edid ? ConnectKind::kFirstEdid : ConnectKind::kSwap;
                 if (hp_connect(kind, port, id)) {
                     g_mon.connected(id);
@@ -3701,11 +4297,12 @@ void hp_thread(void *) noexcept {
                     if (__atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) hp_set_connection(0u);
                     g_mon.scanout_failed(id.valid ? id : seen);
                 } else {
-                    g_mon.connected(id.valid ? id : seen);   /* firmware display keeps running */
+                    g_mon.first_edid_failed();  /* firmware display keeps running */
                 }
                 break;
             }
             case hotplug::Event::kDisconnect:
+                hdmi_kms::receiver_detached(g_primary.port);
                 klog("[pectin:hotplug] monitor removed (DDC silent for %u polls): display disconnected\n",
                      hotplug::Monitor::kRemoveConfirm);
                 hp_set_connection(0u);

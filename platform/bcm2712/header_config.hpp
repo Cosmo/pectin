@@ -55,9 +55,13 @@ constexpr SerialGroup groups[] = {
 #undef SERIAL_GROUP
 };
 
+inline constexpr unsigned kI2cVector = 9u;
+inline constexpr unsigned kSpiVector = 10u;
+
 constexpr unsigned source(unsigned vector) {
-    return vector==0 ? 0 : vector==1 ? 25 : 40+vector;
+    return vector == 0 ? 0 : vector == 1 ? 25 : vector == kI2cVector ? 8 : vector == kSpiVector ? 19 : 40 + vector;
 }
+static_assert(source(kI2cVector) == 8 && source(kSpiVector) == 19);
 
 inline Config discover(firmware::Tree t, bool headerConsole,Target *targets=nullptr) {
     using namespace firmware;

@@ -1,4 +1,4 @@
-// Host test of 2w (attributeStride: and MTLBufferLayoutStrideDynamic): the app render encoder's
+// Host test of attributeStride: and MTLBufferLayoutStrideDynamic: the app render encoder's
 // setVertexBuffer:offset:attributeStride:atIndex:, setVertexBuffers:offsets:attributeStrides:withRange:,
 // setVertexBufferOffset:attributeStride:atIndex: and setVertexBytes:length:attributeStride:atIndex:
 // are implemented and land in mfrp's binding (mfcs_buffer.attr_stride); the plain setters and
@@ -43,7 +43,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   CHECK(all, "render encoder implements the four setVertex...attributeStride: forms");
   if (st && all) {
     [re setVertexBuffer:b0 offset:16 attributeStride:40 atIndex:2];
-    /* (on this Mac buffers have no V3D memory: the binding itself fails and only the stride is kept) */
+    /* (on the host Mac buffers have no V3D memory: the binding itself fails and only the stride is kept) */
     CHECK(st->vs.buffers[2].attr_stride == 40, "setVertexBuffer:offset:attributeStride:40 -> stride %u", st->vs.buffers[2].attr_stride);
     [re setVertexBufferOffset:32 attributeStride:24 atIndex:2];
     CHECK(st->vs.buffers[2].attr_stride == 24, "setVertexBufferOffset:attributeStride:24 -> stride %u", st->vs.buffers[2].attr_stride);

@@ -329,7 +329,10 @@ def main():
     dt.nodes.get("/device-tree/defaults", {}).pop("force-sep-nonce", None)
     dt.nodes.get("/device-tree/filesystems-props", {}).pop("isc_size", None)
     nv_spec = NVRAMBootSpec(format="chrp-v2", bank_size=0x4000, bank_count=1, common_end=0x2000)
-    dt.put("/device-tree/chosen", "nvram-proxy-data", empty_bank(nv_spec))
+    bank = empty_bank(nv_spec)
+    dt.put("/device-tree/chosen", "nvram-proxy-data", bank)
+    # macOS removes nvram-proxy-data once read; pectin's NVRAM controller starts from this copy.
+    dt.put("/device-tree/chosen", "pectin-nvram-bank", bank)
     dt.put("/device-tree/chosen", "nvram-bank-size", struct.pack("<I", 0x4000))
     dt.put("/device-tree/chosen", "nvram-bank-count", struct.pack("<I", 1))
     dt.put("/device-tree/chosen", "nvram-current-bank", struct.pack("<I", 0))
@@ -365,7 +368,7 @@ def main():
             dt.detach(cpu)
     for index in range(4):
         cpu = f"/device-tree/cpus/cpu{index}"
-        for prop, hz in (("timebase-frequency", PI5_FREQ), ("clock-frequency", 2700000000),
+        for prop, hz in (("timebase-frequency", PI5_FREQ), ("clock-frequency", 2400000000),
                          ("fixed-frequency", PI5_FREQ)):
             dt.set_u64(cpu, prop, hz)
         dt.set(cpu, "state", (b"waiting" if index else b"running") + bytes(1))
@@ -385,8 +388,12 @@ def main():
     for device, regions in devices.items():
         registers = b"".join(struct.pack("<QQ", pa - base, size) for pa, size in regions)
         dt.set(f"{bus}/{device}", "reg", registers)
+    # Detach Apple Virtualization devices absent on Pi 5. In particular,
+    # iosurface-mapper (reg 0x20210000 -> PA 0x10_2021_0000) writes into
+    # unowned BCM2712 SoC address space during boot and silences GIC-400 nIRQ
+    # across all four cores.
     for device in ("pcie", "aes", "avp-ctrr", "avp-rtc", "avp-sealed-registers",
-                   "gfx", "pl061-buttons", "pvpanic"):
+                   "gfx", "iosurface-mapper", "pl061-buttons", "pvpanic"):
         dt.detach(f"{bus}/{device}")
     frame = int((WORK / "objects/apple_usb_frame").read_text(), 0)
     frame_pa = frame - VIRT_BASE + PHYS_BASE
@@ -440,20 +447,33 @@ def main():
     dt.children[v3d_path] = []
 
     # BCM2712 MIP0 translates MSI-X writes to edge-triggered GIC SPIs.
-    # Reserve its first six vectors for bank 0 and the five header UARTs.
+    # Reserve vectors 0..5 for bank 0 and the five header UARTs, 6 for Ethernet,
+    # 7..8 for RP1 CSI0/CSI1, and 9..10 for header I2C1/SPI0.
     mip_path = "/device-tree/arm-io/rp1-msi"
     dt.nodes[mip_path] = {
         "name": Property("name", b"rp1-msi\x00"),
         "compatible": Property("compatible", b"brcm,bcm2712-mip\x00"),
         "reg": Property("reg", struct.pack("<QQ", 0x130000, 0xc0)),
         "interrupt-parent": Property("interrupt-parent", gic_phandle),
-        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(6))),
+        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(11))),
     }
     dt.children["/device-tree/arm-io"].append(mip_path)
     dt.children[mip_path] = []
 
-    # Opt-in provider only. No interrupt is enabled by publishing this node.
-    if "pi5_hevc_irq=1" in radio_args:
+    # MIP1 turns PCIe1's first MSI vector into GIC SPI 255 for the NVMe driver.
+    nvme_msi_path = "/device-tree/arm-io/nvme-msi"
+    dt.nodes[nvme_msi_path] = {
+        "name": Property("name", b"nvme-msi\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2712-mip\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x131000, 0xc0)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 287, 0)),
+    }
+    dt.children["/device-tree/arm-io"].append(nvme_msi_path)
+    dt.children[nvme_msi_path] = []
+
+    # BCM2712 HEVC decoder interrupt provider (GIC SPI 98 = INTID 130). Default-on unless pi5_hevc_irq=0.
+    if "pi5_hevc_irq=0" not in radio_args:
         hevc_path = "/device-tree/arm-io/hevc"
         if hevc_path in dt.nodes:
             raise SystemExit("duplicate HEVC interrupt provider")
@@ -467,7 +487,7 @@ def main():
         dt.children["/device-tree/arm-io"].append(hevc_path)
         dt.children[hevc_path] = []
 
-    if wifi_irq:
+    if wifi_irq or wifi_radio:
         # Dedicated BCM2712 WLAN SDHCI. Both Pi 5 DTBs specify SPI 274, level high.
         wifi_path = "/device-tree/arm-io/sdio2"
         dt.nodes[wifi_path] = {
@@ -479,6 +499,90 @@ def main():
         }
         dt.children["/device-tree/arm-io"].append(wifi_path)
         dt.children[wifi_path] = []
+
+    # BCM2712 UARTA (onboard CYW43455 Bluetooth). Both Pi 5 DTBs specify SPI 276, level high.
+    uarta_path = "/device-tree/arm-io/uarta"
+    dt.nodes[uarta_path] = {
+        "name": Property("name", b"uarta\x00"),
+        "compatible": Property("compatible", b"brcm,bcm7271-uart\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7d50c000, 0x20)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 308, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(uarta_path)
+    dt.children[uarta_path] = []
+
+    # BCM2712 SDHCI (microSD slot). Both Pi 5 DTBs specify SPI 273, level high.
+    mmc0_path = "/device-tree/arm-io/mmc0"
+    dt.nodes[mmc0_path] = {
+        "name": Property("name", b"mmc0\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2712-sdhci\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0xfff000, 0x260)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 305, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(mmc0_path)
+    dt.children[mmc0_path] = []
+
+    # BCM2712 VideoCore Property Mailbox. Both Pi 5 DTBs specify SPI 33, level high.
+    mbox_path = "/device-tree/arm-io/mailbox"
+    dt.nodes[mbox_path] = {
+        "name": Property("name", b"mailbox\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2835-mbox\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7c013880, 0x40)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 65, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(mbox_path)
+    dt.children[mbox_path] = []
+
+    # BCM2712 main gio L2 interrupt controller (PWR_GPIO). Both Pi 5 DTBs specify SPI 244, level high.
+    gio_intc_path = "/device-tree/arm-io/gio-intc"
+    dt.nodes[gio_intc_path] = {
+        "name": Property("name", b"gio-intc\x00"),
+        "compatible": Property("compatible", b"brcm,bcm7271-l2-intc\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7d508400, 0x10)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 276, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(gio_intc_path)
+    dt.children[gio_intc_path] = []
+
+    # BCM2712 DMA40 channel 10 (HDMI audio). Both Pi 5 DTBs specify SPI 90, level high.
+    dma10_path = "/device-tree/arm-io/dma10"
+    dt.nodes[dma10_path] = {
+        "name": Property("name", b"dma10\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2712-dma\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x10600, 0x600)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 122, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(dma10_path)
+    dt.children[dma10_path] = []
+
+    # BCM2712 HVS6 EOF L2 interrupt controller. Both Pi 5 DTBs specify SPI 97, level high.
+    hvs_intc_path = "/device-tree/arm-io/hvs-intc"
+    dt.nodes[hvs_intc_path] = {
+        "name": Property("name", b"hvs-intc\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2711-l2-intc\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7c502000, 0x30)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 129, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(hvs_intc_path)
+    dt.children[hvs_intc_path] = []
+
+    # BCM2712 AON HDMI0/HDMI1 HPD L2 interrupt controller. Both Pi 5 DTBs specify SPI 239, level high.
+    hdmi_intc_path = "/device-tree/arm-io/hdmi-intc"
+    dt.nodes[hdmi_intc_path] = {
+        "name": Property("name", b"hdmi-intc\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2711-l2-intc\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x7d510600, 0x30)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 271, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(hdmi_intc_path)
+    dt.children[hdmi_intc_path] = []
 
     # Stage-1 stores the firmware FDT it received in x0 here: <u64 pa, u64 totalsize>, both 0 if
     # x0 held no valid FDT. The kext (boot_device.cpp) reads the firmware's /chosen bootargs
@@ -590,12 +694,14 @@ tb_done:
         off_mem_reg, len_mem_reg = dt_offs["/device-tree/memory/reg"]
         off_pram_reg, len_pram_reg = dt_offs["/device-tree/pram/reg"]
         off_fb_mm, len_fb_mm = dt_offs["/device-tree/chosen/memory-map/Framebuffer"]
+        off_rnd, len_rnd = dt_offs["/device-tree/chosen/random-seed"]
         assert (len_sn >= 17 and len_mlb >= 18 and len_ucid == 8 and len_die == 8
                 and len_chip == 4 and len_board == 4 and len_dram_sz == 8
                 and len_mem_reg == 16 and len_pram_reg == 16 and len_fb_mm == 16
+                and len_rnd == 256 and off_rnd % 4 == 0
                 and off_dram_sz % 4 == 0 and off_mem_reg % 4 == 0
                 and off_pram_reg % 4 == 0 and off_fb_mm % 4 == 0)
-        print(f"[pectin:pack] Stage-1 OTP identity: sn@+{hex(off_sn)} mlb@+{hex(off_mlb)} ucid@+{hex(off_ucid)} die@+{hex(off_die)} chip@+{hex(off_chip)} board@+{hex(off_board)} dram-size@+{hex(off_dram_sz)} mem@+{hex(off_mem_reg)} pram@+{hex(off_pram_reg)} fb@+{hex(off_fb_mm)}")
+        print(f"[pectin:pack] Stage-1 OTP identity: sn@+{hex(off_sn)} mlb@+{hex(off_mlb)} ucid@+{hex(off_ucid)} die@+{hex(off_die)} chip@+{hex(off_chip)} board@+{hex(off_board)} dram-size@+{hex(off_dram_sz)} mem@+{hex(off_mem_reg)} pram@+{hex(off_pram_reg)} fb@+{hex(off_fb_mm)} rnd@+{hex(off_rnd)}")
         id_query_asm = f"""
     /* Query Pi 5 OTP board revision (0x00010002) & 64-bit unique serial (0x00010004)
      * via independent VideoCore Property Mailbox call (works even headless).
@@ -603,8 +709,9 @@ tb_done:
     bl      id_mbox_query
 """
         id_patch_asm = f"""
-    /* Patch live Pi 5 OTP identity into DeviceTree in RAM at {hex(DT_PA)} */
+    /* Patch live Pi 5 OTP identity and hardware TRNG seed into DeviceTree in RAM at {hex(DT_PA)} */
     bl      id_patch_dt
+    bl      trng_seed_dt
 """
         if args.dynamic_ram:
             memsize_patch_asm = f"""
@@ -870,6 +977,42 @@ id_patch_dt:
 id_patch_ret:
     ret
 
+/* Seed /device-tree/chosen/random-seed (256B) from BCM2712 iproc-rng200 @ 0x107d208000.
+ * XORs 64 hardware-generated 32-bit words into the DT random-seed so each boot receives
+ * fresh hardware entropy while preserving the pack-time seed on timeout.
+ * Preserves x20..x28. */
+trng_seed_dt:
+    mov     x12, x30
+    ldr     x9, =0x107d208000
+    ldr     w0, [x9, #0x00]           /* RNG_CTRL */
+    orr     w0, w0, #1                /* RNG_RBGEN enable */
+    str     w0, [x9, #0x00]
+    dsb     sy
+    ldr     x4, ={hex(DT_PA)}
+    ldr     x1, ={hex(off_rnd)}
+    add     x4, x4, x1                /* dst = DT_PA + off_rnd */
+    mov     w5, #64                   /* 64 * 4 = 256 bytes */
+    mov     w6, #0                    /* words mixed */
+1:  mov     w7, #0x10000              /* bounded poll per word */
+2:  ldr     w0, [x9, #0x24]           /* RNG_FIFO_COUNT */
+    ands    w0, w0, #0xff
+    b.ne    3f
+    subs    w7, w7, #1
+    b.ne    2b
+    b       4f
+3:  ldr     w1, [x9, #0x20]           /* RNG_FIFO_DATA */
+    ldr     w2, [x4]
+    eor     w2, w2, w1
+    str     w2, [x4], #4
+    add     w6, w6, #1
+    subs    w5, w5, #1
+    b.ne    1b
+4:  cbz     w6, 5f
+    adr     x0, msg_trng_ok
+    bl      puts
+5:  mov     x30, x12
+    ret
+
 .balign 16
 mbox_id_req:
     .word 48, 0
@@ -881,11 +1024,16 @@ id_hex:      .ascii "0123456789abcdef"
 id_alph:     .ascii "0123456789ABCDEFGHJKLMNPQRSTVWXY"
 msg_id_active: .ascii "[pectin:boot] factory serial published"
     .byte 13, 10, 0
+msg_trng_ok: .ascii "[pectin:boot] iproc-rng200 seeded /chosen/random-seed (256B)"
+    .byte 13, 10, 0
 .balign 4
 """
 
-    # Stage 1 adds serial=3 only when requested in the firmware bootargs.
-    parts = ["debug=0x14e", "-v", "-noprogressonce", "keepsyms=1", "-vm_compressor_wk_sw"]
+    # Preserve the 26B131 kernel profile. The firmware's separate -v token
+    # selects boot_args.Video.v_display, not another XNU command-line flag.
+    # hw.engineering_sample reads 0 with this stock XNU flag; Geekbench Browser drops results otherwise.
+    parts = ["debug=0x14e", "-v", "-noprogressonce", "keepsyms=1", "-vm_compressor_wk_sw",
+             "-engineering_sample_hide_status"]
     if args.cpus != 4:
         parts.append(f"cpus={args.cpus}")
     if args.extra_args:
@@ -926,7 +1074,7 @@ real_start:
     mov     sp, x1
     ldr     x1, ={hex(EL2_PA)}
     bl      boot_console
-    mov     x25, x1                   /* preserve verbosity across firmware queries */
+    mov     x25, x1                   /* console::Boot requests, preserved across firmware queries */
     mov     x17, x19
     mov     x20, xzr
     cmp     w0, #2
@@ -1133,7 +1281,7 @@ console_recorded:
     /* Leave the command terminated unless this UART can transmit.
      * Byte stores work before the MMU even at an unaligned command end. */
     cbz     x20, serial_done
-    cbz     x25, serial_done
+    tbz     x25, #0, serial_done      /* verboseUart */
     ldr     x9, ={hex(BA_PA + arguments.serial_slot())}
     adr     x10, serial_suffix
 serial_copy:
@@ -1156,11 +1304,14 @@ serial_done:
     .endif
 
     /* Patch boot_args.Video at {hex(BA_PA)} + 40 with the live VideoCore HDMI FB */
-    cbz     x26, skip_fb_ba
     ldr     x1, ={hex(BA_PA)}
+    /* ARM PE_create_console selects text for v_display == 0. Keep the
+     * encoded graphics default unless the firmware requested textVideo. */
+    tbz     x25, #1, display_selected
+    str     xzr, [x1, #48]
+display_selected:
+    cbz     x26, skip_fb_ba
     str     x26, [x1, #40]
-    mov     x2, #1
-    str     x2, [x1, #48]
     str     x27, [x1, #56]
     str     x22, [x1, #64]
     str     x23, [x1, #72]
