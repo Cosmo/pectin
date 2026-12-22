@@ -3231,9 +3231,10 @@ void scanout_release(uintptr_t owner) noexcept {
     out.cursor = shown ? d.cursor_memory.phys + d.cursor_storage.current * cursor::bank_bytes : 0u;
     out.cursor_x = c.x;
     out.cursor_y = c.y;
-    out.cursor_w = uint32_t(c.width);
-    out.cursor_h = uint32_t(c.height);
-    out.cursor_pitch = cursor::row_bytes(uint32_t(c.width));
+    // The bitmap's size: the display controller may show it scaled to c.
+    out.cursor_w = uint32_t(d.pointer.width);
+    out.cursor_h = uint32_t(d.pointer.height);
+    out.cursor_pitch = cursor::row_bytes(uint32_t(d.pointer.width));
     out.swap = __atomic_load_n(&g_desktop_swap, __ATOMIC_ACQUIRE);
     kpi_IOLockUnlock(d.fb_lock);
     return true;
