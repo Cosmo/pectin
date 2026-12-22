@@ -62,16 +62,19 @@ The USB SanDisk Extreme Pro DDE1 reported S.M.A.R.T. as unsupported on both a Pi
 
 ## Interrupts under load
 
-On 22 December 2026, the 8 GB Pi 5 ran with [native interrupt delivery](runtime.md#interrupt-delivery) and all four cores busy for three minutes. After the first minute, the test added 3 GB of USB disk writes and 1.5 GB of incoming network traffic.
+On 22 December 2026, the 8 GB Pi 5 ran with [native interrupt delivery](runtime.md#interrupt-delivery) and all four cores busy. The first build counted interrupts and still contained the relay, switched off. The second is the build without the relay.
 
-| Measurement | Result |
-| --- | --- |
-| Interrupts relayed by EL2 | 0 |
-| USB interrupts lost | 0 |
-| Extra delay on a 5 ms sleep | 1.8 ms median, 11.6 ms at the 99th percentile, 58.7 ms at most |
-| Disk writes | 324 to 338 MB/s |
+| Measurement | Counting build, 3 minutes | Without the relay, 70 seconds |
+| --- | --- | --- |
+| Extra delay on a 5 ms sleep, median | 1.8 ms | 1.4 ms |
+| 99th percentile | 11.6 ms | 5.6 ms |
+| Longest | 58.7 ms | 20.0 ms |
+| USB disk writes | 3 GB at 324 to 338 MB/s | 3 GB at 347 MB/s |
+| Uncached USB disk reads | Not tested | 19.4 GB at 383 MB/s |
 
-The mouse pointer stayed smooth. A separate 20-second run with one busy core recorded a single 654 ms delay a few minutes after startup, with no known cause. The test build counted interrupts and could raise a lost USB interrupt again, which it never had to do. It still contained the interrupt relay, switched off. The build without the relay has not been load tested. Sustained disk reads were not tested. Native delivery is untested on the CM5 and Pi 500+.
+The counting build relayed no interrupts and lost no USB interrupts. It also received 1.5 GB over Ethernet during the run, and the mouse pointer stayed smooth. The runs used different disk and network loads, so the delays are not a direct comparison.
+
+The build without the relay also completed a three-minute run with 1.5 GB of network traffic. The system clock was corrected forward by 18.8 seconds during that run, which hides its longest delay. The 70-second run used a clock that such corrections do not affect. The counting build was measured with the system clock. A 654 ms delay in one of its shorter runs may have been a similar correction. Native delivery is untested on the CM5 and Pi 500+.
 
 ## Monitoring and cooling
 
