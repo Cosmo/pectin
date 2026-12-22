@@ -263,6 +263,7 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
     config_path = boot / "config.txt"
     config_path.write_text(boot_config(config_path.read_text(), uart_log=uart_log,
                                        uart_console=uart_console, fan_curve=fan_curve))
+    (boot / ".metadata_never_index").touch()
     fat = work / "boot.cdr"
     volume(boot, fat, "BOOT", "MS-DOS FAT32", BOOT)
     isc = work / "isc.raw"

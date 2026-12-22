@@ -168,6 +168,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual((work / "boot/config.txt").read_bytes(), config)
                 self.assertEqual((work / "boot/cmdline.txt").read_text(),
                                  f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()}\n")
+                self.assertTrue((work / "boot/.metadata_never_index").is_file())
             self.assertEqual(len(roots), 2)
             self.assertFalse((runtime / "BOOT/cmdline.txt").exists())
 
