@@ -1524,6 +1524,22 @@ static NSUInteger rv_kind_mtl(uint8_t k) {
     static const NSUInteger m[8] = { 2u, 0u, 1u, 3u, 7u, 5u, 4u, 6u };   /* MTLTextureType */
     return k < 8 ? m[k] : 2u;
 }
+/* A Stencil8 texture the driver allocated holds UIF S8 images (mfrp_s8_pitch), not rows. */
+static BOOL rv_tex_s8_uif(PectinV3DTexture *t) {
+    PectinV3DTexture *root = rv_tex_root(t);
+    return root && root->_pixelFormat == 253 && !root->_parentBuf && !root->_iosurface;
+}
+/* Copy samples of such a texture to (load) or from linear rows. 'y' counts through the level's
+ * images, as in rv_tex_mem. */
+static void rv_tex_s8_move(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger w, NSUInteger h,
+                           void *rows, NSUInteger pitch, BOOL load) {
+    uint8_t *p = NULL;
+    NSUInteger lp = 0, lw = 0, lh = 0;
+    if (!pectin_tex_level(t, level, &p, &lp, &lw, &lh)) return;
+    if (t->_rvKind == RV_TEX_2D_MS) { lw *= 2; lh *= 2; }
+    mfrp_s8_move(p + y / lh * lh * lp, (uint32_t)lw, (uint32_t)lh, (uint32_t)x, (uint32_t)(y % lh), (uint32_t)w, (uint32_t)h,
+                 rows, (uint32_t)pitch, load);
+}
 /* RV_TEX_* of a MTLTextureType; -1: multisample array, texture buffer or unknown */
 static int rv_mtl_kind(NSUInteger tt) {
     switch (tt) {
@@ -4442,6 +4458,14 @@ PECTIN_RESOLVE_FALLBACK
 }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
+/* the images of 'box' in a UIF Stencil8 texture, one 'host' plane each */
+static void rv_tex_s8_transfer(PectinV3DTexture *t, NSUInteger level, PectinBox box, PectinStrides host, void *rows,
+                               BOOL load) {
+    const NSUInteger lh = (t->_height >> level) ?: 1;
+    for (NSUInteger z = 0; z < box.depth; ++z)
+        rv_tex_s8_move(t, level, box.x, (box.z + z) * lh + box.y, box.width, box.height,
+                       (uint8_t *)rows + z * host.plane, host.row, load);
+}
 static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger level,
                              NSUInteger slice, PectinStrides stride, const void *input, void *output) {
     const char *operation = input ? "replaceRegion" : "getBytes";
@@ -4483,9 +4507,11 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
     }
     mfws_flush();
     uint8_t *pixels = (uint8_t *)root->_contents + plan.offset;
+    const BOOL uif = rv_tex_s8_uif(t);
     if (input) {
         rv_tex_sync_for_cpu(t);
-        pectin_copy_rows(plan, pixels, plan.texture, input, plan.host);
+        if (uif) rv_tex_s8_transfer(t, level, box, plan.host, (void *)input, NO);
+        else pectin_copy_rows(plan, pixels, plan.texture, input, plan.host);
         if (!level && !box.z && box.depth == 1) t->_srcKind |= 1;
         rv_tex_mark_cpu_wrote(t);
     }
@@ -4496,7 +4522,8 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
         mfcs_perf_add_sync(rv_uptime_ns() - start, layout.capacity, 0, 1, 0);
         root->_gpuNeedsCpuSync = 0;
     }
-    if (output) pectin_copy_rows(plan, output, plan.host, pixels, plan.texture);
+    if (output && uif) rv_tex_s8_transfer(t, level, box, plan.host, output, YES);
+    else if (output) pectin_copy_rows(plan, output, plan.host, pixels, plan.texture);
 }
 
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
@@ -5311,6 +5338,8 @@ static int rv_tex_region_why(PectinV3DTexture *t, NSUInteger slice, NSUInteger l
 static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
                                      NSUInteger rows, BOOL writes, NSUInteger *off, NSUInteger *pitch, int *host,
                                      char *why, size_t whyLen);
+static void rv_tex_s8_store(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
+                            NSUInteger rows, PectinV3DBuffer *b, NSUInteger pitch);
 static void rv_blit_tex_wrote(PectinV3DTexture *t, int host, BOOL done);
 static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, NSUInteger dOff, NSUInteger dPitch,
                               PectinV3DBuffer *src, NSUInteger sOff, NSUInteger sPitch, NSUInteger rowBytes,
@@ -5459,8 +5488,11 @@ PECTIN_APP_FALLBACK("blit command encoder")
                                            sizeof(why));
         PectinV3DBuffer *dm = sm ? rv_tex_mem(dst, 0, 2 * do_.x, 2 * do_.y, w2 * bpp, h2, YES, &dOff, &dPitch, &dHost,
                                                 why, sizeof(why)) : nil;
-        if (dm) rv_blit_tex_wrote(dst, dHost, rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w2 * bpp, h2, why,
-                                                                 sizeof(why)));
+        if (dm) {
+            const BOOL done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w2 * bpp, h2, why, sizeof(why));
+            if (done) rv_tex_s8_store(dst, 0, 2 * do_.x, 2 * do_.y, w2 * bpp, h2, dm, dPitch);
+            rv_blit_tex_wrote(dst, dHost, done);
+        }
         [sm release];
         [dm release];
     } else if (sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) && gIsWindowServer &&
@@ -5515,6 +5547,7 @@ PECTIN_APP_FALLBACK("blit command encoder")
             done = NO;
             if (dm) {
                 done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w * bpp, h, why, sizeof(why));
+                if (done) rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, w * bpp, h, dm, dPitch);
                 rv_blit_tex_wrote(dst, dHost, done);
             }
             [sm release];
@@ -5582,6 +5615,7 @@ PECTIN_APP_FALLBACK("blit command encoder")
                 if (dm) {
                     const BOOL done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, src, srcOff + k * sbpi, pitch, rowBytes,
                                                         rows, why, sizeof(why));
+                    if (done) rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, rowBytes, rows, dm, dPitch);
                     rv_blit_tex_wrote(dst, dHost, done);
                     if (done && dl == 0) dst->_srcKind |= 2;
                     [dm release];
@@ -6426,7 +6460,8 @@ static int rv_tex_region_why(PectinV3DTexture *t, NSUInteger slice, NSUInteger l
  * 'level' from pixel (x, y), at *off, *pitch bytes apart. A texture made from a buffer is that
  * buffer; a texture in a BO (its own, an IOSurface's V3D import) a buffer over the BO; one in host
  * memory a buffer over its rows, which the dispatch runs from a GPU mirror like any host-memory
- * binding (*host = 1: what the GPU wrote is copied back into the texture's memory). */
+ * binding (*host = 1: what the GPU wrote is copied back into the texture's memory). A UIF
+ * Stencil8 texture gives a linear copy of the region, which rv_tex_s8_store puts back. */
 static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
                                      NSUInteger rows, BOOL writes, NSUInteger *off, NSUInteger *pitch, int *host,
                                      char *why, size_t whyLen) {
@@ -6441,6 +6476,23 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
     const NSUInteger side = pectin_block_side(t->_pixelFormat);
     const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) + (y / side) * lp + (x / side) * pectin_bpp(t->_pixelFormat);
     const NSUInteger extent = (rows - 1) * lp + rowBytes;
+    if (rv_tex_s8_uif(t)) {
+        *host = 1;
+        *off = 0;
+        *pitch = (rowBytes + 63) & ~63UL;
+        PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initWithDevice:t->_device conn:gDev.conn length:*pitch * rows];
+        if (!b) {
+            snprintf(why, whyLen, "no memory for a %lux%lu stencil copy", (unsigned long)rowBytes, (unsigned long)rows);
+            return nil;
+        }
+        if (!writes) {
+            mfws_flush();
+            rv_tex_sync_for_cpu(t);
+            rv_tex_s8_move(t, level, x, y, rowBytes, rows, b->_contents, *pitch, YES);
+            [b didModifyRange:(NSRange){ 0, b->_length }];
+        }
+        return b;
+    }
     *pitch = lp;
     if (t->_parentBuf) {
         *off = t->_parentBufOff + t->_rvViewBaseOff + at;
@@ -6466,6 +6518,21 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
     *off = 0;
     return [[PectinV3DBuffer alloc] initNoCopyWithDevice:t->_device bytes:(uint8_t *)t->_contents + at
                                                     length:extent deallocator:nil];
+}
+/* pectin_copy_bytes wrote the linear copy 'b' of a UIF Stencil8 region (rv_tex_mem): put it back */
+static void rv_tex_s8_store(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
+                            NSUInteger rows, PectinV3DBuffer *b, NSUInteger pitch) {
+    if (!rv_tex_s8_uif(t)) return;
+    void *linear = rv_buf_cpu(b);
+    if (!linear) return;
+    mfws_flush();
+    rv_tex_sync_for_cpu(t);
+    rv_tex_s8_move(t, level, x, y, rowBytes, rows, linear, pitch, NO);
+    PectinV3DTexture *root = rv_tex_root(t);
+    if (root->_boHandle && root->_conn) {
+        const uint64_t handle = root->_boHandle;
+        IOConnectCallScalarMethod(root->_conn, 7, &handle, 1, NULL, NULL);
+    }
 }
 /* after pectin_copy_bytes wrote texture 't' (done) or failed to (WindowServer: its contents are stale) */
 static void rv_blit_tex_wrote(PectinV3DTexture *t, int host, BOOL done) {
@@ -8662,10 +8729,13 @@ static const char *rv_app_attachment(struct mfrp_attachment *ma, id att, BOOL co
     } else {
         /* Unknown reserves backing now so the encoder can request Store later. */
         ma->store = store == 1 || store == 4;
-        if (ma->pixel_format == 260 && (ma->load == 1 || ma->store)) {
+        /* UIF S8 stencil needs a texture the driver allocated */
+        if ((ma->pixel_format == 260 || ma->pixel_format == 253) && (ma->load == 1 || ma->store)) {
             PectinV3DTexture *root = rv_tex_root(t);
-            if (root->_parentBuf || root->_iosurface || root->_pixelFormat != 260)
-                return "combined depth/stencil requires a native texture allocation";
+            if (root->_parentBuf || root->_iosurface || root->_pixelFormat != ma->pixel_format)
+                return ma->pixel_format == 260 ? "combined depth/stencil requires a native texture allocation"
+                                               : "a loaded or stored Stencil8 attachment requires a native "
+                                                 "texture allocation";
         }
         ma->clear[0] = rv_msg_d(att, @selector(clearDepth), 1.0);
         ma->clear[1] = (double)rv_msg_u(att, @selector(clearStencil), 0);
@@ -12242,8 +12312,10 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
     /* 4x: the samples, rows of 2 x width pixels, 2 x height of them (_rvKind) */
     const NSUInteger msf = kind == RV_TEX_2D_MS ? 2u : 1u;
     const NSUInteger side = pectin_block_side(pf);
-    NSUInteger pitch = pf == 260 ? mfrp_zs_pitch(w * msf, h * msf)
-                                 : ((msf * pectin_blocks(w, side) * bpp) + 63) & ~63UL;
+    /* Depth32Float_Stencil8 and Stencil8 hold UIF S8 (mfrp_zs_pitch, mfrp_s8_pitch) */
+    NSUInteger pitch = pf == 260   ? mfrp_zs_pitch(w * msf, h * msf)
+                       : pf == 253 ? mfrp_s8_pitch(w * msf, h * msf)
+                                   : ((msf * pectin_blocks(w, side) * bpp) + 63) & ~63UL;
     NSUInteger bytes = pitch * pectin_blocks(h, side) * msf;
     PECTIN_TRACE("newTex %lux%lu pf=%lu bpp=%lu", (unsigned long)w, (unsigned long)h, (unsigned long)pf, (unsigned long)bpp);
     PectinV3DTexture *tex = [[PectinV3DTexture alloc] init];
@@ -12271,8 +12343,9 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
         for (NSUInteger l = 1; l < levels; ++l) {
             NSUInteger lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
             tex->_rvLvlOff[l] = total;
-            tex->_rvLvlPitch[l] = pf == 260 ? mfrp_zs_pitch(lw, lh)
-                                            : ((pectin_blocks(lw, side) * bpp) + 63) & ~63UL;
+            tex->_rvLvlPitch[l] = pf == 260   ? mfrp_zs_pitch(lw, lh)
+                                  : pf == 253 ? mfrp_s8_pitch(lw, lh)
+                                              : ((pectin_blocks(lw, side) * bpp) + 63) & ~63UL;
             total += tex->_rvLvlPitch[l] * pectin_blocks(lh, side) * rv_tex_imgs(tex, l);
         }
     }
