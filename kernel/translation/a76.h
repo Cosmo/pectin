@@ -46,6 +46,8 @@ static inline uint32_t a76_instruction(uint32_t w, enum instruction_space space)
             if (reg == 0xd53be0c0 || reg == 0xd53be0a0) return w & ~0x80u;
         } else if (w >> 12 == 0xd5088) {
             unsigned scope = (w >> 8) & 15u;
+            // A range on this core only (CRm 6) stays local: TLBI VMALLE1.
+            if (scope == 6) return 0xd508871f;
             if (scope != 3 && scope != 7) return 0xd508831f;
         }
         break;

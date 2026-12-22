@@ -27,6 +27,8 @@ VA_BZERO_PHYS_POST_A      = 0xFFFFFE000A0A3600
 VA_BZERO_PHYS_POST_B      = 0xFFFFFE000A0A3640
 VA_BZERO_PHYS_NEXT        = 0xFFFFFE000A0A3294
 VA_BZERO_PHYS_UNMAP       = 0xFFFFFE000A0A3604
+VA_TLB_REGION_FULL        = 0xFFFFFE000A0825CC
+VA_TLB_REGION_PAGES       = 0xFFFFFE000A0825F0
 
 
 def find_fileset_symbol(buf: bytes | bytearray, bundle_id: bytes, sym_name: bytes) -> int | None:
@@ -426,6 +428,20 @@ def apply_cache_support(img, coh_va):
     print(f"[pectin:cache] Patched _bzero_phys_internal @ {VA_BZERO_PHYS_POST_A:#x} & {VA_BZERO_PHYS_POST_B:#x} -> {coh_syms['pectin_bzero_phys_post']:#x}")
 
 
+def apply_tlb_support(img):
+    # flush_mmu_tlb_region_asid_async uses FEAT_TLBIRANGE for 2 to 2^21 pages. Cortex-A76 lacks it, and
+    # the translated instruction invalidates every entry on every core. Follow XNU's build without range
+    # support: up to 256 pages one by one, larger regions by ASID (everything only for the kernel).
+    for address, original, replacement in (
+        (VA_TLB_REGION_FULL, 0xF148015F, 0xF104015F),   # cmp x10, #0x200000 -> cmp x10, #256
+        (VA_TLB_REGION_PAGES, 0x54000483, 0x14000024),  # b.lo -> b to the page loop
+    ):
+        found = struct.unpack_from("<I", img, va_to_fo(address))[0]
+        assert found == original, f"Unexpected TLB region flush @ {address:#x}: {found:#x}"
+        struct.pack_into("<I", img, va_to_fo(address), replacement)
+    print("[pectin:tlb] Region flushes invalidate up to 256 pages one by one, larger regions by ASID")
+
+
 def finish(drivers, destination, platform):
     if not __debug__:
         raise RuntimeError("The release checks require Python assertions")
@@ -433,6 +449,7 @@ def finish(drivers, destination, platform):
     platform.verify(image)
     apply_platform_services(image)
     apply_cache_support(image, platform.cache_start)
+    apply_tlb_support(image)
     platform.verify(image)
     with output_file(destination) as stream:
         stream.write(image)

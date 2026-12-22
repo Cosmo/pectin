@@ -128,6 +128,9 @@ static void instructions(void) {
     assert(a76_instruction(0xd53be0c3, kernel_image) == 0xd53be0c3);
     assert(a76_instruction(0xd508801f, application) == 0xd508801f);
     assert(a76_instruction(0xd508801f, kernel_image) == 0xd508831f);
+    assert(a76_instruction(0xd5088228, kernel_image) == 0xd508831f);
+    assert(a76_instruction(0xd5088668, kernel_image) == 0xd508871f);
+    assert(a76_instruction(0xd5088748, kernel_image) == 0xd5088748);
 }
 
 // Two deliberately discontiguous translations with the first at the higher address.
