@@ -3678,6 +3678,50 @@ hyperbolic(nir_builder *b, nir_def *v, char which)
    return v->bit_size == 16 ? nir_f2f16(b, d) : d;
 }
 
+/* Metal's ctz, clz and popcount count within the argument's type and answer that
+ * type: ctz(0) and clz(0) are its width. NIR's answer 32 bits, and V3D counts in
+ * 32 bits only, so widen a narrow argument and split a 64-bit one. */
+enum air_bit_kind {
+   AIR_CTZ,
+   AIR_CLZ,
+   AIR_POPCOUNT,
+};
+
+static nir_def *
+air_bit_op(nir_builder *b, nir_def *x, enum air_bit_kind kind)
+{
+   const unsigned w = x->bit_size;
+   if (w == 64) {
+      nir_def *lo = nir_unpack_64_2x32_split_x(b, x);
+      nir_def *hi = nir_unpack_64_2x32_split_y(b, x);
+      nir_def *r;
+      if (kind == AIR_POPCOUNT) {
+         r = nir_iadd(b, nir_bit_count(b, lo), nir_bit_count(b, hi));
+      } else if (kind == AIR_CLZ) {
+         r = nir_bcsel(b, nir_ieq_imm(b, hi, 0),
+                       nir_iadd_imm(b, nir_uclz(b, lo), 32), nir_uclz(b, hi));
+      } else {
+         r = nir_bcsel(b, nir_ieq_imm(b, lo, 0),
+                       nir_bcsel(b, nir_ieq_imm(b, hi, 0), nir_imm_int(b, 64),
+                                 nir_iadd_imm(b, nir_find_lsb(b, hi), 32)),
+                       nir_find_lsb(b, lo));
+      }
+      return nir_u2u64(b, r);
+   }
+   nir_def *u = w < 32 ? nir_u2u32(b, x) : x;
+   nir_def *r;
+   if (kind == AIR_POPCOUNT) {
+      r = nir_bit_count(b, u);
+   } else if (kind == AIR_CLZ) {
+      /* take away the bits above the type; uclz(0) is 32 */
+      r = w < 32 ? nir_isub(b, nir_uclz(b, u), nir_imm_int(b, 32 - w)) : nir_uclz(b, u);
+   } else {
+      /* find_lsb answers -1 for 0; Metal answers the width */
+      r = nir_bcsel(b, nir_ieq_imm(b, u, 0), nir_imm_int(b, (int)w), nir_find_lsb(b, u));
+   }
+   return w < 32 ? nir_u2uN(b, r, w) : r;
+}
+
 static void
 emit_call(struct ctx *c, LLVMValueRef inst)
 {
@@ -3969,11 +4013,11 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       nir_def *rsh = nir_iand_imm(b, nir_ineg(b, sh), (int64_t)(bits - 1));
       d = nir_ior(b, nir_ishl(b, a[0], sh), nir_ushr(b, a[0], rsh));
    } else if (starts(name, "air.ctz."))
-      d = nir_find_lsb(b, a[0]);
+      d = air_bit_op(b, a[0], AIR_CTZ);
    else if (starts(name, "air.clz."))
-      d = nir_uclz(b, a[0]);
+      d = air_bit_op(b, a[0], AIR_CLZ);
    else if (starts(name, "air.popcount."))
-      d = nir_bit_count(b, a[0]);
+      d = air_bit_op(b, a[0], AIR_POPCOUNT);
    else if (starts(name, "air.floor."))
       d = nir_ffloor(b, a[0]);
    else if (starts(name, "air.ceil."))
@@ -3984,15 +4028,18 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       d = nir_fround_even(b, a[0]);
    else if (starts(name, "air.round.")) {
       /* Metal round(): halfway cases round away from zero (exact for f16 & f32,
-       * avoids the 0.49999997 + 0.5 rounding-up pitfall and preserves -0.0). */
+       * avoids the 0.49999997 + 0.5 rounding-up pitfall). The sign goes back in
+       * at the end: -0.0 + 0.0 is +0.0. */
       nir_def *x = a[0];
       nir_def *t = nir_ftrunc(b, x);
       nir_def *rem = nir_fabs(b, nir_fsub(b, x, t));
       nir_def *half = nir_imm_floatN_t(b, 0.5, x->bit_size);
       nir_def *one = nir_imm_floatN_t(b, 1.0, x->bit_size);
       const uint64_t sign_bit = 1ull << (x->bit_size - 1);
-      nir_def *signed_one = nir_ior(b, one, nir_iand_imm(b, x, (int64_t)sign_bit));
-      d = nir_fadd(b, t, nir_bcsel(b, nir_fge(b, rem, half), signed_one, nir_imm_floatN_t(b, 0.0, x->bit_size)));
+      nir_def *sign = nir_iand_imm(b, x, (int64_t)sign_bit);
+      nir_def *signed_one = nir_ior(b, one, sign);
+      nir_def *r = nir_fadd(b, t, nir_bcsel(b, nir_fge(b, rem, half), signed_one, nir_imm_floatN_t(b, 0.0, x->bit_size)));
+      d = nir_ior(b, r, sign);
    } else if (starts(name, "air.fmod."))
       /* Metal fmod(x, y) = x - y * trunc(x / y) (preserves sign of x) */
       d = nir_fsub(b, a[0], nir_fmul(b, a[1], nir_ftrunc(b, nir_fdiv(b, a[0], a[1]))));
