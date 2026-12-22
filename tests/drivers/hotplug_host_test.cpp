@@ -383,6 +383,12 @@ static void test_notify_table() {
     CHECK("null client rejected", t.register_port(nullptr, 0, &p1, rel) == kRetBadArgument);
 }
 
+static void test_frame_ticks() {
+    CHECK("144 Hz on a display that prefers 60 Hz", frame_ticks(54000000u, 144000u, 60000u) == 375000u);
+    CHECK("the firmware's mode is the preferred one", frame_ticks(54000000u, 0u, 60000u) == 900000u);
+    CHECK("60 Hz when nothing is known", frame_ticks(54000000u, 0u, 0u) == 900000u);
+}
+
 int main() {
     test_boot_display_id();
     test_boot_frame();
@@ -401,6 +407,7 @@ int main() {
     test_boot_edid_but_no_fb();
     test_modes();
     test_notify_table();
+    test_frame_ticks();
     printf("failures: %d\n", g_fail);
     return g_fail;
 }

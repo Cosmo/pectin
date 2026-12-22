@@ -292,6 +292,13 @@ inline bool needs_new_scanout(bool fb_is_firmware, uint32_t fb_w, uint32_t fb_h,
 inline constexpr uint32_t kNotifyTypes = 12u;       /* IOMobileFramebufferUserClient: types 0..11 */
 inline constexpr uint32_t kNotifyHotPlug = 0u;
 inline constexpr uint32_t kNotifyVSync = 1u;
+/* The frame time a VSync notification reports, in timer ticks. A display often runs faster than the
+ * mode its EDID prefers. */
+constexpr uint64_t frame_ticks(uint64_t timer_hz, uint32_t running_mhz, uint32_t preferred_mhz) noexcept {
+    const uint32_t mhz = running_mhz ? running_mhz : preferred_mhz ? preferred_mhz : 60000u;
+    return timer_hz * 1000ULL / mhz;
+}
+
 inline constexpr uint32_t kMaxNotifyClients = 16u;   /* bss of the kext is small (24 KiB) */
 
 /* IOReturn values used by the table (iokit/IOKit/IOReturn.h) */

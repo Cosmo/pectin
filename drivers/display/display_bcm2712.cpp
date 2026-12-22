@@ -574,8 +574,8 @@ void send_vsync(DisplayState &d, uint64_t ts_ticks, uint64_t vbl_seq) noexcept {
     uint64_t freq = 0ULL;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     if (!freq) freq = 54000000ULL;
-    uint32_t refresh_mhz = d.has_edid && d.edid_mode.refresh_mhz ? d.edid_mode.refresh_mhz : 60000u;
-    const uint64_t delta_ticks = (freq * 1000ULL) / refresh_mhz;
+    const uint64_t delta_ticks = hotplug::frame_ticks(freq, d.kms_active ? d.active_refresh_mhz : 0u,
+                                                      d.has_edid ? d.edid_mode.refresh_mhz : 0u);
     uint64_t a[6] = {
         ts_ticks & 0xffffffffULL, ts_ticks >> 32,
         delta_ticks & 0xffffffffULL, delta_ticks >> 32,
