@@ -5,6 +5,14 @@
 
 <p align="center"><b>macOS on a Raspberry Pi.</b><br>The Mac desktop you know, on a computer that fits in your hand.</p>
 
+<p align="center">
+  <a href="#getting-started">Get started</a> ·
+  <a href="#tested-boards">Tested boards</a> ·
+  <a href="#what-doesnt-work">What doesn’t work</a> ·
+  <a href="docs/">Docs</a> ·
+  <a href="https://github.com/Cam396/ProjectMalum">Project Malum</a> (sister project)
+</p>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-dark.webp">
   <img src="assets/readme/overview.webp" alt="pectin, macOS on a Raspberry Pi: Metal, dual display, Wi-Fi and Bluetooth, up to 120 fps, 40-pin GPIO header, easy to undo, open source">
