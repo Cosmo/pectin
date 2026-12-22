@@ -59,6 +59,8 @@ inline constexpr uint8_t kSmcCmdGetKeyInfo      = 9u;
 inline constexpr uint8_t kSmcResultSuccess     = 0x00u;
 inline constexpr uint8_t kSmcResultKeyNotFound = 0x84u;
 inline constexpr uint8_t kSmcResultNotWritable = 0x86u;
+/* GetKeyFromIndex past the last key. libSMC's SMCGetKeyFromIndex() reports the end of the list for this value only. */
+inline constexpr uint8_t kSmcResultIndexPastEnd = 0xb8u;
 struct SmcKeyDataVers {
     uint8_t major;
     uint8_t minor;
@@ -296,7 +298,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
         case kSmcCmdGetKeyFromIndex: {
             const KeyDef *def = find_key_by_index(in.data32, has_nvme, ft);
             if (!def) {
-                out.result = kSmcResultKeyNotFound;
+                out.result = kSmcResultIndexPastEnd;
             } else {
                 out.key = def->key;
                 out.result = kSmcResultSuccess;
