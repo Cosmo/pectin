@@ -78,8 +78,14 @@ struct batch {
    char blur[80];  /* perf: the batch's first MFWS_OP_BLUR draw (taps, sym, source, area, reach) */
    uint64_t *receipts[MAX_PARTS];       /* mfws_call: who waits for the batch's queue number */
    uint32_t nparts;
+   /* same picture: a hash of everything drawn (0: something is not covered), and the target's content generation
+    * before the batch and after its last draw */
+   uint64_t hash, gen_before, gen_after;
 };
 static struct batch g_batch;
+/* What the compositor last drew into a small image. QuartzCore renders its labels and icons again for every picture,
+ * mostly with the same result. An identical batch is dropped while nobody else has written the image. */
+static struct drawn { uint32_t handle; uint64_t hash, gen; } g_drawn[256];
 
 struct sub_slot {
    struct mf_job_pool pool;
@@ -325,6 +331,7 @@ parts_submitted(struct batch *b, uint64_t receipt)
 static void
 go_dead(const char *why)
 {
+   memset(g_drawn, 0, sizeof(g_drawn));   /* a lost job has not drawn its picture */
    /* The owners free the memory of their parts now, so the batch cannot run any more. */
    if (g_batch.nparts) {
       parts_submitted(&g_batch, MF_PART_FAILED);
@@ -2360,6 +2367,7 @@ static struct {
    bool active;
    struct mfws_surface dst;
    float color[4];
+   uint64_t gen;   /* the target's content generation before the clear */
 } g_pclear;
 static bool g_pclear_submitting;
 
@@ -2399,6 +2407,42 @@ pclear_check_draw_locked(const struct mfws_surface *dst, const struct mfws_surfa
       pclear_submit_locked();
 }
 
+static uint64_t
+hash_bytes(uint64_t h, const void *data, size_t n)
+{
+   const uint8_t *p = data;
+   while (n) {
+      uint64_t w = 0;
+      const size_t take = n < 8 ? n : 8;
+      memcpy(&w, p, take);
+      const unsigned __int128 m = (unsigned __int128)(h ^ w ^ 0x9e3779b97f4a7c15u) * 0xd6e8feb86659fd93u;
+      h = (uint64_t)m ^ (uint64_t)(m >> 64) ^ (h << 23 | h >> 41);
+      p += take;
+      n -= take;
+   }
+   return h ? h : 1;
+}
+
+/* Whether the target already shows what the closing batch draws. Otherwise notes that it will. */
+static bool
+same_picture_locked(void)
+{
+   if (!g_batch.hash || g_batch.job.load != MF_LOAD_CLEAR || g_batch.nparts || g_batch.job.failed ||
+       !g_batch.gen_before || !g_batch.gen_after || mfws_off("samepic"))
+      return false;
+   const struct mfws_surface *t = &g_batch.dst;
+   const uint32_t shape[] = { t->va, t->bo_offset, t->width, t->height, t->pitch, (uint32_t)t->fmt, t->alpha_off,
+                              t->alpha_pitch, g_batch.draws };
+   uint64_t h = hash_bytes(g_batch.hash, shape, sizeof(shape));
+   h = hash_bytes(h, g_batch.job.clear_color, sizeof(g_batch.job.clear_color));
+   struct drawn *e = &g_drawn[t->handle % (sizeof(g_drawn) / sizeof(g_drawn[0]))];
+   const bool same = e->handle == t->handle && e->hash == h && e->gen == g_batch.gen_before;
+   *e = (struct drawn){ t->handle, h, g_batch.gen_after };
+   if (mf_perf_tracing())
+      mf_perf_trace("%c%ux%u/h%u/d%u", same ? 'E' : 'e', t->width, t->height, t->handle, g_batch.draws);
+   return same;
+}
+
 static bool
 submit_batch_locked(bool wait_all)
 {
@@ -2406,6 +2450,7 @@ submit_batch_locked(bool wait_all)
        !g_pclear.active && !g_pclear_submitting && g_batch.dst.handle && !mfws_off("clearfold")) {
       g_pclear.active = true;
       g_pclear.dst = g_batch.dst;
+      g_pclear.gen = g_batch.gen_before;
       memcpy(g_pclear.color, g_batch.job.clear_color, sizeof(g_pclear.color));
       g_batch.active = false;
       g_big_cache.used_in_batch = false;
@@ -2424,7 +2469,7 @@ submit_batch_locked(bool wait_all)
       g_batch.active = false;
       const bool used_big = g_big_cache.used_in_batch;
       g_big_cache.used_in_batch = false;
-      if (g_batch.draws == 0 && g_batch.job.load != MF_LOAD_CLEAR) {
+      if ((g_batch.draws == 0 && g_batch.job.load != MF_LOAD_CLEAR) || same_picture_locked()) {
          mf_job_destroy(&g_batch.job);
       } else {
          struct mf_submit_cl sub;
@@ -2576,8 +2621,10 @@ begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const flo
    /* clearfold: a pass on the held clear's surface starts with that clear (a load becomes it,
     * a new clear replaces it); a pass on another part of its BO lets it go first */
    float held[4];
+   uint64_t held_gen = 0;
    if (g_pclear.active && same_surface(dst, &g_pclear.dst)) {
       g_pclear.active = false;
+      held_gen = g_pclear.gen;
       if (load == MF_LOAD_LOAD) {
          memcpy(held, g_pclear.color, sizeof(held));
          load = MF_LOAD_CLEAR;
@@ -2625,6 +2672,9 @@ begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const flo
    g_batch.job.render_bbox_only = (load == MF_LOAD_LOAD);
    g_batch.job.tile_cover = load == MF_LOAD_LOAD && !mfws_off("tilecover");
    g_batch.active = true;
+   g_batch.gen_before = held_gen ? held_gen : dst->gen;
+   g_batch.gen_after = 0;
+   g_batch.hash = dst->surface_id || (uint64_t)dst->width * dst->height > 256 * 1024 ? 0 : 1;
    g_batch.nforeign = 0;
    g_batch.vb_used = g_batch.param_used = 0;
    g_batch.upload_sm_used = g_batch.upload_lg_used = 0;
@@ -3751,6 +3801,33 @@ draw_locked(const struct mfws_draw *d)
    md.sc_y0 = (uint32_t)y0;
    md.sc_x1 = (uint32_t)x1;
    md.sc_y1 = (uint32_t)y1;
+   if (g_batch.hash) {
+      const uint64_t what[] = { key, wdis, (uint64_t)(uint32_t)x0 << 32 | (uint32_t)y0,
+                                (uint64_t)(uint32_t)x1 << 32 | (uint32_t)y1, nv, bl.custom };
+      uint64_t h = tiled ? 0 : hash_bytes(g_batch.hash, what, sizeof(what));
+      if (bl.custom && h)
+         h = hash_bytes(h, bl.f, sizeof(bl.f));
+      for (int t = 0; t < ntex && h; t++) {
+         const struct mfws_surface *s = &d->tex[t];
+         if (!n.used[t])
+            continue;
+         if (use_big[t] || (staged[t] ? mfws_fmt_has_plane1(n.fmt[t]) : !s->gen || !s->gpu_clean)) {
+            h = 0;
+         } else if (staged[t]) {
+            for (uint32_t y = 0; y < s->height; y++)
+               h = hash_bytes(h, (const uint8_t *)tb[t]->map + tb_off[t] + (size_t)y * tex_pitch[t],
+                              (size_t)s->width * fmt_bpp(n.fmt[t]));
+         } else {
+            const uint64_t source[] = { s->handle, s->va, s->bo_offset, s->gen };
+            h = hash_bytes(h, source, sizeof(source));
+         }
+      }
+      if (h) {
+         h = hash_bytes(h, vp, (size_t)nv * VERTEX_STRIDE);
+         h = hash_bytes(h, dp, param_need);
+      }
+      g_batch.hash = h;
+   }
    if (!mf_job_draw(&g_batch.job, &md)) {
       go_dead("draw encoding failed");
       g_batch.active = false;
@@ -3797,6 +3874,15 @@ mfws_draw(uint32_t conn, const struct mfws_draw *d)
    }
    pthread_mutex_unlock(&g_lock);
    return r;
+}
+
+void
+mfws_wrote(uint32_t handle, uint64_t gen)
+{
+   pthread_mutex_lock(&g_lock);
+   if (g_batch.active && g_batch.dst.handle == handle)
+      g_batch.gen_after = gen;
+   pthread_mutex_unlock(&g_lock);
 }
 
 void

@@ -576,6 +576,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     mach_vm_address_t _ownedBoMap;   /* never set on texture views, imports or scanout wrappers */
     PectinV3DHeap *_rvHeap;          /* retained: gets the memory back on release (WindowServer) */
     uint64_t _rvHeapBytes;           /* allocated for it, at least _allocationBytes */
+    uint32_t _rvHeapBefore;          /* the heap's memory given out before it */
 }
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -4984,7 +4985,9 @@ static BOOL rv_heap_keep_texture(PectinV3DHeap *h, PectinV3DTexture *t) {
     if (!t->_boHandle || !t->_ownedBoMap || t->_uifBoHandle || t->_csMirH) return NO;
     const struct rv_heap_mem m = { .bytes = t->_rvHeapBytes, .map = t->_ownedBoMap,
         .handle = t->_boHandle, .va = t->_gpuVa,
-        .cpu_dirty = t->_cpuDirty, .needs_cpu_sync = t->_gpuNeedsCpuSync };
+        .cpu_dirty = t->_cpuDirty, .needs_cpu_sync = t->_gpuNeedsCpuSync,
+        .width = (uint32_t)t->_width, .height = (uint32_t)t->_height, .format = (uint32_t)t->_pixelFormat,
+        .gen = t->_contentGen, .before = t->_rvHeapBefore };
     struct rv_heap_mem old;
     for (;;) {
         rv_heap_lock(&h->_lock);
@@ -4999,13 +5002,21 @@ static BOOL rv_heap_keep_texture(PectinV3DHeap *h, PectinV3DTexture *t) {
 static BOOL rv_heap_reuse(PectinV3DHeap *h, PectinV3DTexture *t) {
     struct rv_heap_mem m;
     rv_heap_lock(&h->_lock);
-    const BOOL found = rv_heap_cache_take(&h->_kept, t->_allocationBytes, &m);
-    if (found) rv_heap_cache_use(&h->_kept, m.bytes);
+    const BOOL found = rv_heap_cache_take(&h->_kept, t->_allocationBytes, (uint32_t)t->_width, (uint32_t)t->_height,
+                                          (uint32_t)t->_pixelFormat, &m);
+    if (found) {
+        rv_heap_cache_use(&h->_kept, m.bytes);
+        t->_rvHeapBefore = h->_kept.last;
+        h->_kept.last = m.handle;
+    }
     rv_heap_unlock(&h->_lock);
     if (!found) return NO;
     t->_boHandle = m.handle; t->_gpuVa = m.va; t->_rvHeapBytes = m.bytes;
     t->_ownedBoMap = m.map; t->_contents = (void *)(uintptr_t)m.map;
     t->_cpuDirty = m.cpu_dirty; t->_gpuNeedsCpuSync = m.needs_cpu_sync;
+    /* the old picture is still there */
+    if (m.width == t->_width && m.height == t->_height && m.format == t->_pixelFormat && t->_rvLevels == 1 && m.gen)
+        t->_contentGen = m.gen;
     return YES;
 }
 static id rv_heap_buffer(PectinV3DHeap *h, NSUInteger length, BOOL placed, NSUInteger off) {
@@ -12327,6 +12338,8 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
                 tex->_rvHeapBytes = in1;
                 rv_heap_lock(&heap->_lock);
                 rv_heap_cache_use(&heap->_kept, in1);
+                tex->_rvHeapBefore = heap->_kept.last;
+                heap->_kept.last = (uint32_t)out3[0];
                 rv_heap_unlock(&heap->_lock);
             }
             tex->_boHandle = (uint32_t)out3[0]; tex->_gpuVa = (uint32_t)out3[1];

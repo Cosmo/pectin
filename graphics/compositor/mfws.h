@@ -174,6 +174,7 @@ struct mfws_vertex {
 
 struct mfws_surface {
    uint32_t handle;           /* kernel BO handle on the shared connection (0 = CPU-only staging upload) */
+   uint32_t surface_id;       /* the IOSurface it belongs to (0 = none) */
    uint32_t va;               /* GPU address of BO byte 0 */
    uint32_t bo_offset;        /* byte offset within the BO (e.g. buffer-backed texture) */
    uint32_t width, height, pitch, len;
@@ -305,6 +306,8 @@ void mfws_flush(void);
 /* Hands everything drawn so far to the GPU without waiting. GPU work submitted later sees the result, as
  * the kernel runs the jobs in order. Before the CPU touches the memory, mfws_flush is still needed. */
 void mfws_submit(void);
+/* After mfws_draw or mfws_clear: the content generation that the target has now */
+void mfws_wrote(uint32_t handle, uint64_t gen);
 /* The same, but a job that draws to 'dst' stays open, for mfws_call. */
 void mfws_submit_others(const struct mfws_surface *dst);
 /* Adds the recorded draws of 'part' (mf_job_call) to the open job on 'dst', or to a new one. The part's memory

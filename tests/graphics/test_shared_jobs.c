@@ -116,6 +116,8 @@ image(const char *name, uint32_t w, uint32_t h)
 
 static struct mfws_surface target(const char *name) { return image(name, W, H); }
 
+static float at_u;   /* the column that the next pictures start at */
+
 /* the compositor draws a rectangle, with an image if there is one */
 static void
 picture(const struct mfws_surface *dst, const struct mfws_surface *tex)
@@ -125,7 +127,7 @@ picture(const struct mfws_surface *dst, const struct mfws_surface *tex)
    for (int i = 0; i < 4; i++) {
       v[i].x = i & 1 ? 40 : 8;
       v[i].y = i & 2 ? 40 : 8;
-      v[i].u0 = v[i].x;
+      v[i].u0 = at_u + v[i].x;
       v[i].v0 = v[i].y;
       v[i].r = v[i].g = v[i].b = v[i].a = 1;
    }
@@ -269,6 +271,44 @@ main(void)
 
    S = image("small", 64, 64);
    S2 = image("small 2", 64, 64);
+   const float clear[4] = { 0, 0, 0, 1 };
+
+   /* the same picture again is not drawn: same input, and nobody else wrote the image */
+   uint64_t gen = 100;
+   uint32_t texels[16 * 16];
+   memset(texels, 0x55, sizeof(texels));
+   struct mfws_surface label = image("label", 90, 28);
+   const struct mfws_surface text = { .width = 16, .height = 16, .pitch = 64, .len = sizeof(texels), .bpp = 4, .cpu = texels };
+   for (int i = 0; i < 9; i++) {
+      if (i == 3)
+         texels[40] ^= 1;      /* another text */
+      if (i == 5)
+         gen++;                /* another writer */
+      if (i == 7)
+         at_u = 1;             /* another place */
+      label.gen = gen;
+      CHECK(mfws_clear(1, &label, clear));
+      mfws_wrote(label.handle, ++gen);
+      label.gen = gen;
+      if (i & 1)
+         rect(&S2);            /* the clear waits meanwhile */
+      picture(&label, &text);
+      mfws_wrote(label.handle, ++gen);
+      picture(&A, &label);
+      mfws_flush();
+      if (i & 1)
+         expect(&at, &S2, 1);
+      if (i == 0 || i == 3 || i == 5 || i == 7)
+         expect(&at, &label, 1);
+      expect(&at, &A, 1);
+      settled(at);
+   }
+   at_u = 0;
+   /* not without knowing its generation */
+   CHECK(mfws_clear(1, &label, clear));
+   picture(&label, &text);
+   mfws_flush();
+   expect(&at, &label, 1);
 
    /* more small jobs than there are slots */
    for (int i = 0; i < 60; i++)
@@ -373,6 +413,6 @@ main(void)
    mfws_flush();
    CHECK(mfrp_finish(&ticket));
    settled(++at);
-   printf("PASS shared jobs: order, waits, full jobs, display copy, texture copies and failures (%u jobs)\n", njobs);
+   printf("PASS shared jobs: order, waits, repeated pictures, full jobs, display copy, texture copies and failures (%u jobs)\n", njobs);
    return 0;
 }
