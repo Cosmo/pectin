@@ -361,7 +361,7 @@ static void receipts() {
 
 static void awaited_swaps() {
     pectin::display::AwaitedSwaps swaps{};
-    bool swapped = true;
+    uint32_t swapped = 1;
     assert(!swaps.open(0) && !swaps.defer(7) && !swaps.close(1, swapped));
     // Two parts of one update: the swap shows the second.
     const auto first = swaps.open(7), second = swaps.open(7);
@@ -377,10 +377,64 @@ static void awaited_swaps() {
     uint32_t tickets[swaps.limit];
     for (auto &ticket : tickets) assert((ticket = swaps.open(5)));
     assert(!swaps.open(5) && swaps.defer(5));
-    for (auto ticket : tickets) assert(swaps.close(ticket, swapped) && swapped == (ticket == tickets[swaps.limit - 1]));
+    for (auto ticket : tickets) assert(swaps.close(ticket, swapped) && !!swapped == (ticket == tickets[swaps.limit - 1]));
     swaps.issued = UINT32_MAX;
     assert(swaps.open(5) == 1);
+
+    // Each display's swap is remembered, and carried out for that display only.
+    pectin::display::AwaitedSwaps two{};
+    const auto one = two.open(3), other = two.open(4), mirrored = two.open(5);
+    assert(!two.displays(3) && two.defer(3) && two.defer(4, 1) && two.defer(5) && two.defer(5, 1));
+    assert(two.displays(3) == 1 && two.displays(4) == 2 && two.displays(5) == 3 && !two.displays(9));
+    const auto newer = two.open(3);
+    assert(two.displays(3) == 1 && !two.waiting(newer));   // the oldest picture is drawn first
+    assert(two.close(one, swapped) && swapped == 1 && !two.displays(3));
+    assert(two.close(other, swapped) && swapped == 2);
+    assert(two.close(mirrored, swapped) && swapped == 3);
+    assert(two.close(newer, swapped) && !swapped);
 }
+
+static void surface_displays() {
+    using pectin::display::SurfaceDisplays;
+    constexpr auto unknown = SurfaceDisplays::unknown;
+    SurfaceDisplays known{};
+    known.swapped(0, 0);
+    assert(known.find(0) == unknown && known.find(7) == unknown);
+    // Certain after a few swaps to one display.
+    for (uint32_t i = 1; i <= 5; ++i) {
+        known.swapped(7, 0);
+        known.swapped(8, 1);
+        assert(known.find(7) == (i < known.certain ? unknown : 0) && known.find(8) == (i < known.certain ? unknown : 1));
+    }
+    // It moves to the other display.
+    known.swapped(7, 1);
+    assert(known.find(7) == unknown);
+    known.swapped(7, 1);
+    known.swapped(7, 1);
+    assert(known.find(7) == 1 && known.find(8) == 1);
+    // Mirrored: on both displays in turn, never certain.
+    for (uint32_t i = 0; i < 20; ++i) {
+        known.swapped(9, i % 2);
+        assert(known.find(9) == unknown);
+    }
+    // More surfaces than room: the ones in use stay.
+    for (uint32_t i = 0; i < 100; ++i) {
+        known.swapped(100 + i, 0);
+        known.swapped(7, 1);
+        assert(known.find(7) == 1);
+    }
+    assert(known.find(8) == unknown);
+    // The clock wraps around.
+    const uint32_t shift = UINT32_MAX - 1 - known.clock;
+    for (auto &s : known.surfaces) s.use += shift;
+    known.clock += shift;
+    for (uint32_t i = 0; i < 40; ++i) {
+        known.swapped(300 + i, 0);
+        known.swapped(7, 1);
+        assert(known.find(7) == 1);
+    }
+}
+
 
 static void conversion_history() {
     pectin::display::ConversionHistory history{};
@@ -541,6 +595,7 @@ int main() {
     conversion_history();
     receipts();
     awaited_swaps();
+    surface_displays();
     compositing();
     alignas(8) uint32_t framebuffer[16]{};
     const Canvas target{reinterpret_cast<uint8_t *>(framebuffer), 5, 2, 32};

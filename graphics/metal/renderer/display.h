@@ -7,6 +7,7 @@ typedef struct {
 } PectinDisplayMode;
 
 typedef struct {
+    unsigned index;  // 0 or 1
     PectinDisplayMode mode;
     uint8_t *cpu[2];
     uint32_t handle, gpuVa;
@@ -14,10 +15,11 @@ typedef struct {
     double nextCheck;
 } PectinDisplay;
 
-static inline bool pectin_display_mode(mach_port_t connection, PectinDisplayMode *mode) {
+static inline bool pectin_display_mode(mach_port_t connection, unsigned index, PectinDisplayMode *mode) {
+    const uint64_t which = index;
     uint64_t info[5] = {0};
     uint32_t count = 5;
-    if (IOConnectCallScalarMethod(connection, PECTIN_FRAMEBUFFER_INFO, NULL, 0,
+    if (IOConnectCallScalarMethod(connection, PECTIN_FRAMEBUFFER_INFO, &which, 1,
                                   info, &count) != KERN_SUCCESS || count != 5) return false;
     for (unsigned i = 1; i < 5; ++i)
         if (!info[i] || info[i] > UINT32_MAX) return false;
@@ -39,10 +41,11 @@ static inline bool pectin_same_mode(PectinDisplayMode a, PectinDisplayMode b) {
 //
 // The display can change between the metadata query and a CPU or GPU map.
 // Publish only mappings bracketed by matching snapshots.
-static inline uint8_t *pectin_map_plane(mach_port_t connection, unsigned plane, PectinDisplayMode mode) {
+static inline uint8_t *pectin_map_plane(mach_port_t connection, unsigned index, unsigned plane,
+                                        PectinDisplayMode mode) {
     mach_vm_address_t address = 0;
     mach_vm_size_t size = 0;
-    const int status = IOConnectMapMemory64(connection, plane ? PECTIN_FB_BACK : PECTIN_FB_PRIMARY,
+    const int status = IOConnectMapMemory64(connection, PECTIN_FB_PRIMARY + 2 * index + plane,
                                              mach_task_self(), &address, &size, kIOMapAnywhere);
     uint8_t *cpu = (uint8_t *)(uintptr_t)address;
     return status == KERN_SUCCESS && size >= (uint64_t)mode.pitch * mode.height ? cpu : NULL;
@@ -50,10 +53,10 @@ static inline uint8_t *pectin_map_plane(mach_port_t connection, unsigned plane, 
 
 static inline void pectin_display_back(PectinDisplay *display, mach_port_t connection) {
     if (display->cpu[1] || !display->cpu[0]) return;
-    uint8_t *back = pectin_map_plane(connection, 1, display->mode);
+    uint8_t *back = pectin_map_plane(connection, display->index, 1, display->mode);
     if (!back) return;
     PectinDisplayMode observed;
-    if (pectin_display_mode(connection, &observed) && pectin_same_mode(observed, display->mode))
+    if (pectin_display_mode(connection, display->index, &observed) && pectin_same_mode(observed, display->mode))
         display->cpu[1] = back;
 }
 
@@ -61,18 +64,19 @@ typedef enum { PectinDisplayRetry, PectinDisplayCurrent, PectinDisplayReplaced }
 
 static inline PectinDisplayChange pectin_refresh_display(PectinDisplay *display, mach_port_t connection) {
     PectinDisplayMode next, observed;
-    if (!pectin_display_mode(connection, &next)) return PectinDisplayRetry;
+    if (!pectin_display_mode(connection, display->index, &next)) return PectinDisplayRetry;
     if (display->cpu[0] && pectin_same_mode(display->mode, next)) return PectinDisplayCurrent;
-    uint8_t *cpu = pectin_map_plane(connection, 0, next);
+    uint8_t *cpu = pectin_map_plane(connection, display->index, 0, next);
     if (!cpu) return PectinDisplayRetry;
 
+    const uint64_t which = display->index;
     uint64_t gpu[3] = {0};
     uint32_t count = 3;
-    const bool mapped = IOConnectCallScalarMethod(connection, PECTIN_FRAMEBUFFER_VA, NULL, 0,
+    const bool mapped = IOConnectCallScalarMethod(connection, PECTIN_FRAMEBUFFER_VA, &which, 1,
                                                   gpu, &count) == KERN_SUCCESS && count == 3 &&
                         gpu[0] && gpu[0] <= UINT32_MAX && gpu[1] && gpu[1] <= UINT32_MAX &&
                         gpu[2] >= (uint64_t)next.pitch * next.height;
-    if (!pectin_display_mode(connection, &observed) || !pectin_same_mode(observed, next))
+    if (!pectin_display_mode(connection, display->index, &observed) || !pectin_same_mode(observed, next))
         return PectinDisplayRetry;
 
     display->cpu[0] = cpu;

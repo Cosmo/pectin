@@ -77,7 +77,7 @@ IOReturn svc_updateReport(IOService *, void *list, uint32_t action, void *result
                           void *destination) noexcept {
     auto *r = __atomic_load_n(&g_swap_reporter, __ATOMIC_ACQUIRE);
     if (!r) return kIOReturnUnsupported;
-    const auto stats = display::primary_scanout_stats();
+    const auto stats = display::scanout_stats(0u);
     kpi_IOSimpleReporter_setValue(r, kSwapChannelId, static_cast<int64_t>(stats.confirmed));
     return kpi_IOReporter_updateReport(r, list, action, result, destination);
 }
@@ -220,10 +220,10 @@ IOReturn uc_clientClose(void *self) noexcept {
 IOReturn uc_clientMemoryForType(void *self, uint32_t type, IOOptionBits *options,
                                 IOMemoryDescriptor **memory) noexcept {
     if (!memory || !v3d::is_online()) return kIOReturnBadArgument;
-    IOMemoryDescriptor *md =
-        (type == PECTIN_FB_PRIMARY) ? display::retain_fb_memory()
-        : (type == PECTIN_FB_BACK) ? display::retain_scanout_memory(1u)
-                            : v3d::retain_bo_memory(type, uc_owner(self));
+    const bool screen = type >= PECTIN_FB_PRIMARY && type <= PECTIN_FB_SECOND_BACK;
+    const uint32_t which = type - PECTIN_FB_PRIMARY;   /* display * 2 + buffer */
+    IOMemoryDescriptor *md = screen ? display::retain_scanout_memory(which & 1u, which >> 1)
+                                    : v3d::retain_bo_memory(type, uc_owner(self));
     if (!md) return kIOReturnNotFound;
     *memory = md;
     /* kIOMapCopybackCache (0x300) maps V3D BOs as Normal Cacheable WB RAM (SIMD memcpy-safe + fast CPU writes,
@@ -231,11 +231,14 @@ IOReturn uc_clientMemoryForType(void *self, uint32_t type, IOOptionBits *options
      * scanout buffer (0xFB01, RAM the display reads directly) is mapped write-combined (kIOMapWriteCombineCache)
      * so CPU-written frames reach memory without cache maintenance. */
     if (options) {
-        *options = (type == PECTIN_FB_PRIMARY) ? (display::fb_is_dram() ? 0x00000400u : 0u)
-                 : (type == PECTIN_FB_BACK) ? 0x00000400u
-                                     : 0x00000300u;
+        *options = !screen ? 0x00000300u : (which & 1u) || display::fb_is_dram(which >> 1) ? 0x00000400u : 0u;
     }
     return kIOReturnSuccess;
+}
+
+/* Optional first input of the framebuffer queries. */
+uint32_t requested_display(const IOExternalMethodArguments &args) noexcept {
+    return args.scalarInput && args.scalarInputCount && args.scalarInput[0] == 1u ? 1u : 0u;
 }
 
 IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
@@ -301,11 +304,11 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 return v3d::import_iosurface(static_cast<uint32_t>(args->scalarInput[0]), task,
                                              uc_owner(self), buffer);
             });
-        case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size */
+        case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO([display]) -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size */
             if (!args->scalarOutput || args->scalarOutputCount < 5u) return kIOReturnBadArgument;
             display::FramebufferDesc fb{};
             /* not the physical address: a generation that changes when the framebuffer is replaced */
-            args->scalarOutput[0] = display::fb_snapshot(fb);
+            args->scalarOutput[0] = display::fb_snapshot(fb, requested_display(*args));
             args->scalarOutput[1] = fb.width;
             args->scalarOutput[2] = fb.height;
             args->scalarOutput[3] = fb.stride;
@@ -314,10 +317,11 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             return kIOReturnSuccess;
         }
         case PECTIN_FRAMEBUFFER_VA:
-            return publish_buffer(*args, kIOReturnNotFound, [](auto &buffer) {
+            return publish_buffer(*args, kIOReturnNotFound, [&](auto &buffer) {
+                const uint32_t which = requested_display(*args);
                 display::FramebufferDesc fb{};
-                (void)display::fb_snapshot(fb);
-                return v3d::get_or_map_fb_gpu_va(fb.phys_addr, fb.size, buffer);
+                (void)display::fb_snapshot(fb, which);
+                return v3d::map_screen_buffer(which, 0u, fb.phys_addr, fb.size, buffer);
             });
         case PECTIN_WAIT_SEQNO:     /* WAIT_SEQNO: scalarIn[0] = seqno, [1] = timeout_us (0 = poll) */
         case PECTIN_QUERY_QUEUE: {   /* QUERY_QUEUE */
@@ -369,8 +373,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             v3d::BoCreateResult res{};
             display::FramebufferDesc fb{};
             (void)display::fb_snapshot(fb);
-            const bool mapped = (buf.index == 0u) ? v3d::get_or_map_fb_gpu_va(fb.phys_addr, fb.size, res)
-                                                  : v3d::get_or_map_scanout_gpu_va(buf.phys, buf.size, res);
+            const bool mapped = (buf.index == 0u) ? v3d::map_screen_buffer(0u, 0u, fb.phys_addr, fb.size, res)
+                                                  : v3d::map_screen_buffer(0u, 1u, buf.phys, buf.size, res);
             if (!mapped) return kIOReturnNoMemory;
             args->scalarOutput[0] = buf.index;
             args->scalarOutput[1] = res.gpu_va;
@@ -436,23 +440,25 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                                                   static_cast<uint32_t>(input[1]), static_cast<uint32_t>(input[2]))
                 ? kIOReturnSuccess : kIOReturnBadArgument;
         }
-        case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch) -> index, gpu va, size, handle
-                     *                 (1, surface, index[, seqno]): drawn, or being drawn by that job.
-                     *                 (2, surface, index): given up. Bit 8 requests a full redraw after history loss.
+        case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch, display) -> index, gpu va, size, handle
+                     *                 (1, surface, index[, seqno, display]): drawn, or being drawn by that job.
+                     *                 (2, surface, index, 0, display): given up. Bit 8 requests a full redraw after history loss.
                      *                 (3, surface, 0): has a new picture that its next swap must copy.
                      *                 (4, surface, 0) -> ticket: its picture is drawn later, a swap has to wait.
                      *                 (5, surface, ticket): drawn or given up. Carries out a swap that waited.
-                     *                 (6, surface, ticket) -> whether its swap waits. */
+                     *                 (6, surface, ticket) -> whether its swap waits.
+                     *                 (7, surface, 0) -> the display that its next picture can be drawn to, 2: none. */
             if (!args->scalarInput || args->scalarInputCount < 3u) return kIOReturnBadArgument;
             const auto *in = args->scalarInput;
-            for (uint32_t i = 0; i < args->scalarInputCount && i < 5u; ++i) {
+            for (uint32_t i = 0; i < args->scalarInputCount && i < 6u; ++i) {
                 if (in[i] > 0xffffffffu) return kIOReturnBadArgument;
             }
             const auto task = client_task(self);
             const auto owner = uc_owner(self);
             const auto sid = static_cast<uint32_t>(in[1]);
             if (in[0] == 1u || in[0] == 2u) {
-                return display::direct_finish(task, owner, sid, static_cast<uint32_t>(in[2]), in[0] == 1u,
+                return display::direct_finish(task, owner, args->scalarInputCount > 4u ? static_cast<uint32_t>(in[4]) : 0u, sid,
+                                              static_cast<uint32_t>(in[2]), in[0] == 1u,
                                               args->scalarInputCount > 3u ? in[3] : 0ULL)
                     ? kIOReturnSuccess : kIOReturnUnsupported;
             }
@@ -480,24 +486,31 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 return display::awaited_close(task, owner, sid, static_cast<uint32_t>(in[2]), swap) ? swap
                                                                                                  : kIOReturnNotFound;
             }
+            if (in[0] == 7u) {
+                if (!args->scalarOutput || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+                args->scalarOutput[0] = display::direct_display(task, owner, sid);
+                args->scalarOutputCount = 1u;
+                return kIOReturnSuccess;
+            }
             if (in[0] != 0u || args->scalarInputCount < 5u || !args->scalarOutput || args->scalarOutputCount < 4u) {
                 return kIOReturnBadArgument;
             }
             display::ScanoutBuffer buf;
             mem_zero(&buf, sizeof(buf));
             bool lost = false;
-            const auto r = display::direct_acquire(task, owner, sid, static_cast<uint32_t>(in[2]),
+            const uint32_t which = args->scalarInputCount > 5u ? static_cast<uint32_t>(in[5]) : 0u;
+            const auto r = display::direct_acquire(task, owner, which, sid, static_cast<uint32_t>(in[2]),
                                                    static_cast<uint32_t>(in[3]), static_cast<uint32_t>(in[4]), buf, lost);
             if (r == display::ScanoutResult::kBusy) return kIOReturnBusy;
             if (r != display::ScanoutResult::kOk) return kIOReturnUnsupported;
             v3d::BoCreateResult res{};
             display::FramebufferDesc fb{};
-            (void)display::fb_snapshot(fb);
+            (void)display::fb_snapshot(fb, which);
             const bool mapped = (buf.index == 0u)
-                ? (fb.phys_addr == buf.phys && v3d::get_or_map_fb_gpu_va(fb.phys_addr, fb.size, res))
-                : v3d::get_or_map_scanout_gpu_va(buf.phys, buf.size, res);
+                ? (fb.phys_addr == buf.phys && v3d::map_screen_buffer(which, 0u, fb.phys_addr, fb.size, res))
+                : v3d::map_screen_buffer(which, 1u, buf.phys, buf.size, res);
             if (!mapped) {
-                (void)display::direct_finish(task, owner, sid, buf.index, false, 0ULL);
+                (void)display::direct_finish(task, owner, which, sid, buf.index, false, 0ULL);
                 return kIOReturnNoMemory;
             }
             args->scalarOutput[0] = buf.index | (lost ? 0x100u : 0u);
@@ -732,8 +745,9 @@ void update_perf_stats() noexcept {
     const uint64_t ren_pct = pct(d_cl + d_csd);
     const uint64_t til_pct = pct(d_cl + d_tfu);
 
-    const auto display_stats = display::primary_scanout_stats();
-    OSDictionary *dict = kpi_OSDictionary_withCapacity(36u);
+    const auto display_stats = display::scanout_stats(0u);
+    const auto second_stats = display::scanout_stats(1u);
+    OSDictionary *dict = kpi_OSDictionary_withCapacity(44u);
     if (!dict) return;
     auto put_u64 = [dict](const char *key, uint64_t val) noexcept {
         if (OSObject *n = kpi_OSNumber_withNumber(val, 64u)) {
@@ -754,6 +768,10 @@ void update_perf_stats() noexcept {
     put_u64("PectinPrimaryFlipsArmed", display_stats.armed);
     put_u64("PectinPrimaryFlipsConfirmed", display_stats.confirmed);
     put_u64("PectinPrimaryFlipsUncertain", display_stats.uncertain);
+    put_u64("PectinSecondFlipsArmed", second_stats.armed);
+    put_u64("PectinSecondFlipsConfirmed", second_stats.confirmed);
+    put_u64("PectinSecondCopiesStarted", second_stats.presentation.copies);
+    put_u64("PectinSecondPresentationFailures", second_stats.presentation.failures);
     const auto &p = display_stats.presentation;
     put_u64("PectinPrimaryCopiesRejected", p.rejected);
     put_u64("PectinPrimaryCopiesStarted", p.copies);
