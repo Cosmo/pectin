@@ -26,6 +26,7 @@
 #define BIG_CACHE_MAX (64u << 20)   /* persistent cached BO for >10 MiB CPU textures (4K wallpaper / SAT) */
 #define MAX_UPLOADS 32
 #define VERTEX_STRIDE 40u           /* pos2 + uv4 + colour4 floats */
+#define MAX_PARTS 12                /* recorded passes per batch (mfws_call) */
 #define MAX_FOREIGN 40              /* textures + target per batch (job limit is 64 BOs) */
 #define MAX_PIPES 1024
 #define NSUB 24                     /* submission slots: jobs the GPU may be behind before the CPU waits.
@@ -58,7 +59,7 @@ struct upload_ent {
    uint32_t off, dst_pitch, alpha_off, alpha_dst_pitch;
 };
 
-static struct {
+struct batch {
    bool active;
    struct mfws_surface dst;
    struct mf_bo dst_bo;
@@ -75,7 +76,10 @@ static struct {
    uint32_t draws;
    uint32_t ops;   /* perf: bit MFWS_OP_* of each kind of draw in the batch */
    char blur[80];  /* perf: the batch's first MFWS_OP_BLUR draw (taps, sym, source, area, reach) */
-} g_batch;
+   uint64_t *receipts[MAX_PARTS];       /* mfws_call: who waits for the batch's queue number */
+   uint32_t nparts;
+};
+static struct batch g_batch;
 
 struct sub_slot {
    struct mf_job_pool pool;
@@ -311,8 +315,21 @@ mfws_off(const char *word)
 }
 
 static void
+parts_submitted(struct batch *b, uint64_t receipt)
+{
+   for (uint32_t i = 0; i < b->nparts; i++)
+      __atomic_store_n(b->receipts[i], receipt, __ATOMIC_RELEASE);
+   b->nparts = 0;
+}
+
+static void
 go_dead(const char *why)
 {
+   /* The owners free the memory of their parts now, so the batch cannot run any more. */
+   if (g_batch.nparts) {
+      parts_submitted(&g_batch, MF_PART_FAILED);
+      g_batch.active = false;
+   }
    g_stats.failures++;
    if (g_stats.failures >= 4) {
       g_dead = true;
@@ -2429,6 +2446,7 @@ submit_batch_locked(bool wait_all)
             mf_job_destroy(&g_batch.job);
             if (has_async_v2()) {
                struct mf_iokit *kio = (struct mf_iokit *)g_dev.backend;
+               const uint32_t nparts = g_batch.nparts;
                /* Keep GPU-only producers pending until slot reuse or flush. */
                for (int k = 0; k < NSUB; k++) {
                   const int idx = (g_cur_slot + k) % NSUB;
@@ -2436,7 +2454,7 @@ submit_batch_locked(bool wait_all)
                   if (slot->pending && mf_render_needs_wait(&sub, &slot->dst_bo, slot->need_post_sync))
                      wait_slot_locked(idx);
                }
-               if (!g_dead) {
+               if (!g_dead && g_batch.nparts == nparts) {   /* a failed wait gives the parts back */
                   uint64_t t0 = now_us();
                   bool need_post = false;
                   uint64_t seq = mf_iokit_submit_cl_async(kio, &sub, &need_post);
@@ -2450,6 +2468,7 @@ submit_batch_locked(bool wait_all)
                               g_batch.draws, g_batch.dst.width, g_batch.dst.height);
                      go_dead(why);
                   } else {
+                     parts_submitted(&g_batch, seq);
                      synced_record_locked();
                      if (!g_batch.job.copy_only)
                         mf_iokit_note_write(g_batch.dst_bo.handle, seq);
@@ -2502,6 +2521,7 @@ submit_batch_locked(bool wait_all)
                            g_batch.draws, g_batch.dst.width, g_batch.dst.height);
                   go_dead(why);
                } else {
+                  parts_submitted(&g_batch, MF_PART_DONE);
                   synced_record_locked();
                }
             }
@@ -4101,12 +4121,9 @@ mfws_flush(void)
                         mf_perf_now_ns() - t0, had_work);
 }
 
-void
-mfws_submit(void)
+static void
+submit_locked(void)
 {
-   if (!g_inited)
-      return;
-   pthread_mutex_lock(&g_lock);
    if (!has_async_v2()) {
       flush_locked();
    } else {
@@ -4115,7 +4132,58 @@ mfws_submit(void)
       submit_batch_locked(false);
       g_pclear_submitting = false;
    }
+}
+
+void
+mfws_submit(void)
+{
+   if (!g_inited)
+      return;
+   pthread_mutex_lock(&g_lock);
+   submit_locked();
    pthread_mutex_unlock(&g_lock);
+}
+
+void
+mfws_submit_others(const struct mfws_surface *dst)
+{
+   if (!g_inited)
+      return;
+   pthread_mutex_lock(&g_lock);
+   if (g_pclear.active || !g_batch.active || !same_surface(&g_batch.dst, dst))
+      submit_locked();
+   pthread_mutex_unlock(&g_lock);
+}
+
+static int
+call_locked(const struct mfws_surface *dst, struct mf_job *part, uint64_t *receipt)
+{
+   if (!g_inited || g_dead)
+      return 0;
+   if (g_pclear.active || !g_batch.active || !same_surface(&g_batch.dst, dst) || g_batch.nparts == MAX_PARTS ||
+       !mf_job_call(&g_batch.job, part)) {
+      submit_locked();
+      if (g_dead || !begin_locked(dst, MF_LOAD_LOAD, NULL))
+         return 0;
+      if (!mf_job_call(&g_batch.job, part)) {
+         g_batch.active = false;
+         mf_job_destroy(&g_batch.job);
+         return 0;
+      }
+   }
+   g_batch.receipts[g_batch.nparts++] = receipt;
+   g_batch.draws += part->draw_count;
+   g_batch.ops |= 1u << 30;
+   return 1;
+}
+
+int
+mfws_call(const struct mfws_surface *dst, struct mf_job *part, uint64_t *receipt)
+{
+   pthread_mutex_lock(&g_lock);
+   const int r = call_locked(dst, part, receipt);
+   pthread_mutex_unlock(&g_lock);
+   return r;
 }
 
 /* Switch word in pectin_off: "clearkeep" makes this an ordinary mfws_flush again. */
