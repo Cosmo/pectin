@@ -8,6 +8,7 @@
  */
 
 #include "display_bcm2712.hpp"
+#include "addon_slot.h"
 #include "software_frame.hpp"
 #include "swap.hpp"
 #include "cursor.hpp"
@@ -394,7 +395,7 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
 
 /* Runs at boot and again after every hot-plug framebuffer change (the HVS6 is mapped and the
  * cursor buffer allocated only once). */
-void hvs_cursor_init(DisplayState &d) noexcept {
+[[gnu::cold, clang::minsize]] void hvs_cursor_init(DisplayState &d) noexcept {
     if (d.blocked()) return;
     if (d.hvs_cursor_ready || d.fb.phys_addr == 0ULL || d.fb.width == 0u || d.fb.height == 0u) return;
     if (!g_hvs.valid() && !g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) return;
@@ -987,7 +988,7 @@ void before_secondary_mode() noexcept {
  * framebuffer (supporting up to 4K 3840x2160 / 4096x2160 without VideoCore's 16 MiB FB cap),
  * reprograms PHY/PLL/SCDC/PV/HVS6 directly, re-arms the hardware cursor & two-buffer scanout,
  * and bumps fb_phys_gen so WindowServer seamlessly re-maps the new scanout geometry. */
-bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
+[[gnu::cold, clang::minsize]] bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
                     ModeChange change = ModeChange::Runtime, const mbox::EdidMode *incoming = nullptr,
                     const hdmi_kms::ModeSetResult *completed = nullptr) noexcept {
     const bool is_boot = change == ModeChange::Boot || change == ModeChange::AdoptStage1;
@@ -1674,6 +1675,8 @@ static void submit_cursor(MfbUcState &client, const cursor::Update &update) noex
     if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
 }
 
+static uint64_t g_desktop_swap = 0u; // addon_scanout::swap, for the primary output
+
 // macOS keeps the desktop's size for underscan and leaves the scaling to the display.
 static void place_desktop(DisplayState &d, scanout::Rect area) noexcept {
     if (!d.fb_lock) return;
@@ -1716,7 +1719,13 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
                 if ((updates & ~disabled & (1u << layer)) && sids[layer]) return kIOReturnUnsupported;
             }
         }
-        if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) place_desktop(d, scanout::destination(in, 0u));
+        if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) {
+            if (!d.secondary) {
+                const uint64_t count = (__atomic_load_n(&g_desktop_swap, __ATOMIC_RELAXED) >> 32) + 1u;
+                __atomic_store_n(&g_desktop_swap, count << 32 | sids[0], __ATOMIC_RELEASE);
+            }
+            place_desktop(d, scanout::destination(in, 0u));
+        }
         // Commit the hardware cursor plane before any blocking desktop VBlank/GPU wait
         // so cursor movement stays immediate even when a desktop frame waits for scanout.
         if (updates & cursor::mask) submit_cursor(*st, cursor::Update::read(in));
@@ -3206,6 +3215,53 @@ void scanout_release(uintptr_t owner) noexcept {
     scanout_release_for_display(g_primary, owner);
 }
 
+[[clang::minsize]] bool addon_view(addon_scanout &out) noexcept {
+    auto &d = g_primary;
+    if (!d.fb.phys_addr || !d.fb_lock) return false;
+    kpi_IOLockLock(d.fb_lock);
+    const bool native = !d.scan_layout.width;
+    out.phys = d.scan_address && !d.scan_broken ? d.scan_address : d.fb.phys_addr;
+    out.width = native ? d.fb.width : d.scan_layout.width;
+    out.height = native ? d.fb.height : d.scan_layout.height;
+    out.pitch = native ? d.fb.stride : d.scan_layout.pitch;
+    out.flip = d.scan_arm_frcnt;
+    const auto &c = d.pointer.rect;
+    const bool shown = d.hvs_cursor_ready && d.cursor_memory.valid() && c.width > 0 && c.height > 0;
+    out.cursor = shown ? d.cursor_memory.phys + d.cursor_storage.current * cursor::bank_bytes : 0u;
+    out.cursor_x = c.x;
+    out.cursor_y = c.y;
+    out.cursor_w = uint32_t(c.width);
+    out.cursor_h = uint32_t(c.height);
+    out.cursor_pitch = cursor::row_bytes(uint32_t(c.width));
+    out.swap = __atomic_load_n(&g_desktop_swap, __ATOMIC_ACQUIRE);
+    kpi_IOLockUnlock(d.fb_lock);
+    return true;
+}
+
+[[clang::minsize]] ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept {
+    auto &d = g_primary;
+    if (__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u) return ScanoutResult::kUnavailable;
+    // scanout_setup() gives up on two buffers for good when the output is not running.
+    if (dual_swaps_active() || !d.hvs_cursor_ready || !scanout_setup(d)) return ScanoutResult::kBusy;
+    auto result = ScanoutResult::kBusy;
+    kpi_IOLockLock(d.fb_lock);
+    if (d.hvs_cursor_ready && !d.blocked() && !d.scan_broken && d.scan1.valid() && scanout_capacity(d) &&
+        (d.scan_owner == 0u || d.scan_owner == owner)) {
+        d.scan_owner = owner;
+        result = ScanoutResult::kBadState;
+        if (scanout_latched_locked(d)) {
+            out.flip = d.scan_front ^ 1u;
+            out.phys = scan_phys(d, out.flip);
+            out.width = d.fb.width;
+            out.height = d.fb.height;
+            out.pitch = d.fb.stride;
+            result = ScanoutResult::kOk;
+        }
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+    return result;
+}
+
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display) noexcept {
     if (index == 0u) return retain_fb_memory(display);
     auto &d = display ? g_secondary : g_primary;
@@ -4081,7 +4137,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     return true;
 }
 
-void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t interval) noexcept {
+[[gnu::cold, clang::minsize]] void poll_dual_connector(DisplayState &d, hotplug::Monitor &monitor, uint32_t interval) noexcept {
     DisplayChange admission(d);
     if (!admission.owned || d.blocked()) return;
     uint8_t head[32];
