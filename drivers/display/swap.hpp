@@ -142,42 +142,76 @@ struct SwapReceipts {
 // closes the picture's ticket.
 struct AwaitedSwaps {
     static constexpr uint32_t limit = 8;
-    struct { uint32_t ticket, surface; bool swapped; } pictures[limit];
+    struct { uint32_t ticket, surface, displays; } pictures[limit];   // displays: one bit for each that swapped
     uint32_t count, issued;
 
     // 0: no room, the driver has to draw before WindowServer can go on.
     uint32_t open(uint32_t surface) noexcept {
         if (!surface || count == limit) return 0;
         if (++issued == 0) issued = 1;
-        pictures[count++] = {issued, surface, false};
+        pictures[count++] = {issued, surface, 0};
         return issued;
     }
 
     // A swap shows the newest picture of its surface.
-    bool defer(uint32_t surface) noexcept {
+    bool defer(uint32_t surface, uint32_t display = 0) noexcept {
         for (uint32_t i = count; i-- > 0;) {
             if (pictures[i].surface != surface) continue;
-            pictures[i].swapped = true;
+            pictures[i].displays |= 1u << display;
             return true;
         }
         return false;
+    }
+
+    // The displays whose swap waits for the oldest picture of a surface, which is drawn next.
+    uint32_t displays(uint32_t surface) const noexcept {
+        for (uint32_t i = 0; i < count; ++i)
+            if (pictures[i].surface == surface) return pictures[i].displays;
+        return 0;
     }
 
     bool waiting(uint32_t ticket) const noexcept {
         for (uint32_t i = 0; i < count; ++i)
-            if (pictures[i].ticket == ticket) return pictures[i].swapped;
+            if (pictures[i].ticket == ticket) return pictures[i].displays != 0;
         return false;
     }
 
-    // The picture is in place, or will never be. Was its swap waiting?
-    bool close(uint32_t ticket, bool &swapped) noexcept {
+    // The picture is in place, or will never be. Which displays wait for it?
+    bool close(uint32_t ticket, uint32_t &displays) noexcept {
         for (uint32_t i = 0; i < count; ++i) {
             if (pictures[i].ticket != ticket) continue;
-            swapped = pictures[i].swapped;
+            displays = pictures[i].displays;
             for (--count; i < count; ++i) pictures[i] = pictures[i + 1];
             return true;
         }
         return false;
+    }
+};
+
+// WindowServer gives each display its own surfaces and uses them again. The
+// last swaps of a surface therefore tell where its next picture goes, before
+// the swap has come. A mirrored surface alternates and stays unknown.
+struct SurfaceDisplays {
+    static constexpr uint32_t limit = 16, certain = 3, unknown = ~0u;
+    struct { uint32_t surface, display, swaps, use; } surfaces[limit];
+    uint32_t clock;
+
+    void swapped(uint32_t surface, uint32_t display) noexcept {
+        if (!surface) return;
+        auto *slot = &surfaces[0];
+        for (auto &s : surfaces) {
+            if (s.surface == surface) { slot = &s; break; }
+            if (clock - s.use > clock - slot->use) slot = &s;
+        }
+        if (slot->surface != surface || slot->display != display) *slot = {surface, display, 0, 0};
+        if (slot->swaps < certain) ++slot->swaps;
+        slot->use = ++clock;
+    }
+
+    uint32_t find(uint32_t surface) const noexcept {
+        for (const auto &s : surfaces)
+            if (surface && s.surface == surface) return s.swaps == certain ? s.display : unknown;
+        return unknown;
     }
 };
 

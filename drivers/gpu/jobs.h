@@ -31,6 +31,8 @@ enum PectinV3DMethod {
 enum PectinDisplayMemory {
     PECTIN_FB_PRIMARY = 0xFB00,
     PECTIN_FB_BACK = 0xFB01,
+    PECTIN_FB_SECOND = 0xFB02,        // the same two buffers of the second display
+    PECTIN_FB_SECOND_BACK = 0xFB03,
 };
 
 // Optional third WAIT_SEQNO input. Only the submitting client can cancel

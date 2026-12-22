@@ -1225,6 +1225,7 @@ static struct {
     PectinRenderer hwCtx;
 } gDev;
 static PectinDisplay gDisplay;
+static PectinDisplay gSecondDisplay = {.index = 1};   /* only drawn to directly, see rv_direct_target */
 
 
 /* Present diagnostics -> /private/tmp/pectin_present.log (WindowServer only, capped). */
@@ -10827,45 +10828,54 @@ extern void os_unfair_lock_lock(void *lock);
 extern void os_unfair_lock_unlock(void *lock);
 static uint32_t gScanoutStagesLock;
 
-/* with one monitor the conversion goes straight into the display's back buffer (V3D user-client selector 21)
+/* The conversion goes straight into the back buffer of the surface's display (V3D user-client selector 21)
  * and the swap only flips to it, instead of into a stage that the swap then copies (8 MB, 5.7 ms per frame at
- * 1080p). The display hardware scales a surface of another size. nil: use the stage. Not with a second monitor,
- * a surface that is larger than the display's frame, an older kernel, or the word
- * "directdisplay" in /private/tmp/pectin_off. */
-static void pectin_fb_follow(BOOL sizeMismatch);
+ * 1080p). The display hardware scales a surface of another size. nil: use the stage, for a surface whose display is
+ * not known yet or that both displays show, one that is larger than the display's frame, or the word "directdisplay"
+ * in /private/tmp/pectin_off. */
+static void pectin_follow(PectinDisplay *display, BOOL sizeMismatch);
 static kern_return_t rv_direct_call(uint64_t op, uint32_t sid, uint64_t a, uint64_t b, uint64_t c, uint64_t *out) {
     const uint64_t in[5] = {op, sid, a, b, c};
     uint32_t n = out ? 4u : 0u;
     return IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 5u, out, out ? &n : NULL);
 }
-static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uint32_t w, uint32_t h, int *index, int *lost) {
-    static PectinV3DTexture *tex[2];
-    static double retry;
-    if (rv_off_word("directdisplay")) return nil;
-    pectin_fb_follow(w != gDisplay.mode.width || h != gDisplay.mode.height);
-    const double now = rv_host_seconds();
-    const BOOL native = w == gDisplay.mode.width && h == gDisplay.mode.height;
-    const uint32_t pitch = native ? gDisplay.mode.pitch : (w * 4u + 63u) & ~63u;   /* Raster::for_copy */
-    const uint64_t bytes = (uint64_t)gDisplay.mode.pitch * gDisplay.mode.height;
-    if (now < retry || (pitch & 3u) || pitch < w * 4u || (uint64_t)pitch * h > bytes || !gDisplay.cpu[0]) return nil;
+struct rv_direct { PectinV3DTexture *texture; PectinDisplay *display; int buffer, lost; };
+static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uint32_t w, uint32_t h) {
+    static PectinV3DTexture *textures[2][2];
+    static double retry[2];
+    struct rv_direct none = {0};
     uint64_t out[4] = {0};
-    const kern_return_t kr = rv_direct_call(0, sid, w, h, pitch, out);
+    if (rv_off_word("directdisplay") || rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u) return none;
+    const unsigned which = (unsigned)out[0];
+    PectinDisplay *display = which ? &gSecondDisplay : &gDisplay;
+    pectin_follow(display, w != display->mode.width || h != display->mode.height);
+    const PectinDisplayMode mode = display->mode;
+    const double now = rv_host_seconds();
+    const BOOL native = w == mode.width && h == mode.height;
+    const uint32_t pitch = native ? mode.pitch : (w * 4u + 63u) & ~63u;   /* Raster::for_copy */
+    const uint64_t bytes = (uint64_t)mode.pitch * mode.height;
+    if (now < retry[which] || (pitch & 3u) || pitch < w * 4u || (uint64_t)pitch * h > bytes || !display->cpu[0]) return none;
+    const uint64_t in[6] = {0, sid, w, h, pitch, which};
+    uint32_t n = 4;
+    const kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 6u, out, &n);
     if (kr != KERN_SUCCESS) {
-        if (kr != (kern_return_t)0xe00002d5) retry = now + 1.0;   /* kIOReturnBusy: only this frame */
-        return nil;
+        if (kr != (kern_return_t)0xe00002d5) retry[which] = now + 1.0;   /* kIOReturnBusy: only this frame */
+        return none;
     }
-    *lost = (out[0] & 0x100u) != 0;   /* a job failed: no telling what the buffers hold */
+    const int lost = (out[0] & 0x100u) != 0;   /* a job failed: no telling what the buffers hold */
     out[0] &= ~(uint64_t)0x100u;
     const int i = out[0] ? 1 : 0;
-    if (i) pectin_display_back(&gDisplay, gDev.conn);
-    uint8_t *cpu = gDisplay.cpu[i];
-    if (!tex[i]) tex[i] = [[PectinV3DTexture alloc] init];
-    if (out[0] > 1u || out[2] != bytes || !out[1] || !out[3] || !cpu || !tex[i]) {
-        rv_direct_call(2, sid, out[0], 0, 0, NULL);
-        retry = now + 1.0;
-        return nil;
+    if (i) pectin_display_back(display, gDev.conn);
+    uint8_t *cpu = display->cpu[i];
+    PectinV3DTexture **slot = &textures[which][i];
+    if (!*slot) *slot = [[PectinV3DTexture alloc] init];
+    PectinV3DTexture *t = *slot;
+    if (out[0] > 1u || out[2] != bytes || !out[1] || !out[3] || !cpu || !t) {
+        rv_direct_call(2, sid, out[0], 0, which, NULL);
+        retry[which] = now + 1.0;
+        none.lost = lost;
+        return none;
     }
-    PectinV3DTexture *t = tex[i];
     if (t->_boHandle && (t->_boHandle != (uint32_t)out[3] || t->_width != w || t->_height != h || t->_pitch != pitch))
         mfws_onepass_forget(t->_boHandle);
     t->_device = dev; t->_conn = gDev.conn;
@@ -10874,8 +10884,7 @@ static PectinV3DTexture *rv_direct_target(PectinV3DDevice *dev, uint32_t sid, ui
     t->_boHandle = (uint32_t)out[3]; t->_gpuVa = (uint32_t)out[1];
     t->_contents = cpu; t->_iosurface = NULL; t->_parentBuf = nil;
     t->_cpuDirty = 0; t->_gpuNeedsCpuSync = 0;
-    *index = i;
-    return t;
+    return (struct rv_direct){t, display, i, lost};
 }
 
 /* overlap: the commit that draws a finished desktop picture does not wait for the GPU. The kernel flips to
@@ -10948,13 +10957,16 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         PectinDisplayMode mode;
         uint32_t sid, handle, va, width, height;
     };
-    static struct Conversion history[2];
+    static struct Conversion history[2][2];   /* what each display's buffers hold */
     static uint32_t lastSource; // diagnostic comparison only, under gScanoutStagesLock
     int otherSlot = 0, remapped = 0;
     struct Conversion next = {0};
-    int directIndex = -1, lost = 0;
     const uint64_t acquireStart = rv_uptime_ns();
-    PectinV3DTexture *direct = rv_direct_target(device, sid, width, height, &directIndex, &lost);
+    const struct rv_direct target = rv_direct_target(device, sid, width, height);
+    PectinV3DTexture *direct = target.texture;
+    const int directIndex = direct ? target.buffer : -1, lost = target.lost;
+    const unsigned which = direct ? target.display->index : 0;
+    struct Conversion *held = direct ? &history[which][directIndex] : NULL;
     const uint64_t acquireTime = rv_uptime_ns() - acquireStart;
     if (lost || !direct) memset(history, 0, sizeof(history));
     if (bgra && !direct) {
@@ -10963,16 +10975,17 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         return;
     }
     if (direct) {
-        next = (struct Conversion){gDisplay.mode, sid, direct->_boHandle, direct->_gpuVa, width, height};
-        const struct Conversion prev = history[directIndex];
-        otherSlot = history[1 - directIndex].sid == sid;
+        next = (struct Conversion){target.display->mode, sid, direct->_boHandle, direct->_gpuVa, width, height};
+        const struct Conversion prev = *held;
+        otherSlot = history[which][1 - directIndex].sid == sid;
         remapped = prev.handle != next.handle || prev.va != next.va || prev.width != width || prev.height != height ||
                    !pectin_same_mode(prev.mode, next.mode);
         fresh = prev.sid != sid || remapped;
-        // Consume both the selected buffer and the old location of this surface.
+        // Consume both the selected buffer and the old location of this surface, on either display.
         // Only a successful handoff can establish the next reusable conversion.
-        history[directIndex].sid = 0;
-        if (history[1 - directIndex].sid == sid) history[1 - directIndex].sid = 0;
+        held->sid = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            if (history[i / 2][i % 2].sid == sid) history[i / 2][i % 2].sid = 0;
     }
     if (direct) {
         for (unsigned i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
@@ -11023,15 +11036,15 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
             if (!seq) mfws_flush();
             rv_gpu_onepass_pair(source, stage);
             if (direct) {
-                const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, 0, NULL);
+                const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, which, NULL);
                 if (seq && rc != KERN_SUCCESS) mfws_flush();
                 else *job = seq;
                 if (bgra && rc != KERN_SUCCESS) rv_direct_call(3, sid, 0, 0, 0, NULL);
-                if (rc == KERN_SUCCESS) history[directIndex] = next;
+                if (rc == KERN_SUCCESS) *held = next;
                 static uint32_t sDirect = 0;
                 if (rc != KERN_SUCCESS || sDirect < 4u) {
                     if (sDirect < 40u) ++sDirect;
-                    if (sDirect < 40u) PECTIN_PRESENT_LOG("direct to display: surface=%u buffer=%d %ux%u whole=%d job=%llu rc=0x%x", sid, directIndex, width, height, fresh, (unsigned long long)seq, rc);
+                    if (sDirect < 40u) PECTIN_PRESENT_LOG("direct to display %u: surface=%u buffer=%d %ux%u whole=%d job=%llu rc=0x%x", which, sid, directIndex, width, height, fresh, (unsigned long long)seq, rc);
                 }
                 os_unfair_lock_unlock(&gScanoutStagesLock);
                 return;
@@ -11046,7 +11059,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
             }
         } else {
             mfws_onepass_forget(stage->_boHandle);
-            if (direct) rv_direct_call(2, sid, (uint64_t)directIndex, 0, 0, NULL);
+            if (direct) rv_direct_call(2, sid, (uint64_t)directIndex, 0, which, NULL);
             else [slot->texture release];
             if (bgra) rv_direct_call(3, sid, 0, 0, 0, NULL);
             if (!direct) *slot = (struct Stage){0};   /* the next conversion finds a fresh stage */
@@ -11125,24 +11138,25 @@ static int pectin_scanout_acquire(uint32_t *outVa, uint8_t **outCpu, uint32_t *o
 }
 
 // Only WindowServer tracks live HDMI changes. A size mismatch shortens the polling interval.
-static void pectin_fb_follow(BOOL sizeMismatch) {
+static void pectin_follow(PectinDisplay *display, BOOL sizeMismatch) {
     if (!gDev.isWindowServer || !gDev.conn) return;
     const double now = rv_host_seconds();
-    if (now < gDisplay.nextCheck) return;
-    gDisplay.nextCheck = now + (sizeMismatch ? 0.25 : 1.0);
-    const PectinDisplayMode before = gDisplay.mode;
-    switch (pectin_refresh_display(&gDisplay, gDev.conn)) {
+    if (now < display->nextCheck) return;
+    display->nextCheck = now + (sizeMismatch ? 0.25 : 1.0);
+    const PectinDisplayMode before = display->mode;
+    switch (pectin_refresh_display(display, gDev.conn)) {
         case PectinDisplayCurrent: break;
         case PectinDisplayRetry:
             PECTIN_PRESENT_LOG("Display mapping unavailable or changing, will retry");
             break;
         case PectinDisplayReplaced:
             PECTIN_PRESENT_LOG("Display %ux%u -> %ux%u, generation %llu, pitch=%u gpuVa=0x%x",
-                              before.width, before.height, gDisplay.mode.width, gDisplay.mode.height,
-                              (unsigned long long)gDisplay.mode.generation, gDisplay.mode.pitch, gDisplay.gpuVa);
+                              before.width, before.height, display->mode.width, display->mode.height,
+                              (unsigned long long)display->mode.generation, display->mode.pitch, display->gpuVa);
             break;
     }
 }
+static void pectin_fb_follow(BOOL sizeMismatch) { pectin_follow(&gDisplay, sizeMismatch); }
 
 static int64_t pectin_scanout_flip(int idx) {
     uint64_t in = (uint64_t)idx, out[1] = {0}; uint32_t oc = 1;

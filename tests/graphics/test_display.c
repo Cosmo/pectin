@@ -29,11 +29,13 @@ static int query(unsigned method, uint64_t *output, unsigned *count) {
     return gpu_status;
 }
 
+static unsigned expected;   // the display that the code under test may ask for
+
 static int acquire(mach_port_t port, unsigned type, mach_vm_address_t *address, mach_vm_size_t *size) {
-    assert(port == 72 && (type == PECTIN_FB_PRIMARY || type == PECTIN_FB_BACK));
+    assert(port == 72 && type / 2 == PECTIN_FB_PRIMARY / 2 + expected);
     ++calls;
     if (map_status) return map_status;
-    const unsigned buffer = current[type == PECTIN_FB_BACK];
+    const unsigned buffer = current[type % 2];
     mapped[buffer] = true;
     *address = (uintptr_t)buffers[buffer];
     *size = length;
@@ -42,11 +44,11 @@ static int acquire(mach_port_t port, unsigned type, mach_vm_address_t *address, 
 
 // Like the kernel: the type names the buffer whose mapping ends. The address is ignored.
 static int release(unsigned type) {
-    mapped[current[type == PECTIN_FB_BACK]] = false;
+    mapped[current[type % 2]] = false;
     return 0;
 }
 
-#define IOConnectCallScalarMethod(c, s, p, n, o, count) query(s, o, count)
+#define IOConnectCallScalarMethod(c, s, p, n, o, count) (assert((n) == 1 && *(p) == expected), query(s, o, count))
 #define IOConnectMapMemory64(c, h, task, a, sz, f) acquire(c, h, a, sz)
 #define IOConnectUnmapMemory64(c, h, task, a) release(h)
 #include "renderer/display.h"
@@ -137,5 +139,16 @@ int main(void) {
     current[0] = front;
     current[1] = back;
     for (unsigned i = 0; i < 3; ++i) change_mode(&screen);
+
+    // The second display has its own mode, buffers and memory types.
+    static_assert(PECTIN_FB_BACK == PECTIN_FB_PRIMARY + 1 && PECTIN_FB_SECOND == PECTIN_FB_PRIMARY + 2 &&
+                  PECTIN_FB_SECOND_BACK == PECTIN_FB_PRIMARY + 3 && PECTIN_FB_PRIMARY % 2 == 0, "memory types");
+    PectinDisplay second = {.index = 1};
+    expected = 1;
+    current[0] = other_front;
+    current[1] = other_back;
+    for (unsigned i = 0; i < 3; ++i) change_mode(&second);
+    assert(screen.cpu[0] == buffers[front] && screen.cpu[1] == buffers[back]);
+    check_mapped(&screen);
     puts("PASS display geometry, mode changes, partial mappings and mappings that stay in use");
 }

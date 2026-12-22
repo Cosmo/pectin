@@ -235,7 +235,7 @@ struct State {
     int16_t *handle_hint;   /* direct-mapped (handle & (kMaxBos-1)) -> slot hint */
     uint32_t bo_active_end; /* exclusive upper bound of used slots in bos[] */
     IOSurfaceRoot *surface_root;
-    DisplayMapping primary, secondary;
+    DisplayMapping screens[2][2];   /* display, buffer */
     /* Scanout telemetry: TFU jobs whose output is the HDMI framebuffer BO, i.e. the
      * WindowServer present path (Metal commit -> TFU -> FB). */
     uint64_t fb_presents;
@@ -1361,20 +1361,20 @@ bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreat
     return ok;
 }
 
-static bool display_mapping(DisplayMapping &slot, uint64_t base, size_t bytes, BoCreateResult &out) noexcept {
-    if (!g.online) return false;
+bool map_screen_buffer(uint32_t display, uint32_t index, uint64_t base, size_t bytes, BoCreateResult &out) noexcept {
+    if (!g.online || display > 1u || index > 1u) return false;
     kpi_IOLockLock(g.lock);
-    const bool ok = slot.resolve(base, bytes, out, map_phys_bo_locked);
+    const bool ok = g.screens[display][index].resolve(base, bytes, out, map_phys_bo_locked);
     kpi_IOLockUnlock(g.lock);
     return ok;
 }
 
-bool get_or_map_fb_gpu_va(uint64_t base, size_t bytes, BoCreateResult &out) noexcept {
-    return display_mapping(g.primary, base, bytes, out);
-}
-
-bool get_or_map_scanout_gpu_va(uint64_t base, size_t bytes, BoCreateResult &out) noexcept {
-    return display_mapping(g.secondary, base, bytes, out);
+template<class Match>
+static bool any_screen_buffer(Match match) noexcept {
+    for (const auto &display : g.screens)
+        for (const auto &buffer : display)
+            if (match(buffer)) return true;
+    return false;
 }
 
 bool register_scanout_conversion(uint32_t surface_id, task_t task, uintptr_t owner,
@@ -1675,7 +1675,7 @@ bool owner_can_reference_bo_locked(const BoEntry &bo, uintptr_t owner, bool allo
     if (bo.owner == owner) return true;
     /* Only the shared scanout FB BOs (never internal OOM overflow pool BOs!) may be referenced:
      * the firmware framebuffer and the second scanout buffer of the two-buffer flip. */
-    return allow_fb && (g.primary.owns(bo.handle) || g.secondary.owns(bo.handle));
+    return allow_fb && any_screen_buffer([&](const auto &b) { return b.owns(bo.handle); });
 }
 
 // The address index proves containment only. Every path still applies
@@ -1721,7 +1721,7 @@ bool submit_tfu(const TfuJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noe
     bool to_fb = false;
     uint64_t presents = 0ULL, gap_us = 0ULL;
     uint32_t prev_ios = 0u;
-    if (ok && (g.primary.contains(req.ioa) || g.secondary.contains(req.ioa))) {
+    if (ok && any_screen_buffer([&](const auto &b) { return b.contains(req.ioa); })) {
         to_fb = true;
         const uint64_t now = now_usec();
         if (g.fb_last_present_us != 0ULL && now > g.fb_last_present_us) gap_us = now - g.fb_last_present_us;

@@ -153,15 +153,16 @@ struct DisplayState {
     uint64_t direct_flips = 0ULL;
     uint64_t direct_skips = 0ULL;
     IOLock *present_lock = nullptr;
-    /* never held while something waits: WindowServer's main thread takes it for every swap */
-    IOLock *awaited_lock = nullptr;
-    AwaitedSwaps awaited{};
 };
 
 DisplayState g_primary;
 TextConsole g_text_console;
 bool g_text_boot = false;   /* the booter selected the text console */
 DisplayState g_secondary;
+/* never held while something waits: WindowServer's main thread takes it for every swap */
+IOLock *g_swaps_lock = nullptr;
+AwaitedSwaps g_awaited{};
+SurfaceDisplays g_surface_displays{};
 IOLock *g_dual_lock = nullptr;
 uintptr_t g_dual_owner = 0;
 task_t g_dual_task = nullptr;
@@ -2215,7 +2216,7 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     return mfb_newUserClient5(self, owning_task, security_id, type, nullptr, handler);
 }
 
-bool create_mobile_framebuffer(DisplayState &d, IOService *prov) noexcept {
+[[gnu::cold, clang::minsize]] bool create_mobile_framebuffer(DisplayState &d, IOService *prov) noexcept {
     if (!prov || !g_mfb_vptr || d.mfb_instance) return false;
     d.mfb_instance = kpi_IOMallocData(kMfbInstanceSize);
     if (!d.mfb_instance) return false;
@@ -2282,7 +2283,7 @@ bool create_mobile_framebuffer(DisplayState &d, IOService *prov) noexcept {
     return true;
 }
 
-void register_mobile_framebuffer(IOService *prov) noexcept {
+[[gnu::cold, clang::minsize]] void register_mobile_framebuffer(IOService *prov) noexcept {
     if (g_primary.mfb_instance || !prov || !g_primary.fb_md) return;
     const int krc = kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
     const bool has_mfb = (krc == 0) &&
@@ -2394,7 +2395,7 @@ bool read_c0_linear_plane(uint32_t channel, uint32_t list, HvsPlane &plane, uint
 BootHdmiScanout g_boot_scanouts[2]{};
 bool g_boot_scanouts_valid = false;
 
-void capture_boot_hdmi_scanouts(uint32_t primary_port) noexcept {
+[[gnu::cold, clang::minsize]] void capture_boot_hdmi_scanouts(uint32_t primary_port) noexcept {
     if (!g_primary.fb_is_firmware || g_display_count != 2u || primary_port >= 2u ||
         (!g_hvs.valid() && !g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) ||
         (g_hvs.rd32(0u) & 0xffu) != 0x53u) return;
@@ -2501,7 +2502,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     return true;
 }
 
-bool register_display() noexcept {
+[[gnu::cold, clang::minsize]] bool register_display() noexcept {
     if (g_boot_fb) return true;
 
     IOService *resources = kpi_IOService_getResourceService();
@@ -2912,23 +2913,25 @@ const FramebufferDesc &active_fb() noexcept { return g_primary.fb; }
 
 uint32_t fb_generation() noexcept { return g_primary.fb_generation; }
 
-uint32_t fb_snapshot(FramebufferDesc &out) noexcept {
-    if (g_primary.fb_lock) kpi_IOLockLock(g_primary.fb_lock);
-    out = g_primary.fb;
-    const uint32_t gen = g_primary.fb_phys_gen;
-    if (g_primary.fb_lock) kpi_IOLockUnlock(g_primary.fb_lock);
+uint32_t fb_snapshot(FramebufferDesc &out, uint32_t display) noexcept {
+    auto &d = display ? g_secondary : g_primary;
+    if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
+    out = d.fb;
+    const uint32_t gen = d.fb_phys_gen;
+    if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
     return gen;
 }
 
-bool fb_is_dram() noexcept {
-    return __atomic_load_n(&g_primary.fb_dram, __ATOMIC_ACQUIRE);
+bool fb_is_dram(uint32_t display) noexcept {
+    return __atomic_load_n(&(display ? g_secondary : g_primary).fb_dram, __ATOMIC_ACQUIRE);
 }
 
-IOMemoryDescriptor *retain_fb_memory() noexcept {
-    if (g_primary.fb_lock) kpi_IOLockLock(g_primary.fb_lock);
-    IOMemoryDescriptor *md = g_primary.fb_md;
+IOMemoryDescriptor *retain_fb_memory(uint32_t display) noexcept {
+    auto &d = display ? g_secondary : g_primary;
+    if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
+    IOMemoryDescriptor *md = d.fb_md;
     if (md) kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
-    if (g_primary.fb_lock) kpi_IOLockUnlock(g_primary.fb_lock);
+    if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
     return md;
 }
 
@@ -3180,8 +3183,8 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
     kpi_IOLockUnlock(d.fb_lock);
 }
 
-ScanoutStats primary_scanout_stats() noexcept {
-    auto &d = g_primary;
+ScanoutStats scanout_stats(uint32_t display) noexcept {
+    auto &d = display ? g_secondary : g_primary;
     if (!d.fb_lock) return {};
     kpi_IOLockLock(d.fb_lock);
     auto stats = d.scan_stats;
@@ -3202,17 +3205,18 @@ void scanout_release(uintptr_t owner) noexcept {
     scanout_release_for_display(g_primary, owner);
 }
 
-IOMemoryDescriptor *retain_scanout_memory(uint32_t index) noexcept {
-    if (index == 0u) return retain_fb_memory();
-    if (index != 1u || !g_primary.fb_lock) return nullptr;
-    kpi_IOLockLock(g_primary.fb_lock);
-    if (!g_primary.scan1.valid() || g_primary.blocked() || g_primary.scan_broken) {
-        kpi_IOLockUnlock(g_primary.fb_lock);
+IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display) noexcept {
+    if (index == 0u) return retain_fb_memory(display);
+    auto &d = display ? g_secondary : g_primary;
+    if (index != 1u || !d.fb_lock) return nullptr;
+    kpi_IOLockLock(d.fb_lock);
+    if (!d.scan1.valid() || d.blocked() || d.scan_broken) {
+        kpi_IOLockUnlock(d.fb_lock);
         return nullptr;
     }
-    auto *md = reinterpret_cast<IOMemoryDescriptor *>(g_primary.scan1.desc);
+    auto *md = reinterpret_cast<IOMemoryDescriptor *>(d.scan1.desc);
     kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
-    kpi_IOLockUnlock(g_primary.fb_lock);
+    kpi_IOLockUnlock(d.fb_lock);
     return md;
 }
 
@@ -3222,7 +3226,7 @@ bool prepare_dual_scanout(DisplayState &d) noexcept {
     // A prepared secondary may have EDID but no usable firmware or native buffer.
     if (!d.fb.phys_addr || !d.fb.size) return false;
     if (!d.present_lock) d.present_lock = kpi_IOLockAlloc();
-    if (!d.awaited_lock) d.awaited_lock = kpi_IOLockAlloc();
+    if (!g_swaps_lock) g_swaps_lock = kpi_IOLockAlloc();
     if (!d.fb_lock) d.fb_lock = kpi_IOLockAlloc();
     if (!d.fb_md) d.fb_md = kpi_IOMemoryDescriptor_withPhysicalAddress(d.fb.phys_addr, d.fb.size, kIODirectionInOut);
     if (!d.fb_map && d.fb_md) d.fb_map = kpi_IOMemoryDescriptor_map(d.fb_md, 0u);
@@ -3402,10 +3406,12 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid) noexcept {
 
 IOReturn present_display_swap(MfbUcState *st, uint32_t sid) noexcept {
     auto &d = *st->display;
-    if (d.awaited_lock) {
-        kpi_IOLockLock(d.awaited_lock);
-        const bool awaited = d.awaited.defer(sid);
-        kpi_IOLockUnlock(d.awaited_lock);
+    if (g_swaps_lock) {
+        const uint32_t display = d.secondary ? 1u : 0u;
+        kpi_IOLockLock(g_swaps_lock);
+        g_surface_displays.swapped(sid, display);
+        const bool awaited = g_awaited.defer(sid, display);
+        kpi_IOLockUnlock(g_swaps_lock);
         if (awaited) return kIOReturnSuccess;
     }
     return present_surface(d, st->owner, sid);
@@ -3482,7 +3488,7 @@ void register_dual_boot_display() noexcept {
     const bool pri_ready = g_primary.has_edid ? prepare_dual_scanout(g_primary)
                                               : (g_primary.fb_lock != nullptr &&
                                                  (g_primary.present_lock || (g_primary.present_lock = kpi_IOLockAlloc()) != nullptr));
-    if (!g_primary.awaited_lock) g_primary.awaited_lock = kpi_IOLockAlloc();
+    if (!g_swaps_lock) g_swaps_lock = kpi_IOLockAlloc();
     const bool sec_ready = g_secondary.has_edid ? prepare_dual_scanout(g_secondary)
                                                 : (g_secondary.fb_lock != nullptr && g_secondary.present_lock != nullptr &&
                                                    g_secondary.fb_pixels != nullptr);
@@ -3524,17 +3530,56 @@ IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
     return kIOReturnSuccess;
 }
 
-/* with one monitor, WindowServer's driver converts a finished frame straight into the back buffer and the
+namespace {
+
+bool connected(const DisplayState &d) noexcept {
+    return __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
+}
+
+/* The surface has a new picture outside this display's buffers: its next swap has to copy that. */
+void direct_forget(DisplayState &d, uint32_t sid) noexcept {
+    if (!d.present_lock) return;
+    kpi_IOLockLock(d.present_lock);
+    if (d.direct_sid == sid) {
+        direct_settle_locked(d);
+        if (d.direct_sid == sid && d.direct_state != 0u) {   // an older picture that was never swapped
+            d.conversions.expire();
+            d.direct_state = 0u;
+        }
+    }
+    if (d.direct_shown == sid) d.direct_shown = 0u;
+    kpi_IOLockUnlock(d.present_lock);
+}
+
+} // namespace
+
+uint32_t direct_display(task_t task, uintptr_t owner, uint32_t sid) noexcept {
+    constexpr uint32_t none = 2u;
+    if (!sid || !owns_dual_presentation(task, owner) || !g_swaps_lock) return none;
+    const bool first = connected(g_primary), second = connected(g_secondary);
+    if (!first || !second) return first ? 0u : second ? 1u : none;
+    kpi_IOLockLock(g_swaps_lock);
+    const uint32_t waiting = g_awaited.displays(sid);
+    const uint32_t usual = g_surface_displays.find(sid);
+    kpi_IOLockUnlock(g_swaps_lock);
+    if (waiting) return waiting == 1u ? 0u : waiting == 2u ? 1u : none;
+    return usual < none ? usual : none;
+}
+
+/* WindowServer's driver converts a finished frame straight into the back buffer of its display and the
  * swap only flips to it, instead of converting into a buffer of its own that the swap then copies (8 MB, 5.7 ms).
  * A picture of another size goes there with its own row layout, and the HVS scales it.
  * kUnavailable / kBusy: the driver uses the copying way for this frame. */
-ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_t width, uint32_t height,
-                             uint32_t pitch, ScanoutBuffer &out, bool &lost) noexcept {
-    auto &d = g_primary;
+ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t width,
+                             uint32_t height, uint32_t pitch, ScanoutBuffer &out, bool &lost) noexcept {
     lost = false;
-    if (!sid || !owns_dual_presentation(task, owner) || !d.present_lock ||
-        __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u ||
-        __atomic_load_n(&g_secondary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) return ScanoutResult::kUnavailable;
+    if (display > 1u || !sid || !owns_dual_presentation(task, owner)) return ScanoutResult::kUnavailable;
+    auto &d = display ? g_secondary : g_primary;
+    auto &other = display ? g_primary : g_secondary;
+    if (!d.present_lock || !connected(d)) return ScanoutResult::kUnavailable;
+    // The surface may have been on the other display until now.
+    if (__atomic_load_n(&other.direct_sid, __ATOMIC_RELAXED) == sid ||
+        __atomic_load_n(&other.direct_shown, __ATOMIC_RELAXED) == sid) direct_forget(other, sid);
     kpi_IOLockLock(d.present_lock);
     direct_settle_locked(d);
     ScanoutResult r = ScanoutResult::kUnavailable;
@@ -3565,55 +3610,53 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t sid, uint32_
 }
 
 uint32_t awaited_open(task_t task, uintptr_t owner, uint32_t sid) noexcept {
-    auto &d = g_primary;
-    if (!owns_dual_presentation(task, owner) || !d.present_lock || !d.awaited_lock || d.present_failed ||
-        __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u ||
-        __atomic_load_n(&g_secondary.digital_out_state, __ATOMIC_ACQUIRE) != 0u) return 0u;
-    kpi_IOLockLock(d.awaited_lock);
-    const uint32_t ticket = d.awaited.open(sid);
-    kpi_IOLockUnlock(d.awaited_lock);
+    if (!owns_dual_presentation(task, owner) || !g_swaps_lock) return 0u;
+    bool any = false;
+    const DisplayState *const displays[2] = {&g_primary, &g_secondary};
+    for (const auto *d : displays) {
+        if (!connected(*d)) continue;
+        if (!d->present_lock || d->present_failed) return 0u;
+        any = true;
+    }
+    if (!any) return 0u;
+    kpi_IOLockLock(g_swaps_lock);
+    const uint32_t ticket = g_awaited.open(sid);
+    kpi_IOLockUnlock(g_swaps_lock);
     return ticket;
 }
 
 bool awaited_swapped(task_t task, uintptr_t owner, uint32_t ticket) noexcept {
-    auto &d = g_primary;
-    if (!owns_dual_presentation(task, owner) || !d.awaited_lock) return false;
-    kpi_IOLockLock(d.awaited_lock);
-    const bool swapped = d.awaited.waiting(ticket);
-    kpi_IOLockUnlock(d.awaited_lock);
+    if (!owns_dual_presentation(task, owner) || !g_swaps_lock) return false;
+    kpi_IOLockLock(g_swaps_lock);
+    const bool swapped = g_awaited.waiting(ticket);
+    kpi_IOLockUnlock(g_swaps_lock);
     return swapped;
 }
 
 bool awaited_close(task_t task, uintptr_t owner, uint32_t sid, uint32_t ticket, int32_t &swap) noexcept {
-    auto &d = g_primary;
     swap = kIOReturnSuccess;
-    if (!owns_dual_presentation(task, owner) || !d.awaited_lock) return false;
-    bool swapped = false;
-    kpi_IOLockLock(d.awaited_lock);
-    const bool open = d.awaited.close(ticket, swapped);
-    kpi_IOLockUnlock(d.awaited_lock);
-    if (swapped) swap = present_surface(d, task, sid);
+    if (!owns_dual_presentation(task, owner) || !g_swaps_lock) return false;
+    uint32_t displays = 0u;
+    kpi_IOLockLock(g_swaps_lock);
+    const bool open = g_awaited.close(ticket, displays);
+    kpi_IOLockUnlock(g_swaps_lock);
+    for (uint32_t i = 0; i < 2u; ++i) {
+        if (!(displays & (1u << i))) continue;
+        const IOReturn ret = present_surface(i ? g_secondary : g_primary, task, sid);
+        if (ret != kIOReturnSuccess) swap = ret;
+    }
     return open;
 }
 
-/* The surface has a new picture outside the scanout buffers: its next swap has to copy that. */
 void direct_forget(uint32_t sid) noexcept {
-    auto &d = g_primary;
-    if (!d.present_lock) return;
-    kpi_IOLockLock(d.present_lock);
-    if (d.direct_sid == sid) {
-        direct_settle_locked(d);
-        if (d.direct_sid == sid && d.direct_state != 0u) {   // an older picture that was never swapped
-            d.conversions.expire();
-            d.direct_state = 0u;
-        }
-    }
-    if (d.direct_shown == sid) d.direct_shown = 0u;
-    kpi_IOLockUnlock(d.present_lock);
+    direct_forget(g_primary, sid);
+    direct_forget(g_secondary, sid);
 }
 
-bool direct_finish(task_t task, uintptr_t owner, uint32_t sid, uint32_t index, bool drawn, uint64_t seqno) noexcept {
-    auto &d = g_primary;
+bool direct_finish(task_t task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t index, bool drawn,
+                   uint64_t seqno) noexcept {
+    if (display > 1u) return false;
+    auto &d = display ? g_secondary : g_primary;
     if (!owns_dual_presentation(task, owner) || !d.present_lock) return false;
     kpi_IOLockLock(d.present_lock);
     const bool ok = d.direct_state == 1u && d.direct_sid == sid && d.direct_index == index;
@@ -3629,11 +3672,13 @@ bool direct_finish(task_t task, uintptr_t owner, uint32_t sid, uint32_t index, b
 
 /* Called by the GPU queue's thread after each job, with no lock held. */
 void direct_job_done(uint64_t seqno, bool ok) noexcept {
-    auto &d = g_primary;
-    if (!d.present_lock || __atomic_load_n(&d.direct_seq, __ATOMIC_SEQ_CST) != seqno) return;
-    kpi_IOLockLock(d.present_lock);
-    if (d.direct_state == 3u && d.direct_seq == seqno) direct_show_locked(d, ok);
-    kpi_IOLockUnlock(d.present_lock);
+    DisplayState *const displays[2] = {&g_primary, &g_secondary};
+    for (auto *d : displays) {
+        if (!d->present_lock || __atomic_load_n(&d->direct_seq, __ATOMIC_SEQ_CST) != seqno) continue;
+        kpi_IOLockLock(d->present_lock);
+        if (d->direct_state == 3u && d->direct_seq == seqno) direct_show_locked(*d, ok);
+        kpi_IOLockUnlock(d->present_lock);
+    }
 }
 
 bool owns_dual_presentation(uintptr_t owner) noexcept {
@@ -3651,13 +3696,14 @@ void release_dual_presentation(uintptr_t owner) noexcept {
     if (__atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) == owner) {
         __atomic_store_n(&g_dual_owner, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_dual_task, static_cast<task_t>(nullptr), __ATOMIC_RELEASE);
+        if (g_swaps_lock) {
+            kpi_IOLockLock(g_swaps_lock);
+            g_awaited = {};
+            g_surface_displays = {};
+            kpi_IOLockUnlock(g_swaps_lock);
+        }
         DisplayState *displays[2] = {&g_primary, &g_secondary};
         for (auto *d : displays) {
-            if (d->awaited_lock) {
-                kpi_IOLockLock(d->awaited_lock);
-                d->awaited = {};
-                kpi_IOLockUnlock(d->awaited_lock);
-            }
             if (!d->present_lock) continue;
             kpi_IOLockLock(d->present_lock);
             d->conversions.invalid = true;
@@ -3737,7 +3783,7 @@ void hp_set_connection(uint64_t state) noexcept {
 
 /* Moves the IOMFB onto a new firmware framebuffer. The previous mapping stays valid until the
  * change after this one (a two-buffer setup may still be copying from it). */
-bool hp_switch_fb(const mbox::FramebufferInfo &fbi) noexcept {
+[[gnu::cold, clang::minsize]] bool hp_switch_fb(const mbox::FramebufferInfo &fbi) noexcept {
     IOMemoryDescriptor *md = kpi_IOMemoryDescriptor_withPhysicalAddress(fbi.phys_addr, fbi.size, kIODirectionInOut);
     IOMemoryMap *map = md ? kpi_IOMemoryDescriptor_map(md, 0u) : nullptr;
     uint8_t *pixels = map ? reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(map)) : nullptr;
@@ -3823,7 +3869,7 @@ bool hvs_output_running() noexcept {
 }
 
 /* Firmware framebuffer for the monitor: preferred mode, then 1920x1080, then 1024x768. */
-bool hp_bring_up(const mbox::EdidMode &mode, mbox::FramebufferInfo &fbi) noexcept {
+[[gnu::cold, clang::minsize]] bool hp_bring_up(const mbox::EdidMode &mode, mbox::FramebufferInfo &fbi) noexcept {
     uint32_t boot_w = 0u, boot_h = 0u;
     (void)parse_boot_res_arg(boot_w, boot_h);
     hotplug::Mode cand[4];
@@ -3844,7 +3890,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
 
 /* Reads the EDID and (re)configures scanout for it. Returns false if the monitor cannot be
  * driven yet (no EDID, or the firmware gave no framebuffer): macOS stays at "no display". */
-bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexcept {
+[[gnu::cold, clang::minsize]] bool hp_connect(ConnectKind kind, uint32_t port, hotplug::EdidId &out_id) noexcept {
     if (g_primary.blocked() || (g_secondary.blocked() && port == g_secondary.port)) return false;
     uint8_t raw[256];
     uint32_t len = 0u;
