@@ -3225,7 +3225,7 @@ void scanout_release(uintptr_t owner) noexcept {
     out.width = native ? d.fb.width : d.scan_layout.width;
     out.height = native ? d.fb.height : d.scan_layout.height;
     out.pitch = native ? d.fb.stride : d.scan_layout.pitch;
-    out.flip = d.scan_arm_frcnt;
+    out.flip = static_cast<uint32_t>(d.scan_stats.armed);
     const auto &c = d.pointer.rect;
     const bool shown = d.hvs_cursor_ready && d.cursor_memory.valid() && c.width > 0 && c.height > 0;
     out.cursor = shown ? d.cursor_memory.phys + d.cursor_storage.current * cursor::bank_bytes : 0u;
