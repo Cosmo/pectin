@@ -13281,6 +13281,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                 if (b->_iosurface) sb->buffers[i].surface_id = IOSurfaceGetID(b->_iosurface);
                 sb->buffers[i].offset = (uint32_t)off;
                 sb->buffers[i].size = off < b->_length ? (uint32_t)(b->_length - off) : 0;
+                if (s && b->_contents && off < b->_length) sb->buffers[i].contents = (const uint8_t *)b->_contents + off;
             }
             PectinV3DTexture *t = s ? e->_textures.fragment[i] : e->_textures.vertex[i];
             if (t) {
@@ -13317,6 +13318,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     }
     st.cull_mode = e->_cullBack ? 2 : 0;   /* MTLCullModeBack, Metal's default (clockwise) winding */
     st.depth_compare = 7;                  /* no depth attachment */
+    st.fs_values = !rv_off_word("values");
     if (w->d.fs_config && config) {
         st.fs_config_size = (uint8_t)(configLength < FRAGMENT_CONFIG_SIZE ? configLength : FRAGMENT_CONFIG_SIZE);
         memcpy(st.fs_config, config, st.fs_config_size);
@@ -13394,7 +13396,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     if (e->_airShare && !shared) rv_ws_air_pass_end(e);   /* its draws come before this one's inputs are settled */
     if (PECTIN_GRAPHICS_DIAGNOSTICS && settle)
         mf_perf_trace("W%x/%ux%u/%s", texMirrors, mt.width, mt.height, w->fn);
-    if (PECTIN_GRAPHICS_DIAGNOSTICS && mt.width >= 1280 && mt.height >= 720)
+    if (PECTIN_GRAPHICS_DIAGNOSTICS)
         mf_perf_trace("S%s", w->spec);
     if (settle) mfws_flush();
     else if (shared) mfws_submit_others(&share);

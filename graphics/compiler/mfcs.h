@@ -55,6 +55,7 @@ struct mfcs_buffer {
    uint32_t attr_stride;
    uint32_t surface_id;  /* nonzero for IOSurface-backed storage */
    uint8_t owned_bo;     /* direct allocation with one handle, no heap, mirror or import */
+   const void *contents; /* what the CPU has written at 'offset', if it may be read ('size' bytes): see fs_values */
 };
 
 struct mfcs_texture {
@@ -375,6 +376,9 @@ struct mfrp_draw_state {
    /* The contents of fragment buffer 0 from its start, compiled in (mfrp_pipeline_desc.fs_config). */
    uint8_t fs_config_size;
    uint8_t fs_config[MFRP_MAX_CONFIG];
+   /* A large fragment function may use a version of itself in which the values that are 0 or 1 in this draw's buffers
+    * are compiled in. It draws the same, and until such a version is ready the draw uses the general one. */
+   uint8_t fs_values;
 };
 
 struct mfrp_draw {

@@ -4898,6 +4898,14 @@ struct vertex_bindings {
    struct sampler_key sampler[RP_NUM_SMP];
 };
 
+/* What is known of a value that a fragment function reads from a buffer. */
+enum rp_value { RP_ANY, RP_ZERO, RP_ONE_FLOAT, RP_ONE_INT };
+#define RP_MAX_FIELDS 128
+struct rp_field {
+   uint16_t offset;
+   uint8_t buffer, bytes;
+};
+
 struct rp_key {
    /* a vertex function writing [[render_target_array_index]]: 1 + the MF_GS_PRIM_* class of
     * the draw's primitives, which the layer geometry shader takes in; 0: no geometry shader */
@@ -4912,6 +4920,7 @@ struct rp_key {
    struct sampler_key fs_smp[RP_NUM_SMP];
    uint8_t fs_config_size;
    uint8_t fs_config[MFRP_MAX_CONFIG];   /* mfrp_draw_state.fs_config */
+   uint8_t fs_values[RP_MAX_FIELDS / 4];   /* two bits for each mfrp_pipeline.field: enum rp_value */
 };
 
 /* A variant is compiled once, by whichever thread gets to it first: a
@@ -4961,6 +4970,14 @@ struct mfrp_pipeline {
    pthread_cond_t cond;          /* a variant's compile finished */
    struct rp_variant *variants;
    uint32_t nvariants;
+   /* mfrp_draw_state.fs_values: the places a large fragment function reads (written before RP_X_DONE), and under lock
+    * the number of versions made for their values and how often draws had values without a version */
+   struct rp_field field[RP_MAX_FIELDS];
+   uint32_t nfields, nvalue_variants;
+   struct {
+      uint8_t values[RP_MAX_FIELDS / 4];
+      uint32_t draws;
+   } wanted[8];
    uint32_t refs;                /* the application's + one per queued compile */
    bool destroyed;               /* the application released it */
    /* defer_translation: the AIR is translated on a compile thread (xlate under lock; the
@@ -5558,35 +5575,134 @@ rp_config_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
-/* What the configuration decides is decided here, so that the other cases never reach the compiler. Deciding one
- * branch or loop can make the address of another load constant. The passes that are slow on a large shader run
- * once the dead cases are gone. */
-static void
-rp_apply_config(nir_shader *s, const struct rp_key *key)
+static int
+rp_find_field(const struct mfrp_pipeline *p, uint64_t buffer, uint64_t offset, unsigned bytes)
 {
-   if (!key->fs_config_size)
+   for (uint32_t i = 0; i < p->nfields; i++)
+      if (p->field[i].buffer == buffer && p->field[i].offset == offset && p->field[i].bytes == bytes)
+         return (int)i;
+   return -1;
+}
+
+struct rp_values {
+   const struct mfrp_pipeline *p;
+   const struct rp_key *key;
+};
+
+static enum rp_value
+rp_known_value(const struct rp_values *k, const nir_intrinsic_instr *in, unsigned c)
+{
+   const unsigned bytes = in->def.bit_size / 8;
+   const int i = rp_find_field(k->p, nir_src_as_uint(in->src[0]), nir_src_as_uint(in->src[1]) + c * bytes, bytes);
+   return i < 0 ? RP_ANY : (enum rp_value)(k->key->fs_values[i / 4] >> i % 4 * 2 & 3);
+}
+
+/* Loads of known values become these values. */
+static bool
+rp_values_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct rp_values *k = data;
+   if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) || !nir_src_is_const(in->src[1]))
+      return false;
+   const unsigned n = in->def.num_components, bits = in->def.bit_size;
+   unsigned known = 0;
+   for (unsigned c = 0; c < n; c++)
+      known += rp_known_value(k, in, c) != RP_ANY;
+   if (!known)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *v[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < n; c++) {
+      const enum rp_value x = rp_known_value(k, in, c);
+      if (x == RP_ANY)
+         v[c] = nir_load_ubo(b, 1, bits, in->src[0].ssa, nir_iadd_imm(b, in->src[1].ssa, c * (bits / 8)),
+                             .access = nir_intrinsic_access(in), .align_mul = bits / 8, .align_offset = 0,
+                             .range_base = nir_intrinsic_range_base(in), .range = nir_intrinsic_range(in));
+      else
+         v[c] = x == RP_ONE_FLOAT ? nir_imm_floatN_t(b, 1.0, bits) : nir_imm_intN_t(b, x == RP_ONE_INT, bits);
+   }
+   nir_def_replace(&in->def, nir_vec(b, v, n));
+   return true;
+}
+
+static void
+rp_fold(nir_shader *s)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_opt_constant_folding);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+      NIR_PASS(progress, s, nir_opt_remove_phis);
+      NIR_PASS(progress, s, nir_opt_copy_prop);
+      /* Folding leaves what it replaced, and would fold it again. */
+      NIR_PASS(progress, s, nir_opt_dce);
+   } while (progress);
+}
+
+/* What the configuration and the known values decide is decided here, so that the other cases never reach the
+ * compiler. Deciding one branch or loop can make the address of another load constant. The passes that are slow on a
+ * large shader run once the dead cases are gone. */
+static void
+rp_apply_config(const struct mfrp_pipeline *p, nir_shader *s, const struct rp_key *key)
+{
+   struct rp_values values = { p, key };
+   bool known = false;
+   for (unsigned i = 0; i < sizeof(key->fs_values); i++)
+      known |= key->fs_values[i] != 0;
+   if (!key->fs_config_size && !known)
       return;
    bool more;
    do {
       bool loads;
       do {
          loads = false;
-         NIR_PASS(loads, s, nir_shader_intrinsics_pass, rp_config_instr, nir_metadata_control_flow, (void *)key);
-         bool progress;
-         do {
-            progress = false;
-            NIR_PASS(progress, s, nir_opt_constant_folding);
-            NIR_PASS(progress, s, nir_opt_dead_cf);
-            NIR_PASS(progress, s, nir_opt_remove_phis);
-            NIR_PASS(progress, s, nir_opt_copy_prop);
-            /* Folding leaves what it replaced, and would fold it again. */
-            NIR_PASS(progress, s, nir_opt_dce);
-         } while (progress);
+         if (key->fs_config_size)
+            NIR_PASS(loads, s, nir_shader_intrinsics_pass, rp_config_instr, nir_metadata_control_flow, (void *)key);
+         if (known)
+            NIR_PASS(loads, s, nir_shader_intrinsics_pass, rp_values_instr, nir_metadata_control_flow, &values);
+         rp_fold(s);
       } while (loads);
       more = false;
       NIR_PASS(more, s, nir_opt_algebraic);
       NIR_PASS(more, s, nir_opt_cse);
    } while (more);
+}
+
+#ifndef RP_LARGE_FUNCTION
+#define RP_LARGE_FUNCTION 250   /* LLVM instructions */
+#endif
+
+/* Notes the places in its buffers that a large fragment function reads at fixed addresses. */
+static void
+rp_find_fields(struct mfrp_pipeline *p)
+{
+   if (p->fs.info.instructions < RP_LARGE_FUNCTION)
+      return;
+   nir_shader *s = rp_clone_template(&p->fs);
+   NIR_PASS(_, s, nir_lower_returns);
+   rp_fold(s);
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) ||
+                !nir_src_is_const(in->src[1]))
+               continue;
+            const uint64_t buffer = nir_src_as_uint(in->src[0]), at = nir_src_as_uint(in->src[1]);
+            const unsigned bytes = in->def.bit_size / 8;
+            for (unsigned c = 0; c < in->def.num_components; c++) {
+               const uint64_t offset = at + c * bytes;
+               if (buffer < MFCS_MAX_BUFFERS && offset < 4096 && bytes && bytes <= 4 && p->nfields < RP_MAX_FIELDS &&
+                   rp_find_field(p, buffer, offset, bytes) < 0)
+                  p->field[p->nfields++] = (struct rp_field){ (uint16_t)offset, (uint8_t)buffer, (uint8_t)bytes };
+            }
+         }
+      }
+   }
+   ralloc_free(s);
 }
 
 /* The fragment shader of p for the configuration in key. The result is kept on disk. The compiled programs are
@@ -5615,7 +5731,7 @@ rp_fragment_shader(const struct mfrp_pipeline *p, const struct rp_key *key)
    }
    nir_shader *s = rp_clone_template(&p->fs);
    NIR_PASS(_, s, nir_lower_returns);
-   rp_apply_config(s, key);
+   rp_apply_config(p, s, key);
    if (stored) {
       struct rp_stage small = { .tmpl = s };
       if (rp_pack_template(&small)) {
@@ -6264,6 +6380,8 @@ rp_run_translate(struct mfrp_pipeline *p)
       ralloc_free(p->vs.tmpl);
       ralloc_free(p->fs.tmpl);
       p->vs.tmpl = p->fs.tmpl = NULL;
+   } else if (!p->ddesc->fs_config) {
+      rp_find_fields(p);
    }
    pthread_mutex_lock(&p->lock);
    p->xlate = ok ? RP_X_DONE : RP_X_FAILED;
@@ -6585,6 +6703,73 @@ rp_config_key(const struct mfrp_draw_state *st, struct rp_key *key)
 {
    key->fs_config_size = MIN2(st->fs_config_size, MFRP_MAX_CONFIG);
    memcpy(key->fs_config, st->fs_config, key->fs_config_size);
+}
+
+/* Which of the values that the fragment function reads are 0 or 1 in this draw. */
+static bool
+rp_values_key(const struct mfrp_pipeline *p, const struct mfrp_draw_state *st, struct rp_key *key)
+{
+   bool any = false;
+   for (uint32_t i = 0; i < p->nfields; i++) {
+      const struct rp_field *f = &p->field[i];
+      const struct mfcs_buffer *b = &st->fs.buffers[f->buffer];
+      const uint8_t *data = b->bytes ? b->bytes : b->contents;
+      if (!data || (uint32_t)f->offset + f->bytes > (b->bytes ? b->bytes_len : b->size))
+         continue;
+      uint32_t v = 0;
+      memcpy(&v, data + f->offset, f->bytes);
+      const enum rp_value x = !v                                                               ? RP_ZERO
+                              : (f->bytes == 4 && v == 0x3f800000) || (f->bytes == 2 && v == 0x3c00) ? RP_ONE_FLOAT
+                              : v == 1                                                         ? RP_ONE_INT
+                                                                                               : RP_ANY;
+      key->fs_values[i / 4] |= (uint8_t)(x << i % 4 * 2);
+      any |= x != RP_ANY;
+   }
+   return any;
+}
+
+/* Whether to make a version for these values: not for ones that appear once and are gone. */
+static bool
+rp_want_values_locked(struct mfrp_pipeline *p, const uint8_t values[RP_MAX_FIELDS / 4])
+{
+   enum { ENOUGH_DRAWS = 8, MAX_VERSIONS = 16 };
+   if (p->nvalue_variants >= MAX_VERSIONS)
+      return false;
+   unsigned at = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(p->wanted); i++) {
+      if (p->wanted[i].draws && !memcmp(p->wanted[i].values, values, sizeof(p->wanted[i].values))) {
+         if (++p->wanted[i].draws < ENOUGH_DRAWS)
+            return false;
+         p->wanted[i].draws = 0;
+         p->nvalue_variants++;
+         return true;
+      }
+      if (p->wanted[i].draws < p->wanted[at].draws)
+         at = i;
+   }
+   memcpy(p->wanted[at].values, values, sizeof(p->wanted[at].values));
+   p->wanted[at].draws = 1;
+   return false;
+}
+
+/* The version of the fragment function for the values of this draw, if it is compiled. 'key' is the general one's. */
+static struct rp_variant *
+rp_values_variant(struct mfrp_pipeline *p, const struct mfrp_draw_state *st, const struct rp_key *key)
+{
+   struct rp_key k = *key;
+   if (!st->fs_values || !p->nfields || !rp_values_key(p, st, &k))
+      return NULL;
+   pthread_mutex_lock(&p->lock);
+   struct rp_variant *v = p->variants;
+   while (v && memcmp(&v->key, &k, sizeof(k)))
+      v = v->next;
+   const bool order = !v && rp_want_values_locked(p, k.fs_values);
+   if (v && (v->state != RP_V_DONE || !v->ok))
+      v = NULL;
+   pthread_mutex_unlock(&p->lock);
+   if (order)
+      rp_queue_compile(p, &k);
+   return v;
 }
 
 /* Whether the variant a draw with 'st' needs is compiled (1), still being or
@@ -8742,7 +8927,9 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    rp_canonical_key(p, &key);
 
    int ret = 0;
-   struct rp_variant *v = rp_get_variant(p, &key, err, err_size);
+   struct rp_variant *v = rp_values_variant(p, st, &key);
+   if (!v)
+      v = rp_get_variant(p, &key, err, err_size);
    pthread_mutex_lock(&g_lock);
    if (!v)
       goto out;
@@ -8750,9 +8937,9 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    if (mf_perf_tracing()) {
       if (ps->width >= 1280 && ps->height >= 720) {
          const unsigned b = p->nattrs ? p->attr_buf[0] : 0;
-         mf_perf_trace("V%u/i%u/p%u/f%u/a%u,%u,%u,%u/%s", dr->vertex_count, dr->indexed, dr->primitive,
+         mf_perf_trace("V%u/i%u/p%u/f%u/a%u,%u,%u,%u/%s/q%u", dr->vertex_count, dr->indexed, dr->primitive,
                        (unsigned)p->qc_fixed_position, b, p->attr_off[0], p->layout[b].stride, p->attr_comps[0],
-                       p->name);
+                       p->name, v->rp.fs.qpu_count);
       }
       else
          mf_perf_trace("N%s/i%u", p->name, v->rp.fs.qpu_count);
