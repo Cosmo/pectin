@@ -11,6 +11,9 @@ for path in drivers/* drivers/storage/*/; do
 done
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
     "$@" tests/drivers/startup_host_test.cpp -o "$work/startup"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -DFILLED_SLOT \
+    "$@" tests/drivers/startup_host_test.cpp -o "$work/startup-addon"
 for scenario in normal unavailable absent disabled wrong; do
     "$work/startup" "$scenario"
+    "$work/startup-addon" "$scenario"
 done

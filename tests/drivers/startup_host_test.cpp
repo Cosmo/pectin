@@ -40,6 +40,23 @@ extern "C" int kpi_IOFindBSDRoot(char *buffer, unsigned size, uint32_t *device, 
     return result;
 }
 extern "C" void pectin_darwin_iolog_tramp(const char *, const uint64_t *, size_t) {}
+extern "C" { pectin::IORecursiveLock *kpi_OSKext_sKextLock; }
+
+// The slot of a finished image: empty as built, or filled by an installer. In code memory, as in the kernel.
+#ifdef FILLED_SLOT
+#define SLOT_ENTRY "1f - _pectin_addon_slot"
+#else
+#define SLOT_ENTRY "0"
+#endif
+asm(".text\n.globl _pectin_addon_slot\n.p2align 12\n_pectin_addon_slot:\n"
+    ".ascii \"" ADDON_SLOT_MAGIC "\"\n.long 0x10000, " SLOT_ENTRY ", 0, 0\n"
+    "1: b _addon_entry\n");
+extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
+    assert(host->bytes == sizeof(addon_host) && strcmp(host->name, "pectin") == 0);
+    assert(host->kext_lock == reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock));
+    assert(!host->scanout_view && !host->scanout_target && !host->scanout_flip && !host->scanout_release);
+    record("add-on");
+}
 
 namespace pectin {
 void bootdev::init() noexcept { record("tree"); }
@@ -96,7 +113,11 @@ int main(int argc, char **argv) {
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
         vector<string_view> once{"check", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
-                                 "board", "store", "led", "rtc", "nvram", "sd", "nvme", "gpu"};
+                                 "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
+#ifdef FILLED_SLOT
+        once.push_back("add-on");
+#endif
+        once.push_back("gpu");
         if (scenario == "normal") once.push_back("accelerator");
         once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));
