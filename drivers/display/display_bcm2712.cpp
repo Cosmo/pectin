@@ -1326,6 +1326,9 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
         if (OSDictionary *prod = kpi_OSDictionary_withCapacity(6u)) {
             dict_set_str(prod, "ManufacturerID",
                          (d.has_edid && d.edid_mode.manufacturer[0]) ? d.edid_mode.manufacturer : "RPI");
+            /* The only one that QuartzCore reads, for CGDisplayVendorNumber and the override files. */
+            if (d.has_edid) dict_set_u32(prod, "LegacyManufacturerID", (uint32_t{d.edid_raw[8]} << 8) | d.edid_raw[9]);
+            if (d.has_edid && d.edid_mode.serial_text[0]) dict_set_str(prod, "AlphanumericSerialNumber", d.edid_mode.serial_text);
             dict_set_u32(prod, "ProductID",
                          (d.has_edid && d.edid_mode.product_id) ? d.edid_mode.product_id : 0x2712u);
             dict_set_u32(prod, "SerialNumber",
@@ -1340,25 +1343,22 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
             dict_set_subdict(disp_attr, "ProductAttributes", prod);
         }
 
-        /* Publish fixed sRGB primaries regardless of EDID. WindowServer can still
-         * choose RGBA16Float (115) for composition with these display attributes. */
-        const uint32_t rx = 41943u;
-        const uint32_t ry = 21627u;
-        const uint32_t gx = 19661u;
-        const uint32_t gy = 39322u;
-        const uint32_t bx = 9830u;
-        const uint32_t by = 3932u;
-        const uint32_t wx = 20493u;
-        const uint32_t wy = 21561u;
+        /* The display's own colors (16.16). sRGB when it reports none or impossible ones. */
+        static constexpr uint32_t kSrgb[8] = {41943u, 21627u, 19661u, 39322u, 9830u, 3932u, 20493u, 21561u};
+        const auto &m = d.edid_mode;
+        const uint32_t reported[8] = {m.red_x, m.red_y, m.green_x, m.green_y, m.blue_x, m.blue_y, m.white_x, m.white_y};
+        bool own_colors = d.has_edid && m.red_x > m.green_x && m.green_y > m.blue_y;
+        for (const uint32_t v : reported) own_colors = own_colors && v != 0u;
+        const uint32_t *const c = own_colors ? reported : kSrgb;
 
         if (OSDictionary *chroma = kpi_OSDictionary_withCapacity(3u)) {
-            dict_set_subdict(chroma, "Red",   make_color_point_dict(rx, ry, 0x10000u));
-            dict_set_subdict(chroma, "Green", make_color_point_dict(gx, gy, 0x10000u));
-            dict_set_subdict(chroma, "Blue",  make_color_point_dict(bx, by, 0x10000u));
+            dict_set_subdict(chroma, "Red",   make_color_point_dict(c[0], c[1], 0x10000u));
+            dict_set_subdict(chroma, "Green", make_color_point_dict(c[2], c[3], 0x10000u));
+            dict_set_subdict(chroma, "Blue",  make_color_point_dict(c[4], c[5], 0x10000u));
             dict_set_subdict(disp_attr, "Chromaticity", chroma);
         }
-        dict_set_subdict(disp_attr, "DefaultWhitePoint", make_color_point_dict(wx, wy, 0x10000u));
-        dict_set_bool(disp_attr, "DefaultColorSpaceIsSRGB", true);
+        dict_set_subdict(disp_attr, "DefaultWhitePoint", make_color_point_dict(c[6], c[7], 0x10000u));
+        dict_set_bool(disp_attr, "DefaultColorSpaceIsSRGB", !own_colors || (m.features & 0x04u) != 0u);
         dict_set_bool(disp_attr, "SupportsStandby", true);
         dict_set_bool(disp_attr, "SupportsPQEOTF", false);
         dict_set_u32(disp_attr, "ContinuousFrequencySupport", 0u);

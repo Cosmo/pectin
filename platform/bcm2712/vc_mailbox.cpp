@@ -1592,6 +1592,7 @@ const uint8_t *full_edid(uint32_t port) noexcept { return g_full_edid[port]; }
     out.year_of_manufacture = static_cast<uint16_t>(1990u + edid[17]);
     out.width_cm  = edid[21];
     out.height_cm = edid[22];
+    out.features = edid[24];
     out.scan = display::overscan::plain;
 
     /* 10-bit CIE 1931 chromaticity (edid[25..34]) -> 16.16 fixed point (<< 6) */
@@ -1611,16 +1612,17 @@ const uint8_t *full_edid(uint32_t port) noexcept { return g_full_edid[port]; }
     uint32_t pref_h_mm = 0u, pref_v_mm = 0u;
     for (uint32_t slot = 0; slot < 4u; ++slot) {
         const uint8_t *d = edid + 54u + slot * 18u;
-        if (d[0] == 0u && d[1] == 0u && d[2] == 0u && d[3] == 0xFCu) {
-            if (!out.monitor_name[0]) {
+        if (d[0] == 0u && d[1] == 0u && d[2] == 0u && (d[3] == 0xFCu || d[3] == 0xFFu)) {
+            char *text = d[3] == 0xFCu ? out.monitor_name : out.serial_text;
+            if (!text[0]) {
                 uint32_t n = 0u;
                 for (; n < 13u; ++n) {
                     const uint8_t ch = d[5u + n];
                     if (ch == 0x0Au || ch == 0x00u) break;
-                    out.monitor_name[n] = static_cast<char>(ch);
+                    text[n] = static_cast<char>(ch);
                 }
-                while (n > 0u && out.monitor_name[n - 1u] == ' ') --n;
-                out.monitor_name[n] = 0;
+                while (n > 0u && text[n - 1u] == ' ') --n;
+                text[n] = 0;
             }
             continue;
         }

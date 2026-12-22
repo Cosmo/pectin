@@ -64,7 +64,9 @@ struct EdidMode {
     bool valid;
     char manufacturer[4];
     char monitor_name[14];
+    char serial_text[14];
     uint8_t blocks;               /* in full_edid(), zero if it holds nothing for this display */
+    uint8_t features;             /* byte 24: power states and default color space */
     uint16_t native_w, native_h;  /* the panel, also when no mode of that size can be shown */
     uint16_t product_id;
     uint32_t serial_number;
