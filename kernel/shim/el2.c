@@ -1207,8 +1207,9 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     }
     gicc[0x000 / 4] = (gicc[0x000 / 4] & 0x60u) | 1u;
     __asm__ volatile("dsb sy\nisb" ::: "memory");
-    /* Diagnostic: must be packed into the image, BOOT/cmdline.txt does not reach these arguments. */
-    if (cpu_id == 0ULL && el2_cmdline_has("pi5_native_wfi=1")) {
+    /* pi5_native_wfi=0 selects the relay. It must be packed into the image, BOOT/cmdline.txt
+     * does not reach these arguments. */
+    if (cpu_id == 0ULL && !el2_cmdline_has("pi5_native_wfi=0")) {
         /* Verify physical nIRQ (ISR_EL1.I) across PPI 27, SGI #1, and SPI 32. */
         __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(hcr));
         uint64_t freq = read_cntfrq();
