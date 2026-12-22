@@ -222,6 +222,7 @@ inline constexpr uint64_t kHvsIntcPhys    = 0x107c502000ULL;
 inline constexpr uint64_t kHdmiIntcPhys   = 0x107d510600ULL;
 inline constexpr uint32_t kL2CpuStatus    = 0x00u;
 inline constexpr uint32_t kL2CpuClear     = 0x08u;
+inline constexpr uint32_t kL2CpuMaskStat  = 0x0cu;
 inline constexpr uint32_t kL2CpuMaskSet   = 0x10u;
 inline constexpr uint32_t kL2CpuMaskClear = 0x14u;
 inline constexpr uint32_t kHvsEofAllMask  = (1u << 2) | (1u << 9) | (1u << 16);
@@ -234,11 +235,14 @@ inline uint32_t hvs_eof_bit(uint32_t ch) noexcept {
 }
 
 bool register_l2_intc(const char *dt_path, uint64_t phys, unsigned intid,
-                      uint32_t mask_bits, IOInterruptHandlerFn handler,
+                      uint32_t, IOInterruptHandlerFn handler,
                       MmioRegion &reg) noexcept {
     if (!reg.valid() && !reg.map(phys, 0x30u)) return false;
-    reg.wr32(kL2CpuMaskSet, mask_bits);
-    reg.wr32(kL2CpuClear, mask_bits);
+    /* Mask and clear all 32 L2 lines so firmware-enabled display/HDMI sources
+     * outside our handled bits cannot hold the shared level GIC SPI asserted. */
+    reg.wr32(kL2CpuMaskSet, 0xFFFFFFFFu);
+    reg.wr32(kL2CpuClear, 0xFFFFFFFFu);
+    (void)reg.rd32(kL2CpuMaskStat);
     IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree(dt_path);
     if (!entry) return false;
     auto *nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
@@ -260,7 +264,13 @@ bool register_l2_intc(const char *dt_path, uint64_t phys, unsigned intid,
 }
 
 void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
-    const uint32_t st = g_hvs_intc.rd32(kL2CpuStatus) & kHvsEofAllMask;
+    const uint32_t raw = g_hvs_intc.rd32(kL2CpuStatus);
+    const uint32_t stray = raw & ~kHvsEofAllMask;
+    if (stray) {
+        g_hvs_intc.wr32(kL2CpuMaskSet, stray);
+        g_hvs_intc.wr32(kL2CpuClear, stray);
+    }
+    const uint32_t st = raw & kHvsEofAllMask;
     if (!st) return;
     const uint32_t keep_mask = __atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE);
     const uint32_t to_mask = st & ~keep_mask;
@@ -269,7 +279,8 @@ void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
     uint64_t now_ticks = 0ULL;
     if (st & keep_mask) __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now_ticks));
     const uint32_t pri_bit = hvs_eof_bit(g_primary.hvs_ch);
-    const uint32_t sec_bit = hvs_eof_bit(g_secondary.hvs_ch);
+    const uint32_t sec_bit = (g_secondary.hvs_ch != g_primary.hvs_ch)
+        ? hvs_eof_bit(g_secondary.hvs_ch) : 0u;
     if (st & pri_bit) {
         kpi_thread_wakeup_prim(&g_primary.scan_pending, false, kThreadAwakened);
         if (keep_mask & pri_bit) {
@@ -288,7 +299,13 @@ void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
 }
 
 void hdmi_hpd_irq_handler(OSObject *, void *, IOService *, int) noexcept {
-    const uint32_t st = g_hpd_intc.rd32(kL2CpuStatus) & kHdmiHpdAllMask;
+    const uint32_t raw = g_hpd_intc.rd32(kL2CpuStatus);
+    const uint32_t stray = raw & ~kHdmiHpdAllMask;
+    if (stray) {
+        g_hpd_intc.wr32(kL2CpuMaskSet, stray);
+        g_hpd_intc.wr32(kL2CpuClear, stray);
+    }
+    const uint32_t st = raw & kHdmiHpdAllMask;
     if (!st) return;
     g_hpd_intc.wr32(kL2CpuClear, st);
     __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
@@ -604,6 +621,7 @@ void sync_vsync_irq_mask_locked() noexcept {
     uint32_t mask = 0u;
     (void)g_notify.for_each_vsync([&](hotplug::NotifyClient<void> &e) {
         if (auto *disp = uc_state(const_cast<void *>(e.uc))->display) {
+            if (disp->secondary && disp->hvs_ch == g_primary.hvs_ch) return;
             mask |= hvs_eof_bit(disp->hvs_ch);
         }
     });
@@ -1137,6 +1155,11 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &timing,
     ++d.fb_generation;
     if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
     if (d.present_lock) kpi_IOLockUnlock(d.present_lock);
+    if (g_notify_lock) {
+        kpi_IOLockLock(g_notify_lock);
+        sync_vsync_irq_mask_locked();
+        kpi_IOLockUnlock(g_notify_lock);
+    }
 
     free_scan.release();
     free_kms.release();
@@ -1657,14 +1680,14 @@ static void place_desktop(DisplayState &d, scanout::Rect area) noexcept {
     kpi_IOLockUnlock(d.fb_lock);
 }
 
-IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size) noexcept {
+IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size, uint32_t &ticket) noexcept {
     auto &d = *st->display;
     if (!in || in_size < 0x108u) return kIOReturnBadArgument;
     const bool routed = dual_swaps_active();
     if (routed && in_size != 0x6e0u) return kIOReturnUnsupported;
     // 26B131 SwapBegin stores the returned ticket at +0x98. Older clients
     // are serialized by the connection, with no verified ticket contract.
-    const uint32_t ticket = in_size == 0x6e0u ? in[0x98u / 4u] : st->swaps.issued;
+    ticket = in_size == 0x6e0u ? in[0x98u / 4u] : st->swaps.issued;
     if (!st->swaps.claim(ticket)) return kIOReturnNotReady;
     stop_text_console();
     if (st->display->secondary && !routed) return kIOReturnNotReady;
@@ -1678,18 +1701,26 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
         const uint32_t updates    = in[0x14cu / 4u];
         const uint32_t disabled   = in[0x150u / 4u];
         const uint32_t sids[4]    = {in[0x9cu / 4u], in[0xa0u / 4u], in[0xa4u / 4u], in[0xa8u / 4u]};
-        if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) place_desktop(d, scanout::destination(in, 0u));
         if (routed) {
             // Only the desktop and the cursor have a hardware plane.
             for (uint32_t layer = 1u; layer < cursor::layer; ++layer) {
                 if ((updates & ~disabled & (1u << layer)) && sids[layer]) return kIOReturnUnsupported;
             }
-            if ((updates & 1u) != 0u && (disabled & 1u) == 0u && sids[0] != 0u && st->powered) {
-                const IOReturn ret = present_display_swap(st, sids[0]);
-                if (ret != kIOReturnSuccess) return ret;
-            }
         }
+        if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) place_desktop(d, scanout::destination(in, 0u));
+        // Commit the hardware cursor plane before any blocking desktop VBlank/GPU wait
+        // so cursor movement stays immediate even when a desktop frame waits for scanout.
         if (updates & cursor::mask) submit_cursor(*st, cursor::Update::read(in));
+        if (routed && (updates & 1u) != 0u && (disabled & 1u) == 0u && sids[0] != 0u && st->powered) {
+            // Drop st->lock across the blocking desktop present so other client queries
+            // (SwapWait, display properties, close) do not stall behind VBlank/GPU waits.
+            // The ticket is already claimed, so externalMethod completes it by number.
+            kpi_IOLockUnlock(st->lock);
+            const IOReturn ret = present_display_swap(st, sids[0]);
+            kpi_IOLockLock(st->lock);
+            if (st->closed) return kIOReturnNotOpen;
+            if (ret != kIOReturnSuccess) return ret;
+        }
         for (uint32_t i = 0; i < 4u; ++i) {
             if (updates & (1u << i)) st->last_surface_id[i] = (disabled & (1u << i)) ? 0u : sids[i];
         }
@@ -1768,10 +1799,11 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             break;
         }
         case 5u: {  /* SwapSubmit */
+            uint32_t ticket = 0u;
             ret = handle_swap_submit(st, static_cast<const uint32_t *>(args->structureInput),
-                                     args->structureInputSize);
+                                     args->structureInputSize, ticket);
             if (ret == kIOReturnSuccess) {
-                st->swaps.complete();
+                st->swaps.complete(ticket);
             }
             break;
         }

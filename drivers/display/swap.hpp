@@ -100,9 +100,12 @@ struct SwapReceipts {
 
     void cancel_all() noexcept { open = false; }
 
-    void complete() noexcept {
-        accepted = issued;
-        history |= 1;
+    // The client may begin another swap while this one is being presented.
+    void complete(uint32_t ticket) noexcept {
+        if (!ticket || ticket > issued) return;
+        if (ticket > accepted) accepted = ticket;
+        const uint32_t age = issued - ticket;
+        if (age < 16) history = static_cast<uint16_t>(history | (1u << age));
     }
 
     bool ready(uint64_t ticket, uint64_t mode) const noexcept {

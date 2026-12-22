@@ -295,14 +295,14 @@ static void receipts() {
     assert(client.begin() == 1 && !client.begin());
     assert(!client.claim(0) && !client.claim(2) && !client.claim(0x100000001ULL));
     assert(client.claim(1));
-    client.complete();
+    client.complete(1);
     assert(client.ready(1, 1) && !client.ready(0x100000001ULL, poll));
     assert(!client.ready(1, 0x100000001ULL));
     assert(!client.claim(1));
     assert(client.begin() == 2 && !client.claim(1) && client.claim(2)); // cancel
     assert(!client.ready(2, poll) && client.ready(1, poll));
     assert(client.begin() == 3 && client.claim(3));
-    client.complete();
+    client.complete(3);
     assert(!client.ready(1, 1) && client.ready(1, 0x80000000ULL));
     for (unsigned i = 4; i <= 18; ++i) {
         assert(client.begin() == i);
@@ -314,7 +314,17 @@ static void receipts() {
     assert(!client.ready(3, poll) && client.ready(3, 1));
     SwapReceipts wrap{UINT32_MAX, UINT32_MAX, 0xffff, false};
     assert(wrap.begin() == 1 && !wrap.ready(UINT32_MAX, poll) && !wrap.ready(1, poll));
+    wrap.complete(UINT32_MAX);
     assert(!wrap.accepted && !wrap.history);
+    // A cursor swap overtakes the desktop swap that is still being presented.
+    SwapReceipts overlap{};
+    assert(overlap.begin() == 1 && overlap.claim(1) && overlap.begin() == 2);
+    assert(!overlap.ready(1, poll) && !overlap.ready(2, poll));
+    assert(overlap.claim(2));
+    overlap.complete(2);
+    assert(overlap.ready(2, poll) && !overlap.ready(1, poll));
+    overlap.complete(1);
+    assert(overlap.ready(1, poll) && overlap.ready(2, poll) && overlap.accepted == 2);
 }
 
 static void awaited_swaps() {
