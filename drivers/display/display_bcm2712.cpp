@@ -3066,6 +3066,7 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
     const uint32_t generation = d.fb_phys_gen;
     const uint64_t start = now_usec();
     bool waited = false;
+    FlipWait wait;
     while (!scanout_latched_locked(d)) {
         if (now_usec() - start >= timeout_us) {
             if (dual_displays_published()) {
@@ -3095,17 +3096,16 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
         if (g_hvs_irq_enabled) {
             const uint64_t elapsed = now_usec() - start;
             const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;
-            const uint64_t cap_us = (rem_us < 20000u) ? rem_us : 20000u;
             const uint32_t eof_bit = hvs_eof_bit(d.hvs_ch);
             g_hvs_intc.wr32(kL2CpuClear, eof_bit);
             if (scanout_latched_locked(d)) break;
             uint64_t now_abs = 0, delta_abs = 0;
             kpi_clock_get_uptime(&now_abs);
-            kpi_nanoseconds_to_absolutetime(cap_us * 1000ull, &delta_abs);
+            kpi_nanoseconds_to_absolutetime(wait.sleep_us(rem_us) * 1000ull, &delta_abs);
             const int wres = kpi_assert_wait_deadline(&d.scan_pending, 0, now_abs + delta_abs);
             g_hvs_intc.wr32(kL2CpuMaskClear, eof_bit);
             kpi_IOLockUnlock(d.fb_lock);
-            if (wres == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            wait.woke(wres == kThreadWaiting && kpi_thread_block(nullptr) == kThreadAwakened);
             if ((__atomic_load_n(&g_vsync_eof_mask, __ATOMIC_ACQUIRE) & eof_bit) == 0u)
                 g_hvs_intc.wr32(kL2CpuMaskSet, eof_bit);
         } else {
