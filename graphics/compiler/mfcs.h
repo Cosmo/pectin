@@ -467,6 +467,7 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
 /* Drop a pass without running it. */
 /* Whether a draw so far used a pipeline that stores to memory other than the attachments. */
 int mfrp_pass_writes_memory(const struct mfrp_pass *pass);
+int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p);   /* its shaders store to buffers or textures */
 void mfrp_pass_abort(struct mfrp_pass *pass);
 /* For tests: the vertex stride the last mfrp_draw put in its first vertex buffer's
  * attribute records. */

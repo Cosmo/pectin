@@ -8483,6 +8483,12 @@ fail:
 }
 
 int
+mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p)
+{
+   return !p->vs.read_only || !p->fs.read_only;
+}
+
+int
 mfrp_pass_writes_memory(const struct mfrp_pass *ps)
 {
    return ps->writes_memory;

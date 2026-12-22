@@ -2055,6 +2055,26 @@ rect_clip(const struct mf_job *job, const struct mf_rect *r, struct mf_rect *o)
    return o->x0 < o->x1 && o->y0 < o->y1;
 }
 
+bool
+mf_job_touches(const struct mf_job *job, const struct mf_rect *rect)
+{
+   struct mf_rect r;
+   if (!cover_usable(job))
+      return true;
+   if (!rect_clip(job, rect, &r))
+      return false;
+   uint32_t st_w, st_h, fw, fh;
+   supertile_grid(job, &st_w, &st_h, &fw, &fh);
+   const int sw = (int)(st_w * job->tile_w), sh = (int)(st_h * job->tile_h);
+   for (int y = r.y0 / sh; y <= (r.y1 - 1) / sh; y++)
+      for (int x = r.x0 / sw; x <= (r.x1 - 1) / sw; x++) {
+         const uint32_t b = (uint32_t)y * fw + (uint32_t)x;
+         if (job->cover_touch[b / 32] & (1u << (b % 32)))
+            return true;
+      }
+   return false;
+}
+
 static void
 touch_supertiles(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch)
 {

@@ -116,7 +116,7 @@ image(const char *name, uint32_t w, uint32_t h)
 
 static struct mfws_surface target(const char *name) { return image(name, W, H); }
 
-static float at_u;   /* the column that the next pictures start at */
+static float at_u, at_v;   /* the texel that the next pictures start at */
 
 /* the compositor draws a rectangle, with an image if there is one */
 static void
@@ -128,7 +128,7 @@ picture(const struct mfws_surface *dst, const struct mfws_surface *tex)
       v[i].x = i & 1 ? 40 : 8;
       v[i].y = i & 2 ? 40 : 8;
       v[i].u0 = at_u + v[i].x;
-      v[i].v0 = v[i].y;
+      v[i].v0 = at_v + v[i].y;
       v[i].r = v[i].g = v[i].b = v[i].a = 1;
    }
    struct mfws_draw d;
@@ -150,13 +150,15 @@ expect(uint32_t *at, const struct mfws_surface *dst, uint32_t draws)
    ++*at;
 }
 
+static bool on_the_side;   /* mfws_submit_before was called instead */
+
 static struct mfrp_pass *
 begin(const struct mfws_surface *dst, bool share)
 {
    char err[256] = "";
    if (share)
       mfws_submit_others(dst);
-   else
+   else if (!on_the_side)
       mfws_submit();
    struct mfrp_pass_desc pd;
    memset(&pd, 0, sizeof(pd));
@@ -269,9 +271,117 @@ main(void)
    CHECK(jobs[at - 3].st.store_addr[0] == A.va && jobs[at - 3].st.draws == 2);
    CHECK(jobs[at - 2].st.store_addr[0] == B.va && jobs[at - 1].st.store_addr[0] == A.va);
 
+   /* small images drawn on the side come first, and the large target stays one job */
    S = image("small", 64, 64);
    S2 = image("small 2", 64, 64);
+   rect(&A);
+   rect(&S);
+   picture(&S2, &S);
+   picture(&A, &S2);
+   rect(&S);
+   CHECK(njobs == at + 2);
+   rect(&A);
+   mfws_flush();
+   expect(&at, &S, 1);
+   expect(&at, &S2, 1);
+   expect(&at, &S, 1);
+   expect(&at, &A, 3);
+   settled(at);
+
+   /* not when the large job has read the small image, or the small one reads the large target */
+   picture(&A, &S);
+   rect(&S);
+   picture(&A, &S);
+   picture(&S2, &A);
+   rect(&A);
+   mfws_flush();
+   expect(&at, &A, 1);
+   expect(&at, &S, 1);
+   expect(&at, &A, 1);
+   expect(&at, &S2, 1);
+   expect(&at, &A, 1);
+   settled(at);
+
+   /* it may read parts of the large target that the open job has not drawn on */
+   rect(&A);
+   pass(&A, true);   /* 600, 300, 50 x 50 */
+   at_u = 900; at_v = 500;
+   picture(&S2, &A);
+   picture(&S, &A);
+   at_u = 550; at_v = 280;
+   picture(&S, &A);
+   at_u = at_v = 0;
+   rect(&A);
+   mfws_flush();
+   CHECK(mfrp_finish(&ticket));
+   expect(&at, &S2, 1);
+   expect(&at, &S, 1);
+   expect(&at, &A, 2);
+   expect(&at, &S, 1);
+   expect(&at, &A, 1);
+   settled(at);
+
+   /* the same while the large job already waits */
+   rect(&A);
+   rect(&S);
+   picture(&S2, &A);
+   rect(&A);
+   mfws_flush();
+   expect(&at, &S, 1);
+   expect(&at, &A, 1);
+   expect(&at, &S2, 1);
+   expect(&at, &A, 1);
+   settled(at);
+
+   /* an IOSurface under a second handle */
+   struct mfws_surface alias = image("alias", 64, 64);
+   alias.surface_id = S.surface_id = 7;
+   picture(&A, &S);
+   rect(&alias);
+   rect(&A);
+   mfws_flush();
+   expect(&at, &A, 1);
+   expect(&at, &alias, 1);
+   expect(&at, &A, 1);
+   settled(at);
+   S.surface_id = 0;
+
+   /* a clear on the side, and one of the large target */
    const float clear[4] = { 0, 0, 0, 1 };
+   rect(&A);
+   CHECK(mfws_clear(1, &S, clear));
+   rect(&S);
+   rect(&A);
+   CHECK(mfws_clear(1, &A, clear));
+   rect(&A);
+   mfws_flush();
+   expect(&at, &S, 1);
+   expect(&at, &A, 2);
+   expect(&at, &A, 1);
+   settled(at);
+
+   /* a pass on a small image leaves the large job open unless it depends on it */
+   const struct mfws_ref large = { A.handle, 0 }, small = { S.handle, 0 }, other = { S2.handle, 0 };
+   rect(&A);
+   mfws_submit_before(small, 64 * 64, &other, 1);
+   CHECK(njobs == at);
+   on_the_side = true;
+   pass(&S, false);
+   on_the_side = false;
+   expect(&at, &S, 1);
+   pass(&A, true);
+   picture(&A, &S);
+   CHECK(njobs == at);
+   mfws_submit_before(small, 64 * 64, &other, 1);
+   expect(&at, &A, 3);
+   rect(&A);
+   mfws_submit_before(small, 64 * 64, &other, 1);
+   CHECK(njobs == at);
+   mfws_submit_before(small, 64 * 64, &large, 1);
+   expect(&at, &A, 1);
+   CHECK(mfrp_finish(&ticket));
+   mfws_flush();
+   settled(at);
 
    /* the same picture again is not drawn: same input, and nobody else wrote the image */
    uint64_t gen = 100;
@@ -311,11 +421,25 @@ main(void)
    expect(&at, &label, 1);
 
    /* more small jobs than there are slots */
+   rect(&A);
    for (int i = 0; i < 60; i++)
       rect(i & 1 ? &S : &S2);
+   rect(&A);
    mfws_flush();
    for (int i = 0; i < 60; i++)
       expect(&at, i & 1 ? &S : &S2, 1);
+   expect(&at, &A, 2);
+   settled(at);
+
+   /* a failure on the side is reported to the passes of the large job */
+   rect(&A);
+   pass(&A, true);
+   refuse = 1;
+   rect(&S);
+   mfws_flush();
+   CHECK(!mfrp_finish(&ticket));
+   ticket.failed = 0;
+   at = njobs;
    settled(at);
 
    /* a pass that does not share keeps its place */
@@ -413,6 +537,6 @@ main(void)
    mfws_flush();
    CHECK(mfrp_finish(&ticket));
    settled(++at);
-   printf("PASS shared jobs: order, waits, repeated pictures, full jobs, display copy, texture copies and failures (%u jobs)\n", njobs);
+   printf("PASS shared jobs: order, waits, small images on the side, repeated pictures, full jobs, display copy, texture copies and failures (%u jobs)\n", njobs);
    return 0;
 }

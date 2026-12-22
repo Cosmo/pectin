@@ -174,7 +174,7 @@ struct mfws_vertex {
 
 struct mfws_surface {
    uint32_t handle;           /* kernel BO handle on the shared connection (0 = CPU-only staging upload) */
-   uint32_t surface_id;       /* the IOSurface it belongs to (0 = none) */
+   uint32_t surface_id;       /* the IOSurface it belongs to, which can have several handles (0 = none) */
    uint32_t va;               /* GPU address of BO byte 0 */
    uint32_t bo_offset;        /* byte offset within the BO (e.g. buffer-backed texture) */
    uint32_t width, height, pitch, len;
@@ -310,6 +310,10 @@ void mfws_submit(void);
 void mfws_wrote(uint32_t handle, uint64_t gen);
 /* The same, but a job that draws to 'dst' stays open, for mfws_call. */
 void mfws_submit_others(const struct mfws_surface *dst);
+/* The same before GPU work that writes 'dst' (width * height pixels) and reads 'reads'. The job on a much larger
+ * target stays open when that work can run before it. */
+struct mfws_ref { uint32_t handle, surface_id; };
+void mfws_submit_before(struct mfws_ref dst, uint64_t pixels, const struct mfws_ref *reads, unsigned n);
 /* Adds the recorded draws of 'part' (mf_job_call) to the open job on 'dst', or to a new one. The part's memory
  * must stay until '*receipt' names the submission (MF_PART_*, or a queue number) and that is done.
  * 0: not added, submit the part itself. */

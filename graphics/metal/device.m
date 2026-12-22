@@ -13239,6 +13239,23 @@ static BOOL rv_ws_air_shares(struct mfws_surface *s, PectinV3DTexture *dst, cons
     }
     return rv_gpu_surface(s, dst, 1, NULL) && s->handle == mt->handle && s->gpu_clean;
 }
+/* The compositor's work so far goes to the GPU, except an open job that the draw does not depend on. */
+static void rv_ws_air_submit_before(const struct mfcs_texture *mt, const struct mfrp_draw_state *st) {
+    struct mfws_ref reads[2 * (MFCS_MAX_TEXTURES + MFCS_MAX_BUFFERS)];
+    unsigned n = 0;
+    if (mfrp_pipeline_writes_memory(st->pipeline)) {
+        mfws_submit();
+        return;
+    }
+    for (int k = 0; k < 2; ++k) {
+        const struct mfrp_stage_bindings *sb = k ? &st->fs : &st->vs;
+        for (int i = 0; i < MFCS_MAX_TEXTURES; ++i)
+            if (sb->textures[i].handle) reads[n++] = (struct mfws_ref){sb->textures[i].handle, sb->textures[i].surface_id};
+        for (int i = 0; i < MFCS_MAX_BUFFERS; ++i)
+            if (sb->buffers[i].handle) reads[n++] = (struct mfws_ref){sb->buffers[i].handle, sb->buffers[i].surface_id};
+    }
+    mfws_submit_before((struct mfws_ref){mt->handle, mt->surface_id}, (uint64_t)mt->width * mt->height, reads, n);
+}
 /* One WindowServer draw with the pipeline's AIR, into the encoder's AIR pass: returns NO (with
  * nothing drawn) when it cannot be bound or its variant is not compiled yet. */
 static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, NSUInteger pt,
@@ -13400,7 +13417,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         mf_perf_trace("S%s", w->spec);
     if (settle) mfws_flush();
     else if (shared) mfws_submit_others(&share);
-    else mfws_submit();
+    else rv_ws_air_submit_before(&mt, &st);
     /* The AIR render pass samples these textures without writing to them. Upload after
      * flushing so the mirror sees the results of any earlier compositor work. */
     if (texMirrors) {

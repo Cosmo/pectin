@@ -553,6 +553,8 @@ bool mf_job_call(struct mf_job *job, struct mf_job *part);
 #define MF_PART_FAILED UINT64_MAX
 /* pixel rectangles (x1, y1 exclusive) of the draw just encoded. 'touch' holds every pixel the draw can
  * write; each 'full' rectangle is written completely, with every channel, whatever was there before. */
+/* Whether the draws so far can have changed a pixel of 'r' (a supertile around it, or true when unknown) */
+bool mf_job_touches(const struct mf_job *job, const struct mf_rect *r);
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
                   const struct mf_rect *full, uint32_t nfull);
 /* pixels of the target the job will load or store, as encoded so far */
