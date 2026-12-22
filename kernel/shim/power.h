@@ -13,8 +13,7 @@ struct power_call {
     uint64_t value;  // immediate result, logical CPU, or firmware function
 };
 
-static inline struct power_call power_request(uint64_t fid, uint64_t argument,
-                                              unsigned count, unsigned reserved) {
+static inline struct power_call power_request(uint64_t fid, uint64_t argument, unsigned count) {
     switch (fid) {
     case 0x84000000: return (struct power_call){Reply, 0x10001}; // PSCI 1.1
     case 0x8400000a: {
@@ -25,7 +24,7 @@ static inline struct power_call power_request(uint64_t fid, uint64_t argument,
     case SYSTEM_RESET: return (struct power_call){PowerDown, fid};
     case CPU_ON64: {
         unsigned index = argument & 255;
-        if (index && index < count && index != reserved)
+        if (index && index < count)
             return (struct power_call){Wake, index};
         return (struct power_call){Reply, (uint64_t)-2};
     }

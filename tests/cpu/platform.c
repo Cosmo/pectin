@@ -53,19 +53,18 @@ static void interrupts(void) {
 }
 
 static void firmware(void) {
-    assert(power_request(0x84000000, 0, 4, 4).value == 0x10001);
+    assert(power_request(0x84000000, 0, 4).value == 0x10001);
     for (unsigned i = 0; i != 256; ++i) {
-        struct power_call c = power_request(CPU_ON64, i | 0x100, 4, 3);
-        if (i == 1 || i == 2) assert(c.action == Wake && c.value == i);
+        struct power_call c = power_request(CPU_ON64, i | 0x100, 4);
+        if (i >= 1 && i <= 3) assert(c.action == Wake && c.value == i);
         else assert(c.action == Reply && c.value == (uint64_t)-2);
     }
-    assert(power_request(CPU_ON64, 3, 4, 4).action == Wake);
     assert(wake_result(-4) == 0 && wake_result(-3) == (uint64_t)-3 && !wake_result(0));
     const uint64_t ids[] = {CPU_ON64, SYSTEM_RESET, SYSTEM_OFF, 0x84000003, 0x84000012};
     for (unsigned i = 0; i < 5; ++i) {
-        struct power_call f = power_request(0x8400000a, ids[i], 4, 4);
+        struct power_call f = power_request(0x8400000a, ids[i], 4);
         assert(f.action == Reply && f.value == (i < 3 ? 0 : UINT64_MAX));
-        if (i) assert(power_request(ids[i], 0, 4, 4).action == (i < 3 ? PowerDown : Unknown));
+        if (i) assert(power_request(ids[i], 0, 4).action == (i < 3 ? PowerDown : Unknown));
     }
     uint16_t cnt = 0;
     for (unsigned i = 1; i < 100000; ++i)

@@ -2,7 +2,7 @@
 
 pectin runs macOS directly on Raspberry Pi hardware. It adapts Apple's kernelcache and injects drivers into a separate boot image. Additional user-space components, such as the Metal driver, are installed separately. Apple's original system files remain untouched.
 
-The standard Raspberry Pi 5 with 8 GB of RAM is our reference board. When possible, also test on other models such as the CM5, Pi 500 and Pi 500+, and vary the RAM size and boot drive.
+The standard Raspberry Pi 5 with 8 GB of RAM is our reference board. **A change that works there is good to go.** When possible, also test on other models such as the CM5, Pi 500 and Pi 500+, and vary the RAM size and boot drive.
 
 Start with [README.md](README.md). Verify release-specific assumptions against the build you are targeting. Keep this checkout usable on its own.
 
@@ -39,7 +39,7 @@ Use software or polling only when the hardware lacks the capability, during earl
 
 Prefer native macOS interfaces—frameworks, preferences, telemetry and system logging—and native Raspberry Pi configuration—`config.txt`, firmware overlays and the Device Tree—over custom boot arguments, environment variables, flag files, IORegistry properties or wrapper utilities.
 
-Hardware discovered at runtime should work out of the box without opt-in boot arguments. Reserve custom flags for narrowly scoped diagnostics, keep normal startup quiet and free of bring-up self-tests, and retire superseded fallbacks, polling paths and parallel implementations once the native path is verified.
+Hardware discovered at runtime should work out of the box without opt-in boot arguments. Reserve custom flags for narrowly scoped diagnostics, keep normal startup quiet and free of bring-up self-tests, and retire superseded fallbacks, polling paths and parallel implementations once the native path is verified on the reference board.
 
 ## Before implementing
 

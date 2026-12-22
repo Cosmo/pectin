@@ -679,52 +679,27 @@ bool register_service() noexcept {
 }
 
 #if PECTIN_EL2_DIAGNOSTICS
-// Aggregate snapshots on the existing fan poll for 60 minutes.
-static void publish_latency(uint64_t now) noexcept {
+// EL2 entry counts by class, on the existing fan poll for 60 minutes.
+static void publish_entry_classes(uint64_t now) noexcept {
     static uint64_t stop = 0;
     if (stop && now > stop) return;
     if (!stop) stop = now + 3600000000ULL;
-    register uint64_t x0 __asm__("x0") = 0x7777000aULL;
+    register uint64_t x0 __asm__("x0") = 0x7777000cULL;
     register uint64_t x1 __asm__("x1"), x2 __asm__("x2"), x3 __asm__("x3");
     register uint64_t x4 __asm__("x4"), x5 __asm__("x5"), x6 __asm__("x6"), x7 __asm__("x7");
-    register uint64_t x8 __asm__("x8"), x9 __asm__("x9");
-    register uint64_t x10 __asm__("x10"), x11 __asm__("x11"), x12 __asm__("x12");
-    register uint64_t x13 __asm__("x13"), x14 __asm__("x14"), x15 __asm__("x15");
-    register uint64_t x16 __asm__("x16"), x17 __asm__("x17");
+    register uint64_t x8 __asm__("x8"), x9 __asm__("x9"), x10 __asm__("x10");
+    register uint64_t x11 __asm__("x11"), x12 __asm__("x12"), x13 __asm__("x13");
     __asm__ volatile("hvc #0" : "+r"(x0), "=r"(x1), "=r"(x2), "=r"(x3),
-                     "=r"(x4), "=r"(x5), "=r"(x6), "=r"(x7),
-                     "=r"(x8), "=r"(x9), "=r"(x10), "=r"(x11), "=r"(x12),
-                     "=r"(x13), "=r"(x14), "=r"(x15), "=r"(x16), "=r"(x17) : : "memory");
+                     "=r"(x4), "=r"(x5), "=r"(x6), "=r"(x7), "=r"(x8), "=r"(x9),
+                     "=r"(x10), "=r"(x11), "=r"(x12), "=r"(x13) : : "memory");
     if (x0 == ~0ULL) return;
-    const uint64_t sample[] = {now, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9};
-    const uint64_t families[] = {now, x10, x11, x12, x13, x14, x15, x16, x17};
-    if (OSData *data = kpi_OSData_withBytes(sample, sizeof(sample))) {
-        kpi_IORegistryEntry_setPropObj(live.current(), "PectinEL2Latency",
-                                       reinterpret_cast<OSObject *>(data));
-        kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
-    }
-    if (OSData *data = kpi_OSData_withBytes(families, sizeof(families))) {
-        kpi_IORegistryEntry_setPropObj(live.current(), "PectinEL2Families",
-                                       reinterpret_cast<OSObject *>(data));
-        kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
-    }
-    // At most one extra read-only HVC per fan poll. Keep D10 layouts intact.
-    const uint64_t stamp = now_usec();
-    x0 = 0x7777000cULL;
-    __asm__ volatile("hvc #0" : "+r"(x0), "=r"(x1), "=r"(x2), "=r"(x3),
-                     "=r"(x4), "=r"(x5), "=r"(x6), "=r"(x7),
-                     "=r"(x8), "=r"(x9), "=r"(x10), "=r"(x11), "=r"(x12),
-                     "=r"(x13), "=r"(x14), "=r"(x15), "=r"(x16), "=r"(x17) : : "memory");
-    if (x0 == ~0ULL) return;
-    const uint64_t classes[] = {stamp, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9,
-                             x10, x11, x12, x13, x14, x15, x16, x17};
+    const uint64_t classes[] = {now, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13};
     if (OSData *data = kpi_OSData_withBytes(classes, sizeof(classes))) {
         kpi_IORegistryEntry_setPropObj(live.current(), "PectinEL2Classes",
                                        reinterpret_cast<OSObject *>(data));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
     }
 }
-
 #endif
 
 void update_perf_stats() noexcept {
@@ -735,7 +710,7 @@ void update_perf_stats() noexcept {
     const uint64_t elapsed_us = prev_us ? now - prev_us : 0ULL;
     prev_us = now;
 #if PECTIN_EL2_DIAGNOSTICS
-    publish_latency(now);
+    publish_entry_classes(now);
 #endif
     static v3d::PerfStats s_prev{};
     v3d::PerfStats cur{};

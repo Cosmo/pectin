@@ -1,6 +1,6 @@
 # Hardware results and limitations
 
-All three boards reached the desktop with hardware acceleration on **macOS 27.2.1 (26B131)**. These results cover tests through 16 December 2026 and refer to the Pi 5 unless otherwise indicated.
+All three boards reached the desktop with hardware acceleration on **macOS 27.2.1 (26B131)**. These results cover tests through 16 December 2026 and refer to the Pi 5 unless otherwise indicated. Later results give their own date.
 
 ## Tested configurations
 
@@ -59,6 +59,19 @@ On a Pi 5 with a Phison E13 (PS5013) on a PCIe HAT, sequential 1 GiB writes ran 
 DRAM-less controllers keep part of their mapping tables in a host memory buffer (HMB). The driver offers the size the controller prefers, capped at 128 MiB as Linux does by default, in contiguous chunks of up to 4 MiB. It respects the controller's minimum size, minimum descriptor size and descriptor limit, and offers the same buffer again after a controller reset. `HMBPreferredPages` and `HMBAllocatedPages` on `IONVMeController` show the request and the allocation. The boot argument `pectin_nvme_hmb_mb=<MiB>` changes the cap, and `0` turns the buffer off. The HMB made no measurable difference to sequential `dd` throughput on the E13. Its effect on random I/O has not been measured.
 
 The USB SanDisk Extreme Pro DDE1 reported S.M.A.R.T. as unsupported on both a Pi 5 and a Mac. The two tests used different units. NVMe health reporting does not imply USB passthrough.
+
+## Interrupts under load
+
+On 22 December 2026, the 8 GB Pi 5 ran with [native interrupt delivery](runtime.md#interrupt-delivery) and all four cores busy for three minutes. After the first minute, the test added 3 GB of USB disk writes and 1.5 GB of incoming network traffic.
+
+| Measurement | Result |
+| --- | --- |
+| Interrupts relayed by EL2 | 0 |
+| USB interrupts lost | 0 |
+| Extra delay on a 5 ms sleep | 1.8 ms median, 11.6 ms at the 99th percentile, 58.7 ms at most |
+| Disk writes | 324 to 338 MB/s |
+
+The mouse pointer stayed smooth. A separate 20-second run with one busy core recorded a single 654 ms delay a few minutes after startup, with no known cause. The test build counted interrupts and could raise a lost USB interrupt again, which it never had to do. It still contained the interrupt relay, switched off. The build without the relay has not been load tested. Sustained disk reads were not tested. Native delivery is untested on the CM5 and Pi 500+.
 
 ## Monitoring and cooling
 
