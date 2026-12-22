@@ -178,3 +178,10 @@ def one_time_patches(kc: bytearray) -> None:
     # Skip blocking SecureRootName/xART callback and ARV rootvp check (ephemeral RestoreRamDisk)
     patch(0xFFFFFE000A474EDC, 0x940D1D9F, (0xD503201F,))
     patch(0xFFFFFE000A475128, 0x35004168, (0xD503201F,))
+    # With HCR_EL2.TIDCP, each of these traps to EL2, which reads 0 and ignores the write. Threads of
+    # x86_64 programs do four on every system call, fault and shim trap. Do the same without the trap.
+    for vector in (0xFFFFFE0009ECDB54, 0xFFFFFE0009ECDD94, 0xFFFFFE0009ECDFD8, 0xFFFFFE0009ECE21C):
+        patch(vector, 0xD53EF860, (0xD2800000,))       # mrs x0, S3_6_C15_C8_3 -> mov x0, #0
+        patch(vector + 12, 0xD53EF2A0, (0xD2800000,))  # mrs x0, S3_6_C15_C2_5 -> mov x0, #0
+    patch(0xFFFFFE0009ECE94C, 0xD51EF860, (0xD503201F,))
+    patch(0xFFFFFE0009ECE954, 0xD51EF2A0, (0xD503201F,))

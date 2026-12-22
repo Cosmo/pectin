@@ -163,7 +163,7 @@ The installer downloads macOS from Apple, checks it and writes the drive. Connec
 
 For an existing installation, follow the [runtime build guide](docs/runtime.md).
 
-[40-pin header and pinout](docs/header.md) · [Displays](docs/displays.md) · [Keystore](docs/keystore.md) · [UART debugging](docs/uart.md) · [Cooling and fan control](docs/cooling.md) · [Developer tools](tools/README.md)
+[40-pin header and pinout](docs/header.md) · [Displays](docs/displays.md) · [Keystore](docs/keystore.md) · [Rosetta 2](docs/rosetta.md) · [UART debugging](docs/uart.md) · [Cooling and fan control](docs/cooling.md) · [Developer tools](tools/README.md)
 
 ## Malum and pectin
 

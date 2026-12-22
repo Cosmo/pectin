@@ -18,9 +18,15 @@
 #define BOOT_ARGS_PA    0x48280000ULL
 #define MAX_CPUS        4
 
+#define HCR_TID1  (1ULL << 16)
 #define HCR_TSC   (1ULL << 19)
 #define HCR_TIDCP (1ULL << 20)
 #define HCR_RW    (1ULL << 31)
+
+/* ESR_EL2.ISS without Rt and the direction, for a trapped MRS or MSR */
+#define SYSREG_ISS(op0, op1, crn, crm, op2) ((op0) << 20 | (op2) << 17 | (op1) << 14 | (crn) << 10 | (crm) << 1)
+#define SYS_AIDR_EL1   SYSREG_ISS(3u, 1u, 0u, 0u, 7u)
+#define SYS_REVIDR_EL1 SYSREG_ISS(3u, 0u, 0u, 0u, 6u)
 
 #define PECTIN_HVC_EL0_UNHANDLED   0x77770001ULL
 #define PECTIN_HVC_EL0_TIER1       0x77770002ULL
@@ -221,7 +227,7 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     gicc[0x000 / 4] = (gicc[0x000 / 4] & 0x60u) | 1u;
     __asm__ volatile("dsb sy\nisb" ::: "memory");
 #endif
-    __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(HCR_RW | HCR_TIDCP | HCR_TSC));
+    __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(HCR_RW | HCR_TIDCP | HCR_TSC | HCR_TID1));
 #ifdef TARGET_PI5
     if (cpu_id < MAX_CPUS) {
         g_gic_if[cpu_id] = gicd[0x800 / 4] & 0xffu;
@@ -370,6 +376,17 @@ static void el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
     if (ec == 0x18u) {
         uint32_t is_read = iss & 1u;
         uint32_t rt      = (iss >> 5) & 31u;
+        /* TID1 traps these two reads. The kernel only starts x86_64 programs (Rosetta 2) when
+         * AIDR_EL1 has bits 9, 19, 20 and 23, which stand for features of Apple cores. The EL1
+         * shim supplies what Rosetta needs of them. REVIDR_EL1 is passed through. */
+        const uint32_t reg = iss & 0x3ffc1eu;
+        if (is_read && (reg == SYS_AIDR_EL1 || reg == SYS_REVIDR_EL1)) {
+            uint64_t value = 0x980200ULL;
+            if (reg == SYS_REVIDR_EL1) __asm__ volatile("mrs %0, revidr_el1" : "=r"(value));
+            if (rt < 31) tf->x[rt] = value;
+            tf->elr += 4;
+            return;
+        }
         if (report(RegisterAccess)) {
             uart_puts("[EL2 SYSREG] ");
             uart_puts(is_read ? "MRS " : "MSR ");

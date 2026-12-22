@@ -1,5 +1,6 @@
 // 26B131 saved-state dispatch. The caller resumes at the saved PC,
 // forwards the exception, or retries through the normal data fault path.
+#include "flagm.h"
 #include "lanes.h"
 #include "scalar.h"
 #include <stddef.h>
@@ -25,6 +26,13 @@ typedef uint64_t (*phystokv_fn_t)(uint64_t pa);
 _Static_assert(offsetof(arm_saved_state64_t, pc) == 0x108, "instruction pointer");
 _Static_assert(offsetof(arm_saved_state64_t, far) == 0x118, "fault address");
 _Static_assert(offsetof(arm_saved_state64_t, esr) == 0x120, "exception syndrome");
+
+/* Offsets in the 26B131 thread and cpu_data structures */
+#define THREAD_TRANSLATED_OFF      0x120u  /* bit 0: the thread runs x86_64 code (Rosetta 2) */
+#define THREAD_CPU_NUMBER_OFF      0x190u
+#define THREAD_CPU_DATA_OFF        0x198u
+#define THREAD_BOUND_PROCESSOR_OFF 0x270u
+#define CPU_PENDING_AST_OFF        0x4cu
 
 // Register 31 is the stack pointer for addressing and zero for data.
 static inline uint64_t get_reg(const arm_saved_state64_t *ss, unsigned r) {
@@ -195,6 +203,44 @@ static void flush_code_page(uint64_t kva_page, uint64_t uva_page) {
     (void)uva_page;
 }
 
+/* All x86_64 threads (Rosetta 2) run on one CPU.
+ *
+ * Translated code relies on the x86 memory order (TSO), which Apple cores have a mode for and the
+ * Cortex-A76 does not. Threads that never run at the same time cannot see each other's reordering.
+ * Translated code traps within microseconds of its start, so its first trap binds the thread.
+ *
+ * thread_bind() applies the next time the thread is scheduled. AST_PREEMPT | AST_URGENT makes that
+ * happen on the way back to EL0, before the next translated instruction. */
+#define VMA2_THREAD_BIND_VA      0xfffffe0009f5fa5cULL
+#define VMA2_CPU_TO_PROCESSOR_VA 0xfffffe000a09b8d8ULL
+#define AST_PREEMPT_URGENT 0x5u
+#define TRANSLATED_CPU 3   /* CPU 0 takes most interrupts */
+
+static inline uint64_t current_thread(void) {
+    uint64_t thread;
+    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(thread));
+    return thread;
+}
+
+static inline int is_translated(uint64_t thread) {
+    return (*(const volatile uint64_t *)(thread + THREAD_TRANSLATED_OFF) & 1ULL) != 0ULL;
+}
+
+static void bind_translated_thread(uint64_t thread) {
+    if (*(const volatile uint64_t *)(thread + THREAD_BOUND_PROCESSOR_OFF) != 0ULL) return;
+    const uint64_t processor = ((uint64_t (*)(int))VMA2_CPU_TO_PROCESSOR_VA)(TRANSLATED_CPU);
+    if (processor == 0ULL) return;   /* not started yet: the next trap tries again */
+    (void)((uint64_t (*)(uint64_t))VMA2_THREAD_BIND_VA)(processor);
+
+    uint64_t daif;
+    __asm__ volatile("mrs %0, daif\nmsr daifset, #2" : "=r"(daif) :: "memory");
+    if (*(const volatile uint16_t *)(thread + THREAD_CPU_NUMBER_OFF) != TRANSLATED_CPU) {
+        const uint64_t cpu_data = *(const volatile uint64_t *)(thread + THREAD_CPU_DATA_OFF);
+        *(volatile uint32_t *)(cpu_data + CPU_PENDING_AST_OFF) |= AST_PREEMPT_URGENT;
+    }
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+}
+
 __attribute__((section(".text.entry")))
 int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
     (void)esr;
@@ -204,6 +250,9 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
 
     uint64_t pc = ss->pc;
     if ((pc & 3ULL) != 0ULL) return 1;
+
+    const uint64_t thread = current_thread();
+    if (is_translated(thread)) bind_translated_thread(thread);
 
     /* The CPU has just fetched this instruction, so a failed lookup is passing. Accept an address
      * only when two lookups in a row agree; bounded, so a real fault still ends in SIGILL. */
@@ -359,6 +408,22 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         qv[1] = 0ULL;
         write_qreg(ss, w & 31u, qv);
         if (fl != 0u) *ctx_u32(ss, CTX_NEON_FPSR_OFF) |= fl;
+        ss->pc = pc + 4ULL;
+        return SHIM_HANDLED;
+    }
+
+    /* 1d. FEAT_FlagM and FEAT_FlagM2, which Rosetta 2 puts after most flag-setting instructions. */
+    const uint32_t nzcv = flagm_result(w, ss->cpsr >> 28, get_reg(ss, (w >> 5) & 31u));
+    if (nzcv != FLAGM_NONE) {
+        ss->cpsr = (ss->cpsr & 0x0fffffffu) | nzcv << 28;
+        ss->pc = pc + 4ULL;
+        return SHIM_HANDLED;
+    }
+
+    /* 1e. AFPCR_EL0 (S3_6_C15_C2_5), where Rosetta 2 keeps parts of MXCSR. Reads give 0, writes are
+     * ignored, as EL2 does for the kernel's own accesses. */
+    if ((w & 0xffdfffe0u) == 0xd51ef2a0u) {
+        if (w & (1u << 21)) set_reg(ss, w & 31u, 0ULL);
         ss->pc = pc + 4ULL;
         return SHIM_HANDLED;
     }
