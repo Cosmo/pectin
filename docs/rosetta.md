@@ -1,52 +1,66 @@
-# Rosetta 2 (experimental)
+# Rosetta 2
 
-macOS can run Intel (x86_64) apps on the Pi through Apple's Rosetta 2. It works but runs slowly. Translated code runs 8 to 80 times slower than native, depending on the program. Use it for the occasional tool or app that has no Apple silicon build.
+pectin runs Intel (x86_64) apps with Apple’s Rosetta 2. The [installer](../tools/prepare/README.md) includes everything on drives of at least 64 GB, if Rosetta is installed on the Mac that prepares the drive. There is nothing to turn on.
 
-The results below were measured on [Project Malum](https://github.com/Cam396/ProjectMalum), which carries the same changes. They have not yet been repeated on a pectin build.
+Intel apps start and look as usual, but they run slower than native ones. Prefer the Apple silicon version of an app if there is one.
 
-## What pectin supplies
+## How it works
 
-The Cortex-A76 lacks several features that Rosetta relies on.
+The Cortex-A76 lacks several features of Apple’s cores that Rosetta relies on.
 
-| Rosetta needs | Cortex-A76 | pectin |
+| Rosetta needs | pectin |
+| --- | --- |
+| Apple’s bits in AIDR_EL1, which the kernel checks before it starts an Intel program | The [EL2 shim](../kernel/shim/el2.c) answers with these bits. |
+| Flag instructions (`CFINV`, `RMIF`, `SETF8`, `SETF16`, `AXFLAG`, `XAFLAG`) after most x86 arithmetic | If nothing reads the flags, the [EL1 shim](../kernel/translation/flag_sites.h) removes the instruction the first time it runs. Otherwise a [short exception path](../kernel/translation/fast_path.S) emulates it. |
+| A processor mode for x86 floating-point rules (FEAT_AFP) | The build [adapts Rosetta](../tools/rosetta/adapt.py) so that it marks the instructions that depend on this mode. The [EL1 shim](../kernel/translation/x86_float.h) runs them with x86 rules. |
+| A processor mode for the stricter x86 memory order | All Intel threads run on one CPU core, so they can’t see each other’s reordering. |
+| Apple’s AFPCR_EL0 register | Reads return 0 and writes are ignored. |
+
+Native apps are unaffected.
+
+**Adapted Rosetta.** pectin contains no Apple software. The build copies Rosetta from your Mac’s `/Library/Apple/usr`, adapts and signs the copy, and adds its signature to the kernel’s trust cache. Your Mac’s own copy stays as it is. The kernel and the adapted copy belong together, like the kernel and `PectinMetal.bundle`.
+
+**System libraries.** Apple ships the Intel system libraries with a finished translation. That translation lacks the marks for floating point, so `sinf` or `log` would return wrong numbers. The installer replaces it with one made by the adapted Rosetta.
+
+**Signature checks.** AMFI expects the translation of an Apple program to be in Apple’s own trust cache. Adapted translations can’t be, so [one check](../kernel/translation/el1.py) in `supplementalVnodeCheckSignature` is off. Rosetta’s helper still signs every translation, and AMFI still verifies that signature.
+
+## Speed
+
+Measured on a Pi 5 with 8 GB. Each job gave the same result both ways.
+
+| Job | Native | Intel |
 | --- | --- | --- |
-| The kernel's x86_64 exec gate, which reads AIDR_EL1 | No Apple bits | The [EL2 shim](../kernel/shim/el2.c) answers AIDR_EL1 reads with the bits the gate checks. This is on by default. Build with `PECTIN_EL2_ROSETTA_AIDR=0` to leave it out. |
-| FEAT_FlagM and FlagM2 (`CFINV`, `RMIF`, `SETF8`, `SETF16`, `AXFLAG`, `XAFLAG`) | Missing | Emulated in the [EL1 shim](../kernel/translation/flagm.h) |
-| FEAT_FRINTTS and FEAT_JSCVT | Missing | Already emulated in the EL1 shim for JavaScriptCore |
-| Apple's TSO memory-ordering mode | Missing | Every translated thread runs on CPU 3. Translated threads therefore never run in parallel and cannot observe each other's reordering. |
-| Apple IMPDEF registers on a translated thread's kernel entry and exit, and AFPCR_EL0 | Missing | Reads return 0 and writes are ignored. The entry and exit accesses are patched to inline instructions so that they do not trap. |
+| `gzip`, 19 MB of text | 1.4 s | 2.4 s |
+| `bzip2`, 19 MB of text | 1.9 s | 11 s |
+| `sqlite3`, 100,000 rows | 0.4 s | 3 s |
+| `perl`, sorting and math | 0.2 s | 5 s |
 
-## Apple software
+A window with an animated layer reaches the display’s full refresh rate.
 
-pectin does not ship Rosetta. Two parts are required:
+## Existing installations
 
-1. **The Rosetta runtime** in `/Library/Apple/usr/libexec/oah/`. On a Mac, `softwareupdate --install-rosetta --agree-to-license` installs it. It is untested whether Apple's update server offers it to the Pi. Copying `/Library/Apple/usr/libexec/oah` from your own Mac running the same or a newer macOS works.
-2. **The Rosetta cryptex**, which holds the x86_64 system libraries. It is a disk image inside the macOS IPSW. For 27.2.1 (26B131) it is `141-12278-177.dmg`. Copy its contents as plain files into `/System/Volumes/Preboot/Cryptexes/Rosetta`, so that the folder holds `System` and `usr` as on a Mac.
+1. Install Rosetta on your Mac with `softwareupdate --install-rosetta`, if it isn’t there yet.
+2. Build pectin and [update the installation](runtime.md#updating-an-existing-installation), including `Library/Apple/usr`.
+3. Prepare the Intel system libraries on the Mac. The folder takes about 5.5 GB.
 
-After that, `arch -x86_64 /usr/bin/true` should exit with status 0 and Intel apps should open normally. AVX, AVX2 and FMA are only available when the app runs with `ROSETTA_ADVERTISE_AVX=1` in its environment.
+   ```sh
+   python3 -B tools/rosetta/libraries.py UniversalMac_27.2.1_26B131_Restore.ipsw Rosetta
+   ```
 
-## Results
+4. Copy the `Rosetta` folder to the Pi. In Terminal on the Pi, put it into place and restart.
 
-These were measured on a Pi 5 running at 3.1 GHz:
+   ```sh
+   sudo ditto Rosetta /System/Volumes/Preboot/Cryptexes/Rosetta
+   sudo chown -R root:wheel /System/Volumes/Preboot/Cryptexes/Rosetta
+   ```
 
-- `perl`, `python3`, `bzip2` (four copies at once) and the Intel-only `jq` release produced output identical to the native tools.
-- An AppKit and Core Animation app opened its window and animated.
-- An SSE2, SSE4.2, AVX and AVX2 test produced the expected results.
-- A TSO litmus suite with four pairs of threads (message passing, load buffering and store buffering with `MFENCE`) produced no forbidden outcomes.
+Prepare the folder again when a pectin update changes the adapted Rosetta. Don’t leave out the `aot_shared_cache` files. macOS would then translate the libraries on the Pi for over ten minutes, and Intel programs can’t load the result.
 
-| Job | Native | x86_64 | Slowdown |
-| --- | ---: | ---: | ---: |
-| gzip, 48 MiB of text | 1.6 s | 13.0 s | 8× |
-| sqlite3, 1,000,000-row script | 3.8 s | 184 s | 48× |
-| bzip2, 48 MiB of text | 3.7 s | 297 s | 81× |
+## Limits
 
-Most of the slowdown comes from FlagM. Rosetta follows nearly every flag-setting x86 instruction with `CFINV` or `RMIF`, and the A76 traps each one. Tight loops take an exception every few instructions. Native code is unaffected.
-
-## Known limits
-
-- **Some x86 floating-point code computes wrong values.** Apple cores provide a mode, set through AFPCR_EL0, in which scalar floating-point instructions preserve the upper half of the destination register, as x86 SSE does. Rosetta relies on that mode and the A76 lacks it. As a result, translated `addsd` and `minsd` (at least) clear the upper 64 bits of the XMM register, which x86 preserves. Node.js 22 breaks, most likely because of this. Do not rely on numeric results from x86 apps without checking them.
-- **One CPU.** All x86 threads of all x86 processes share CPU 3. Multithreaded Intel apps do not scale.
-- **Threads are bound at their first trap into the shim.** Rosetta code traps within microseconds of starting. A thread that never executes a trapping instruction stays unbound.
-- **PF and AF read as 0.** Rosetta keeps the x86 parity and adjust flags in Apple-only NZCV bits. Code that tests parity after a floating-point compare, such as `ucomisd` followed by `jp`, takes the wrong branch.
-- **MXCSR flush-to-zero and denormals-are-zero are ignored.** AFPCR_EL0 writes are dropped.
-- Rosetta for Linux virtual machines is unavailable.
+- **One CPU core.** All Intel programs share one core. A single program with many threads doesn’t get faster with more cores.
+- **No Metal.** `PectinMetal` has no Intel version. Windows and Core Animation work, because WindowServer draws them natively. Intel games and apps that need Metal don’t.
+- **AVX is hidden**, as on a Mac. Start a program with `ROSETTA_ADVERTISE_AVX=1` in its environment to offer AVX, AVX2 and FMA.
+- **Rare floating-point differences.** Vector instructions such as `addpd` and `minps` follow Arm rules for NaN. `rcpss` and `rsqrtss` are less precise than on Apple’s cores. The flush-to-zero and denormals-are-zero settings are ignored.
+- **Parity and adjust flags.** The parity flag is right after a floating-point comparison, which is where compilers use it. After integer arithmetic and x87 comparisons with NaN it is wrong, and the adjust flag always reads as 0.
+- **No Rosetta for Linux virtual machines.**

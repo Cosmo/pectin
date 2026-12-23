@@ -133,7 +133,7 @@ System Information on a Pi 5 with 8 GB:
 ## What doesn’t work
 
 - Apple Pay, FairPlay-protected media and other features that need Apple’s [Secure Enclave](docs/keystore.md#security-model-and-tradeoffs)
-- Intel (x86_64) apps. Rosetta support is [in progress](https://github.com/Cosmo/pectin/pull/26).
+- Metal in Intel (x86_64) apps. Other Intel apps run with [Rosetta 2](docs/rosetta.md), slower than native ones.
 - The Neural Engine, which the Pi doesn’t have
 
 ## Tested boards

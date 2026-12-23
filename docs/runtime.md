@@ -68,6 +68,7 @@ To check the files against an **existing** manifest before regenerating it, run 
 | --- | --- |
 | `BOOT/` | Copy the files into the existing BOOT volume. Keep the drive’s `cmdline.txt` and merge any local `config.txt` settings. |
 | `Library/GPUBundles/` | `/Library/GPUBundles/` on the macOS Data volume |
+| `Library/Apple/usr/` | `/Library/Apple/usr/` on the macOS Data volume, for [Intel apps](rosetta.md). Present if Rosetta is installed on the Mac. |
 | `SHA256SUMS` | Keep with the build for checking installed files |
 
 **Update the kernel and signed `PectinMetal.bundle` together.** The kernel expects the plug-in name, class and signature hashes from the same build. Renaming an older bundle won’t work. A random boot seed makes kernel images differ between builds. Compare a deployed file with its own build manifest.
