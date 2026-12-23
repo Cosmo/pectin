@@ -1,10 +1,12 @@
-# Working on pectin
+# Working on Pectin
 
-pectin runs macOS directly on Raspberry Pi hardware. It adapts Apple's kernelcache and injects drivers into a separate boot image. Additional user-space components, such as the Metal driver, are installed separately. Apple's original system files remain untouched.
+Pectin runs macOS directly on Raspberry Pi hardware. It adapts Apple's kernelcache and injects drivers into a separate boot image. Additional user-space components, such as the Metal driver, are installed separately. Apple's original system files remain untouched.
 
 The standard Raspberry Pi 5 with 8 GB of RAM is our reference board. **A change that works there is good to go.** When possible, also test on other models such as the CM5, Pi 500 and Pi 500+, and vary the RAM size and boot drive.
 
 Start with [README.md](README.md). Verify release-specific assumptions against the build you are targeting. Keep this checkout usable on its own.
+
+The project is called **Pectin**. Capitalize the name in documentation, messages and commit text. Use lowercase "pectin" only for the stylized word logo and in identifiers such as commands, paths and URLs.
 
 ## Design philosophy
 
@@ -23,7 +25,7 @@ Follow macOS conventions for user interaction, system integration and applicatio
 | GPIO | Preserve the Raspberry Pi pinout and GPIO numbering while providing native macOS interfaces. |
 | Boot | Respect Raspberry Pi firmware, boot order and `config.txt` while keeping macOS startup quiet and familiar. |
 | Applications | Make existing macOS apps work without Pi-specific modifications. |
-| Branding | Avoid unnecessary pectin branding, custom control panels and replacement utilities. |
+| Branding | Avoid unnecessary Pectin branding, custom control panels and replacement utilities. |
 
 ### Hardware identity and capabilities
 
@@ -65,10 +67,10 @@ Follow the language's filename conventions and nearby examples, such as `snake_c
 
 ## Third-party work and licenses
 
-The [MIT license](LICENSE) covers original pectin code and documentation. Third-party material retains its own terms. Read [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) and the [distribution notes](docs/runtime.md#runtime-distribution) before importing or replacing material.
+The [MIT license](LICENSE) covers original Pectin code and documentation. Third-party material retains its own terms. Read [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) and the [distribution notes](docs/runtime.md#runtime-distribution) before importing or replacing material.
 
 - **Dependencies.** Discuss new dependencies with maintainers before adopting them in place of independent work. Keep upstream archives external. Pin and verify inputs, track patches and build scripts in [third_party/](third_party/), and keep manual builds and [installer downloads](tools/prepare/sources.py) in sync.
-- **Adaptations.** Record the upstream path and revision or digest, pectin destination, retained material and modifications. Link both implementations when comparing them. Review mixed files function by function. Renaming or translating code leaves its origin unchanged. Preserve credit when authorship is uncertain.
+- **Adaptations.** Record the upstream path and revision or digest, Pectin destination, retained material and modifications. Link both implementations when comparing them. Review mixed files function by function. Renaming or translating code leaves its origin unchanged. Preserve credit when authorship is uncertain.
 - **Independent implementations.** Design from verified interfaces and observable requirements. Record influential references even when no code is copied.
 - **Attribution.** Preserve copyright, license and modification notices alongside adapted material. Update `ACKNOWLEDGMENTS.md` for significant contributions and required credits. Retain Cam396's Project Malum credit for the kernelcache approach and reused work.
 - **Packaged notices.** Recheck generated data, headers and statically linked components when dependencies or build options change. Add notice texts to [third_party/licenses/](third_party/licenses/) and register them in [graphics/metal/notices.py](graphics/metal/notices.py). Run `make test-notices`, then rebuild and verify affected bundles. Never edit a signed bundle in place.
