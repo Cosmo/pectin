@@ -47,7 +47,7 @@ def helper(directory):
     return binary
 
 
-def runtime(inputs):
+def runtime(inputs, *, intel):
     webkit = (RAW + "WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/"
               "Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/")
     manifest = Path(__file__).resolve().parents[2] / "media/hevc/spi/HEADERS.sha"
@@ -74,6 +74,10 @@ def runtime(inputs):
           "51c45e77ddad91a19e96dc8fb75295b2087c279940df2634b23baf71b6dea42c")
     fetch(inputs / "mesa-26.3.2.tar.xz", "https://archive.mesa3d.org/mesa-26.3.2.tar.xz",
           "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d")
+    if intel:
+        fetch(inputs / "llvm-project-23.1.7.src.tar.xz",
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz",
+              "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c")
     # GitHub's git archive has a top-level prefix. The runtime recipe expects the root tree.
     fetch(inputs / "tf-a-2.16.0.tar.gz",
           "https://codeload.github.com/ARM-software/arm-trusted-firmware/tar.gz/87cc230066271910096e025cf07376dba6c361d8",

@@ -22,6 +22,8 @@ Native apps are unaffected.
 
 **System libraries.** Apple ships the Intel system libraries with a finished translation. That translation lacks the marks for floating point, so `sinf` or `log` would return wrong numbers. The installer replaces it with one made by the adapted Rosetta.
 
+**Metal.** An Intel app needs an Intel version of the graphics driver. If Rosetta is installed on the Mac, the build adds one to `PectinMetal`, together with [the parts of LLVM](../third_party/llvm/build.sh) that compile shaders. The first build takes about a minute longer on a fast Mac.
+
 **Signature checks.** AMFI expects the translation of an Apple program to be in Apple’s own trust cache. Adapted translations can’t be, so [one check](../kernel/translation/el1.py) in `supplementalVnodeCheckSignature` is off. Rosetta’s helper still signs every translation, and AMFI still verifies that signature.
 
 ## Speed
@@ -35,7 +37,13 @@ Measured on a Pi 5 with 8 GB. Each job gave the same result both ways.
 | `sqlite3`, 100,000 rows | 0.4 s | 3 s |
 | `perl`, sorting and math | 0.2 s | 5 s |
 
-A window with an animated layer reaches the display’s full refresh rate.
+A window with an animated layer reaches the display’s full refresh rate. The GPU runs shaders at full speed, but the app and the driver prepare each frame through Rosetta. These tests ran at 75 Hz in a window of 960 × 600 points.
+
+| Metal test | Native | Intel |
+| --- | --- | --- |
+| 400 objects, one draw each | 75 fps | 50 fps |
+| SpriteKit, 200 sprites | 72 fps | 48 fps |
+| Core Image, six filters on 1024 × 768 | 451 images/s | 289 images/s |
 
 ## Existing installations
 
@@ -59,7 +67,9 @@ Prepare the folder again when a pectin update changes the adapted Rosetta. Don�
 ## Limits
 
 - **One CPU core.** All Intel programs share one core. A single program with many threads doesn’t get faster with more cores.
-- **No Metal.** `PectinMetal` has no Intel version. Windows and Core Animation work, because WindowServer draws them natively. Intel games and apps that need Metal don’t.
+- **Slow first Metal start.** Rosetta translates the driver when the first Intel app uses Metal. That took 24 seconds right after a restart. macOS keeps the result until the next driver update.
+- **Slow single floating-point operations.** An `addss` or `mulsd` takes about 120 ns, because the shim runs it. Vector instructions such as `addps` run at full speed.
+- **No HEVC hardware decoding** in Intel apps.
 - **AVX is hidden**, as on a Mac. Start a program with `ROSETTA_ADVERTISE_AVX=1` in its environment to offer AVX, AVX2 and FMA.
 - **Rare floating-point differences.** Vector instructions such as `addpd` and `minps` follow Arm rules for NaN. `rcpss` and `rsqrtss` are less precise than on Apple’s cores. The flush-to-zero and denormals-are-zero settings are ignored.
 - **Parity and adjust flags.** The parity flag is right after a floating-point comparison, which is where compilers use it. After integer arithmetic and x87 comparisons with NaN it is wrong, and the adjust flag always reads as 0.

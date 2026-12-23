@@ -92,13 +92,15 @@ for records in signature_records():
         break
 else:
     raise SystemExit("Missing signature records")
-for arch in ("arm64", "arm64e"):
+intel = (root / "Library/Apple/usr/libexec/oah/libRosettaRuntime").is_file()
+arches = ["arm64", "arm64e"] + ["x86_64"] * intel
+for arch in arches:
     details = subprocess.check_output(["codesign", "-d", "--arch", arch, "-vvv", bundle],
                                       stderr=subprocess.STDOUT, text=True)
     match = re.search(r"^CDHash=([a-f0-9]{40})$", details, re.M)
     if not match or bytes.fromhex(match[1]) not in records:
         raise SystemExit(f"Kernel and {arch} driver differ")
-print(f"Verified both {plugin} slices in {len(records):,} signature records")
+print(f"Verified {len(arches)} {plugin} slices in {len(records):,} signature records")
 files = [boot / name for name in ("config.txt", "kernel_2712.img", "armstub8-2712.bin", *DEVICE_TREES)]
 files += sorted(p for p in bundle.rglob("*") if p.is_file())
 files += sorted(p for p in (root / "Library/Apple/usr").rglob("*") if p.is_file() and not p.is_symlink())

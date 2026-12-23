@@ -51,7 +51,11 @@ now_ns(void)
 static inline void
 pause_cpu(void)
 {
+#ifdef __x86_64__
+   __asm__ volatile("pause");
+#else
    __asm__ volatile("isb");
+#endif
 }
 
 static void

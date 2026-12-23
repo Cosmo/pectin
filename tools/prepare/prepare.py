@@ -62,10 +62,10 @@ def verify(runtime, build):
         raise ValueError("Missing pectin boot wordmark")
     if any((boot / name).exists() for name in ("restore.raw", "setup.img", "setup.txt")):
         raise ValueError("Unexpected first-boot installer files")
-    for arch in ("arm64", "arm64e"):
+    usr = runtime / "Library/Apple/usr"
+    for arch in ["arm64", "arm64e"] + ["x86_64"] * bool(adapt.translators(usr)):
         if fingerprint(bundle, arch) not in normal:
             raise ValueError("The kernel and Metal plug-in do not match")
-    usr = runtime / "Library/Apple/usr"
     for path in adapt.translators(usr):
         if fingerprint(path, "arm64") not in normal:
             raise ValueError("The kernel and Rosetta do not match")
@@ -102,7 +102,7 @@ def compile_runtime(directory, build):
         verify(runtime, build)
         print("Reusing verified installation runtime")
         return runtime
-    sources.runtime(inputs)
+    sources.runtime(inputs, intel=bool(adapt.translators(adapt.MAC)))
     shutil.copyfile(ROOT / "tools/prepare" / (build + ".json"), inputs / "reference.json")
     log = directory / "build.log"
     with log.open("w") as stream, progress.activity("Compiling pectin"):

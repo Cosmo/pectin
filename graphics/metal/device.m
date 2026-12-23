@@ -34,6 +34,7 @@ typedef struct { NSUInteger x, y, width, height; } MTLScissorRect;
 #define kIOMapAnywhere 0x00000001u
 
 extern mach_port_t mach_task_self_;
+extern uintptr_t vm_page_size;
 #define mach_task_self() mach_task_self_
 extern const char *getprogname(void);
 extern char *getenv(const char *name);
@@ -1717,6 +1718,9 @@ static inline BOOL pectin_is_cls(id obj, const char *clsName) {
 
 /* Typed messages to Metal descriptor objects (duck-typed: the selector may be missing) */
 extern void objc_msgSend(void);
+#ifdef __x86_64__
+extern void objc_msgSend_stret(void);
+#endif
 static NSUInteger rv_msg_u(id o, SEL sel, NSUInteger dflt) {
     if (!o || ![o respondsToSelector:sel]) return dflt;
     return ((NSUInteger (*)(id, SEL))objc_msgSend)(o, sel);
@@ -1738,7 +1742,11 @@ static float rv_msg_fl(id o, SEL sel, float dflt) {
 static MTLClearColor rv_msg_cc(id o, SEL sel) {
     MTLClearColor z = { 0, 0, 0, 0 };
     if (!o || ![o respondsToSelector:sel]) return z;
+#ifdef __x86_64__
+    return ((MTLClearColor (*)(id, SEL))objc_msgSend_stret)(o, sel);
+#else
     return ((MTLClearColor (*)(id, SEL))objc_msgSend)(o, sel);
+#endif
 }
 
 /* host time in seconds on the mach_absolute_time clock (what CACurrentMediaTime and
@@ -13897,7 +13905,7 @@ static void pectin_warn_stub_library(void) {
    (forwarding stub) makes align(cursor, 0) == 0, so a zero-sized arg rewinds the pool cursor and
    later args overwrite earlier MVP/vertex data of the same encoder (garbage first frames). */
 - (NSUInteger)minConstantBufferAlignmentBytes { return 16; }
-- (NSUInteger)minBufferNoCopyAlignmentBytes { return 16384; }
+- (NSUInteger)minBufferNoCopyAlignmentBytes { return vm_page_size; }   /* 4096 for Intel apps, like on a Mac */
 - (NSUInteger)deviceLinearTextureAlignmentBytes { return 64; }
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
 - (NSUInteger)linearTextureArrayAlignmentBytes { return 64; }

@@ -54,6 +54,9 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
 
   // SpriteKit unwraps a device for as long as it has an original object.
   CHECK(![dev respondsToSelector:NSSelectorFromString(@"originalObject")], "the device does not wrap another one");
+  CHECK([(id<MTLDevice>)dev respondsToSelector:NSSelectorFromString(@"minBufferNoCopyAlignmentBytes")] &&
+        ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, NSSelectorFromString(@"minBufferNoCopyAlignmentBytes")) == vm_page_size,
+        "shared buffers align to the pages of the app");
 
   // Shared events
   id<MTLSharedEvent> e = [dev newSharedEvent];

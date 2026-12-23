@@ -9,6 +9,10 @@ public enum Requirements {
                          "dtc": "bin/dtc", "llvm": "opt/llvm/bin/llvm-config",
                          "lld": "opt/lld/bin/ld64.lld", "aarch64-elf-gcc": "bin/aarch64-elf-gcc",
                          "aarch64-elf-binutils": "bin/aarch64-elf-objcopy"]) { a, _ in a }
+            // LLVM for Metal in Intel apps, built if this Mac has Rosetta 2.
+            if FileManager.default.fileExists(atPath: "/Library/Apple/usr/libexec/oah/libRosettaRuntime") {
+                tools["cmake"] = "bin/cmake"
+            }
         }
         return tools.compactMap { name, path in
             FileManager.default.isExecutableFile(atPath: "/opt/homebrew/" + path) ? nil : name

@@ -1,7 +1,9 @@
 # Common C flags for the driver and offline tests.
 MESA_FLAGS="$(cat "$OUT/mesa.flags" | tr '\n' ' ')"
 
-CFLAGS="-arch arm64 -mcpu=cortex-a76 -mmacosx-version-min=15.0 -isysroot $SDK -O2 -g -std=c11 -D_DARWIN_C_SOURCE -Wall -Wno-unused-function \
+MACHINE="-arch arm64 -mcpu=cortex-a76"
+[[ "${ARCH:-arm64}" == arm64 ]] || MACHINE="-arch $ARCH"
+CFLAGS="$MACHINE -mmacosx-version-min=15.0 -isysroot $SDK -O2 -g -std=c11 -D_DARWIN_C_SOURCE -Wall -Wno-unused-function \
  -Wno-missing-field-initializers -Wno-gnu-variable-sized-type-not-at-end -DV3D_VERSION=71 -DPECTIN_GRAPHICS_DIAGNOSTICS=${PECTIN_GRAPHICS_DIAGNOSTICS:-0} \
  -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -DMESA_DEBUG=0 -DNDEBUG \
  -DHAVE___BUILTIN_BSWAP32 -DHAVE___BUILTIN_BSWAP64 -DHAVE___BUILTIN_CLZ -DHAVE___BUILTIN_CLZLL \

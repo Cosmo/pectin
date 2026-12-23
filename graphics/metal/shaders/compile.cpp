@@ -174,6 +174,7 @@ int main() {
     device.vpm_size = 16384;
     device.clipper_xy_granularity = 64;
     device.cle_readahead = 1024;
+    device.page_size = 4096;
     glsl_type_singleton_init_or_ref();
     const auto *compiler = v3d_compiler_init(&device, 4);
     if (!compiler) return 1;

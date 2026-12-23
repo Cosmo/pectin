@@ -11,21 +11,28 @@ endif
 export PECTIN_INPUTS ?= $(CURDIR)/inputs
 export PECTIN_OUTPUT := $(CURDIR)/build/output
 
+# Intel apps need Rosetta 2. Build the Metal plug-in for them if this Mac has it.
+INTEL := $(if $(wildcard /Library/Apple/usr/libexec/oah/libRosettaRuntime),x86_64)
 BUNDLE := $(PECTIN_OUTPUT)/Library/GPUBundles/PectinMetal.bundle
-.PHONY: all runtime graphics mesa timebase verify test test-drivers test-metal test-wifi
+.PHONY: all runtime graphics mesa llvm timebase verify test test-drivers test-metal test-wifi
 all: runtime
 runtime: graphics timebase
 	python3 -B kernel/build.py
 	python3 -B tests/runtime.py
 
-graphics: mesa
+graphics: mesa llvm
 	# Only pectin-prepare can certify a matching installer build.
 	$(RM) "$(PECTIN_OUTPUT)/sources.sha256" "$(PECTIN_OUTPUT)/installer.json"
 	bash graphics/build.sh
-	python3 -B graphics/metal/build.py
+	$(if $(INTEL),bash graphics/build.sh $(INTEL))
+	python3 -B graphics/metal/build.py $(if $(INTEL),--intel)
 
 mesa:
 	bash third_party/mesa/build.sh
+	$(if $(INTEL),bash third_party/mesa/build.sh $(INTEL))
+
+llvm:
+	$(if $(INTEL),bash third_party/llvm/build.sh)
 
 timebase:
 	bash third_party/tf-a/build.sh
@@ -33,7 +40,7 @@ timebase:
 verify:
 	python3 -B tests/runtime.py
 
-test: verify test-notices test-fileset test-drivers test-wifi test-metal test-graphics test-hevc test-boot
+test: verify test-notices test-fileset test-drivers test-wifi test-metal test-metal-intel test-graphics test-hevc test-boot
 
 .PHONY: test-notices
 test-notices:
@@ -79,6 +86,10 @@ test-slice:
 
 test-metal: test-slice
 	bash tests/metal.sh "$(BUNDLE)/Contents/MacOS/PectinMetal"
+
+.PHONY: test-metal-intel
+test-metal-intel:
+	$(if $(INTEL),bash tests/metal.sh "$(BUNDLE)/Contents/MacOS/PectinMetal" $(INTEL))
 
 .PHONY: test-cpu
 test-cpu:
