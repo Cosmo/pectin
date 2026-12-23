@@ -133,7 +133,6 @@ System Information on a Pi 5 with 8 GB:
 ## What doesn’t work
 
 - Apple Pay, FairPlay-protected media and other features that need Apple’s [Secure Enclave](docs/keystore.md#security-model-and-tradeoffs)
-- SceneKit. Its scenes stay empty.
 - The Neural Engine, which the Pi doesn’t have
 
 ## Tested boards

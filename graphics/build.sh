@@ -38,6 +38,8 @@ LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
   "$CC" $CFLAGS -I$LLVM_INC -c "$ROOT/compiler/air2nir.c" -o "$OUT/obj/air2nir.o"
   # stitchable-function reflection from AIR (what Metal asks the device compiler for)
   "$CC" $CFLAGS -I$LLVM_INC -c "$ROOT/compiler/air_stitch.c" -o "$OUT/obj/air_stitch.o"
+  # the inputs of a pipeline's functions, for Metal's pipeline reflection
+  "$CC" $CFLAGS -I$LLVM_INC -c "$ROOT/compiler/air_reflect.c" -o "$OUT/obj/air_reflect.o"
   # The clean-up pass pipeline, linked pass by pass (no PassBuilder). Same
   # flags LLVM itself was built with: C++17, no RTTI, no exceptions.
   "$CXX" $MACHINE -mmacosx-version-min=15.0 -isysroot "$SDK" -O2 -g -std=c++17 -fno-rtti -fno-exceptions \
@@ -46,7 +48,7 @@ LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
   "$CC" $CFLAGS -c "$ROOT/compiler/mfcs.c" -o "$OUT/obj/mfcs.o"
   rm -f "$OUT/lib/libair2nir.a"
   "$AR" rcs "$OUT/lib/libair2nir.a" "$OUT/obj/air2nir.o" "$OUT/obj/air2nir_passes.o" "$OUT/obj/mfcs.o" \
-    "$OUT/obj/air_stitch.o"
+    "$OUT/obj/air_stitch.o" "$OUT/obj/air_reflect.o"
   "$CC" $CFLAGS -c "$ROOT/compiler/mfcs_zstd_stubs.c" -o "$OUT/obj/mfcs_zstd_stubs.o"
   if [[ "$ARCH" != arm64 ]]; then echo "$PROJECT/build/llvm/lib/libllvm.a" > "$OUT/llvm-static.libs"; exit; fi
   LLVM_STATIC="$("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils analysis target)"

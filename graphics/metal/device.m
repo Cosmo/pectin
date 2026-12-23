@@ -253,6 +253,12 @@ static inline void pectin_invoke_block2(id blk, id a1, id a2) {
     uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
     if (fn) ((void (*)(void *, id, id))fn)(b, a1, a2);
 }
+static inline void pectin_invoke_block3(id blk, id a1, id a2, id a3) {
+    if (!blk) return;
+    struct pectin_block_literal *b = (struct pectin_block_literal *)blk;
+    uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
+    if (fn) ((void (*)(void *, id, id, id))fn)(b, a1, a2, a3);
+}
 
 static int gPectinStubLogCount = 0;
 
@@ -3795,9 +3801,7 @@ static void pectin_rv_async_pso_work(void *ctx) {
     if (a->kind == 2) {
         pectin_invoke_block2(a->handler, pso, err);
     } else {
-        struct pectin_block_literal *b = (struct pectin_block_literal *)a->handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
+        pectin_invoke_block3(a->handler, pso, nil, err);
     }
     if (pso) [pso release];
     [a->handler release];
@@ -4262,6 +4266,7 @@ static void rv_mirror_free(struct rv_mirror_set *ms) {
 }
 
 #include "stream.h"
+#include "reflection.h"
 @implementation PectinV3DTexture
 PECTIN_RESOLVE_FALLBACK
 - (void)dealloc {
@@ -13968,8 +13973,9 @@ static void pectin_warn_stub_library(void) {
     (void)desc; if (err) *err = nil; return [self newDefaultLibrary];
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    (void)opts; if (refl) *refl = nil;
-    return [self newRenderPipelineStateWithDescriptor:desc error:err];
+    id pso = [self newRenderPipelineStateWithDescriptor:desc error:err];
+    if (refl) *refl = pso ? reflect_render_pipeline(desc, opts) : nil;
+    return pso;
 }
 - (void)newRenderPipelineStateWithDescriptor:(id)desc completionHandler:(void (^)(id, NSError *))handler {
     if (handler && pectin_rv_async_pso(self, desc, (id)handler, 2)) return;
@@ -13979,8 +13985,9 @@ static void pectin_warn_stub_library(void) {
     if (pso) [pso release];
 }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    (void)opts; if (refl) *refl = nil;
-    return [self newComputePipelineStateWithFunction:fn error:err];
+    id pso = [self newComputePipelineStateWithFunction:fn error:err];
+    if (refl) *refl = pso ? reflect_compute_pipeline(fn, opts) : nil;
+    return pso;
 }
 /* A buffer over an IOSurface's memory (shared with every process that has the surface): the
  * CPU address is the surface's, locked for the buffer's lifetime like an IOSurface texture's, and
@@ -14075,13 +14082,9 @@ static void pectin_warn_stub_library(void) {
 - (id)newDynamicLibraryWithDescriptor:(id)d error:(NSError **)err { (void)d; if (err) *err = nil; return [self newDefaultLibrary]; }
 - (void)newRenderPipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts completionHandler:(void (^)(id, id, NSError *))handler {
     if (handler && pectin_rv_async_pso(self, desc, (id)handler, 3)) return;
-    (void)opts; NSError *err = nil;
-    id pso = [self newRenderPipelineStateWithDescriptor:desc error:&err];
-    if (handler) {
-        struct pectin_block_literal *b = (struct pectin_block_literal *)handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
-    }
+    NSError *err = nil;
+    id refl = nil, pso = [self newRenderPipelineStateWithDescriptor:desc options:opts reflection:&refl error:&err];
+    if (handler) pectin_invoke_block3((id)handler, pso, refl, err);
     if (pso) [pso release];
 }
 /* a tile render pipeline (MTLTileRenderPipelineDescriptor). Its tile function is a kernel on
@@ -14184,9 +14187,7 @@ static id rv_new_tile_pipeline(PectinV3DDevice *dev, id desc, NSError **err) {
     NSError *err = nil;
     id pso = [self newRenderPipelineStateWithTileDescriptor:desc options:opts reflection:NULL error:&err];
     if (handler) {
-        struct pectin_block_literal *b = (struct pectin_block_literal *)handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
+        pectin_invoke_block3((id)handler, pso, nil, err);
     }
     if (pso) [pso release];
 }
@@ -14275,7 +14276,9 @@ static const char *rv_cs_desc_refusal(id desc) {
     return [self rvNewCSWithDescriptor:desc error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    (void)opts; if (refl) *refl = nil; return [self rvNewCSWithDescriptor:desc error:err];
+    id pso = [self rvNewCSWithDescriptor:desc error:err];
+    if (refl) *refl = pso ? reflect_compute_pipeline(pectin_cs_desc_fn(desc), opts) : nil;
+    return pso;
 }
 - (void)newComputePipelineStateWithDescriptor:(id)desc completionHandler:(void (^)(id, NSError *))handler {
     NSError *err = nil;
@@ -14284,13 +14287,9 @@ static const char *rv_cs_desc_refusal(id desc) {
     if (pso) [pso release];
 }
 - (void)newComputePipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts completionHandler:(void (^)(id, id, NSError *))handler {
-    (void)opts; NSError *err = nil;
-    id pso = [self rvNewCSWithDescriptor:desc error:&err];
-    if (handler) {
-        struct pectin_block_literal *b = (struct pectin_block_literal *)handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
-    }
+    NSError *err = nil;
+    id refl = nil, pso = [self newComputePipelineStateWithDescriptor:desc options:opts reflection:&refl error:&err];
+    if (handler) pectin_invoke_block3((id)handler, pso, refl, err);
     if (pso) [pso release];
 }
 - (void)newComputePipelineStateWithFunction:(id)fn completionHandler:(void (^)(id, NSError *))handler {
@@ -14300,13 +14299,9 @@ static const char *rv_cs_desc_refusal(id desc) {
     if (pso) [pso release];
 }
 - (void)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)opts completionHandler:(void (^)(id, id, NSError *))handler {
-    (void)opts; NSError *err = nil;
-    id pso = [self newComputePipelineStateWithFunction:fn error:&err];
-    if (handler) {
-        struct pectin_block_literal *b = (struct pectin_block_literal *)handler;
-        uintptr_t fnPtr = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fnPtr) ((void (*)(void *, id, id, id))fnPtr)(b, pso, nil, err);
-    }
+    NSError *err = nil;
+    id refl = nil, pso = [self newComputePipelineStateWithFunction:fn options:opts reflection:&refl error:&err];
+    if (handler) pectin_invoke_block3((id)handler, pso, refl, err);
     if (pso) [pso release];
 }
 - (id)newComputePipelineWithDescriptor:(id)desc variant:(void *)v errorMessage:(id *)em {
