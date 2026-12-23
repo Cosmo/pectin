@@ -13,6 +13,10 @@ enum { REFLECT_OPTIONS = 1 | 2 };  // MTLPipelineOptionBindingInfo and BufferTyp
 raster_order_group:(NSUInteger)group details:(id)details;
 - (id)initWithArrayLength:(NSUInteger)length elementType:(NSUInteger)type stride:(NSUInteger)stride
               pixelFormat:(NSUInteger)format aluType:(NSUInteger)alu details:(id)details;
+- (id)initWithDataType:(NSUInteger)type textureType:(NSUInteger)texture access:(NSUInteger)access isDepthTexture:(BOOL)depth;
+- (id)initWithElementType:(NSUInteger)type elementTypeDescription:(id)element access:(NSUInteger)access
+                alignment:(NSUInteger)align dataSize:(NSUInteger)size elementIsIndirectArgumentBuffer:(BOOL)argument
+         isConstantBuffer:(BOOL)constant;
 - (id)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access index:(NSUInteger)index
             active:(BOOL)active arrayLength:(NSUInteger)length;
 - (id)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access isActive:(BOOL)active
@@ -24,6 +28,7 @@ raster_order_group:(NSUInteger)group details:(id)details;
 - (id)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access isActive:(BOOL)active
      locationIndex:(NSUInteger)index arraySize:(NSUInteger)count dataType:(NSUInteger)data
           dataSize:(NSUInteger)size alignment:(NSUInteger)align;
+- (void)setArgumentIndexStride:(NSUInteger)stride;
 - (void)setStructType:(id)type doRetain:(BOOL)retain;
 - (void)setIsArgument:(BOOL)argument;
 - (void)setVertexDescriptorBuffer:(BOOL)buffer;
@@ -40,18 +45,31 @@ static NSString *reflect_string(const char *text) {
     return string ? string : @"";
 }
 
-// All of these return an object that the caller owns.
-static id reflect_type(const struct mf_air_type *type);
+enum { REFLECT_STRUCT = 1, REFLECT_ARRAY = 2, REFLECT_TEXTURE = 58, REFLECT_POINTER = 60 };  // MTLDataType
 
-static id reflect_struct(const struct mf_air_type *type) {
+// How many [[id(n)]] a field of an argument buffer takes
+static uint32_t reflect_ids(const struct mf_air_type *type) {
+    if (type->data_type == REFLECT_ARRAY) return type->length * (type->element ? reflect_ids(type->element) : 1);
+    uint32_t ids = 1;
+    for (uint32_t i = 0; type->data_type == REFLECT_STRUCT && i < type->member_count; ++i) {
+        const uint32_t end = type->members[i].id + reflect_ids(&type->members[i].type);
+        if (end > ids) ids = end;
+    }
+    return ids;
+}
+
+// All of these return an object that the caller owns. argument: in an argument buffer
+static id reflect_type(const struct mf_air_type *type, BOOL argument);
+
+static id reflect_struct(const struct mf_air_type *type, BOOL argument) {
     id *members = calloc(type->member_count + 1, sizeof *members);
     if (!members) return nil;
     for (uint32_t i = 0; i < type->member_count; ++i) {
         const struct mf_air_member *member = &type->members[i];
-        id details = reflect_type(&member->type);
+        id details = reflect_type(&member->type, argument);
         members[i] = [[objc_getClass("MTLStructMemberInternal") alloc]
             initWithName:reflect_string(member->name) offset:member->offset dataType:member->type.data_type pixelFormat:0
-            aluType:0 indirectArgumentIndex:0 render_target:0 raster_order_group:0 details:details];
+            aluType:0 indirectArgumentIndex:member->id render_target:0 raster_order_group:0 details:details];
         [details release];
     }
     id result = [[objc_getClass("MTLStructTypeInternal") alloc] initWithMembers:members count:type->member_count
@@ -61,13 +79,25 @@ static id reflect_struct(const struct mf_air_type *type) {
     return result;
 }
 
-// Only structs and arrays have an object.
-static id reflect_type(const struct mf_air_type *type) {
-    if (type->data_type == 1) return reflect_struct(type);
-    if (type->data_type != 2) return nil;
-    id element = type->element ? reflect_type(type->element) : nil;
+// Numbers and samplers have no object.
+static id reflect_type(const struct mf_air_type *type, BOOL argument) {
+    if (type->data_type == REFLECT_STRUCT) return reflect_struct(type, argument);
+    if (type->data_type == REFLECT_TEXTURE)
+        return [[objc_getClass("MTLTextureReferenceTypeInternal") alloc] initWithDataType:type->texel_type
+            textureType:type->texture_type access:type->access isDepthTexture:type->depth != 0];
+    if (type->data_type == REFLECT_POINTER) {
+        id element = type->element ? reflect_type(type->element, type->argument_buffer != 0) : nil;
+        id pointer = [[objc_getClass("MTLPointerTypeInternal") alloc] initWithElementType:type->element_type
+            elementTypeDescription:element access:type->access alignment:type->align dataSize:type->size
+            elementIsIndirectArgumentBuffer:type->argument_buffer != 0 isConstantBuffer:type->constant != 0];
+        [element release];
+        return pointer;
+    }
+    if (type->data_type != REFLECT_ARRAY) return nil;
+    id element = type->element ? reflect_type(type->element, argument) : nil;
     id result = [[objc_getClass("MTLArrayTypeInternal") alloc] initWithArrayLength:type->length elementType:type->element_type
         stride:type->stride pixelFormat:0 aluType:0 details:element];
+    if (argument) [result setArgumentIndexStride:type->element ? reflect_ids(type->element) : 1];
     [element release];
     return result;
 }
@@ -88,16 +118,16 @@ static id reflect_binding(const struct mf_air_binding *b) {
         break;
     case MF_AIR_TEXTURE:
         binding = [[objc_getClass("MTLTextureBindingInternal") alloc] initWithName:name access:b->access isActive:b->used != 0
-            locationIndex:b->index arraySize:b->count dataType:b->texel_type textureType:b->texture_type
-            isDepthTexture:b->depth != 0];
+            locationIndex:b->index arraySize:b->count dataType:b->type.texel_type textureType:b->type.texture_type
+            isDepthTexture:b->type.depth != 0];
         break;
     case MF_AIR_SAMPLER:
         binding = [[objc_getClass("MTLBindingInternal") alloc] initWithName:name type:3 access:b->access index:b->index
             active:b->used != 0 arrayLength:b->count];
         break;
     }
-    if (b->type.data_type == 1) {
-        id type = reflect_struct(&b->type);
+    if (b->type.data_type == REFLECT_STRUCT) {
+        id type = reflect_struct(&b->type, b->argument_buffer != 0);
         [binding setStructType:type doRetain:YES];
         [type release];
     }
