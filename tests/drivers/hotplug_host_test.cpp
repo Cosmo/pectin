@@ -344,11 +344,14 @@ static void test_notify_table() {
     CHECK("bad type rejected", t.register_port(&u1, 12, &p1, rel) == kRetBadArgument);
     CHECK("bad SetNotify type rejected", t.set_notify(&u1, 0x1000, 7, 12, mk) == kRetBadArgument);
     CHECK("register type 0", t.register_port(&u1, 0, &p1, rel) == kRetSuccess && nrel == 0);
-    CHECK("register type 1", t.register_port(&u1, 1, &p2, rel) == kRetSuccess);
+    CHECK("register type 5", t.register_port(&u1, 5, &p2, rel) == kRetSuccess);
     CHECK("type 2 SetNotify accepted, not armed", t.set_notify(&u1, 0x2000, 8, 2, mk) == kRetSuccess && made == 0);
-    CHECK("arm vsync (type 1)", t.set_notify(&u1, 0x2000, 8, 1, mk) == kRetSuccess && made == 1);
+    CHECK("type 1 (power) SetNotify accepted, never sent a vsync",
+          t.set_notify(&u1, 0x2000, 8, 1, mk) == kRetSuccess && made == 0 &&
+          t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 0);
+    CHECK("arm vsync (type 5)", t.set_notify(&u1, 0x2000, 8, 5, mk) == kRetSuccess && made == 1);
     CHECK("one armed vsync callout", t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 1);
-    CHECK("disarm vsync (type 1)", t.set_notify(&u1, 0, 0, 1, mk) == kRetSuccess && t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 0);
+    CHECK("disarm vsync (type 5)", t.set_notify(&u1, 0, 0, 5, mk) == kRetSuccess && t.for_each_vsync([&](NotifyClient<FakePort> &) {}) == 0);
     CHECK("arm hot-plug", t.set_notify(&u1, 0x1000, 7, 0, mk) == kRetSuccess && made == 2);
     NotifyClient<FakePort> *e = t.find(&u1);
     CHECK("async ref built from port/cb/refcon", e && e->hotplug_ref[0] == 1u && e->hotplug_ref[1] == 0x1000 && e->hotplug_ref[2] == 7);
