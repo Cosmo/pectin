@@ -1,9 +1,10 @@
 // Runs each instruction of the fast path at EL0 with random registers and compares all of them afterwards
-// with flagm.h and rounding.h, which arithmetic.c checks against real instructions. Also checks when the
+// with flagm.h, rounding.h and x86_float.h, which arithmetic.c checks against real instructions. Also checks when the
 // fast path has to leave an instruction to XNU.
 #include "flagm.h"
 #include "kept_sites.h"
 #include "rounding.h"
+#include "x86_float.h"
 
 struct user { uint64_t x[31], elr, spsr, esr, fpsr, fpcr, v[32][2]; };
 _Static_assert(sizeof(struct user) == 800, "frame of fast_path_entry.S");
@@ -23,7 +24,9 @@ static volatile uint32_t code[2] __attribute__((aligned(4096)));
 static struct user after;
 static unsigned slow, cases, failures;
 
-uint32_t platform_round(uint32_t w, uint64_t v[2], uint32_t fpcr) { return round_registers(w, v, fpcr); }
+uint32_t platform_float(uint32_t w, struct float_operands *operands, uint32_t fpcr) {
+    return float_registers(w, operands, fpcr, TRANSLATED);
+}
 
 void *memcpy(void *to, const void *from, unsigned long size) {
     for (unsigned long i = 0; i < size; ++i) ((volatile char *)to)[i] = ((const char *)from)[i];
@@ -50,20 +53,22 @@ void unexpected_exception(uint64_t esr, uint64_t elr) {
 
 static void emulate(struct user *user, uint32_t w) {
     const unsigned n = (w >> 5) & 31, d = w & 31;
-    const uint32_t nzcv = flagm_result(w, user->spsr >> 28 & 15, n == 31 ? 0 : user->x[n]);
+    const uint32_t nzcv = translated_flagm_result(w, user->spsr >> 28 & 15, n == 31 ? 0 : user->x[n], TRANSLATED);
     user->elr += 4;
     if (nzcv != FLAGM_NONE) {
         user->spsr = (user->spsr & 0x0fffffff) | (uint64_t)nzcv << 28;
         return;
     }
-    uint64_t v[2] = {user->v[n][0], user->v[n][1]};
-    const uint32_t result = round_registers(w, v, user->fpcr);
+    struct float_operands operands;
+    memcpy(operands.vd, user->v[d], 16);
+    memcpy(operands.vn, user->v[n], 16);
+    memcpy(operands.vm, user->v[w >> 16 & 31], 16);
+    const uint32_t result = float_registers(w, &operands, user->fpcr, TRANSLATED);
     user->fpsr |= result >> 8 & 0xff;
     if ((result & 0xff) == ROUNDED_TO_VREG) {
-        user->v[d][0] = v[0];
-        user->v[d][1] = v[1];
+        memcpy(user->v[d], operands.vd, 16);
     } else if ((result & 0xff) == ROUNDED_TO_WREG) {
-        if (d != 31) user->x[d] = v[0];
+        if (d != 31) user->x[d] = operands.vd[0];
         user->spsr = (user->spsr & 0x0fffffff) | (uint64_t)(result >> 16) << 30;
     }
 }
@@ -147,6 +152,21 @@ static void check_rounding(enum path path, unsigned rounds) {
     }
 }
 
+static void check_x86(enum path path, unsigned rounds) {
+    for (unsigned i = 0; i < 32 * rounds; ++i) {
+        const uint32_t wide = (next() & 1) << 22, d = i & 31, n = next() & 31, m = next() & 31;
+        for (unsigned opcode = 0; opcode < 6; ++opcode) {
+            check(0x9e200800 | wide | opcode << 12 | m << 16 | n << 5 | d, path);
+            check(0x9e200800 | wide | opcode << 12 | d << 16 | m << 5 | n, path);
+        }
+        for (unsigned opcode = 3; opcode < 16; ++opcode)
+            if ((0xdf38 >> opcode & 1) && opcode != 4 + (wide >> 22)) check(0x9e204000 | wide | opcode << 15 | d << 5 | d, path);
+        check(0x5ea0e400 | wide | d << 16 | n << 5 | d, path);
+        check(0x5e20ec00 | wide | d << 16 | n << 5 | d, path);
+        check(0x5ea0ec00 | wide | d << 16 | n << 5 | d, path);
+    }
+}
+
 void test(void) {
     ptov_table[0][0] = ptov_table[0][1] = ptov_table[0][2] = 0x40000000;
     __asm__ volatile("msr tpidr_el1, %0" :: "r"(thread));
@@ -157,6 +177,9 @@ void test(void) {
     check(0x00000000, Xnu);
     check(0x04000000, Xnu);
     for (unsigned r = 0; r < 32; r += 5) check(0x0e61e800 | r << 5 | (31 - r), Xnu);
+
+    // Changed SSE instructions mean nothing outside of translated threads.
+    check_x86(Xnu, 1);
 
     // FP disabled at EL0, or at both levels.
     user_cpacr = 0;
@@ -170,9 +193,11 @@ void test(void) {
     TRANSLATED = 1;
     check_flags(Xnu);
     check_rounding(Xnu, 1);
+    check_x86(Xnu, 1);
     BOUND = ~0ULL;
     check_flags(Fast);
     check_rounding(Fast, 1);
+    check_x86(Fast, 10);
     TRANSLATED = BOUND = 0;
 
     // With the driver's table, flag instructions are analyzed by the C shim before they are fast.

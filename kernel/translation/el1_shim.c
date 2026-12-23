@@ -6,6 +6,7 @@
 #include "lanes.h"
 #include "rounding.h"
 #include "scalar.h"
+#include "x86_float.h"
 #include <stddef.h>
 #include <stdint.h>
 #include "a76.h"
@@ -181,11 +182,6 @@ static void flush_code_page(uint64_t kva_page, uint64_t uva_page) {
     (void)uva_page;
 }
 
-/* For fast_path.S */
-uint32_t platform_round(uint32_t w, uint64_t v[2], uint32_t fpcr) {
-    return round_registers(w, v, fpcr);
-}
-
 /* Replaces the FlagM instruction w at pc (physical pa, direct map kva) by a NOP if nothing reads its
  * result, and remembers it as kept otherwise. The NOP belongs to the page, so it also serves other
  * processes that map it. An evicted page comes back from its file with the original instruction. Pages
@@ -209,6 +205,21 @@ static void drop_unused_flagm(uint64_t pc, uint64_t pa, uint64_t kva, uint32_t w
     if (old == w) __asm__ volatile("dc cvau, %0\ndsb ish\nic ialluis\ndsb ish\nisb" :: "r"(kva) : "memory");
 }
 
+static inline uint64_t current_thread(void) {
+    uint64_t thread;
+    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(thread));
+    return thread;
+}
+
+static inline int is_translated(uint64_t thread) {
+    return (*(const volatile uint64_t *)(thread + THREAD_TRANSLATED_OFF) & 1ULL) != 0ULL;
+}
+
+/* For fast_path.S */
+uint32_t platform_float(uint32_t w, struct float_operands *operands, uint32_t fpcr) {
+    return float_registers(w, operands, fpcr, is_translated(current_thread()));
+}
+
 /* All x86_64 threads (Rosetta 2) run on one CPU.
  *
  * Translated code relies on the x86 memory order (TSO), which Apple cores have a mode for and the
@@ -221,16 +232,6 @@ static void drop_unused_flagm(uint64_t pc, uint64_t pa, uint64_t kva, uint32_t w
 #define VMA2_CPU_TO_PROCESSOR_VA 0xfffffe000a09b8d8ULL
 #define AST_PREEMPT_URGENT 0x5u
 #define TRANSLATED_CPU 3   /* CPU 0 takes most interrupts */
-
-static inline uint64_t current_thread(void) {
-    uint64_t thread;
-    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(thread));
-    return thread;
-}
-
-static inline int is_translated(uint64_t thread) {
-    return (*(const volatile uint64_t *)(thread + THREAD_TRANSLATED_OFF) & 1ULL) != 0ULL;
-}
 
 static void bind_translated_thread(uint64_t thread) {
     if (*(const volatile uint64_t *)(thread + THREAD_BOUND_PROCESSOR_OFF) != 0ULL) return;
@@ -258,7 +259,8 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
     if ((pc & 3ULL) != 0ULL) return 1;
 
     const uint64_t thread = current_thread();
-    if (is_translated(thread)) bind_translated_thread(thread);
+    const int translated = is_translated(thread);
+    if (translated) bind_translated_thread(thread);
 
     /* The CPU has just fetched this instruction, so a failed lookup is passing. Accept an address
      * only when two lookups in a row agree; bounded, so a real fault still ends in SIGILL. */
@@ -353,18 +355,24 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         return SHIM_HANDLED;
     }
 
-    /* 1b. FEAT_JSCVT and FEAT_FRINTTS, used by JavaScriptCore and Rosetta 2. */
-    if (is_rounding(w)) {
+    /* 1b. FEAT_JSCVT and FEAT_FRINTTS, used by JavaScriptCore and Rosetta 2, and scalar SSE. */
+    if (is_rounding(w) || (translated && x86_operation(w) != X86None)) {
         if (!neon_state_ok(ss)) return SHIM_UNHANDLED;
-        uint64_t v[2];
-        read_qreg(ss, (w >> 5) & 31u, v);
-        const uint32_t result = round_registers(w, v, *ctx_u32(ss, CTX_NEON_FPCR_OFF));
+        struct float_operands operands;
+        read_qreg(ss, w & 31u, operands.vd);
+        read_qreg(ss, (w >> 5) & 31u, operands.vn);
+        read_qreg(ss, (w >> 16) & 31u, operands.vm);
+        /* This can use the FPU, which interrupts and other threads share. */
+        uint64_t daif;
+        __asm__ volatile("mrs %0, daif\nmsr daifset, #3" : "=r"(daif) :: "memory");
+        const uint32_t result = float_registers(w, &operands, *ctx_u32(ss, CTX_NEON_FPCR_OFF), translated);
+        __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
         if ((result & 0xffu) == ROUNDED_NONE) return SHIM_UNHANDLED;
         if ((result & 0xffu) == ROUNDED_TO_WREG) {
-            set_reg(ss, w & 31u, v[0]);
+            set_reg(ss, w & 31u, operands.vd[0]);
             ss->cpsr = (ss->cpsr & 0x0fffffffu) | (result >> 16 & 1u) << 30;
         } else {
-            write_qreg(ss, w & 31u, v);
+            write_qreg(ss, w & 31u, operands.vd);
         }
         *ctx_u32(ss, CTX_NEON_FPSR_OFF) |= result >> 8 & 0xffu;
         ss->pc = pc + 4ULL;
@@ -372,7 +380,7 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
     }
 
     /* 1c. FEAT_FlagM and FEAT_FlagM2, which Rosetta 2 puts after most flag-setting instructions. */
-    const uint32_t nzcv = flagm_result(w, ss->cpsr >> 28, get_reg(ss, (w >> 5) & 31u));
+    const uint32_t nzcv = translated_flagm_result(w, ss->cpsr >> 28, get_reg(ss, (w >> 5) & 31u), translated);
     if (nzcv != FLAGM_NONE) {
         ss->cpsr = (ss->cpsr & 0x0fffffffu) | nzcv << 28;
         ss->pc = pc + 4ULL;

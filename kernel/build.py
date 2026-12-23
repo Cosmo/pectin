@@ -16,6 +16,9 @@ import patch
 
 KERNEL = Path(__file__).resolve().parent
 ROOT = KERNEL.parent
+sys.path.append(str(ROOT / "tools"))
+from rosetta import adapt
+
 INPUT = Path(os.environ.get("PECTIN_INPUTS", ROOT / "inputs")).resolve()
 APPLE = INPUT / "apple"
 FIRMWARE = INPUT / "firmware"
@@ -83,6 +86,9 @@ def main():
     run("interfaces/build.py", "--kc-ref", translated, "--kc-in", shim,
         "--kc-out", drivers, "--build-dir", WORK / "objects")
     patch.finish(drivers, WORK / "vma2_arm64_e.img", linked)
+    translators = adapt.install(Path("/Library/Apple/usr"), OUTPUT / "Library/Apple/usr")
+    if not translators:
+        print("Rosetta 2 is not installed on this Mac. This build does not run Intel apps.")
     records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile["records"]
     caches = [APPLE / (name + ".trustcache") for name in CACHES]
     common = ["--extra-args", profile["arguments"], "--sip-config", profile["configuration"],
@@ -91,7 +97,7 @@ def main():
     # Prepared disks carry their own GPT selector, independent of discovery order.
     run("pack.py", *common,
         "--trustcaches", ",".join(map(str, caches)),
-        "--extra-bins", BUNDLE / "Contents/MacOS/PectinMetal",
+        "--extra-bins", ",".join(map(str, [BUNDLE / "Contents/MacOS/PectinMetal", *translators])),
         "--extra-cdhashes", ",".join(records), "--out", BOOT / "kernel_2712.img")
     shutil.copyfile(ROOT / "config/config.txt", BOOT / "config.txt")
     # Older builds staged a drive-specific command line here.

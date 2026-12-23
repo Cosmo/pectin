@@ -53,7 +53,8 @@ def fast_path(work):
     image = work / "fast_path.elf"
     subprocess.run([*compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-ffixed-x18", "-mstrict-align",
                     "-I", translation, "-Wl,-Ttext=0x40080000,--no-warn-rwx-segments", tests / "fast_path_entry.S",
-                    tests / "fast_path.c", translation / "fast_path.S", "-o", image], check=True)
+                    tests / "fast_path.c", translation / "fast_path.S", translation / "x86_float.S",
+                    "-o", image], check=True)
     return run(image, "virt", b"PASS fast path for undefined instructions\n", 30)
 
 

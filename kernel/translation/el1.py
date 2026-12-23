@@ -135,7 +135,7 @@ def link(work: Path, sites: tuple[InterruptSite, ...]) -> Platform:
                     "-fno-stack-protector", "-fno-tree-loop-distribute-patterns", "-static", "-no-pie", "-Wl,--build-id=none",
                     *[f"-Wl,--defsym={key}={value:#x}" for key, value in definitions.items()],
                     "-T", SRC / "platform.ld", SRC / "el1_shim.c",
-                    SRC / "controller.c", SRC / "interrupts.S", SRC / "fast_path.S",
+                    SRC / "controller.c", SRC / "interrupts.S", SRC / "fast_path.S", SRC / "x86_float.S",
                     "-o", program], check=True)
     names = subprocess.check_output(["aarch64-elf-nm", "--defined-only", "--extern-only",
                                      "--format=posix", program], text=True)
@@ -191,6 +191,10 @@ def one_time_patches(kc: bytearray) -> None:
     # Skip blocking SecureRootName/xART callback and ARV rootvp check (ephemeral RestoreRamDisk)
     patch(0xFFFFFE000A474EDC, 0x940D1D9F, (0xD503201F,))
     patch(0xFFFFFE000A475128, 0x35004168, (0xD503201F,))
+    # SECURITY: AMFI accepts Rosetta's translation of a system binary without an entry in the trust cache,
+    # because the adapted translator (tools/rosetta) gives other results than Apple's. The signature that
+    # oahd-helper gets from the kernel for each translation is still required, as for other programs.
+    patch(0xFFFFFE0008616B38, 0x94001D5B, (0x52800000,))
     # With HCR_EL2.TIDCP, each of these traps to EL2, which reads 0 and ignores the write. Threads of
     # x86_64 programs do four on every system call, fault and shim trap. Do the same without the trap.
     for vector in (0xFFFFFE0009ECDB54, 0xFFFFFE0009ECDD94, 0xFFFFFE0009ECDFD8, 0xFFFFFE0009ECE21C):

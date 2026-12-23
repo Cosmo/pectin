@@ -2,6 +2,7 @@
 // that trap most, without XNU's full save and restore of all registers, which takes about 1100 cycles:
 //   FEAT_FlagM and FlagM2, which Rosetta 2 puts after most flag-setting x86 instructions (flagm.h)
 //   FJCVTZS and FRINT32/64, which JavaScript engines use to convert numbers (rounding.h)
+//   scalar SSE instructions of x86_64 programs (x86_float.h)
 // Everything else continues in XNU with all registers and SP_EL1 as they were. The C shim emulates the
 // same instructions when this path leaves them to it. From Project Malum (Cam396).
 //
@@ -12,7 +13,7 @@
 .equ THREAD_BOUND_PROCESSOR_OFF, 0x270
 .equ KEPT_SITE_MASK, 0x3fff             // KEPT_SITES - 1 (kept_sites.h)
 .equ ROUNDED_TO_WREG, 2                 // rounding.h
-.equ FP_FRAME, 112                      // v[2], x8 to x17, x30, instruction
+.equ FP_FRAME, 144                      // struct float_operands, x8 to x17, x30, instruction
 
 .text
 .balign 64
@@ -75,21 +76,16 @@ platform_el0_sync:
 5:  ldr     w4, [x4]
 
     // From here on: x1 = SPSR_EL1, x2 = ELR_EL1, x3 = physical address, w4 = instruction.
-    ldr     w6, =0xfffffc00             // FJCVTZS
-    ldr     w7, =0x1e7e0000
+    ldr     w6, =0x3f200000             // scalar FP, rounding or changed by tools/rosetta
+    ldr     w7, =0x1e200000
     and     w5, w4, w6
     cmp     w5, w7
-    b.eq    .Lrounding
-    ldr     w6, =0xffbe7c00             // FRINT32/64, scalar
-    ldr     w7, =0x1e284000
-    and     w5, w4, w6
-    cmp     w5, w7
-    b.eq    .Lrounding
+    b.eq    .Lfloat
     ldr     w6, =0x9fbfec00             // FRINT32/64, vector
     ldr     w7, =0x0e21e800
     and     w5, w4, w6
     cmp     w5, w7
-    b.eq    .Lrounding
+    b.eq    .Lfloat
 
     // Flag instructions the C shim has not seen yet go there, because it can turn many of them into a NOP.
     adrp    x0, pectin_kept_sites
@@ -160,6 +156,10 @@ platform_el0_sync:
     bfi     x1, xzr, #28, #4
     bfi     x1, x7, #30, #1
     bfi     x1, x6, #29, #1
+    mrs     x0, tpidr_el1
+    ldr     x0, [x0, #THREAD_TRANSLATED_OFF]
+    and     w0, w0, w5                  // translated_flagm_result
+    bfi     x1, x0, #28, #1
     b       .Ldone
 
 .Lsetf:                                 // N, Z and V from a byte (SETF8) or halfword (SETF16)
@@ -196,37 +196,38 @@ platform_el0_sync:
     ldp     x0, x1, [sp], #64
     b       xnu_el0_sync
 
-.Lrounding:
+.Lfloat:
     mrs     x0, cpacr_el1
     ubfx    x0, x0, #20, #2
     cmp     x0, #3
     b.ne    .Lxnu                       // FP is off at EL0 or EL1
     sub     sp, sp, #FP_FRAME
-    stp     x8, x9, [sp, #16]
-    stp     x10, x11, [sp, #32]
-    stp     x12, x13, [sp, #48]
-    stp     x14, x15, [sp, #64]
-    stp     x16, x17, [sp, #80]
-    stp     x30, x4, [sp, #96]
-    ubfx    w5, w4, #5, #5
-    adr     x6, .Lread_vn
-    add     x6, x6, x5, lsl #3
-    br      x6
-.Lread_vn:
-.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-    str     q\n, [sp]
-    b       10f
-.endr
-10: mov     w0, w4
+    stp     x8, x9, [sp, #48]
+    stp     x10, x11, [sp, #64]
+    stp     x12, x13, [sp, #80]
+    stp     x14, x15, [sp, #96]
+    stp     x16, x17, [sp, #112]
+    stp     x30, x4, [sp, #128]
+    mov     x7, sp
+    and     w5, w4, #31
+    adr     x0, 10f
+    b       .Lread_v
+10: ubfx    w5, w4, #5, #5
+    adr     x0, 15f
+    b       .Lread_v
+15: ubfx    w5, w4, #16, #5
+    adr     x0, 16f
+    b       .Lread_v
+16: mov     w0, w4
     mov     x1, sp
     mrs     x2, fpcr
-    bl      platform_round
-    ldp     x8, x9, [sp, #16]
-    ldp     x10, x11, [sp, #32]
-    ldp     x12, x13, [sp, #48]
-    ldp     x14, x15, [sp, #64]
-    ldp     x16, x17, [sp, #80]
-    ldp     x30, x4, [sp, #96]
+    bl      platform_float
+    ldp     x8, x9, [sp, #48]
+    ldp     x10, x11, [sp, #64]
+    ldp     x12, x13, [sp, #80]
+    ldp     x14, x15, [sp, #96]
+    ldp     x16, x17, [sp, #112]
+    ldp     x30, x4, [sp, #128]
     ands    w5, w0, #0xff
     b.eq    .Lreserved
     ubfx    w6, w0, #8, #8
@@ -276,6 +277,17 @@ platform_el0_sync:
 .endr
     mov     x5, xzr
     br      x0
+
+// Stores Vn, n in x5, at x7 and advances x7. Returns to x0. Changes x6.
+.Lread_v:
+    adr     x6, 17f
+    add     x6, x6, x5, lsl #3
+    br      x6
+17:
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    str     q\n, [x7], #16
+    br      x0
+.endr
 
 // Xd = x5 for the destination in x6, with 31 as nothing. Changes x0.
 .Lwrite_xd:
