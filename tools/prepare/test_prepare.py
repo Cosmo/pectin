@@ -425,7 +425,13 @@ class Tests(unittest.TestCase):
                 compositor = login.with_name("com.apple.WindowServer.plist")
                 self.assertEqual(plistlib.loads(compositor.read_bytes()), {"CAEnableIOSurfaceCompression": False})
                 self.assertEqual(compositor.stat().st_mode & 0o777, 0o644)
-                self.assertEqual(overrides.exists(), ssh)
+                expected = {"com.apple.fairplayd": True}
+                if ssh:
+                    expected["com.openssh.sshd"] = False
+                    if user:
+                        expected["example.other"] = True
+                self.assertEqual(plistlib.loads(overrides.read_bytes()), expected)
+                self.assertEqual(overrides.stat().st_mode & 0o777, 0o644)
                 key = data / "private/etc/kcpassword"
                 self.assertEqual(key.exists(), auto)
                 if auto:
@@ -436,11 +442,6 @@ class Tests(unittest.TestCase):
                 else:
                     self.assertNotIn("autoLoginUser", prefs)
                     self.assertNotIn("autoLoginUserUID", prefs)
-                if ssh:
-                    expected = {"com.openssh.sshd": False}
-                    if user:
-                        expected["example.other"] = True
-                    self.assertEqual(plistlib.loads(overrides.read_bytes()), expected)
                 ssh_dir = data / "Users/testuser/.ssh"
                 auth_keys = ssh_dir / "authorized_keys"
                 self.assertEqual(auth_keys.exists(), ssh_key)

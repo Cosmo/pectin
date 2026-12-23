@@ -42,6 +42,22 @@ On the 8 GB Pi 5 at 1920 × 1080 and 120 Hz, dragging one Finder window over ano
 
 The Pi 5 took 481 ms and 2,458 ms to compile and draw two [offscreen test scenes](../tests/pi/pressure.m). Repeating the draws took 0.5 ms and 2.0 ms. Both images matched the Apple silicon reference. Each timing comes from a single draw with no control over the cache state.
 
+### Music
+
+Music 1.7.2 opened on the Pi 500+, created its library and played a local AAC file over HDMI. At every launch it shows “An unknown error occurred (-42408)” because [FairPlay](keystore.md#security-model-and-tradeoffs) is unavailable. Click **OK** to continue. Protected songs don’t play.
+
+The installer turns off `fairplayd`. On the Pi this service exits before it answers, and Music and its library agent wait for it forever. On an existing installation, turn it off once and restart:
+
+```sh
+sudo launchctl disable system/com.apple.fairplayd
+```
+
+### High CPU usage at the login window
+
+While no one is signed in, `audiomxd` and `configd` keep the CPU busy and at full clock speed ([issue #21](https://github.com/Cosmo/pectin/issues/21)). On the Pi 500+ they used about 80% and 40% of a core after logging out.
+
+Sign in, then lock the screen with **Apple menu → Lock Screen** (Control-Command-Q) instead of logging out. With the screen locked, both processes stay at 0%. A video wallpaper uses more than three cores for about half a minute after locking. Then it stops and the CPU clocks down again.
+
 ## Networking and peripherals
 
 - **Ethernet and USB.** All three boards negotiated gigabit Ethernet. On the Pi 5 a USB keyboard, mouse and second drive worked alongside the USB system disk.

@@ -161,12 +161,15 @@ chown 0:0 "$compositor"
 chmod 644 "$compositor"
 [ "$(plutil -extract CAEnableIOSurfaceCompression raw "$compositor")" = false ]
 
+# launchd keys are literal service labels. True means the job is disabled.
+overrides=$data/private/var/db/com.apple.xpc.launchd/disabled.plist
+[ -f "$overrides" ] || plutil -create binary1 "$overrides"
+# On the Pi, fairplayd exits before it answers. Music would wait for it forever.
+notice "Configuring Music"
+plutil -replace 'com\.apple\.fairplayd' -bool true "$overrides"
 if [ -f enable-ssh ]; then
     notice "Enabling Remote Login"
-    overrides=$data/private/var/db/com.apple.xpc.launchd/disabled.plist
-    [ -f "$overrides" ] || plutil -create binary1 "$overrides"
-    # launchd keys are literal service labels. False means the job is enabled.
     plutil -replace 'com\.openssh\.sshd' -bool false "$overrides"
-    chown 0:0 "$overrides"
-    chmod 644 "$overrides"
 fi
+chown 0:0 "$overrides"
+chmod 644 "$overrides"
