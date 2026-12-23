@@ -196,7 +196,7 @@ struct mfws_surface {
    float ycc[12];             /* MFWS_FMT_YCC422* / YCC_2P: rows R, G, B of the 3x4 affine map from (Y', Cb, Cr, 1),
                                * each component as stored / 255 (range offsets and matrix folded in) */
    /* QuartzCore's colour program for this image (CA::ColorProgram, "N3Oc3mtc4..." in the pipeline name), applied
-    * to the filtered RGB: up to six opcodes of 5 bits, the first in bits 0-4; 0 = none. Only for Y'CbCr.
+    * to the filtered RGB: up to six opcodes of 5 bits, the first in bits 0-4; 0 = none. For Y'CbCr and gradients.
     * cparams: 7 float4 per opcode, valid during the call. cclamp: saturate afterwards (fc_clamp_color). */
    uint32_t cprog;
    const float *cparams;
