@@ -44,7 +44,7 @@ class ControllerBindings(unittest.TestCase):
         symbols = {"__ZN13AppleARMGICv219initSharedInterfaceEv": el1.VIRT_BASE,
                    "__ZN13AppleARMGICv219initBankedInterfaceEv": el1.VIRT_BASE + 12}
         sites = el1.interrupt_sites(symbols)
-        self.assertEqual(len(sites), 6)
+        self.assertEqual(len(sites), 7)
         pair = tuple(site for site in sites if site.handler.startswith("gic_configure_"))
         self.assertEqual([el1.off(s.address) for s in pair], [4, 16])
         image = struct.pack("<5I", 0xd503245f, 0xb940a808, 0, 0xd503245f, 0x52808008)

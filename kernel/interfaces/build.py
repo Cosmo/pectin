@@ -408,6 +408,8 @@ SECTIONS {{
 
   . = {KEXT_RW_VA:#x};
   .data : ALIGN(16) {{
+    pectin_kept_sites = .;
+    QUAD(0)
     *(.data*)
   }}
   .bss : ALIGN(16) {{

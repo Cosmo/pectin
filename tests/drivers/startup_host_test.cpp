@@ -41,6 +41,12 @@ extern "C" int kpi_IOFindBSDRoot(char *buffer, unsigned size, uint32_t *device, 
 }
 extern "C" void pectin_darwin_iolog_tramp(const char *, const uint64_t *, size_t) {}
 extern "C" { pectin::IORecursiveLock *kpi_OSKext_sKextLock; }
+extern "C" { uint64_t *volatile pectin_kept_sites; }
+extern "C" void *kpi_IOMallocData(size_t size) {
+    static uint64_t sites[KEPT_SITES];
+    assert(size == sizeof sites && !pectin_kept_sites);
+    return memset(sites, 0xff, size);
+}
 
 // The slot of a finished image: empty as built, or filled by an installer. In code memory, as in the kernel.
 #ifdef FILLED_SLOT
@@ -145,8 +151,9 @@ int main(int argc, char **argv) {
         once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));
         events.erase(events.begin(), events.begin() + once.size());
+        assert(pectin_kept_sites && count(pectin_kept_sites, pectin_kept_sites + KEPT_SITES, 0u) == KEPT_SITES);
     } else {
-        assert(!events.empty() && events.front() == "check");
+        assert(!events.empty() && events.front() == "check" && !pectin_kept_sites);
         events.erase(events.begin());
     }
     expect({"lookup", "media", "verify", "release sd"});

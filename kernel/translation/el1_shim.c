@@ -1,7 +1,10 @@
 // 26B131 saved-state dispatch. The caller resumes at the saved PC,
 // forwards the exception, or retries through the normal data fault path.
+#include "flag_sites.h"
 #include "flagm.h"
+#include "kept_sites.h"
 #include "lanes.h"
+#include "rounding.h"
 #include "scalar.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -99,31 +102,6 @@ static inline void write_qreg(arm_saved_state64_t *ss, uint32_t r, const uint64_
         "mrs %1, daif\nmsr daifset, #3\nat " op ", %2\nisb\nmrs %0, par_el1\nmsr daif, %1\n" \
         : "=&r"(par), "=&r"(_daif) : "r"((uint64_t)(va)) : "memory"); } while (0)
 
-/* FEAT_FRINTTS, scalar, toward zero: FRINT32Z / FRINT64Z Sd,Sn and Dd,Dn. Out of range, NaN and
- * infinity give -2^(n-1). Integer arithmetic only; returns the result bits, *fl the FPSR flags. */
-static inline uint64_t pectin_frint_z(uint64_t b, int dbl, int n, int fz, uint32_t *fl) {
-    const int fb = dbl ? 52 : 23, bias = dbl ? 1023 : 127, top = dbl ? 0x7ff : 0xff;
-    const uint64_t sbit = 1ULL << (dbl ? 63 : 31);
-    const uint64_t frac = b & ((1ULL << fb) - 1ULL), sign = b & sbit;
-    const int be = (int)((b >> fb) & (uint64_t)top), e = be - bias;
-    const uint64_t least = sbit | ((uint64_t)(n - 1 + bias) << fb);
-    *fl = 0u;
-    if (be == 0) {                                   /* zero or denormal */
-        if (frac != 0ULL) *fl = fz ? 0x80u : 0x10u;  /* IDC : IXC */
-        return sign;
-    }
-    if (e < 0) { *fl = 0x10u; return sign; }
-    if (be == top || e >= n - 1) {
-        uint64_t cut = (e < fb) ? (b & ~((1ULL << (fb - e)) - 1ULL)) : b;
-        if (be != top && cut == least) { if (cut != b) *fl = 0x10u; return least; }
-        *fl = 0x01u; return least;                   /* IOC */
-    }
-    if (e >= fb) return b;
-    uint64_t low = (1ULL << (fb - e)) - 1ULL;
-    if (b & low) *fl = 0x10u;
-    return b & ~low;
-}
-
 static inline uint64_t translate_el0_read(uint64_t va) {
     uint64_t par = 1;
     AT_PAR("s1e0r", par, va);
@@ -201,6 +179,34 @@ static void flush_code_page(uint64_t kva_page, uint64_t uva_page) {
     /* Invalidate I-cache globally (PoU, inner shareable) so every core & alias sees new insns */
     __asm__ volatile("ic ialluis\ndsb ish\nisb" ::: "memory");
     (void)uva_page;
+}
+
+/* For fast_path.S */
+uint32_t platform_round(uint32_t w, uint64_t v[2], uint32_t fpcr) {
+    return round_registers(w, v, fpcr);
+}
+
+/* Replaces the FlagM instruction w at pc (physical pa, direct map kva) by a NOP if nothing reads its
+ * result, and remembers it as kept otherwise. The NOP belongs to the page, so it also serves other
+ * processes that map it. An evicted page comes back from its file with the original instruction. Pages
+ * EL0 can write stay as they are, because their code can change after the analysis. */
+extern uint64_t *volatile pectin_kept_sites;   /* first word of the driver's data, null until it starts */
+
+static void drop_unused_flagm(uint64_t pc, uint64_t pa, uint64_t kva, uint32_t w) {
+    volatile uint64_t *kept = pectin_kept_sites;
+    if (kept == 0 || kept[kept_slot(pa)] == pa) return;
+    uint64_t par = 1;
+    if ((at_el0(pc, 1) & 1ULL) != 0ULL &&
+        is_unused_flagm((const volatile uint32_t *)(kva & ~0x3fffULL), 4096u, (uint32_t)(kva & 0x3fffULL) >> 2))
+        AT_PAR("s1e1w", par, kva);
+    if (par & 1ULL) {
+        kept[kept_slot(pa)] = pa;
+        return;
+    }
+    /* Only while the word is still the one that was analyzed. */
+    uint32_t old = w;
+    __asm__ volatile("cas %w0, %w2, [%1]" : "+r"(old) : "r"(kva), "r"(INSN_NOP) : "memory");
+    if (old == w) __asm__ volatile("dc cvau, %0\ndsb ish\nic ialluis\ndsb ish\nisb" :: "r"(kva) : "memory");
 }
 
 /* All x86_64 threads (Rosetta 2) run on one CPU.
@@ -347,80 +353,34 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         return SHIM_HANDLED;
     }
 
-    /* 1b. FEAT_JSCVT: FJCVTZS Wd, Dn (0x1e7e0000 mask 0xfffffc00).
-     *    Wd = low 32 bits of the value truncated toward zero (0 for NaN/Inf/|x| >= 2^84);
-     *    NZCV = 0Z00 with Z set only when the conversion is exact and fits in int32
-     *    (no fraction, no overflow, not -0.0, not NaN/Inf). */
-    if ((w & 0xfffffc00u) == 0x1e7e0000u) {
+    /* 1b. FEAT_JSCVT and FEAT_FRINTTS, used by JavaScriptCore and Rosetta 2. */
+    if (is_rounding(w)) {
         if (!neon_state_ok(ss)) return SHIM_UNHANDLED;
-        uint32_t rd = w & 31u;
-        uint32_t rn = (w >> 5) & 31u;
-        uint64_t qv[2];
-        read_qreg(ss, rn, qv);
-        uint64_t bits = qv[0];
-        uint32_t sign = (uint32_t)(bits >> 63);
-        int32_t exp = (int32_t)((bits >> 52) & 0x7ffu) - 1023;
-        uint64_t frac = bits & 0x000fffffffffffffULL;
-        uint32_t res = 0u;
-        uint32_t zflag = 0u;
-        uint32_t fpexc = 0u; /* cumulative FPSR flags, as FPToFixedJS() raises them */
-        if (exp == 1024 || exp >= 84) {
-            res = 0u; /* NaN/Inf, or every integer bit below 2^32 is zero */
-            fpexc = FPSR_IOC;
-        } else if (exp < 0) {
-            res = 0u;
-            zflag = (bits == 0ULL) ? 1u : 0u; /* +0.0 exact; -0.0 and |x| < 1 are not */
-            if (exp == -1023 && frac != 0ULL && (*ctx_u32(ss, CTX_NEON_FPCR_OFF) & FPCR_FZ)) {
-                fpexc = FPSR_IDC;  /* flushed to zero, but only an encoded +0.0 sets Z */
-            } else if ((bits << 1) != 0ULL) {
-                fpexc = FPSR_IXC;  /* non-zero magnitude below 1 truncates to 0 */
-            }
+        uint64_t v[2];
+        read_qreg(ss, (w >> 5) & 31u, v);
+        const uint32_t result = round_registers(w, v, *ctx_u32(ss, CTX_NEON_FPCR_OFF));
+        if ((result & 0xffu) == ROUNDED_NONE) return SHIM_UNHANDLED;
+        if ((result & 0xffu) == ROUNDED_TO_WREG) {
+            set_reg(ss, w & 31u, v[0]);
+            ss->cpsr = (ss->cpsr & 0x0fffffffu) | (result >> 16 & 1u) << 30;
         } else {
-            uint64_t mant = (1ULL << 52) | frac;
-            /* Only the low 32 bits of the magnitude matter for Wd; a uint64 shift keeps them. */
-            uint64_t mag = (exp >= 52) ? (mant << (exp - 52)) : (mant >> (52 - exp));
-            int has_frac = (exp < 52) && ((mant & ((1ULL << (52 - exp)) - 1ULL)) != 0ULL);
-            res = sign ? (uint32_t)(0u - (uint32_t)mag) : (uint32_t)mag;
-            /* In int32 range iff the truncated value is: |x| < 2^31, or -2^31 - 1 < x <= -2^31
-             * (a fraction below -2^31 truncates to -2^31 and only raises IXC). */
-            int in_range = (exp < 31) || (exp == 31 && sign && (frac >> 21) == 0ULL);
-            zflag = (!has_frac && in_range) ? 1u : 0u;
-            fpexc = !in_range ? FPSR_IOC : (has_frac ? FPSR_IXC : 0u);
+            write_qreg(ss, w & 31u, v);
         }
-        /* FP exception traps are not implemented on Cortex-A76 (FPCR trap enables are
-         * RAZ/WI), so raising an exception only means setting its cumulative flag. */
-        if (fpexc != 0u) *ctx_u32(ss, CTX_NEON_FPSR_OFF) |= fpexc;
-        set_reg(ss, rd, (uint64_t)res);
-        ss->cpsr = (ss->cpsr & ~0xf0000000u) | (zflag ? 0x40000000u : 0u);
+        *ctx_u32(ss, CTX_NEON_FPSR_OFF) |= result >> 8 & 0xffu;
         ss->pc = pc + 4ULL;
         return SHIM_HANDLED;
     }
 
-    /* 1c. FEAT_FRINTTS: FRINT32Z / FRINT64Z, scalar single and double (JavaScriptCore's JIT). */
-    if ((w & 0xffbefc00u) == 0x1e284000u) {
-        if (!neon_state_ok(ss)) return SHIM_UNHANDLED;
-        int dbl = (int)((w >> 22) & 1u), n = (w & 0x10000u) ? 64 : 32;
-        uint64_t qv[2];
-        uint32_t fl = 0u;
-        read_qreg(ss, (w >> 5) & 31u, qv);
-        qv[0] = pectin_frint_z(dbl ? qv[0] : (qv[0] & 0xffffffffULL), dbl, n,
-                              (*ctx_u32(ss, CTX_NEON_FPCR_OFF) & FPCR_FZ) != 0u, &fl);
-        qv[1] = 0ULL;
-        write_qreg(ss, w & 31u, qv);
-        if (fl != 0u) *ctx_u32(ss, CTX_NEON_FPSR_OFF) |= fl;
-        ss->pc = pc + 4ULL;
-        return SHIM_HANDLED;
-    }
-
-    /* 1d. FEAT_FlagM and FEAT_FlagM2, which Rosetta 2 puts after most flag-setting instructions. */
+    /* 1c. FEAT_FlagM and FEAT_FlagM2, which Rosetta 2 puts after most flag-setting instructions. */
     const uint32_t nzcv = flagm_result(w, ss->cpsr >> 28, get_reg(ss, (w >> 5) & 31u));
     if (nzcv != FLAGM_NONE) {
         ss->cpsr = (ss->cpsr & 0x0fffffffu) | nzcv << 28;
         ss->pc = pc + 4ULL;
+        drop_unused_flagm(pc, pa, kva, w);
         return SHIM_HANDLED;
     }
 
-    /* 1e. AFPCR_EL0 (S3_6_C15_C2_5), where Rosetta 2 keeps parts of MXCSR. Reads give 0, writes are
+    /* 1d. AFPCR_EL0 (S3_6_C15_C2_5), where Rosetta 2 keeps parts of MXCSR. Reads give 0, writes are
      * ignored, as EL2 does for the kernel's own accesses. */
     if ((w & 0xffdfffe0u) == 0xd51ef2a0u) {
         if (w & (1u << 21)) set_reg(ss, w & 31u, 0ULL);

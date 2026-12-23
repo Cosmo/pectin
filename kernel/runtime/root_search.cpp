@@ -1,3 +1,4 @@
+#include "../translation/kept_sites.h"
 #include "addon_slot.h"
 #include "aes_accel.hpp"
 #include "keystore_identity.hpp"
@@ -27,6 +28,9 @@
 
 // Volatile: an installer fills the slot in the finished image.
 extern "C" const volatile addon_slot pectin_addon_slot;
+
+// The first word of the driver's data, where the EL1 shim looks for it.
+extern "C" uint64_t *volatile pectin_kept_sites;
 
 namespace pectin {
 namespace {
@@ -62,6 +66,13 @@ void start_addon() {
     if (entry) reinterpret_cast<addon_entry_t>(reinterpret_cast<uintptr_t>(&pectin_addon_slot) + entry)(&kAddonHost);
 }
 
+void start_flag_sites() {
+    auto *sites = static_cast<uint64_t *>(kpi_IOMallocData(KEPT_SITES * sizeof(uint64_t)));
+    if (!sites) return;
+    for (unsigned i = 0; i < KEPT_SITES; ++i) const_cast<volatile uint64_t *>(sites)[i] = 0;
+    __atomic_store_n(&pectin_kept_sites, sites, __ATOMIC_RELEASE);
+}
+
 // Matching can block before the rest of the board is ready. Get en0 into
 // TimeSync's discovery window and satisfy the AES service wait first.
 void unblock_matching() {
@@ -73,6 +84,7 @@ void unblock_matching() {
         klog("[pectin:platform] en0 unavailable for early clock discovery\n");
     keystore::init();
     aes::register_service();
+    start_flag_sites();
 }
 
 void discover_board() {

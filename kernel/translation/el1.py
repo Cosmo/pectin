@@ -17,6 +17,13 @@ SHIM_REGION = 0x8000  # 32 KiB inside FairPlayIOKit dead cipher body; pi5 kext R
 HOOK_VA = 0xFFFFFE000A0A450C  # sleh_synchronous, ESR_EC == 0 callout (10 instruction slots)
 RET_OK_VA = 0xFFFFFE000A0A4C7C
 FALL_VA = 0xFFFFFE000A0A4534
+KEPT_SITES_VA = 0xFFFFFE000AD1E000  # first word of the driver's data, see interfaces/build.py
+
+# XNU's direct map: eight {physical, virtual, length} ranges, then one range for all of memory
+PTOV_TABLE = 0xFFFFFE00078A5110
+REAL_PHYS_SIZE = 0xFFFFFE00078A51D0
+GPHYS_BASE = 0xFFFFFE000796D210
+GVIRT_BASE = 0xFFFFFE0007969508
 
 
 @dataclass(frozen=True)
@@ -28,6 +35,9 @@ class InterruptSite:
 
 
 FIQ = InterruptSite(0xFFFFFE000A7F7B24, 0xD53800A8, "platform_fiq")
+# Every synchronous exception from EL0. The vector holds one branch to XNU's entry code.
+EL0_SYNC = InterruptSite(0xFFFFFE0009EC8400, 0x140015B7, "platform_el0_sync")
+XNU_EL0_SYNC = 0xFFFFFE0009ECDADC
 IRQ = InterruptSite(0xFFFFFE000A0A7E38, 0xD0005EA8, "platform_irq")
 
 
@@ -41,7 +51,7 @@ def interrupt_sites(symbols):
         return InterruptSite(symbols[name] + 4, expected, handler)
 
     return (
-        FIQ, IRQ,
+        FIQ, IRQ, EL0_SYNC,
         InterruptSite(0xFFFFFE000A0A81B0, 0xD538C814, "platform_ack", call=True),
         InterruptSite(0xFFFFFE000A0A81D0, 0xD518C834, "platform_finish", call=True),
         interface("initSharedInterface", 0xB940A808, "gic_configure_shared"),
@@ -114,15 +124,18 @@ def link(work: Path, sites: tuple[InterruptSite, ...]) -> Platform:
     definitions = dict(platform_base=SHIM_VA, platform_size=SHIM_REGION,
                        fault_site=HOOK_VA, resume_user=RET_OK_VA, dispatch_fault=FALL_VA,
                        fiq_resume=FIQ.address + 4, fiq_done=0xfffffe000a7f7c88,
-                       irq_dispatch=IRQ.address + 8, irq_done=0xfffffe000a0a7e64)
+                       irq_dispatch=IRQ.address + 8, irq_done=0xfffffe000a0a7e64,
+                       xnu_el0_sync=XNU_EL0_SYNC, pectin_kept_sites=KEPT_SITES_VA,
+                       ptov_table=PTOV_TABLE, real_phys_size=REAL_PHYS_SIZE,
+                       gphys_base=GPHYS_BASE, gvirt_base=GVIRT_BASE)
     program = work / "platform.elf"
     binary = program.with_suffix(".bin")
     subprocess.run(["aarch64-elf-gcc", "-mcpu=cortex-a76", "-O2", "-Wall", "-Wextra",
-                    "-mgeneral-regs-only", "-ffreestanding", "-nostdlib", "-fno-pic",
-                    "-fno-stack-protector", "-static", "-no-pie", "-Wl,--build-id=none",
+                    "-mgeneral-regs-only", "-ffixed-x18", "-ffreestanding", "-nostdlib", "-fno-pic",
+                    "-fno-stack-protector", "-fno-tree-loop-distribute-patterns", "-static", "-no-pie", "-Wl,--build-id=none",
                     *[f"-Wl,--defsym={key}={value:#x}" for key, value in definitions.items()],
                     "-T", SRC / "platform.ld", SRC / "el1_shim.c",
-                    SRC / "controller.c", SRC / "interrupts.S",
+                    SRC / "controller.c", SRC / "interrupts.S", SRC / "fast_path.S",
                     "-o", program], check=True)
     names = subprocess.check_output(["aarch64-elf-nm", "--defined-only", "--extern-only",
                                      "--format=posix", program], text=True)

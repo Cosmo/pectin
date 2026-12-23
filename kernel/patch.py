@@ -7,16 +7,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from translation.el1 import SHIM_REGION, SHIM_VA, branch, off as va_to_fo
+from translation.el1 import (GPHYS_BASE, GVIRT_BASE, PTOV_TABLE, REAL_PHYS_SIZE, SHIM_REGION, SHIM_VA,
+                             branch, off as va_to_fo)
 from image import output_file
 
 # Fix 42: Cortex-A76 non-coherent cache maintenance & NC/WC PTE coherency (26B131 vma2)
 VA_VM_FIRST_PHYS          = 0xFFFFFE0007930150
 VA_VM_LAST_PHYS           = 0xFFFFFE0007930158
-VA_PTOV_TABLE             = 0xFFFFFE00078A5110
-VA_REAL_PHYS_SIZE         = 0xFFFFFE00078A51D0
-VA_GPHYS_BASE             = 0xFFFFFE000796D210
-VA_GVIRT_BASE             = 0xFFFFFE0007969508
 
 VA_CLEANPOC_INTERNAL      = 0xFFFFFE0009ECD56C
 VA_CLEANPOC_NOBARRIER     = 0xFFFFFE0009ECD5B8
@@ -254,8 +251,8 @@ def assemble_coherency_fix(base_va):
     return linked_text(
         ASM_COHERENCY_FIX, "armv8.2-a", base_va, SHIM_VA + SHIM_REGION - base_va,
         va_vm_first_phys=VA_VM_FIRST_PHYS, va_vm_last_phys=VA_VM_LAST_PHYS,
-        va_ptov_table=VA_PTOV_TABLE, va_real_phys_size=VA_REAL_PHYS_SIZE,
-        va_gPhysBase=VA_GPHYS_BASE, va_gVirtBase=VA_GVIRT_BASE,
+        va_ptov_table=PTOV_TABLE, va_real_phys_size=REAL_PHYS_SIZE,
+        va_gPhysBase=GPHYS_BASE, va_gVirtBase=GVIRT_BASE,
         va_wimg_to_pte_resume=VA_WIMG_TO_PTE + 4,
         va_bzero_phys_next=VA_BZERO_PHYS_NEXT, va_bzero_phys_unmap=VA_BZERO_PHYS_UNMAP,
     )
