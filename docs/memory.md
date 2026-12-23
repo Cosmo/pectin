@@ -24,6 +24,8 @@ Measured on macOS 27.2.1 (26B131) on 22 and 23 December 2026, before and after t
 
 The image filter got 9% slower on the Pi 5. The Compute Module 5 hasn’t been tested.
 
+On the Pi 500+, decoding one picture of the 4K Golden Gate wallpaper took 18 ms instead of 28 ms. See the [video results](status.md#graphics-and-media).
+
 ## With Raspberry Pi OS
 
 If you have a drive with Raspberry Pi OS, start from it and open the bootloader settings:
