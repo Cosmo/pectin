@@ -13883,7 +13883,6 @@ static void pectin_warn_stub_library(void) {
 - (BOOL)isFloat32FilteringSupported { return NO; }
 - (BOOL)supportsTextureSwizzle { return YES; }
 - (id)deviceWrapper { return self; }
-- (id)originalObject { return self; }
 - (id)newCommandQueueWithDescriptor:(id)desc {
     return [self newCommandQueueWithMaxCommandBufferCount:rv_msg_u(desc, @selector(maxCommandBufferCount), 64)];
 }

@@ -134,6 +134,7 @@ System Information on a Pi 5 with 8 GB:
 
 - Apple Pay, FairPlay-protected media and other features that need Apple’s [Secure Enclave](docs/keystore.md#security-model-and-tradeoffs)
 - Metal in Intel (x86_64) apps. Other Intel apps run with [Rosetta 2](docs/rosetta.md), slower than native ones.
+- SceneKit. Its scenes stay empty.
 - The Neural Engine, which the Pi doesn’t have
 
 ## Tested boards

@@ -52,6 +52,9 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   }
   CHECK([dev _deviceWrapper] == dev, "the device does not keep its wrapper alive");
 
+  // SpriteKit unwraps a device for as long as it has an original object.
+  CHECK(![dev respondsToSelector:NSSelectorFromString(@"originalObject")], "the device does not wrap another one");
+
   // Shared events
   id<MTLSharedEvent> e = [dev newSharedEvent];
   CHECK(e && [(id)e conformsToProtocol:@protocol(MTLSharedEvent)], "newSharedEvent conforms to MTLSharedEvent (%s)", class_getName([(id)e class]));
