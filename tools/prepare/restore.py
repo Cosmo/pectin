@@ -12,6 +12,7 @@ from sources import digest
 # Verified unpacked APFS payloads, distinct from the compressed archive members.
 SYSTEM = "6a7a7d1e4ddf03760b976527e9ede8585dc4c1357ce5127e9079445d274efbc1"
 CRYPTEX = "51af8c0b45364da2c0156bf552645ebbb453672f75686263c087c337bee299f9"
+INTEL = "d2d35e62654a74b0eb9eaa71fe49733ca2d70c0b239af38054772f38b8d97551"
 CACHES = ["Ap,BaseSystemTrustCache", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 
 
@@ -85,23 +86,33 @@ def read_components(archive, manifest, directory):
     (directory / "app.raw").write_bytes(read("Cryptex1,AppOS"))
 
 
+def extract(archive, manifest, directory, key, name, sha, label):
+    """Write one APFS image of the IPSW, unless a verified copy is there already."""
+    out = directory / name
+    if out.exists() and digest(out, f"Checking {label}") == sha:
+        return
+    member = directory / manifest[key]["Info"]["Path"]
+    with archive.open(member.name) as src, member.open("wb") as target:
+        progress.stream(f"Extracting {label}", src, archive.getinfo(member.name).file_size, target.write)
+    decoded = member
+    if member.suffix == ".aea":
+        with progress.activity(f"Decoding {label}"):
+            subprocess.run(["/opt/homebrew/bin/ipsw", "fw", "aea", member, "-o", directory], check=True)
+        decoded = member.with_suffix("")
+    if digest(decoded, f"Checking {label}") != sha:
+        raise ValueError(f"Unexpected {key} payload")
+    decoded.replace(out)
+    member.unlink(missing_ok=True)
+
+
 def unpack(ipsw, build, directory):
     with zipfile.ZipFile(ipsw) as archive:
         with progress.activity("Reading Apple boot components and App cryptex"):
             manifest = identity(archive.read("BuildManifest.plist"), build)
             read_components(archive, manifest, directory)
-        for key, name, sha in [("OS", "system.raw", SYSTEM), ("Cryptex1,SystemOS", "cryptex.raw", CRYPTEX)]:
-            out = directory / name
-            label = "macOS" if key == "OS" else "system libraries"
-            if out.exists() and digest(out, f"Checking {label}") == sha:
-                continue
-            member = manifest[key]["Info"]["Path"]
-            with archive.open(member) as src, (directory / member).open("wb") as target:
-                progress.stream(f"Extracting {label}", src, archive.getinfo(member).file_size, target.write)
-            with progress.activity(f"Decoding {label}"):
-                subprocess.run(["/opt/homebrew/bin/ipsw", "fw", "aea", directory / member, "-o", directory], check=True)
-            decoded = (directory / member).with_suffix("")
-            if digest(decoded, f"Checking {label}") != sha:
-                raise ValueError(f"Unexpected {key} payload")
-            decoded.replace(out)
-            (directory / member).unlink()
+        extract(archive, manifest, directory, "OS", "system.raw", SYSTEM, "macOS")
+        extract(archive, manifest, directory, "Cryptex1,SystemOS", "cryptex.raw", CRYPTEX, "system libraries")
+
+
+def unpack_intel(archive, manifest, directory):
+    extract(archive, manifest, directory, "Cryptex1,RosettaOS", "intel.raw", INTEL, "Intel system libraries")

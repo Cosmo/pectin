@@ -2,7 +2,10 @@
 
 Apple cores have a mode for x86 floating point that the Cortex-A76 lacks. The patch makes both translators,
 the one for programs and the one that runs ahead of time, mark the instructions that need it, see hook.S.
+Apple's translations of the system libraries lack these marks, so the installer makes new ones.
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 import re
 import shutil
@@ -11,7 +14,9 @@ import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-FILES = ("libexec/oah/libRosettaRuntime", "lib/libRosettaAot.dylib")  # in /Library/Apple/usr
+MAC = Path("/Library/Apple/usr")
+RUNTIME, AOT = FILES = ("libexec/oah/libRosettaRuntime", "lib/libRosettaAot.dylib")
+LINKS = ("runtime", "debugserver", "translate_tool")
 
 # emit_word, with None for the call that grows the buffer. The hook replaces the first instruction.
 EMIT_WORD = [
@@ -80,10 +85,16 @@ def patch(data):
     return bytes(result)
 
 
+def translators(usr):
+    """The two files that contain a translator, or none if Rosetta is not installed there."""
+    files = [usr / name for name in FILES]
+    return files if all(path.is_file() for path in files) else []
+
+
 def install(source, target):
-    """Write a patched and signed copy of /Library/Apple/usr. Returns the two files, or none without Rosetta."""
+    """Write a patched and signed copy of /Library/Apple/usr."""
     shutil.rmtree(target, ignore_errors=True)
-    if not all((source / name).is_file() for name in FILES):
+    if not translators(source):
         return []
     for name in FILES:
         output = target / name
@@ -91,6 +102,65 @@ def install(source, target):
         output.write_bytes(patch((source / name).read_bytes()))
         output.chmod(0o755)
         subprocess.run(["codesign", "-f", "-s", "-", "--preserve-metadata=identifier", output], check=True, capture_output=True)
-    for name in ("runtime", "debugserver", "translate_tool"):
+    for name in LINKS:
         (target / "libexec/oah" / name).symlink_to("/usr/libexec/rosetta/" + name)
-    return [target / name for name in FILES]
+    return translators(target)
+
+
+@contextmanager
+def mounted(image):
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(["hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-noverify",
+                        "-imagekey", "diskimage-class=CRawDiskImage", "-mountpoint", directory, image], check=True)
+        try:
+            yield Path(directory)
+        finally:
+            subprocess.run(["hdiutil", "detach", "-quiet", directory], check=True)
+
+
+def copy(source, name, target, *options):
+    """Copy a file or folder with APFS compression, which Apple's own copies use as well."""
+    with subprocess.Popen(["tar", "-C", source, *options, "-cf", "-", name], stdout=subprocess.PIPE) as archive:
+        subprocess.run(["tar", "-C", target, "--no-fflags", "--hfsCompression", "-xf", "-"], stdin=archive.stdout, check=True)
+    if archive.returncode:
+        raise ValueError(f"Could not copy {source / name}")
+
+
+def copy_libraries(intel, target):
+    """Copy the Intel system libraries without Apple's translations."""
+    dyld = "System/Library/dyld"
+    (target / dyld).mkdir(parents=True)
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(copy, intel, ".", target, "--exclude", f"./{dyld}/*")]
+        jobs += [pool.submit(copy, path.parent, path.name, target / dyld)
+                 for path in (intel / dyld).glob("dyld_shared_cache_x86_64*")]
+        for job in jobs:
+            job.result()
+
+
+def translate(dyld, usr, target):
+    """Translate the x86_64 system libraries with the Mac's own helper and the patched translator in usr."""
+    libraries = sorted(path for path in dyld.glob("dyld_shared_cache_x86_64*") if path.suffix not in (".atlas", ".map"))
+    if not libraries:
+        raise ValueError("Missing the Intel system libraries")
+    target.mkdir()
+    with tempfile.TemporaryDirectory(dir=target.parent) as directory, ThreadPoolExecutor(4) as pool:
+        helper = Path(directory) / "oahd-helper"
+        shutil.copyfile("/usr/libexec/rosetta/oahd-helper", helper)
+        shutil.copyfile(usr / AOT, helper.with_name("translator.dylib"))
+        helper.chmod(0o755)
+        for command in (["install_name_tool", "-change", MAC / AOT, "@executable_path/translator.dylib"],
+                        ["codesign", "-f", "-s", "-"]):
+            subprocess.run([*command, helper], check=True, capture_output=True)
+        jobs = []
+        for i, library in enumerate(libraries):
+            translation = helper.with_name(f"aot_shared_cache.{i}")
+            with library.open("rb") as source, translation.open("xb+") as output:
+                files = (source.fileno(), output.fileno())
+                subprocess.run([helper, *map(str, files)], pass_fds=files, check=True)
+                output.seek(0)
+                if output.read(8) != b"AotCache":
+                    raise ValueError("Unexpected translation of the Intel system libraries")
+            jobs.append(pool.submit(copy, translation.parent, translation.name, target))
+        for job in jobs:
+            job.result()
