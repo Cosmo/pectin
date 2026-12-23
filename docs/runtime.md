@@ -44,6 +44,10 @@ To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the ch
 
 The green ACT LED follows `dtparam=act_led_trigger=` as on Raspberry Pi OS: `mmc0` (the default) lights it while the microSD card is in use, and `heartbeat`, `timer`, `default-on` and `none` work too. `dtparam=act_led_activelow=` is honoured. For any other trigger the LED stays in its `default-state`.
 
+### Settings in the startup EEPROM
+
+macOS shows the version of the Raspberry Pi bootloader in System Information. Its current settings are in the `bootloader-config` property of `IODeviceTree:/chosen`, where anyone can read them. Raspberry Pi OS exposes them through its device tree too. Pectin asks the firmware once during startup, because the settings only change with a restart. A program doesn’t get access to the firmware this way. The firmware’s answer ends after 1,023 characters, so don’t use one of 1,000 or more to write settings back.
+
 ## Build and verify
 
 Run these commands from the repository root.
