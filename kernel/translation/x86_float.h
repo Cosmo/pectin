@@ -6,8 +6,9 @@
 //
 // Rosetta translates ADDSD, MINSS, CMPLTSD and similar into one scalar Arm instruction each and relies on
 // a mode of Apple cores in which these keep the upper part of the register and treat NaN and zero as x86
-// does. The Cortex-A76 has no such mode. tools/rosetta changes them into undefined instructions with the
-// same registers, which end up here. From Project Malum (Cam396).
+// does. The Cortex-A76 has no such mode. tools/rosetta/hook.c replaces them with ordinary instructions.
+// NaN results, and code that leaves no register free, use undefined instructions with the same registers,
+// which end up here. From Project Malum (Cam396).
 //
 //   Arm                                             changed
 //   FMUL FDIV FADD FSUB FMAX FMIN                   bit 31 set

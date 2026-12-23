@@ -1,8 +1,8 @@
 """Adapt the Mac's own copy of Rosetta 2 to the Cortex-A76.
 
 Apple cores have a mode for x86 floating point that the Cortex-A76 lacks. The patch makes both translators,
-the one for programs and the one that runs ahead of time, mark the instructions that need it, see hook.S.
-Apple's translations of the system libraries lack these marks, so the installer makes new ones.
+the one for programs and the one that runs ahead of time, replace the instructions that need it, see hook.c.
+Apple's translations of the system libraries still contain them, so the installer makes new ones.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -27,11 +27,12 @@ EMIT_WORD = [
 
 
 def hook(address, emit_word):
+    # Rosetta keeps its thread state in x18.
     with tempfile.TemporaryDirectory() as directory:
         program = Path(directory) / "hook"
-        subprocess.run(["aarch64-elf-gcc", "-nostdlib", "-static", "-Wl,--build-id=none,-e,0", f"-Wl,-Ttext={address:#x}",
-                        f"-Wl,--defsym=emit_word={emit_word:#x}", "-x", "assembler-with-cpp", HERE / "hook.S",
-                        "-o", program], check=True)
+        subprocess.run(["aarch64-elf-gcc", "-Os", "-ffreestanding", "-mgeneral-regs-only", "-ffixed-x18",
+                        "-fno-jump-tables", "-nostdlib", "-static", "-Wl,--build-id=none,-e,0", f"-Wl,-Ttext={address:#x}",
+                        f"-Wl,--defsym=emit_word={emit_word:#x}", HERE / "hook.S", HERE / "hook.c", "-o", program], check=True)
         code = program.with_suffix(".bin")
         subprocess.run(["aarch64-elf-objcopy", "-O", "binary", "-j", ".text", program, code], check=True)
         return code.read_bytes()
