@@ -1,5 +1,5 @@
 """Create and check APFS containers in private disk images on the preparation Mac."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 import mmap
 import os
@@ -225,8 +225,10 @@ def system(work, release, size):
         with (
             cryptex(release / "cryptex.raw", "FizzB26B131.arm64eSystemCryptex") as libraries,
             cryptex(release / "app.raw", "AppCryptex") as apps,
+            cryptex(release / "intel.raw", "FizzB26B131.RosettaSystemCryptex")
+            if (work / "rosetta").is_dir() else nullcontext() as intel,
         ):
-            populate(work, volumes + [libraries, apps])
+            populate(work, volumes + [libraries, apps] + ([intel] if intel else []))
     with progress.activity("Verifying macOS volumes"), attached(image, readonly=True) as dev:
         item = container(dev)
         check_group(item, size, identity)

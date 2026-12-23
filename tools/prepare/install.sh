@@ -3,7 +3,8 @@
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
-[ "$(id -u)" = 0 ] && [ "$#" = 10 ] || exit 1
+[ "$(id -u)" = 0 ] || exit 1
+[ "$#" = 10 ] || [ "$#" = 12 ] || exit 1
 notice() { echo "$*…"; }
 
 base=$(mktemp -d /private/tmp/pectin-volumes.XXXXXX)
@@ -12,6 +13,7 @@ data=$base/Data
 preboot=$base/Preboot
 libraries=$base/Libraries
 apps=$base/Apps
+intel=$base/Intel
 mounted=""
 cleanup() {
     status=$?
@@ -19,12 +21,12 @@ cleanup() {
     for target in $mounted; do
         umount "$target" || status=1
     done
-    rmdir "$system" "$data" "$preboot" "$libraries" "$apps" "$base" || status=1
+    rmdir "$system" "$data" "$preboot" "$libraries" "$apps" "$intel" "$base" || status=1
     if [ "$status" != 0 ]; then echo "Could not finish the temporary macOS image. The destination drive is unchanged." >&2; fi
     exit "$status"
 }
 trap cleanup EXIT
-mkdir "$system" "$data" "$preboot" "$libraries" "$apps"
+mkdir "$system" "$data" "$preboot" "$libraries" "$apps" "$intel"
 
 mount_image() {
     device=$1
@@ -51,7 +53,31 @@ mount_image "$3" "$4" "$data" rw
 mount_image "$5" "$6" "$preboot" rw
 mount_image "$7" "$8" "$libraries" rdonly
 mount_image "$9" "${10}" "$apps" rdonly
+[ "$#" = 10 ] || mount_image "${11}" "${12}" "$intel" rdonly
 [ ! -e "$data/private" ] && [ ! -e "$preboot/Cryptexes" ] || exit 1
+
+if [ "$#" = 12 ]; then
+    notice "Installing Rosetta 2 and the Intel system libraries"
+    # Before the Data template, whose Library/Apple folder is protected.
+    mkdir -p "$data/Library/Apple"
+    ditto rosetta "$data/Library/Apple/usr"
+    chown -R 0:0 "$data/Library"
+    chmod -R u+rwX,go+rX,go-w "$data/Library"
+    for file in libexec/oah/libRosettaRuntime lib/libRosettaAot.dylib; do
+        codesign --verify --strict "$data/Library/Apple/usr/$file"
+    done
+    # The adapted translations replace Apple's.
+    rosetta=$preboot/Cryptexes/Rosetta
+    caches=System/Library/dyld
+    mkdir -p "$rosetta/$caches"
+    chown -R 0:0 translations
+    chmod 755 translations/*
+    tar -C "$intel" --exclude "./$caches/*" -cf - . | tar -C "$rosetta" -xpf -
+    for file in "$intel/$caches"/dyld_shared_cache_x86_64* translations/aot_shared_cache.*; do
+        ditto "$file" "$rosetta/$caches/${file##*/}"
+    done
+    [ -s "$rosetta/$caches/dyld_shared_cache_x86_64" ] && [ -s "$rosetta/$caches/aot_shared_cache.0" ]
+fi
 
 notice "Installing macOS Data and Metal"
 ditto "$system/System/Library/Templates/Data" "$data"

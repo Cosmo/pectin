@@ -18,6 +18,7 @@ import apfs
 import layout
 import prepare
 import restore
+from rosetta import adapt
 
 
 class Tests(unittest.TestCase):
@@ -148,6 +149,63 @@ class Tests(unittest.TestCase):
             binary.unlink()
             with self.assertRaises(subprocess.CalledProcessError):
                 subprocess.run(command, cwd=root, check=True)
+
+    def test_install_rosetta(self):
+        source = Path(__file__).with_name("install.sh").read_text()
+        start = source.index('if [ "$#" = 12 ]; then')
+        section = source[start:source.index("\nfi\n", start) + 4]
+        script = "notice() { :; }\nchown() { :; }\ndata=Data preboot=Preboot intel=Intel\n" + section
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            caches = Path("System/Library/dyld")
+            for path, text in {
+                f"Intel/{caches}/dyld_shared_cache_x86_64": "libraries", f"Intel/{caches}/aot_shared_cache.0": "Apple",
+                f"Intel/{caches}/aot_shared_cache.1": "Apple", "Intel/usr/lib/test.dylib": "library",
+                "translations/aot_shared_cache.0": "adapted",
+            }.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            for name in adapt.FILES:
+                file = root / "rosetta" / name
+                file.parent.mkdir(parents=True)
+                shutil.copy("/usr/bin/true", file)
+                subprocess.run(["codesign", "-f", "-s", "-", file], check=True, capture_output=True)
+            (root / "rosetta/libexec/oah/runtime").symlink_to("/usr/libexec/rosetta/runtime")
+            (root / "Data").mkdir()
+            (root / "Preboot").mkdir()
+            subprocess.run(["/bin/sh", "-eu", "-c", script, "install", *map(str, range(12))], cwd=root, check=True)
+            rosetta = root / "Preboot/Cryptexes/Rosetta"
+            self.assertEqual({p.name: p.read_text() for p in (rosetta / caches).iterdir()},
+                             {"dyld_shared_cache_x86_64": "libraries", "aot_shared_cache.0": "adapted"})
+            self.assertEqual((rosetta / "usr/lib/test.dylib").read_text(), "library")
+            usr = root / "Data/Library/Apple/usr"
+            self.assertEqual(len(adapt.translators(usr)), 2)
+            self.assertTrue((usr / "libexec/oah/runtime").is_symlink())
+            shutil.rmtree(root / "Preboot/Cryptexes")
+            subprocess.run(["/bin/sh", "-eu", "-c", script, "install", *map(str, range(10))], cwd=root, check=True)
+            self.assertFalse((root / "Preboot/Cryptexes").exists())
+
+    def test_rosetta_needs_a_large_drive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "runtime"
+            (runtime / "BOOT").mkdir(parents=True)
+            shutil.copy(prepare.ROOT / "config/config.txt", runtime / "BOOT")
+            (runtime / "Library/GPUBundles/PectinMetal.bundle").mkdir(parents=True)
+            usr = runtime / "Library/Apple/usr"
+            for name in adapt.FILES:
+                (usr / name).parent.mkdir(parents=True)
+                (usr / name).write_bytes(b"translator")
+            self.assertEqual({p for p in prepare.receipt(runtime, "26B131")["sha256"] if p.startswith("Library/Apple")},
+                             {"Library/Apple/usr/" + name for name in adapt.FILES})
+            for size, expected in [(32_000_000_000, 0), (64_000_000_000, 1)]:
+                work = Path(tmp) / str(size)
+                work.mkdir()
+                with patch.object(layout, "volume"), patch.object(layout.apfs, "iboot"), \
+                     patch.object(layout, "rosetta", side_effect=InterruptedError) as rosetta, \
+                     patch.object(layout.apfs, "system", side_effect=InterruptedError):
+                    with self.assertRaises(InterruptedError):
+                        layout.assemble(work, None, runtime, size, None)
+                self.assertEqual(rosetta.call_count, expected)
 
     def test_installed_boot_files(self):
         with tempfile.TemporaryDirectory() as tmp:

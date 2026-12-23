@@ -101,6 +101,7 @@ for arch in ("arm64", "arm64e"):
 print(f"Verified both {plugin} slices in {len(records):,} signature records")
 files = [boot / name for name in ("config.txt", "kernel_2712.img", "armstub8-2712.bin", *DEVICE_TREES)]
 files += sorted(p for p in bundle.rglob("*") if p.is_file())
+files += sorted(p for p in (root / "Library/Apple/usr").rglob("*") if p.is_file() and not p.is_symlink())
 checksums = []
 for path in files:
     if not path.stat().st_size:

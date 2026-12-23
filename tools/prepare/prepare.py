@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from graphics.metal.notices import verify_notices
 from kernel.image import verify_boot_files
+from rosetta import adapt
 
 
 def product_files(runtime):
@@ -29,6 +30,7 @@ def product_files(runtime):
                 raise ValueError(f"Unexpected link in runtime: {item}")
             if item.is_file():
                 yield item
+    yield from adapt.translators(runtime / "Library/Apple/usr")
 
 
 def receipt(runtime, build):
@@ -63,6 +65,12 @@ def verify(runtime, build):
     for arch in ("arm64", "arm64e"):
         if fingerprint(bundle, arch) not in normal:
             raise ValueError("The kernel and Metal plug-in do not match")
+    usr = runtime / "Library/Apple/usr"
+    for path in adapt.translators(usr):
+        if fingerprint(path, "arm64") not in normal:
+            raise ValueError("The kernel and Rosetta do not match")
+    if usr.is_dir() and any(os.readlink(usr / "libexec/oah" / name) != "/usr/libexec/rosetta/" + name for name in adapt.LINKS):
+        raise ValueError("Unexpected link in Rosetta")
 
 
 def source_key(build):
@@ -71,7 +79,7 @@ def source_key(build):
         h.update(Path(__file__).with_name(recipe).read_bytes())
     # cmdline.txt is rendered separately for each drive, even on a cache hit.
     h.update((ROOT / "config/config.txt").read_bytes())
-    for directory in ["third_party", "graphics", "media", "drivers", "platform", "kernel"]:
+    for directory in ["third_party", "graphics", "media", "drivers", "platform", "kernel", "tools/rosetta"]:
         for path in sorted(Path(directory).rglob("*")):
             if any(p in ("__pycache__", ".DS_Store") for p in path.parts):
                 continue
@@ -79,6 +87,8 @@ def source_key(build):
                 h.update(str(path).encode() + b"\0" + path.read_bytes())
     h.update(Path("Makefile").read_bytes())
     h.update((ROOT / "LICENSE").read_bytes())
+    for path in adapt.translators(adapt.MAC):
+        h.update(path.read_bytes())
     return h.hexdigest()
 
 
@@ -141,7 +151,9 @@ def main():
     directory.mkdir(exist_ok=True, parents=True)
     with (directory / "building.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        restore.unpack(args.ipsw, args.build, directory)
+        usr = args.runtime / "Library/Apple/usr" if args.runtime else adapt.MAC
+        restore.unpack(args.ipsw, args.build, directory,
+                       intel=bool(args.size and args.size >= layout.ROSETTA_DRIVE and adapt.translators(usr)))
         if args.runtime:
             runtime = args.runtime.resolve()
             verify(runtime, args.build)
