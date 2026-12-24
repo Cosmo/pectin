@@ -5,6 +5,7 @@
 namespace pectin::wifi::native {
 
 inline constexpr size_t kCardCapabilityBytes = 0x1c;
+inline constexpr uint32_t kMessageCountryChanged = 0x0b;
 inline constexpr uint32_t kMessageLinkQuality = 0x27;
 inline constexpr size_t kLinkQualityBytes = 0x250;
 inline constexpr uint32_t kMessageDriverAvailable = 0x37;

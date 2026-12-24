@@ -435,17 +435,16 @@ void service_country(NativeStation &station) noexcept {
     kpi_IOLockUnlock(endpoint.lock);
     if (!pending) return;
     const bool ok = station.radio.set_country(cc);
-    if (ok) {
-        FirmwareScanChannels updated;
-        mem_zero(&updated, sizeof(updated));
-        read_firmware_channels(station.radio, updated);
-        if (updated.count) {
-            kpi_IOLockLock(endpoint.lock);
-            mem_copy(&endpoint.channels, &updated, sizeof(updated));
-            kpi_IOLockUnlock(endpoint.lock);
-        }
-    }
-    klog("[pectin:wifi] native setCOUNTRY_CODE %s ok=%u\n", cc, ok);
+    klog("[pectin:wifi] country %s ok=%u\n", cc, ok);
+    if (!ok) return;
+    FirmwareScanChannels updated;
+    mem_zero(&updated, sizeof(updated));
+    read_firmware_channels(station.radio, updated);
+    if (!updated.count) return;
+    kpi_IOLockLock(endpoint.lock);
+    mem_copy(&endpoint.channels, &updated, sizeof(updated));
+    kpi_IOLockUnlock(endpoint.lock);
+    post_stock_scan_event(&endpoint.wcl, kMessageCountryChanged, {});
 }
 
 void service_mac_address(NativeStation &station) noexcept {
@@ -602,6 +601,14 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
         if (got_rssi) endpoint.cached_rssi = rssi;
         if (got_noise) endpoint.cached_noise = noise;
         if (got_rate) endpoint.cached_rate_mbps = rate;
+        char country[3]{};
+        if (endpoint.active_beacon_len > kWclBeaconHeaderBytes &&
+            router_country({endpoint.active_beacon + kWclBeaconHeaderBytes,
+                            endpoint.active_beacon_len - kWclBeaconHeaderBytes}, country) &&
+            (country[0] != endpoint.channels.country[0] || country[1] != endpoint.channels.country[1])) {
+            mem_copy(endpoint.pending_country, country, sizeof(country));
+            endpoint.country_pending = true;
+        }
         kpi_IOLockUnlock(endpoint.lock);
         if (need_assoc) {
             klog("[pectin:wifi] native WCL posting assoc+connect complete (bssid=%012llx)\n",

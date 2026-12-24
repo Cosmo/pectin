@@ -1,4 +1,5 @@
 #include "wifi_native_scan_worker.hpp"
+#include "cyw43455_station.hpp"
 #include "wifi_native_channels.hpp"
 #include "wifi_native_wcl_join.hpp"
 
@@ -111,6 +112,16 @@ void test_scan_request() {
     store_le32(wire + 0x1318, 2);
     store_le32(wire + 0x54, 401);
     CHECK(!read_wcl_scan_request({wire, sizeof(wire)}, request));
+}
+
+void test_router_country() {
+    const uint8_t ies[]{0, 1, 'n', 7, 6, 'D', 'E', ' ', 1, 13, 20};
+    char code[3]{};
+    CHECK(router_country({ies, sizeof(ies)}, code) && code[0] == 'D' && code[1] == 'E' && !code[2]);
+    CHECK(!router_country({ies, 3}, code) && !router_country({ies, sizeof(ies) - 1}, code) && !router_country({}, code));
+    const uint8_t placeholder[]{7, 3, 'X', 'X', ' '}, kosovo[]{7, 3, 'X', 'K', ' '}, invalid[]{7, 3, 'd', 'e', ' '};
+    CHECK(!router_country({placeholder, sizeof(placeholder)}, code) && !router_country({invalid, sizeof(invalid)}, code));
+    CHECK(router_country({kosovo, sizeof(kosovo)}, code) && code[1] == 'K');
 }
 
 void test_targeted_firmware_scan() {
@@ -277,6 +288,7 @@ void test_beacon_events() {
 int main() {
     test_firmware_channel_inventory();
     test_scan_request();
+    test_router_country();
     test_targeted_firmware_scan();
     test_join_request();
     test_beacon_events();
