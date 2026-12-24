@@ -82,8 +82,9 @@ size_t write_wcl_beacon(const ScanBss &bss, uint8_t *destination, size_t capacit
     store_le16(destination + 0x36, static_cast<uint16_t>(bss.snr));
     store_le16(destination + 0x38, bss.beacon_interval);
     store_le16(destination + 0x3a, bss.capability);
-    // The version-109 record carries SSID, PHY noise and SNR.
-    const unsigned flags = 0x3002u | ((bss.firmware_flags & 4u) << 4);
+    // The version-109 record carries SSID, PHY noise and SNR. macOS ignores the RSSI unless it is marked valid.
+    const bool rssi_valid = !(bss.firmware_flags & 0x10u);
+    const unsigned flags = 0x3002u | ((bss.firmware_flags & 4u) << 4) | (rssi_valid ? 0x4000u : 0u);
     store_le32(destination + 0x40, flags);
     copy_bytes(destination + kWclBeaconHeaderBytes, ies.bytes, ies.count);
     return kWclBeaconHeaderBytes + ies.count;

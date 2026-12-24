@@ -240,6 +240,7 @@ void test_beacon_events() {
     events.report(bss);
     bss.chanspec = 0x100b;
     bss.control_channel = 0;
+    bss.firmware_flags = 0x10; // The firmware could not measure the RSSI.
     events.report(bss);
     bss.chanspec = 0x8010; // 6 GHz does not belong to this radio's scan output.
     events.report(bss);
@@ -255,7 +256,8 @@ void test_beacon_events() {
     CHECK(load_le32(beacon + 0x30) == static_cast<uint32_t>(-40));
     CHECK(load_le16(beacon + 0x34) == static_cast<uint16_t>(-93) && load_le16(beacon + 0x36) == 53);
     CHECK(load_le16(beacon + 0x38) == 100 && load_le16(beacon + 0x3a) == 0x431);
-    CHECK(load_le32(beacon + 0x40) == 0x3042);
+    CHECK(load_le32(beacon + 0x40) == 0x7042);
+    CHECK(load_le32(receiver.data[1].data() + 0x40) == 0x3002);
     CHECK(!std::memcmp(beacon + kWclBeaconHeaderBytes, kIes, sizeof(kIes)));
     CHECK(receiver.data[1][0x27] == 11);
     CHECK(receiver.sizes[2] == 4 && load_le32(receiver.data[2].data()) == 0xe0820404u);
