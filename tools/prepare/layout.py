@@ -25,6 +25,7 @@ from rosetta import adapt
 MIB = 1024 * 1024
 SECTOR = 512
 BOOT = 1024 * MIB
+MIN_DRIVE = 31_000_000_000  # Nominal 32 GB cards report about 31.9 GB in decimal bytes.
 ROSETTA_DRIVE = 60_000_000_000  # Intel apps need about 6 GB. Smaller drives keep that space free.
 ISC_SIZE = 2048 * MIB
 ISC = "69646961-6700-11AA-AA11-00306543ECAC"
@@ -34,7 +35,7 @@ APFS = "7C3457EF-0000-11AA-AA11-00306543ECAC"
 
 
 def partition_map(size, root):
-    if size < 32_000_000_000 or size % SECTOR:
+    if size < MIN_DRIVE or size % SECTOR:
         raise ValueError("A drive of at least 32 GB with 512-byte logical sectors is required")
     last = size // SECTOR - 1
     # Exclude the backup GPT (32 table sectors and its header) before aligning.
