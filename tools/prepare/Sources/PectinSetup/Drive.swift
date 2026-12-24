@@ -28,6 +28,7 @@ private extension String {
 }
 
 public struct Drive: Equatable {
+    static let minimumBytes: Int64 = 31_000_000_000
     public let name: String
     public let bytes: Int64
     public let model: String
@@ -47,7 +48,7 @@ public struct Drive: Equatable {
             && disk["VirtualOrPhysical"] as? String == "Physical"
             && (disk["Internal"] as? Bool == false || card) && disk["WholeDisk"] as? Bool == true
             && disk["WritableMedia"] as? Bool == true && disk["DeviceBlockSize"] as? Int == 512
-            && (disk["TotalSize"] as? Int64 ?? 0) >= 32_000_000_000
+            && (disk["TotalSize"] as? Int64 ?? 0) >= minimumBytes
     }
 
     static func backing(_ volume: Report) throws -> Set<String> {
