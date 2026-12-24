@@ -24,7 +24,7 @@ Use an APFS checkout for sparse disk images and copy-on-write cloning. Allow rou
 
 Leave the Pi powered on while macOS prepares the account. The progress bar can pause for several minutes at both 50% and 100%. Even with a pre-created account and automatic login, macOS may show Setup Assistant and then ask you to sign in manually. Use the short account name and password you chose for the Pi.
 
-One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh installation of macOS 27.2.1. These times include answering setup questions and can vary.
+One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh installation. These times include answering setup questions and can vary.
 
 | Time since power-on | What appeared |
 | --- | --- |

@@ -16,8 +16,8 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 
 | Input path | Required contents |
 | --- | --- |
-| `apple/` | Unpacked `vma2_raw.img`, `DeviceTree.vma2macosap.bin` and the four 26B131 trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
-| [`apple/RosettaUpdateAuto.pkg`](https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg) | Rosetta 2 for 26B131. Only needed for [Intel apps](rosetta.md) |
+| `apple/` | Unpacked `vma2_raw.img`, `DeviceTree.vma2macosap.bin` and the four trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
+| [`apple/RosettaUpdateAuto.pkg`](https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg) | Rosetta 2. Only needed for [Intel apps](rosetta.md) |
 | `firmware/` | The [device trees](#device-trees), `bcm4345c0_fw.hpp` and the `brcmfmac43455-sdio` files ending in `.bin`, `.clm_blob` and `.txt` |
 | [`mesa-26.3.2.tar.xz`](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) | Original Mesa archive, checked by [the Mesa build](../third_party/mesa/build.sh) |
 | [`llvm-project-23.1.7.src.tar.xz`](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz) | Original LLVM archive for [Metal in Intel apps](rosetta.md), checked by [the LLVM build](../third_party/llvm/build.sh). Only needed with `apple/RosettaUpdateAuto.pkg` |
@@ -155,11 +155,11 @@ When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `fram
 
 The first native HDMI mode can change the framebuffer even at the same resolution. The driver copies the live Stage 1 frame once, centered at its original size, so the boot image survives until macOS draws. The [XNU console](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/console/video_console.c) receives a kernel mapping. [IOBootFramebuffer](https://github.com/apple-oss-distributions/IOGraphics/blob/main/IOGraphicsFamily/IOBootFramebuffer.cpp) uses the physical boot record.
 
-Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md) with the display. HDMI may briefly lose sync. On the Pi 500+ at 1080p60 (26B131), macOS took about 30 seconds to present its first frame after the switch. During that interval the monitor previously showed black. With `copied=1`, it showed the pectin logo until the Apple logo appeared.
+Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md) with the display. HDMI may briefly lose sync. On the Pi 500+ at 1080p60, macOS took about 30 seconds to present its first frame after the switch. During that interval the monitor previously showed black. With `copied=1`, it showed the pectin logo until the Apple logo appeared.
 
 ### Desktop compositing
 
-macOS 26B131 runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
+macOS runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
 
 This identity changes how the desktop is drawn.
 
@@ -190,7 +190,7 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 
 ### Add-on drivers
 
-macOS 26B131 loads no kernel extensions here, so a driver for external PCIe hardware would need its own pectin build. An empty add-on slot avoids that. An installer fills the slot in an installed `kernel_2712.img`, and can empty it again. [addon_slot.h](../kernel/runtime/addon_slot.h) defines the interface.
+macOS loads no kernel extensions here, so a driver for external PCIe hardware would need its own pectin build. An empty add-on slot avoids that. An installer fills the slot in an installed `kernel_2712.img`, and can empty it again. [addon_slot.h](../kernel/runtime/addon_slot.h) defines the interface.
 
 - **Driver slot.** The last 64 KiB of the driver data region, which pectin did not use. When an installer has set its entry point, pectin calls it once after PCIe starts and before the display does. As built, nothing runs.
 - **Trust cache entries.** 32 spare entries match no program. An installer swaps them for the hashes of its own programs. AMFI enforcement stays as it is. Writing to BOOT already requires administrator rights and already decides what the kernel trusts, so this grants nothing new.
