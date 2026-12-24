@@ -25,7 +25,7 @@ from rosetta import adapt
 MIB = 1024 * 1024
 SECTOR = 512
 BOOT = 1024 * MIB
-MIN_DRIVE = 31_000_000_000  # Nominal 32 GB cards report about 31.9 GB in decimal bytes.
+MIN_DRIVE = 31_000_000_000  # Some drives sold as 32 GB are slightly smaller. Matches minimumBytes in Drive.swift.
 ISC_SIZE = 2048 * MIB
 ISC = "69646961-6700-11AA-AA11-00306543ECAC"
 STORE = "F89ABB7A-0FAE-4FDF-8BE8-25943763B01B"

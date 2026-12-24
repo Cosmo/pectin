@@ -28,11 +28,10 @@ private extension String {
 }
 
 public struct Drive: Equatable {
-    static let minimumBytes: Int64 = 31_000_000_000
+    // A bit less than 32 GB and 64 GB, because some drives are slightly smaller than sold.
+    public static func minimumBytes(intelApps: Bool) -> Int64 { intelApps ? 60_000_000_000 : 31_000_000_000 }
     public let name: String
     public let bytes: Int64
-    // Intel apps need about 6 GB, too much for smaller drives.
-    public var fitsIntelApps: Bool { bytes >= 60_000_000_000 }
     public let model: String
     public let volumes: [String]
     let id: UInt64
@@ -50,7 +49,7 @@ public struct Drive: Equatable {
             && disk["VirtualOrPhysical"] as? String == "Physical"
             && (disk["Internal"] as? Bool == false || card) && disk["WholeDisk"] as? Bool == true
             && disk["WritableMedia"] as? Bool == true && disk["DeviceBlockSize"] as? Int == 512
-            && (disk["TotalSize"] as? Int64 ?? 0) >= minimumBytes
+            && (disk["TotalSize"] as? Int64 ?? 0) >= minimumBytes(intelApps: false)
     }
 
     static func backing(_ volume: Report) throws -> Set<String> {

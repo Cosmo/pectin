@@ -68,7 +68,7 @@ class Tests(unittest.TestCase):
             progress.stream("Extracting", io.BytesIO(b"short"), 100, out.write)
 
     def test_map(self):
-        for size in (31_914_983_424, 123_060_879_360, 64 << 30, 512_110_190_592, 4_000_000_000_000):
+        for size in (layout.MIN_DRIVE, 123_060_879_360, 64 << 30, 512_110_190_592, 4_000_000_000_000):
             root = uuid4()
             start, end, parts = layout.partition_map(size, root)
             self.assertEqual(start[510:512], b"\x55\xaa")

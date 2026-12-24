@@ -241,7 +241,7 @@ func run(_ args: [String]) throws {
     var sshKey = try options["--ssh-key"].map { try validatedSSHPublicKey(file($0)) }
     let sources = [archive] + [runtime, sshKey].compactMap { $0 }
     let drive = try selectDrive(sources)
-    if drive.fitsIntelApps { try chooseIntelApps() }
+    if drive.bytes >= Drive.minimumBytes(intelApps: true) { try chooseIntelApps() }
     else if intelApps { throw SetupError("--intel-apps requires a drive of at least 64 GB.") }
     var account = options["--account"]
     if account == nil && isatty(STDIN_FILENO) == 1 {
