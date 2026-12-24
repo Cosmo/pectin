@@ -30,7 +30,7 @@ inline constexpr uint64_t kV3dCore0Phys   = 0x1002008000ULL;
 inline constexpr uint64_t kV3dSmsPhys     = 0x1002030800ULL;
 
 /* Low-RAM V3D MMU arenas (below 0x08000000 initramfs and 0x40000000 XNU RAM) */
-inline constexpr uint64_t kV3dScratchPhys = 0x06001000ULL;  /* 4 KiB illegal-addr scratch */
+inline constexpr uint64_t kV3dScratchPhys = 0x06001000ULL;  /* 4 KiB behind every buffer and for illegal addresses */
 inline constexpr uint64_t kV3dPtPhys      = 0x06400000ULL;  /* 4 MiB flat 1-level PT */
 inline constexpr uint32_t kV3dPtBytes     = 4u * 1024u * 1024u;
 inline constexpr uint32_t kV3dPtEntries   = kV3dPtBytes / 4u;  /* 1M x 4 KiB = 4 GiB VA */
@@ -618,6 +618,11 @@ void setup_irqs() noexcept {
 /* Program the hub/core interrupt state and the GPU MMU. The page table itself lives in RAM
  * and survives a V3D reset, so this is all that recovery needs to redo. */
 bool program_mmu_and_irqs() noexcept {
+    // Reads just past a buffer return 0, as on Apple's GPUs. A failed job may have written here.
+    auto *scratch = reinterpret_cast<volatile uint32_t *>(g.scratch_map.raw());
+    for (uint32_t i = 0; i < PageTable::unit / 4; ++i) scratch[i] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+
     g.core0.wr32(kCtlL2tFlSta, 0u);
     g.core0.wr32(kCtlL2tFlEnd, 0xffffffffu);
     apply_v3d_irq_masks();
