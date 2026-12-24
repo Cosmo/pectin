@@ -39,6 +39,9 @@ struct NativeStation {
     bool roam_pending{};
     uint64_t tx_ok{};
     uint64_t rx_ok{};
+    uint64_t reported_us{};
+    uint64_t reported_tx{};
+    uint64_t reported_rx{};
     StationEndpoint endpoint;
 };
 
@@ -67,6 +70,12 @@ void post_link_status(StationEndpoint &endpoint, const uint8_t *bssid, bool link
     uint8_t link[kLinkStatusIndBytes];
     write_link_status_ind(link, bssid, link_up, reason);
     post_stock_scan_event(&endpoint.wcl, kMessageLinkStatusInd, {link, sizeof(link)});
+}
+
+void post_link_quality(StationEndpoint &endpoint, const LinkQuality &link) noexcept {
+    uint8_t report[kLinkQualityBytes];
+    if (write_link_quality(report, link))
+        post_stock_scan_event(&endpoint.wcl, kMessageLinkQuality, {report, sizeof(report)});
 }
 
 void post_assoc_success(StationEndpoint &endpoint, const uint8_t *bssid, bool send_connect_complete) noexcept {
@@ -664,6 +673,20 @@ TxRingState service_tx_ring(NativeStation &station) noexcept {
     return more ? TxRingState::More : TxRingState::Idle;
 }
 
+void service_link_quality(NativeStation &station, int16_t rssi, uint64_t now) noexcept {
+    constexpr uint64_t interval_us = 5000000;
+    if (now - station.reported_us < interval_us || !station.radio.confirms_peer()) return;
+    auto &endpoint = station.endpoint;
+    kpi_IOLockLock(endpoint.lock);
+    const int16_t noise = endpoint.cached_noise;
+    kpi_IOLockUnlock(endpoint.lock);
+    post_link_quality(endpoint, {rssi, noise, static_cast<uint32_t>(station.tx_ok - station.reported_tx),
+                                 static_cast<uint32_t>(station.rx_ok - station.reported_rx)});
+    station.reported_us = now;
+    station.reported_tx = station.tx_ok;
+    station.reported_rx = station.rx_ok;
+}
+
 void wake_native_station(void *context) noexcept {
     if (context) static_cast<sdio::Dat1Interrupt *>(context)->wake();
 }
@@ -730,7 +753,12 @@ void worker(void *context) noexcept {
                     if (got_rate) station->endpoint.cached_rate_mbps = rate;
                     kpi_IOLockUnlock(station->endpoint.lock);
                 }
+                if (got_rssi) service_link_quality(*station, rssi, now);
             }
+        } else {
+            station->reported_us = now_usec();
+            station->reported_tx = station->tx_ok;
+            station->reported_rx = station->rx_ok;
         }
         if (irq_ok) {
             if (tx_state == TxRingState::More) continue;

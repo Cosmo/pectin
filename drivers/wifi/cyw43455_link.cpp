@@ -400,6 +400,10 @@ bool ControlLink::prepare_station(ReceiveData receive_data, ExternalAuth auth, R
         !exchange(infra, true, nullptr, value, sizeof(value), false) ||
         !station_iovar("mpc", 0) || !station_iovar("roam_off", 1)) return false;
     (void)station_iovar("allmulti", 1);
+    // Without beacons for this long, the firmware ends the association. confirms_peer() relies on it.
+    constexpr uint32_t beacon_timeout_seconds = 8;
+    if (!station_iovar("bcn_timeout", beacon_timeout_seconds))
+        klog("[pectin:wifi] firmware keeps its own beacon timeout\n");
     input_ = receive_data;
     external_auth_ = auth;
     roam_started_ = roam;
@@ -673,6 +677,11 @@ void ControlLink::log_current_peer() noexcept {
 bool ControlLink::read_bssid(uint8_t *current) noexcept {
     constexpr uint32_t get_bssid = 23; // WLC_GET_BSSID
     return exchange(get_bssid, false, nullptr, current, 6, false) && unicast_bssid(current);
+}
+
+bool ControlLink::confirms_peer() noexcept {
+    uint8_t current[6]{};
+    return station_ == Station::Connected && read_bssid(current) && same_bytes(current, bssid_, sizeof(current));
 }
 
 bool ControlLink::confirm_wpa2_roam(StationBss &bss, uint8_t *request_rsn, unsigned &request_bytes) noexcept {

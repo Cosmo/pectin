@@ -5,6 +5,8 @@
 namespace pectin::wifi::native {
 
 inline constexpr size_t kCardCapabilityBytes = 0x1c;
+inline constexpr uint32_t kMessageLinkQuality = 0x27;
+inline constexpr size_t kLinkQualityBytes = 0x250;
 inline constexpr uint32_t kMessageDriverAvailable = 0x37;
 inline constexpr size_t kDriverAvailabilityBytes = 0xf8;
 inline constexpr uint32_t kMessageDeauthDisassoc = 0xcb;
@@ -134,6 +136,36 @@ constexpr bool write_rssi(uint8_t *destination, size_t capacity, int16_t dbm) no
     store_le32(destination + 0x04, 1);
     store_le32(destination + 0x0c, static_cast<uint32_t>(dbm));
     store_le32(destination + 0x1c, static_cast<uint32_t>(dbm));
+    return true;
+}
+
+struct LinkQuality {
+    int16_t rssi;
+    int16_t noise;
+    uint32_t tx_packets; // Packets since the previous report.
+    uint32_t rx_packets;
+};
+
+// 26B131 AppleBCMWLANCore::postLQMEvent. WCLNetManager leaves the network when 60 seconds pass
+// without a report that has beacons, or without one that has traffic.
+constexpr bool write_link_quality(uint8_t (&destination)[kLinkQualityBytes], const LinkQuality &link) noexcept {
+    for (auto &byte : destination) byte = 0;
+    if (link.rssi >= 0 || link.rssi < -127) return false;
+    destination[0] = 1;
+    store_le32(destination + 4, static_cast<uint32_t>(static_cast<int32_t>(link.rssi)));
+    if (link.noise < 0 && link.noise >= -127) {
+        destination[11] = 1;
+        store_le16(destination + 12, static_cast<uint16_t>(link.rssi > link.noise ? link.rssi - link.noise : 0));
+        destination[14] = 1;
+        store_le16(destination + 16, static_cast<uint16_t>(link.noise));
+    }
+    store_le32(destination + 108, link.tx_packets);
+    store_le32(destination + 116, link.rx_packets);
+    store_le32(destination + 120, 1); // Beacons received. The firmware gives no count, only that there were some.
+    destination[128] = 1; // Beacon fields valid.
+    destination[129] = 1; // Packet fields valid.
+    destination[560] = 1;
+    destination[561] = 1;
     return true;
 }
 

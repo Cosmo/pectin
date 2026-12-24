@@ -55,6 +55,8 @@ public:
     uint16_t last_disconnect_reason() const noexcept { return last_disconnect_reason_; }
     bool last_disconnect_deauth() const noexcept { return last_disconnect_deauth_; }
     bool read_rssi(int16_t &dbm) noexcept;
+    // The firmware still holds the association, so it received a beacon within its beacon timeout.
+    bool confirms_peer() noexcept;
     bool read_noise(int16_t &dbm) noexcept;
     bool read_rate(uint32_t &mbps) noexcept;
     bool set_country(const char country[3]) noexcept;
