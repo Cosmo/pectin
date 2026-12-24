@@ -185,6 +185,13 @@ class Tests(unittest.TestCase):
             subprocess.run(["/bin/sh", "-eu", "-c", script, "install", *map(str, range(10))], cwd=root, check=True)
             self.assertFalse((root / "Preboot/Cryptexes").exists())
 
+    @unittest.skipUnless(adapt.translators(adapt.MAC), "Rosetta is not installed")
+    def test_rosetta_has_only_a_sha256_signature(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapt, "patch", side_effect=bytes):
+            for path in adapt.install(adapt.MAC, Path(tmp) / "usr"):
+                text = subprocess.run(["codesign", "-dvvv", path], check=True, capture_output=True, text=True).stderr
+                self.assertIn("\nHash choices=sha256\n", text)
+
     def test_rosetta_needs_a_large_drive(self):
         with tempfile.TemporaryDirectory() as tmp:
             runtime = Path(tmp) / "runtime"
