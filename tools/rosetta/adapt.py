@@ -102,7 +102,9 @@ def install(source, target):
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(patch((source / name).read_bytes()))
         output.chmod(0o755)
-        subprocess.run(["codesign", "-f", "-s", "-", "--preserve-metadata=identifier", output], check=True, capture_output=True)
+        # libRosettaRuntime names no macOS version, so codesign on macOS 15 would put a SHA-1 signature first.
+        # The kernel's trust cache takes the first one, but macOS uses SHA-256.
+        subprocess.run(["codesign", "-f", "-s", "-", "--digest-algorithm=sha256", "--preserve-metadata=identifier", output], check=True, capture_output=True)
     for name in LINKS:
         (target / "libexec/oah" / name).symlink_to("/usr/libexec/rosetta/" + name)
     return translators(target)
