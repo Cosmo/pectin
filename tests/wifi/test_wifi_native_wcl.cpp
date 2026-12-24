@@ -34,6 +34,7 @@ void test_firmware_channel_inventory() {
     CHECK(parse_firmware_scan_channels({raw, sizeof(raw)}, channels) && channels.count == 3);
     CHECK(channels.entries[0].chanspec == 0x100b && channels.entries[1].chanspec == 0xd068);
     CHECK(channels.entries[2].chanspec == 0x100e);
+    CHECK(!channels.entries[0].widths && channels.entries[1].widths == kChannel80Mhz && !channels.entries[2].widths);
     CHECK(primary_scan_chanspec(104, kChannel5Ghz) == 0xd068);
     CHECK(primary_scan_chanspec(11, kChannel2Ghz) == 0x100b);
     CHECK(!primary_scan_chanspec(104, kChannel2Ghz) && !primary_scan_chanspec(11, 0));
@@ -50,13 +51,16 @@ void test_firmware_channel_inventory() {
 
     uint8_t reply[kSupportedChannelBytes + 1]{};
     reply[kSupportedChannelBytes] = 0x5a;
-    CHECK(write_supported_channels(channels, reply) == 3);
-    CHECK(load_le32(reply) == 1 && load_le32(reply + 4) == 3);
+    CHECK(write_supported_channels(channels, reply) == 4);
+    CHECK(load_le32(reply) == 1 && load_le32(reply + 4) == 4);
     CHECK(load_le32(reply + 8) == 1 && load_le32(reply + 12) == 11);
     CHECK(load_le32(reply + 24) == 104 && load_le32(reply + 28) == 0x112);
+    CHECK(load_le32(reply + 36) == 104 && load_le32(reply + 40) == 0x510);
+    CHECK(wide_channel_flag(0xd826) == kChannelExtensionAbove && wide_channel_flag(0xd926) == kChannel40Mhz &&
+          !wide_channel_flag(0xd068));
     CHECK(reply[kSupportedChannelBytes] == 0x5a);
     store_le32(reply + kChannelIncludeFlagsOffset, kChannel5Ghz);
-    CHECK(write_supported_channels(channels, reply) == 1 && load_le32(reply + 12) == 104);
+    CHECK(write_supported_channels(channels, reply) == 2 && load_le32(reply + 12) == 104);
     store_le32(reply + kChannelExcludeFlagsOffset, kChannelDfs);
     CHECK(!write_supported_channels(channels, reply) && !load_le32(reply + 4));
 

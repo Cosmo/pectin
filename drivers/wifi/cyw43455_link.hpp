@@ -59,6 +59,7 @@ public:
     bool confirms_peer() noexcept;
     bool read_noise(int16_t &dbm) noexcept;
     bool read_rate(uint32_t &mbps) noexcept;
+    bool read_chanspec(uint16_t &chanspec) noexcept;
     bool set_country(const char country[3]) noexcept;
     bool set_radio_power(bool on) noexcept;
     void log_current_peer() noexcept;

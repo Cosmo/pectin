@@ -637,6 +637,13 @@ bool ControlLink::read_rate(uint32_t &mbps) noexcept {
     return true;
 }
 
+bool ControlLink::read_chanspec(uint16_t &chanspec) noexcept {
+    uint8_t raw[4]{};
+    if (station_ != Station::Connected || !iovar(kGetIovar, "chanspec", raw, sizeof(raw))) return false;
+    chanspec = load_le16(raw);
+    return chanspec != 0;
+}
+
 bool ControlLink::set_country(const char country[3]) noexcept {
     if (!country || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z')
         return false;

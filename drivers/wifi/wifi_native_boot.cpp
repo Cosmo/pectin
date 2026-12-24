@@ -587,7 +587,13 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
         const bool got_rssi = station.radio.read_rssi(rssi);
         const bool got_noise = station.radio.read_noise(noise);
         const bool got_rate = station.radio.read_rate(rate);
+        // The router's channel can be wider than the one both sides agreed on.
+        uint16_t chanspec = 0;
+        const bool got_channel = station.radio.read_chanspec(chanspec) && wcl_primary_channel(chanspec);
+        klog("[pectin:wifi] connected on channel %u (chanspec=%04x router=%04x rate=%u country=%s)\n",
+             wcl_primary_channel(chanspec), chanspec, endpoint.active_bss.chanspec, rate, endpoint.channels.country);
         kpi_IOLockLock(endpoint.lock);
+        if (got_channel) endpoint.active_bss.chanspec = chanspec;
         const bool need_assoc = !endpoint.associated;
         const bool need_connect = !endpoint.connect_complete_sent;
         endpoint.associated = true;
