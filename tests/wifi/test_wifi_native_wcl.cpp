@@ -1,3 +1,4 @@
+#include "wifi_io80211_26b131.hpp"
 #include "wifi_native_scan_worker.hpp"
 #include "cyw43455_station.hpp"
 #include "wifi_native_channels.hpp"
@@ -74,6 +75,29 @@ void test_firmware_channel_inventory() {
     CHECK(channel_country_matches(channels, reply));
     reply[kChannelCountryOffset] = 'D';
     CHECK(!channel_country_matches(channels, reply));
+}
+
+void test_rate_details() {
+    // 802.11ac: MCS 5, one stream, 80 MHz, short guard interval
+    const auto vht = decode_nrate(0x02830015);
+    CHECK(vht.kind == RateDetails::Kind::Vht && vht.mcs == 5 && vht.streams == 1 && vht.width_mhz == 80 &&
+          vht.guard_ns == 400);
+    uint8_t wide[20]{};
+    write_vht_mcs_data(wide, vht);
+    CHECK(load_le32(wide) == 1 && load_le32(wide + 4) == 5 && load_le32(wide + 8) == 1 && load_le32(wide + 12) == 80 &&
+          load_le32(wide + 16) == 400);
+    const auto ht = decode_nrate(0x01010007);
+    CHECK(ht.kind == RateDetails::Kind::Ht && ht.mcs == 7 && ht.streams == 1 && ht.width_mhz == 20 && ht.guard_ns == 800);
+    CHECK(decode_nrate(0x0101000f).streams == 2);
+    uint8_t mcs[8]{};
+    write_mcs_data(mcs, ht);
+    CHECK(load_le32(mcs) == 1 && load_le32(mcs + 4) == 7);
+    write_vht_mcs_data(wide, ht);
+    CHECK(!load_le32(wide) && !load_le32(wide + 8));
+    const auto legacy = decode_nrate(0x0001006c);
+    CHECK(legacy.kind == RateDetails::Kind::Legacy && !legacy.streams);
+    write_mcs_data(mcs, legacy);
+    CHECK(!load_le32(mcs) && !load_le32(mcs + 4));
 }
 
 void test_scan_request() {
@@ -287,6 +311,7 @@ void test_beacon_events() {
 
 int main() {
     test_firmware_channel_inventory();
+    test_rate_details();
     test_scan_request();
     test_router_country();
     test_targeted_firmware_scan();

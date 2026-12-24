@@ -118,6 +118,49 @@ constexpr bool write_rate_data(uint8_t *destination, size_t capacity, uint32_t m
     return true;
 }
 
+// The firmware's nrate word, decoded like 26B131 AppleBCMWLANCore::getMCS_VHT, getMCS, getNSS and getGUARD_INTERVAL.
+struct RateDetails {
+    enum class Kind : uint8_t { Legacy, Ht, Vht } kind;
+    uint8_t mcs;
+    uint8_t streams;
+    uint16_t width_mhz;
+    uint16_t guard_ns;
+};
+
+constexpr RateDetails decode_nrate(uint32_t word) noexcept {
+    RateDetails out{RateDetails::Kind::Legacy, 0, 0, 0, 800};
+    const uint32_t encoding = (word >> 24) & 7u, width = (word >> 16) & 7u;
+    if (width >= 1 && width <= 4) out.width_mhz = static_cast<uint16_t>(10u << width);
+    if (encoding == 1) {
+        out.kind = RateDetails::Kind::Ht;
+        out.mcs = word & 0x7fu;
+        out.streams = static_cast<uint8_t>(out.mcs < 32 ? out.mcs / 8 + 1 : 0);
+    } else if (encoding == 2) {
+        out.kind = RateDetails::Kind::Vht;
+        out.mcs = word & 0xfu;
+        out.streams = (word >> 4) & 0xfu;
+    } else {
+        return out;
+    }
+    if (word & 0x800000u) out.guard_ns = 400;
+    return out;
+}
+
+constexpr void write_mcs_data(uint8_t (&data)[8], const RateDetails &rate) noexcept {
+    const bool valid = rate.kind != RateDetails::Kind::Legacy;
+    store_le32(data, valid ? 1 : 0);
+    store_le32(data + 4, valid ? rate.mcs : 0);
+}
+
+constexpr void write_vht_mcs_data(uint8_t (&data)[20], const RateDetails &rate) noexcept {
+    const bool valid = rate.kind == RateDetails::Kind::Vht;
+    store_le32(data, valid ? 1 : 0);
+    store_le32(data + 4, valid ? rate.mcs : 0);
+    store_le32(data + 8, valid ? rate.streams : 0);
+    store_le32(data + 12, valid ? rate.width_mhz : 0);
+    store_le32(data + 16, valid ? rate.guard_ns : 0);
+}
+
 constexpr void write_driver_availability(uint8_t (&destination)[kDriverAvailabilityBytes],
                                          bool available, uint32_t reason) noexcept {
     for (auto &byte : destination) byte = 0;

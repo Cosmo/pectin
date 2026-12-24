@@ -637,6 +637,17 @@ bool ControlLink::read_rate(uint32_t &mbps) noexcept {
     return true;
 }
 
+bool ControlLink::read_nrate(uint32_t &word) noexcept {
+    uint8_t raw[4]{};
+    if (station_ != Station::Connected || nrate_refused_) return false;
+    if (!iovar(kGetIovar, "nrate", raw, sizeof(raw))) {
+        nrate_refused_ = firmware_status_ != 0;
+        return false;
+    }
+    word = load_le32(raw);
+    return true;
+}
+
 bool ControlLink::read_chanspec(uint16_t &chanspec) noexcept {
     uint8_t raw[4]{};
     if (station_ != Station::Connected || !iovar(kGetIovar, "chanspec", raw, sizeof(raw))) return false;
