@@ -153,7 +153,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         usr = args.runtime / "Library/Apple/usr" if args.runtime else adapt.MAC
         restore.unpack(args.ipsw, args.build, directory,
-                       intel=bool(args.size and args.size >= layout.ROSETTA_DRIVE and adapt.translators(usr)))
+                       intel=bool(args.size and args.size >= layout.ROSETTA_DRIVE and adapt.translators(usr) and adapt.matches()))
         if args.runtime:
             runtime = args.runtime.resolve()
             verify(runtime, args.build)

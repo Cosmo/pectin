@@ -288,6 +288,8 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
               " softwareupdate --install-rosetta", flush=True)
     elif size < ROSETTA_DRIVE:
         print("This drive is too small for Intel app support. Use at least 64 GB to include it.", flush=True)
+    elif not adapt.matches():
+        print("This drive will not run Intel apps. To include them, prepare it on a Mac with macOS 27.2.1.", flush=True)
     else:
         rosetta(work, release, usr)
     if user:

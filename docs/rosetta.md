@@ -1,6 +1,6 @@
 # Rosetta 2
 
-pectin runs Intel (x86_64) apps with Apple’s Rosetta 2. The [installer](../tools/prepare/README.md) includes everything on drives of at least 64 GB, if Rosetta is installed on the Mac that prepares the drive. There is nothing to turn on.
+pectin runs Intel (x86_64) apps with Apple’s Rosetta 2. The [installer](../tools/prepare/README.md) includes everything on drives of at least 64 GB, if the Mac that prepares the drive has macOS 27.2.1 and Rosetta. There is nothing to turn on.
 
 Intel apps start and look as usual, but they run slower than native ones. Prefer the Apple silicon version of an app if there is one.
 
@@ -48,7 +48,7 @@ A window with an animated layer reaches the display’s full refresh rate. The G
 
 ## Existing installations
 
-1. Install Rosetta on your Mac with `softwareupdate --install-rosetta`, if it isn’t there yet.
+1. Use a Mac with macOS 27.2.1. Install Rosetta on it with `softwareupdate --install-rosetta`, if it isn’t there yet.
 2. Build pectin and [update the installation](runtime.md#updating-an-existing-installation), including `Library/Apple/usr`.
 3. Prepare the Intel system libraries on the Mac. The folder takes about 5.5 GB.
 

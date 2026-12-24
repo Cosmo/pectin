@@ -192,7 +192,15 @@ class Tests(unittest.TestCase):
                 text = subprocess.run(["codesign", "-dvvv", path], check=True, capture_output=True, text=True).stderr
                 self.assertIn("\nHash choices=sha256\n", text)
 
-    def test_rosetta_needs_a_large_drive(self):
+    def test_rosetta_version(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(adapt, "HELPER", Path(tmp) / "oahd-helper"):
+            self.assertFalse(adapt.matches())
+            adapt.HELPER.write_bytes(b"another version")
+            self.assertFalse(adapt.matches())
+            adapt.HELPER.write_bytes(b"code" + adapt.VERSION + b"code")
+            self.assertTrue(adapt.matches())
+
+    def test_rosetta_needs_a_large_drive_and_the_same_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             runtime = Path(tmp) / "runtime"
             (runtime / "BOOT").mkdir(parents=True)
@@ -204,10 +212,11 @@ class Tests(unittest.TestCase):
                 (usr / name).write_bytes(b"translator")
             self.assertEqual({p for p in prepare.receipt(runtime, "26B131")["sha256"] if p.startswith("Library/Apple")},
                              {"Library/Apple/usr/" + name for name in adapt.FILES})
-            for size, expected in [(32_000_000_000, 0), (64_000_000_000, 1)]:
-                work = Path(tmp) / str(size)
+            for size, matches, expected in [(32_000_000_000, True, 0), (64_000_000_000, True, 1), (64_000_000_000, False, 0)]:
+                work = Path(tmp) / f"{size}-{matches}"
                 work.mkdir()
                 with patch.object(layout, "volume"), patch.object(layout.apfs, "iboot"), \
+                     patch.object(adapt, "matches", return_value=matches), \
                      patch.object(layout, "rosetta", side_effect=InterruptedError) as rosetta, \
                      patch.object(layout.apfs, "system", side_effect=InterruptedError):
                     with self.assertRaises(InterruptedError):

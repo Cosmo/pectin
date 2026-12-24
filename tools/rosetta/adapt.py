@@ -17,6 +17,9 @@ HERE = Path(__file__).resolve().parent
 MAC = Path("/Library/Apple/usr")
 RUNTIME, AOT = FILES = ("libexec/oah/libRosettaRuntime", "lib/libRosettaAot.dylib")
 LINKS = ("runtime", "debugserver", "translate_tool")
+HELPER = Path("/usr/libexec/rosetta/oahd-helper")
+# The ID of Rosetta in macOS 27.2.1 (26B131). The helper writes it into the translated system libraries.
+VERSION = bytes.fromhex("6fb9397aac84c914d16b3d91317c767f967265743cf3eb9595eef3d1328377a8")
 
 # emit_word, with None for the call that grows the buffer. The hook replaces the first instruction.
 EMIT_WORD = [
@@ -92,6 +95,11 @@ def translators(usr):
     return files if all(path.is_file() for path in files) else []
 
 
+def matches():
+    """Whether this Mac has the same version of Rosetta as macOS on the Pi, so that its translations work there."""
+    return HELPER.is_file() and VERSION in HELPER.read_bytes()
+
+
 def install(source, target):
     """Write a patched and signed copy of /Library/Apple/usr."""
     shutil.rmtree(target, ignore_errors=True)
@@ -149,7 +157,7 @@ def translate(dyld, usr, target):
     target.mkdir()
     with tempfile.TemporaryDirectory(dir=target.parent) as directory, ThreadPoolExecutor(4) as pool:
         helper = Path(directory) / "oahd-helper"
-        shutil.copyfile("/usr/libexec/rosetta/oahd-helper", helper)
+        shutil.copyfile(HELPER, helper)
         shutil.copyfile(usr / AOT, helper.with_name("translator.dylib"))
         helper.chmod(0o755)
         for command in (["install_name_tool", "-change", MAC / AOT, "@executable_path/translator.dylib"],

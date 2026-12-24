@@ -19,6 +19,8 @@ def main():
     usr = ROOT / "build/output/Library/Apple/usr"
     if not adapt.translators(usr):
         sys.exit("Build pectin first, on a Mac with Rosetta")
+    if not adapt.matches():
+        sys.exit("Use a Mac with macOS 27.2.1. Its version of Rosetta must match the Pi's")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()
     dyld = output / "System/Library/dyld"
