@@ -374,6 +374,7 @@ struct NotifyTable {
 
     /* SetNotify(callback, refcon, type, mask). callback == 0 removes the callout.
      * Supports hot-plug (type 0) and VSync/VBL (type 5); other types are accepted and ignored.
+     * Unlike Apple: a client that asks for power changes (type 1) is never told of one.
      * make_ref(port, callback, refcon, ref[8]) builds the async reference (in the kernel:
      * IOUserClient::setAsyncReference64 with the calling task). */
     template <typename MakeRef>

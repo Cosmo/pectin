@@ -748,6 +748,7 @@ IOReturn mfb_uc_set_notify(void *self, task_t task, uint64_t callback, uint64_t 
 
 // A client that read the state before a change, but armed its callout after it, never hears of
 // it; nor does one whose message was dropped. WindowServer then stays on a virtual display.
+// Unlike Apple: IOMobileGraphicsFamily sends a change only once.
 [[gnu::cold, clang::minsize]] void resend_hotplug_locked() noexcept {
     (void)g_notify.for_each_hotplug([](hotplug::NotifyClient<void> &e) {
         const auto *st = uc_state(const_cast<void *>(e.uc));

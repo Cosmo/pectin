@@ -4054,7 +4054,8 @@ cs_has_uneven_loop(const nir_shader *tmpl)
 }
 
 /* A partial group's variant answers in whole groups, like a guarded one: they set how far apart the groups
- * are, and the thread's index matches threads_per_threadgroup. */
+ * are, and the thread's index matches threads_per_threadgroup.
+ * Unlike Apple: its GPUs give threads_per_threadgroup and the index by the partial group's own size. */
 static bool
 lower_partial_group(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {

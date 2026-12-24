@@ -39,7 +39,8 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_env = -1;              /* PECTIN_WS_GPU */
 static bool g_inited, g_dead;
 /* The kernel resets the GPU after a failed job and goes on, so one failure costs one job. Several in a row turn the
- * GPU path off for a while, longer each time, until jobs work again. */
+ * GPU path off for a while, longer each time, until jobs work again.
+ * Unlike Apple: the CPU draws meanwhile. Apple's window server only redraws the screen after a failed job. */
 #define FAILURES_IN_A_ROW 4
 #define FAILURE_MEMORY_NS 10000000000ull   /* working this long forgets the failures before */
 #define PAUSE_MIN_NS 1000000000ull
