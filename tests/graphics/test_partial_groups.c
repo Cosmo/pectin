@@ -314,9 +314,8 @@ check(const char *kernel, bool threads, const uint32_t amount[3], const uint32_t
        * are, and the index in them) */
       want[7] = (want[6] * tg[1] + want[5]) * tg[0] + want[4];
       if (barrier) want[11] = threads * (strcmp(kernel, "loop") ? 1 : ROUNDS);
-      /* threads_per_grid is not compared: it counts whole groups, which is not Metal's answer */
       if (sizes)
-         memcpy(want, (const uint32_t[12]){ got[0], got[1], got[2], 0, tg[0], tg[1], tg[2] }, sizeof(want));
+         memcpy(want, (const uint32_t[12]){ grid[0], grid[1], grid[2], 0, tg[0], tg[1], tg[2] }, sizeof(want));
       for (unsigned c = 0; c < 12 && !in; ++c) want[c] = UNWRITTEN;
       const bool once = writes[i * 4] == in && writes[i * 4 + 1] == in && writes[i * 4 + 2] == in;
       if ((once && !memcmp(got, want, sizeof(want))) || bad++) continue;
