@@ -273,8 +273,8 @@ static inline int mfws_in_textured(int in)
           in == MFWS_IN_AAA1 || in == MFWS_IN_RRR1 || in == MFWS_IN_DFR || in == MFWS_IN_DFA;
 }
 
-/* Is the GPU path on? (env PECTIN_WS_GPU=0 turns it off; a GPU failure turns
- * it off for the rest of the process.) */
+/* Is the GPU path on? (env PECTIN_WS_GPU=0 turns it off; several GPU failures in
+ * a row pause it.) */
 int mfws_enabled(void);
 
 /* Queue one draw. 1 = queued (the caller must not draw it); 0 = declined:

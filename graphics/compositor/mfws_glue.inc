@@ -11,8 +11,8 @@
  * rv_qc_input, rv_blend) is the spec; tests/graphics/test_mfws.c checks the
  * GPU against a float port of it on the Pi.
  *
- * Off switch: PECTIN_WS_GPU=0. A failed or timed-out GPU job turns the GPU path
- * off for the rest of the process (mfws.c go_dead).
+ * Off switch: PECTIN_WS_GPU=0. Several failed or timed-out GPU jobs in a row
+ * pause the GPU path (mfws.c go_dead).
  *
  * Statistics: every few seconds of drawing, /private/tmp/mfws.log gets the
  * GPU/CPU split (draws and pixels) and the CPU fallback reasons by pixels. */
