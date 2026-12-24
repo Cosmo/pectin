@@ -26,7 +26,6 @@ MIB = 1024 * 1024
 SECTOR = 512
 BOOT = 1024 * MIB
 MIN_DRIVE = 31_000_000_000  # Nominal 32 GB cards report about 31.9 GB in decimal bytes.
-ROSETTA_DRIVE = 60_000_000_000  # Intel apps need about 6 GB. Smaller drives keep that space free.
 ISC_SIZE = 2048 * MIB
 ISC = "69646961-6700-11AA-AA11-00306543ECAC"
 STORE = "F89ABB7A-0FAE-4FDF-8BE8-25943763B01B"
@@ -257,13 +256,14 @@ def boot_config(template, *, uart_log="brief", uart_console="debug", fan_curve="
 def rosetta(work, release, usr):
     """Prepare Apple's Rosetta 2 and the Intel system libraries for the Pi."""
     shutil.copytree(usr, work / "rosetta", symlinks=True)
-    with progress.activity("Translating the Intel system libraries"), adapt.mounted(release / "intel.raw") as intel:
-        adapt.translate(intel / "System/Library/dyld", usr, work / "translations")
+    with (progress.activity("Translating the Intel system libraries"), adapt.mounted(release / "intel.raw") as intel,
+          adapt.mounted(release / "system.raw") as system):
+        adapt.translate(intel / "System/Library/dyld", system, usr, work / "translations")
 
 
 def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
              ssh_key=None, hdmi_boot="logo", uart_log="brief", uart_console="debug",
-             fan_curve="default"):
+             fan_curve="default", intel=False):
     if ssh_key and (not user or not ssh):
         raise ValueError("--ssh-key requires --account and --ssh")
     root = uuid4()
@@ -283,16 +283,8 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
     with progress.activity("Preparing and checking the iBoot container"):
         apfs.iboot(isc, ISC_SIZE)
     shutil.copytree(runtime / "Library/GPUBundles/PectinMetal.bundle", work / "PectinMetal.bundle")
-    usr = runtime / "Library/Apple/usr"
-    if not adapt.translators(usr):
-        print("This drive will not run Intel apps. To include them, install Rosetta on this Mac first with"
-              " softwareupdate --install-rosetta", flush=True)
-    elif size < ROSETTA_DRIVE:
-        print("This drive is too small for Intel app support. Use at least 64 GB to include it.", flush=True)
-    elif not adapt.matches():
-        print("This drive will not run Intel apps. To include them, prepare it on a Mac with macOS 27.2.1.", flush=True)
-    else:
-        rosetta(work, release, usr)
+    if intel:
+        rosetta(work, release, runtime / "Library/Apple/usr")
     if user:
         account(user, work / "account.plist", auto_login=auto_login)
     if ssh:

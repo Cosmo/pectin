@@ -17,9 +17,10 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 | Input path | Required contents |
 | --- | --- |
 | `apple/` | Unpacked `vma2_raw.img`, `DeviceTree.vma2macosap.bin` and the four 26B131 trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
+| [`apple/RosettaUpdateAuto.pkg`](https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg) | Rosetta 2 for 26B131. Only needed for [Intel apps](rosetta.md) |
 | `firmware/` | The [device trees](#device-trees), `bcm4345c0_fw.hpp` and the `brcmfmac43455-sdio` files ending in `.bin`, `.clm_blob` and `.txt` |
 | [`mesa-26.3.2.tar.xz`](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) | Original Mesa archive, checked by [the Mesa build](../third_party/mesa/build.sh) |
-| [`llvm-project-23.1.7.src.tar.xz`](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz) | Original LLVM archive for [Metal in Intel apps](rosetta.md), checked by [the LLVM build](../third_party/llvm/build.sh). Only needed if Rosetta 2 is installed on the Mac |
+| [`llvm-project-23.1.7.src.tar.xz`](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz) | Original LLVM archive for [Metal in Intel apps](rosetta.md), checked by [the LLVM build](../third_party/llvm/build.sh). Only needed with `apple/RosettaUpdateAuto.pkg` |
 | `pydeps/` | Python modules for Mako, MarkupSafe, packaging and PyYAML |
 | `webkit/` | Unmodified [CMBaseObjectSPI.h](https://raw.githubusercontent.com/WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/CMBaseObjectSPI.h) and [VTVideoDecoderSPI.h](https://raw.githubusercontent.com/WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/VTVideoDecoderSPI.h) for HEVC. The build checks both [SHA-256 digests](../media/hevc/spi/HEADERS.sha). |
 | `tf-a-2.16.0.tar.gz` | Gzipped Git archive of TF-A commit `87cc230066271910096e025cf07376dba6c361d8` with the commit ID preserved and files at the archive root |
@@ -73,7 +74,7 @@ To check the files against an **existing** manifest before regenerating it, run 
 | --- | --- |
 | `BOOT/` | Copy the files into the existing BOOT volume. Keep the drive’s `cmdline.txt` and merge any local `config.txt` settings. |
 | `Library/GPUBundles/` | `/Library/GPUBundles/` on the macOS Data volume |
-| `Library/Apple/usr/` | `/Library/Apple/usr/` on the macOS Data volume, for [Intel apps](rosetta.md). Present if Rosetta is installed on the Mac. |
+| `Library/Apple/usr/` | `/Library/Apple/usr/` on the macOS Data volume, for [Intel apps](rosetta.md). Present if the build has `apple/RosettaUpdateAuto.pkg`. |
 | `SHA256SUMS` | Keep with the build for checking installed files |
 
 **Update the kernel and signed `PectinMetal.bundle` together.** The kernel expects the plug-in name, class and signature hashes from the same build. Renaming an older bundle won’t work. A random boot seed makes kernel images differ between builds. Compare a deployed file with its own build manifest.
@@ -84,7 +85,7 @@ The [compatibility rules](../kernel/translation/compatibility_26b131.py) adapt A
 
 The [MIT license](../LICENSE) covers original pectin code and documentation. A built kernel incorporates Apple software and device firmware supplied separately. The board’s device trees also have their own licensing terms.
 
-- **macOS.** See [Section 2.J of Apple’s macOS agreement](https://www.apple.com/legal/sla/docs/macOSGoldenGate.pdf#page=5) for hardware restrictions.
+- **macOS.** See [Section 2.J of Apple’s macOS agreement](https://www.apple.com/legal/sla/docs/macOS27.pdf#page=5) for hardware restrictions. The agreement also covers Rosetta 2.
 - **Firmware.** The [Cypress terms](../third_party/licenses/cypress.txt) limit binary distribution to use with Cypress integrated circuits. The [Bluetooth package](https://github.com/RPi-Distro/bluez-firmware/blob/6851250bf9d51ff50e3c5b2cf2111e2419d4335b/debian/copyright#L6-L12) describes permission to distribute firmware with BlueZ. That permission does not establish a right to redistribute the Bluetooth firmware in a pectin image.
 - **HEVC.** The [HM reference license](../third_party/licenses/hm.txt) grants no patent rights.
 

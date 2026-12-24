@@ -86,9 +86,10 @@ def main():
     run("interfaces/build.py", "--kc-ref", translated, "--kc-in", shim,
         "--kc-out", drivers, "--build-dir", WORK / "objects")
     patch.finish(drivers, WORK / "vma2_arm64_e.img", linked)
-    translators = adapt.install(adapt.MAC, OUTPUT / "Library/Apple/usr")
+    with adapt.unpacked(APPLE / adapt.PACKAGE) as usr:
+        translators = adapt.install(usr, OUTPUT / "Library/Apple/usr")
     if not translators:
-        print("Rosetta 2 is not installed on this Mac. This build does not run Intel apps.")
+        print(f"Missing {APPLE / adapt.PACKAGE}. This build does not run Intel apps.")
     records = [] if os.environ.get("PECTIN_SETUP") == "1" else profile["records"]
     caches = [APPLE / (name + ".trustcache") for name in CACHES]
     common = ["--extra-args", profile["arguments"], "--sip-config", profile["configuration"],

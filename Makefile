@@ -11,8 +11,10 @@ endif
 export PECTIN_INPUTS ?= $(CURDIR)/inputs
 export PECTIN_OUTPUT := $(CURDIR)/build/output
 
-# Intel apps need Rosetta 2. Build the Metal plug-in for them if this Mac has it.
-INTEL := $(if $(wildcard /Library/Apple/usr/libexec/oah/libRosettaRuntime),x86_64)
+# Intel apps need Rosetta 2. Build the Metal plug-in for them if Apple's package is there.
+INTEL := $(if $(wildcard $(PECTIN_INPUTS)/apple/RosettaUpdateAuto.pkg),x86_64)
+# The tests of that plug-in run on this Mac, so they need Rosetta here as well.
+INTEL_TESTS := $(if $(wildcard /Library/Apple/usr/libexec/oah/libRosettaRuntime),$(INTEL))
 BUNDLE := $(PECTIN_OUTPUT)/Library/GPUBundles/PectinMetal.bundle
 .PHONY: all runtime graphics mesa llvm timebase verify test test-drivers test-metal test-wifi
 all: runtime
@@ -91,7 +93,7 @@ test-metal: test-slice
 
 .PHONY: test-metal-intel
 test-metal-intel:
-	$(if $(INTEL),bash tests/metal.sh "$(BUNDLE)/Contents/MacOS/PectinMetal" $(INTEL))
+	$(if $(INTEL_TESTS),bash tests/metal.sh "$(BUNDLE)/Contents/MacOS/PectinMetal" $(INTEL_TESTS))
 
 .PHONY: test-cpu
 test-cpu:

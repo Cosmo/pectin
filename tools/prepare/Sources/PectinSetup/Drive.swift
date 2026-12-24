@@ -31,6 +31,8 @@ public struct Drive: Equatable {
     static let minimumBytes: Int64 = 31_000_000_000
     public let name: String
     public let bytes: Int64
+    // Intel apps need about 6 GB, too much for smaller drives.
+    public var fitsIntelApps: Bool { bytes >= 60_000_000_000 }
     public let model: String
     public let volumes: [String]
     let id: UInt64
