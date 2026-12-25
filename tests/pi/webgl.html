@@ -129,6 +129,87 @@ const tests = {
     }
     if (seen.join() != '1,0') throw `visible: ${seen}, must be 1,0`
   }],
+  'transform feedback': [[0, 255, 0], gl => {
+    const p = gl.createProgram(), text = [
+      '#version 300 es\nflat out ivec2 v; void main() { v = ivec2(gl_VertexID * 7, -gl_VertexID); gl_Position = vec4(0); }',
+      '#version 300 es\nvoid main() {}']
+    for (const [n, type] of [gl.VERTEX_SHADER, gl.FRAGMENT_SHADER].entries()) {
+      const s = gl.createShader(type)
+      gl.shaderSource(s, text[n])
+      gl.compileShader(s)
+      gl.attachShader(p, s)
+    }
+    gl.transformFeedbackVaryings(p, ['v'], gl.INTERLEAVED_ATTRIBS)
+    gl.linkProgram(p)
+    gl.useProgram(p)
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, gl.createBuffer())
+    gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 40, gl.STREAM_READ)
+    gl.enable(gl.RASTERIZER_DISCARD)
+    gl.beginTransformFeedback(gl.POINTS)
+    gl.drawArrays(gl.POINTS, 0, 5)
+    gl.endTransformFeedback()
+    gl.disable(gl.RASTERIZER_DISCARD)
+    const got = new Int32Array(10)
+    gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, got)
+    if (got.join() != '0,0,7,-1,14,-2,21,-3,28,-4') throw got
+    program(gl, 'color = vec4(0, 1, 0, 1);')
+    fill(gl)
+  }],
+  'integer render target': [[0, 255, 0], gl => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer())
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture())
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16I, 64, 64)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0)
+    program(gl, 'color = ivec4(-300, 7, 30000, -1);', '#define vec4 highp ivec4')
+    fill(gl)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    program(gl, 'color = vec4(0, texelFetch(t, ivec2(gl_FragCoord), 0) == ivec4(-300, 7, 30000, -1), 0, 1);',
+            'uniform highp isampler2D t;')
+    fill(gl)
+  }],
+  'gradients': [[0, 255, 0], gl => {
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture())
+    gl.texStorage2D(gl.TEXTURE_2D, 4, gl.RGBA8, 8, 8)
+    gl.texSubImage2D(gl.TEXTURE_2D, 2, 0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE,
+                     new Uint8Array(new Uint32Array(4).fill(0xff00ff00).buffer))
+    program(gl, 'color = textureGrad(t, vec2(.5), vec2(.5, 0), vec2(0, .5));', 'uniform sampler2D t;')
+    fill(gl)
+  }],
+  'depth and stencil copy': [[0, 255, 0], gl => {
+    const buffers = [0, 1].map(() => {
+      const f = gl.createFramebuffer()
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f)
+      for (const [format, point] of [[gl.RGBA8, gl.COLOR_ATTACHMENT0], [gl.DEPTH24_STENCIL8, gl.DEPTH_STENCIL_ATTACHMENT]]) {
+        gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer())
+        gl.renderbufferStorage(gl.RENDERBUFFER, format, 64, 64)
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, point, gl.RENDERBUFFER, gl.getParameter(gl.RENDERBUFFER_BINDING))
+      }
+      return f
+    })
+    gl.bindFramebuffer(gl.FRAMEBUFFER, buffers[0])
+    gl.clearStencil(0xa5)
+    gl.clear(gl.STENCIL_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, buffers[0])
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, buffers[1])
+    gl.blitFramebuffer(0, 0, 64, 64, 64, 64, 0, 0, gl.STENCIL_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST)
+    gl.enable(gl.STENCIL_TEST)
+    gl.stencilFunc(gl.EQUAL, 0xa5, 255)
+    program(gl, 'color = vec4(0, 1, 0, 1);')
+    fill(gl)
+    const got = new Uint8Array(4)
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, buffers[1])
+    gl.readPixels(20, 40, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, got)
+    if (got[1] != 255) throw 'the stencil was not copied'
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.disable(gl.STENCIL_TEST)
+    fill(gl)
+  }],
+  'not a number': [[0, 255, 0], gl => {
+    program(gl, 'float zero = z - z, n = zero / zero; color = vec4(0, isnan(n), 0, 1);', 'uniform float z;')
+    fill(gl)
+  }],
 }
 
 ;(async () => {
