@@ -79,26 +79,45 @@ int main(void)
       fprintf(stderr, "counting pass failed: %s\n", err);
       return 1;
    }
-   mfrp_pass_set_visibility(ps, results, sizeof(results));
-   ok = mfrp_pass_count_at(ps, 0, err, sizeof(err)) && mfrp_pass_count_at(ps, 16, err, sizeof(err)) &&
-        !mfrp_pass_count_at(ps, 32, err, sizeof(err)) && !mfrp_pass_count_at(ps, 4, err, sizeof(err));
+   mfrp_pass_set_visibility(ps, results, sizeof(results), false);
+   ok = mfrp_pass_count_at(ps, 0, false, err, sizeof(err)) && mfrp_pass_count_at(ps, 16, false, err, sizeof(err)) &&
+        !mfrp_pass_count_at(ps, 32, false, err, sizeof(err)) && !mfrp_pass_count_at(ps, 4, false, err, sizeof(err));
    for (unsigned i = 0; ok && i < 4; ++i) {
       st.visibility = i == 1 || i == 2 ? 17 : 0;
       ok = mfrp_draw(ps, &st, &draw, err, sizeof(err));
    }
-   ok = ok && ps->nvis == 2 && counters(&ps->job, ps->vis_bo->offset + 4) == 2 && counters(&ps->job, 0) == 1;
-   ((uint32_t *)ps->vis_bo->map)[1] = 1234;   /* as the GPU would */
+   ok = ok && ps->vis_bo[0] && counters(&ps->job, ps->vis_bo[0]->offset + 8) == 2 && counters(&ps->job, 0) == 1;
+   ((uint32_t *)ps->vis_bo[0]->map)[2] = 1234;   /* as the GPU would */
    ok = ok && mfrp_pass_end(ps, NULL, err, sizeof(err));
    if (!ok || results[0] != 0 || results[1] != 9 || results[2] != 1234 || results[3] != 9) {
       fprintf(stderr, "visibility results failed: %s\n", err);
       return 1;
+   }
+   /* Boolean results are 0 or 1, and results add up when asked, as on Apple's GPUs. */
+   for (unsigned add = 0; add < 2; ++add) {
+      static const uint64_t want[2][4] = { { 1, 300, 0, 0 }, { 3, 600, 0, 4 } };
+      if (add)
+         results[0] = 2, results[3] = 4;
+      ps = mfrp_pass_begin(&pd, err, sizeof(err));
+      if (!ps)
+         return fprintf(stderr, "boolean pass failed: %s\n", err), 1;
+      mfrp_pass_set_visibility(ps, results, sizeof(results), add);
+      for (unsigned i = 0; ok && i < 4; ++i)
+         ok = mfrp_pass_count_at(ps, i * 8, i != 1, err, sizeof(err));
+      if (ok)
+         ((uint32_t *)ps->vis_bo[0]->map)[0] = ((uint32_t *)ps->vis_bo[0]->map)[1] = 300;
+      ok = ok && mfrp_pass_end(ps, NULL, err, sizeof(err));
+      if (!ok || memcmp(results, want[add], sizeof(results))) {
+         fprintf(stderr, "boolean or added visibility results failed: %s\n", err);
+         return 1;
+      }
    }
    /* Every tile turns its counter off, also when a later draw without one does not reach that tile. */
    for (unsigned counted = 0; counted < 2; ++counted) {
       struct mf_submit_cl sub;
       ps = mfrp_pass_begin(&pd, err, sizeof(err));
       if (ps)
-         mfrp_pass_set_visibility(ps, results, sizeof(results));
+         mfrp_pass_set_visibility(ps, results, sizeof(results), false);
       for (unsigned i = 0; ps && i < 2; ++i) {
          st.visibility = counted && !i;
          if (!mfrp_draw(ps, &st, &draw, err, sizeof(err)))

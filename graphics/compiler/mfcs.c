@@ -7049,6 +7049,10 @@ struct rp_chunk {
 
 /* A desktop pass with more draws than this renders the whole bounding box of its draws. */
 #define RP_BOUND_DRAWS 64
+/* Apple's largest offset of a visibility result is 262,136 bytes. */
+#define RP_MAX_COUNTERS 32768u
+#define RP_BO_COUNTERS 1024u
+
 struct mfrp_pass {
    struct mfrp_output output;
    bool writes_memory;             /* a draw used a pipeline that stores to buffers or textures */
@@ -7098,8 +7102,9 @@ struct mfrp_pass {
    struct mf_bo *zs_scratch[2];
    uint8_t *vis_results;
    size_t vis_size;
-   struct mf_bo *vis_bo;           /* the GPU's counters, for the offsets in vis_at */
-   uint32_t *vis_at, nvis;
+   bool vis_add;                   /* add to what the buffer holds */
+   uint8_t *vis_mode;              /* of each result: 0 not used, 1 boolean, 2 counting */
+   struct mf_bo *vis_bo[RP_MAX_COUNTERS / RP_BO_COUNTERS];   /* the GPU's counters */
    uint32_t njobs, draws_done;
    uint32_t barriers;              /* jobs ended by mfrp_pass_barrier */
    void (*prepare_split)(void *);
@@ -7900,8 +7905,6 @@ rp_release_shadows_locked(struct mfrp_pass *ps)
 }
 
 /* The hardware takes 16 counters in a row, each row at a multiple of 1024 bytes (Mesa v3dv_query.c). */
-#define RP_MAX_COUNTERS 1024u
-
 static uint32_t
 rp_counter_offset(uint32_t i)
 {
@@ -7912,9 +7915,10 @@ static void
 rp_pass_free_locked(struct mfrp_pass *ps)
 {
    mf_job_destroy(&ps->job);
-   if (ps->vis_bo)
-      mf_bo_destroy(&g_dev, ps->vis_bo);
-   free(ps->vis_at);
+   for (unsigned i = 0; i < ARRAY_SIZE(ps->vis_bo); ++i)
+      if (ps->vis_bo[i])
+         mf_bo_destroy(&g_dev, ps->vis_bo[i]);
+   free(ps->vis_mode);
    for (unsigned i = 0; i < 2; ++i)
       if (ps->zs_scratch[i])
          rp_bo_give_locked(ps->zs_scratch[i]);
@@ -9093,46 +9097,47 @@ rp_record_clip(const struct mfrp_pass *ps, struct rp_qc_bounds *q, const struct 
 }
 
 void
-mfrp_pass_set_visibility(struct mfrp_pass *ps, void *results, size_t size)
+mfrp_pass_set_visibility(struct mfrp_pass *ps, void *results, size_t size, int add)
 {
    ps->vis_results = results;
    ps->vis_size = size;
+   ps->vis_add = add;
 }
 
-/* The counter for a result's offset, or ~0u with a reason. */
-static uint32_t
-rp_counter_locked(struct mfrp_pass *ps, uint32_t offset, char *err, size_t err_size)
+/* The counter for the result at an offset, or NULL with a reason. */
+static struct mf_bo *
+rp_counter_locked(struct mfrp_pass *ps, uint32_t offset, uint32_t *at, char *err, size_t err_size)
 {
-   for (uint32_t i = ps->nvis; i-- > 0;)
-      if (ps->vis_at[i] == offset)
-         return i;
-   if (!ps->vis_results || offset % 8 || offset > ps->vis_size || ps->vis_size - offset < 8) {
+   const uint32_t i = offset / 8;
+   if (!ps->vis_results || offset % 8 || offset > ps->vis_size || ps->vis_size - offset < 8 || i >= RP_MAX_COUNTERS) {
       snprintf(err, err_size, "visibility result at offset %u: no 8 bytes for it in the pass's result buffer", offset);
-      return ~0u;
+      return NULL;
    }
-   if (ps->nvis == RP_MAX_COUNTERS) {
-      snprintf(err, err_size, "more than %u visibility results in one render pass", RP_MAX_COUNTERS);
-      return ~0u;
+   if (!ps->vis_mode)
+      ps->vis_mode = calloc(RP_MAX_COUNTERS, 1);
+   struct mf_bo **bo = &ps->vis_bo[i / RP_BO_COUNTERS];
+   if (ps->vis_mode && !*bo) {
+      const uint32_t size = rp_counter_offset(RP_BO_COUNTERS);
+      *bo = mf_bo_create(&g_dev, size, "mfrp_counters");
+      if (*bo && (*bo)->map)
+         memset((*bo)->map, 0, size);
    }
-   if (!ps->vis_bo) {
-      const uint32_t size = rp_counter_offset(RP_MAX_COUNTERS);
-      ps->vis_at = malloc(RP_MAX_COUNTERS * sizeof(*ps->vis_at));
-      ps->vis_bo = ps->vis_at ? mf_bo_create(&g_dev, size, "mfrp_counters") : NULL;
-      if (!ps->vis_bo || !ps->vis_bo->map) {
-         snprintf(err, err_size, "out of GPU memory for visibility results");
-         return ~0u;
-      }
-      memset(ps->vis_bo->map, 0, size);
+   if (!ps->vis_mode || !*bo || !(*bo)->map) {
+      snprintf(err, err_size, "out of GPU memory for visibility results");
+      return NULL;
    }
-   ps->vis_at[ps->nvis] = offset;
-   return ps->nvis++;
+   *at = rp_counter_offset(i % RP_BO_COUNTERS);
+   return *bo;
 }
 
 int
-mfrp_pass_count_at(struct mfrp_pass *ps, uint32_t offset, char *err, size_t err_size)
+mfrp_pass_count_at(struct mfrp_pass *ps, uint32_t offset, int boolean, char *err, size_t err_size)
 {
+   uint32_t at;
    pthread_mutex_lock(&g_lock);
-   const bool ok = rp_counter_locked(ps, offset, err, err_size) != ~0u;
+   const bool ok = rp_counter_locked(ps, offset, &at, err, err_size) != NULL;
+   if (ok)
+      ps->vis_mode[offset / 8] = boolean ? 1 : 2;
    pthread_mutex_unlock(&g_lock);
    return ok;
 }
@@ -9141,15 +9146,26 @@ mfrp_pass_count_at(struct mfrp_pass *ps, uint32_t offset, char *err, size_t err_
 static bool
 rp_write_visibility_locked(struct mfrp_pass *ps)
 {
-   if (!ps->nvis)
-      return true;
-   if (g_dev.ops->bo_sync && !g_dev.ops->bo_sync(g_dev.backend, ps->vis_bo))
-      return false;
-   for (uint32_t i = 0; i < ps->nvis; i++) {
-      uint32_t count;
-      memcpy(&count, (const uint8_t *)ps->vis_bo->map + rp_counter_offset(i), sizeof(count));
-      const uint64_t result = count;
-      memcpy(ps->vis_results + ps->vis_at[i], &result, sizeof(result));
+   for (uint32_t b = 0; b < ARRAY_SIZE(ps->vis_bo); b++) {
+      if (!ps->vis_bo[b])
+         continue;
+      if (g_dev.ops->bo_sync && !g_dev.ops->bo_sync(g_dev.backend, ps->vis_bo[b]))
+         return false;
+      for (uint32_t i = 0; i < RP_BO_COUNTERS; i++) {
+         const uint32_t slot = b * RP_BO_COUNTERS + i;
+         if (!ps->vis_mode[slot])
+            continue;
+         uint32_t count;
+         memcpy(&count, (const uint8_t *)ps->vis_bo[b]->map + rp_counter_offset(i), sizeof(count));
+         uint64_t result = 0;
+         if (ps->vis_add)
+            memcpy(&result, ps->vis_results + slot * 8, sizeof(result));
+         if (ps->vis_mode[slot] == 1)
+            result |= count != 0;
+         else
+            result += count;
+         memcpy(ps->vis_results + slot * 8, &result, sizeof(result));
+      }
    }
    return true;
 }
@@ -9392,11 +9408,9 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       }
    }
    if (st->visibility) {
-      const uint32_t c = rp_counter_locked(ps, st->visibility - 1, err, err_size);
-      if (c == ~0u)
+      d.counter_bo = rp_counter_locked(ps, st->visibility - 1, &d.counter_offset, err, err_size);
+      if (!d.counter_bo)
          goto out_free;
-      d.counter_bo = ps->vis_bo;
-      d.counter_offset = rp_counter_offset(c);
    }
    d.prim_type = prim;
    d.first_vertex = dr->vertex_start;

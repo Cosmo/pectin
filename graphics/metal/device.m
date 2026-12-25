@@ -9065,7 +9065,8 @@ PECTIN_APP_FALLBACK("render command encoder")
     } else {
         _pass = mfrp_pass_begin(&pd, err, sizeof(err));
         if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_render, &_mir);
-        if (_pass && _visBuf) mfrp_pass_set_visibility(_pass, rv_buf_cpu(_visBuf), _visBuf->_length);
+        if (_pass && _visBuf) mfrp_pass_set_visibility(_pass, rv_buf_cpu(_visBuf), _visBuf->_length,
+                                                            rv_msg_u(desc, @selector(visibilityResultType), 0) == 1 /* accumulate */);
         if (!_pass) {
             char m[400];
             snprintf(m, sizeof(m), "render pass: %s", err);
@@ -9166,12 +9167,11 @@ PECTIN_APP_FALLBACK("render command encoder")
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
     _st.stencil_ref_front = f; _st.stencil_ref_back = b;
 }
-/* V3D counts samples: a count is also a valid boolean result */
 - (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)off {
     _st.visibility = 0;
     if (_failed || _ended || !_pass || !mode) return;
     char err[360] = "setVisibilityResultMode: the offset is too large";
-    if (off >= UINT32_MAX || !mfrp_pass_count_at(_pass, (uint32_t)off, err, sizeof(err))) { [self rvFail:err]; return; }
+    if (off >= UINT32_MAX || !mfrp_pass_count_at(_pass, (uint32_t)off, mode == 1 /* boolean */, err, sizeof(err))) { [self rvFail:err]; return; }
     _st.visibility = (uint32_t)off + 1u;
 }
 /* ---- resources ---- */
