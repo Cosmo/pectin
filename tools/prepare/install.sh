@@ -86,6 +86,13 @@ if [ "$#" = 12 ]; then
 fi
 
 notice "Installing macOS Data and Metal"
+# WebKit's GPU process may not load code from /Library, so Metal's bundle there links to the driver in this folder.
+# Before the Data template, which protects the folder.
+driver=System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PectinMetal.bundle/Contents/MacOS/PectinMetal
+mkdir -p "$data/${driver%/*}"
+cp PectinMetal.bundle/Contents/MacOS/PectinMetal "$data/$driver"
+chown -R 0:0 "$data/System"
+chmod -R u+rwX,go+rX,go-w "$data/System"
 ditto "$system/System/Library/Templates/Data" "$data"
 bundle=$data/Library/GPUBundles/PectinMetal.bundle
 mkdir -p "$data/Library/GPUBundles"
@@ -93,6 +100,9 @@ ditto PectinMetal.bundle "$bundle"
 chown -R 0:0 "$bundle"
 chmod -R u+rwX,go+rX,go-w "$bundle"
 codesign --verify --strict --all-architectures "$bundle"
+# A bundle with a linked binary no longer passes this check, but macOS loads it.
+cmp "$bundle/Contents/MacOS/PectinMetal" "$data/$driver"
+ln -sf "/$driver" "$bundle/Contents/MacOS/PectinMetal"
 
 notice "Installing system libraries and apps in Preboot"
 mkdir -p "$preboot/Cryptexes/OS" "$preboot/Cryptexes/App"

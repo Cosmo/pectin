@@ -116,6 +116,37 @@ class Tests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Incorrect IPSW component: Cryptex1,AppOS"):
                     restore.read_components(archive, manifest, Path(d))
 
+    def test_install_metal(self):
+        source = Path(__file__).with_name("install.sh").read_text()
+        start = source.index('notice "Installing macOS Data and Metal"')
+        section = source[start:source.index("\nnotice ", start)]
+        script = "notice() { :; }\nchown() { :; }\nsystem=System data=Data\n" + section
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            types = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library"
+            (root / "System/System/Library/Templates/Data" / types / "Apple.bundle").mkdir(parents=True)
+            (root / "Data").mkdir()
+            binary = root / "PectinMetal.bundle/Contents/MacOS/PectinMetal"
+            binary.parent.mkdir(parents=True)
+            shutil.copy("/usr/bin/true", binary)
+            (root / "PectinMetal.bundle/Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleExecutable": "PectinMetal", "CFBundleIdentifier": "test.Metal", "CFBundlePackageType": "BNDL"
+            }))
+            subprocess.run(["codesign", "--force", "--sign", "-", root / "PectinMetal.bundle"], check=True)
+            command = ["/bin/sh", "-eu", "-c", script]
+            subprocess.run(command, cwd=root, check=True)
+            link = (root / "Data/Library/GPUBundles" / binary.relative_to(root)).readlink()
+            self.assertEqual(link.parts[:-4], ("/", *Path(types).parts))
+            driver = root / "Data" / link.relative_to("/")
+            self.assertEqual(driver.read_bytes(), binary.read_bytes())
+            self.assertEqual(driver.stat().st_mode & 0o777, 0o755)
+            self.assertTrue((root / "Data" / types / "Apple.bundle").is_dir())
+            shutil.rmtree(root / "Data")
+            (root / "Data").mkdir()
+            binary.write_bytes(b"damaged")
+            with self.assertRaises(subprocess.CalledProcessError):
+                subprocess.run(command, cwd=root, check=True, capture_output=True)
+
     def test_install_cryptexes(self):
         source = Path(__file__).with_name("install.sh").read_text()
         start = source.index('mkdir -p "$preboot/Cryptexes/OS"')

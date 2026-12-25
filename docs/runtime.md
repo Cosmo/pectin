@@ -97,6 +97,17 @@ Each signed Metal bundle includes `Contents/Resources/THIRD_PARTY_NOTICES.txt`. 
 
 ## Updating an existing installation
 
+> [!NOTE]
+> Already using Pectin? After copying the new files, run this on the Pi so that Safari can use the GPU. New installations don’t need it.
+>
+> ```sh
+> old=/Library/GPUBundles/PectinMetal.bundle/Contents/MacOS
+> new=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PectinMetal.bundle/Contents/MacOS
+> sudo mkdir -p $new
+> sudo mv $old/PectinMetal $new/
+> sudo ln -s $new/PectinMetal $old/PectinMetal
+> ```
+
 Before updating, confirm that `BOOT/cmdline.txt` contains `root=PARTUUID=<UUID>` for the macOS partition on that drive. The universal kernel has no fixed disk number. If the file contains only the root option, add `console=serial0,115200 quiet` on the same line for the default [UART logging](uart.md).
 
 Preserve the working kernel, matching plug-in, configuration and manifest until the replacement reaches the desktop. Keep the disk’s persistent storage. Saved credentials are tied to the board and may be unavailable if you move a system disk to another Pi.
