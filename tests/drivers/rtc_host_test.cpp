@@ -311,7 +311,7 @@ struct TestFirmware {
         return true;
     }
     static bool set(unsigned reg, uint32_t value) {
-        assert(reg == kRegTime || reg == kRegAlarmEnable || reg == kRegBbatChgVolts);
+        assert(reg == kRegTime || reg == kRegAlarm || reg == kRegBbatChgVolts);
         ++writes;
         if (fail) return false;
         registers[reg] = value;
@@ -342,10 +342,10 @@ void test_clock() {
     assert(written == future + 1 && clock.sample().seconds() == written);
     assert(clock.update(future, 0, 12, written) == Change::deferred && F::writes == 2);
     F::missing = 0;
-    clock.enable_alarm(true);
+    F::registers[kRegAlarmEnable] = 1;
     state = clock.inspect();
     assert(state.time.valid() && state.alarm_known && state.alarm == 1 && state.battery.chg_range_ok);
-    clock.enable_alarm(false);
+    F::registers[kRegAlarmEnable] = 0;
     assert(clock.inspect().alarm == 0);
 
     // Charging follows config.txt, and an unchanged value is not rewritten.
@@ -357,6 +357,109 @@ void test_clock() {
     F::fail = true;
     assert(!clock.charge(3000000));
     F::fail = false;
+}
+
+// One start of the Pi as rtc_bcm2712.cpp runs it: the monotonic clock and its offset.
+struct Session {
+    using F = TestFirmware;
+    Clock<F> clock;
+    uint64_t base = 0, up = 0;
+    int64_t offset = 0;
+
+    Session() {
+        const auto time = clock.sample();
+        if (!time.valid()) return;
+        const auto start = clock.start(time);
+        base = uint64_t{time.raw} - start;
+        offset = start * int64_t{1000000};
+    }
+    uint64_t monotonic() const { return base + up; }
+    int64_t calendar() const { return offset / 1000000 + int64_t(monotonic()); }
+    void run(uint32_t seconds) {
+        up += seconds;
+        F::registers[kRegTime] += seconds;
+    }
+    void set(uint32_t now) {
+        uint32_t written = 0;
+        offset = offset::from_calendar(now, 0, monotonic() * 1000000);
+        assert(clock.update(now, 0, up * 1000000, written) != Change::invalid);
+        clock.save_start(offset);
+    }
+};
+
+// timed adds its own offset to the monotonic clock, so between two starts the
+// clock may only move by the time that passed.
+void test_starts() {
+    using F = TestFirmware;
+    constexpr uint32_t now = 1798168540;
+    const auto restart = [](const Session &last) {
+        F::registers[kRegTime] += 20;
+        Session next;
+        assert(next.monotonic() == last.monotonic() + 20 && next.offset == last.offset);
+        assert(next.calendar() == last.calendar() + 20);
+        return next;
+    };
+    const auto power_loss = [] {
+        F::registers[kRegTime] = F::registers[kRegAlarm] = F::registers[kRegAlarmEnable] = 0;
+    };
+
+    // A clock that kept its time, but no start: it counts from 2024.
+    power_loss();
+    F::registers[kRegTime] = now;
+    Session first;
+    assert(first.calendar() == now && first.monotonic() == now - kMinValidEpoch);
+    first.run(100);
+    restart(first);
+
+    // Power loss, time learned after 346 seconds, then two restarts.
+    power_loss();
+    Session lost;
+    assert(lost.monotonic() == 0 && lost.offset == 0);
+    lost.run(346);
+    lost.set(now);
+    assert(lost.calendar() == now && F::registers[kRegAlarm] == now - 346 - kMinValidEpoch);
+    lost.run(30000);
+    auto second = restart(lost);
+    second.run(60);
+
+    // The network corrects a clock that is three years ahead.
+    auto ahead = restart(second);
+    ahead.set(now - 94101340);
+    assert(ahead.calendar() == now - 94101340);
+    ahead.run(10);
+    restart(ahead);
+
+    // Power loss without the time being learned: both starts count from zero.
+    power_loss();
+    Session none;
+    none.run(50);
+    assert(Session().monotonic() == 0 && F::registers[kRegAlarm] == 0);
+
+    // An alarm of another system is neither used nor changed.
+    F::registers[kRegTime] = now;
+    F::registers[kRegAlarm] = now - 5;
+    F::registers[kRegAlarmEnable] = 1;
+    Session other;
+    assert(other.monotonic() == now - kMinValidEpoch);
+    other.set(now + 100);
+    assert(F::registers[kRegAlarm] == now - 5);
+    // Nor is its time taken for a start once the alarm is off.
+    F::registers[kRegAlarmEnable] = 0;
+    assert(Session().monotonic() == now + 100 - kMinValidEpoch);
+
+    // A start after the present time is no start.
+    F::registers[kRegAlarm] = now + 200 - kMinValidEpoch;
+    assert(Session().monotonic() == now + 100 - kMinValidEpoch);
+
+    // An unchanged start is not rewritten, and a register that does not keep it is reported.
+    using C = Clock<F>;
+    assert(C::save_start(int64_t{now} * 1000000));
+    const auto writes = F::writes;
+    assert(C::save_start(int64_t{now} * 1000000 - 400000) && F::writes == writes);
+    F::fail = true;
+    assert(!C::save_start(int64_t{now + 2} * 1000000));
+    F::fail = false;
+    assert(!C::save_start(0) && !C::save_start(-5000000));
 }
 
 // The values timed wrote on a Mac: the offset plus kern.monotonicclock_usecs is the calendar.
@@ -388,6 +491,7 @@ int main() {
     test_write_limiter();
     test_clock();
     test_calendar_offset();
+    test_starts();
     printf("[RTC-TEST] PASS: all Pi 5 hardware RTC framing, epoch/Y2038, battery, and write-back tests passed!\n");
     return 0;
 }

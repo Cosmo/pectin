@@ -22,16 +22,17 @@ unsigned rejected{};
 
 // timed reads the calendar as kern.monotonicclock_usecs plus the offset in
 // kern.monotoniclock_offset_usecs. It takes a monotonic clock that went back,
-// or a zero offset, for a reset. Apple's PL031 driver counts from zero at every
-// boot, so this clock counts from 2024 by the DA9091 instead, like a Mac's clock
-// that keeps counting across restarts. Both count mach_continuous_time.
-constexpr uint64_t clock_epoch_usecs = uint64_t{kMinValidEpoch} * offset::kUsecPerSec;
+// or a zero offset, for a reset, and a jump ahead for time that passed. Apple's
+// PL031 driver counts from zero at every boot, so this clock goes on from the
+// last boot by the DA9091 instead, like a Mac's clock that keeps counting across
+// restarts. Both count mach_continuous_time.
 struct Monotonic {
     uint64_t base_usecs{};
     uint64_t start{};
 } monotonic{};
 bool has_monotonic{};
 int64_t calendar_offset{};
+bool start_unsaved{};
 SysctlOid seconds_oid{}, usecs_oid{}, offset_oid{};
 
 uint64_t monotonic_usecs() noexcept {
@@ -89,6 +90,11 @@ void store(uint64_t seconds, uint32_t ns, bool keep_offset = false) noexcept {
             calendar_offset = offset::from_calendar(seconds, ns, monotonic_usecs());
         result = clock.update(seconds, ns, now_usec(), written);
         if (result == Change::stored) publish_time(service, {written, true});
+        if (has_monotonic && (result == Change::stored || result == Change::deferred) &&
+            !clock.save_start(calendar_offset) && !start_unsaved) {
+            start_unsaved = true;
+            klog("[pectin:rtc] could not save the monotonic clock's start\n");
+        }
         if (result == Change::invalid) {
             if (rejected >= 8) return;
             ++rejected;
@@ -155,7 +161,7 @@ void define(SysctlOid &oid, const char *name, int kind, SysctlHandler handler, c
 // Takes the monotonic clock over from Apple's PL031 driver. Apple's virtual
 // platform clock offers the offset itself, and then it stays in charge. Like
 // in Apple's driver any user may write the offset: timed does not run as root.
-void register_calendar(const Sample &time) noexcept {
+void register_calendar() noexcept {
     uint64_t current = 0;
     size_t size = sizeof current;
     if (!kpi_kernel_sysctlbyname("kern.monotoniclock_offset_usecs", &current, &size, nullptr, 0))
@@ -165,10 +171,14 @@ void register_calendar(const Sample &time) noexcept {
         klog("[pectin:rtc] no PL031 monotonic clock, calendar offset not offered\n");
         return;
     }
+    // Read again: attaching the driver took time since the first sample.
+    const auto time = clock.sample();
     monotonic.start = kpi_mach_continuous_time();
     if (time.valid()) {
-        monotonic.base_usecs = time.seconds() * offset::kUsecPerSec - clock_epoch_usecs;
-        calendar_offset = static_cast<int64_t>(clock_epoch_usecs);
+        const uint32_t start = clock.start(time);
+        monotonic.base_usecs = (time.seconds() - start) * offset::kUsecPerSec;
+        calendar_offset = static_cast<int64_t>(start * offset::kUsecPerSec);
+        klog("[pectin:rtc] monotonic clock counts from %u\n", start);
     } else {
         monotonic.base_usecs = current;
     }
@@ -188,9 +198,9 @@ void register_calendar(const Sample &time) noexcept {
     kpi_sysctl_register_oid(&offset_oid);
 }
 
-void alarm(void *, IOOptionBits enabled) noexcept {
-    clock.enable_alarm(enabled != 0);
-}
+// Does nothing, as in Apple's virtual platform clock: macOS sets no alarm time
+// here, and the register holds the clock's start.
+void alarm(void *, IOOptionBits) noexcept {}
 
 // Use the shared kernel interface layer for the five IORTC methods.
 IOService *attach_clock(IOService *provider) noexcept {
@@ -276,7 +286,7 @@ bool register_rtc() noexcept {
     char status[64]{};
     format_battery_summary(initial.battery, status, sizeof status);
     klog("[pectin:rtc] DA9091 clock %u seconds, %s\n", initial.time.seconds(), status);
-    register_calendar(initial.time);
+    register_calendar();
     if (initial.time.valid()) kpi_clock_initialize_calendar();
     return true;
 }

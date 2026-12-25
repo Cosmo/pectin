@@ -43,6 +43,10 @@ The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Ad
 
 To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.
 
+macOS reads the time as a clock that never goes back plus an offset. A Mac keeps the offset next to that clock, where both survive a restart. The clock chip of the Raspberry Pi has no place for it, so Pectin keeps it in the register for the alarm time and leaves the alarm off. The register lasts as long as the time does: both are lost without power, unless a clock battery is connected. Without the offset, a start after a power loss would be followed by one that is years ahead. NVRAM and the startup drive are not options, because neither can be read yet when the clock starts.
+
+Raspberry Pi OS uses the same register to turn the board on at a set time, for example with `rtcwake`. Pectin never changes the register while such an alarm is on, and does not take an old alarm time for its own value. Setting an alarm in Raspberry Pi OS replaces the offset. If the time had been lost before, the next start of macOS can then show a wrong date until it gets the time from the network.
+
 The green ACT LED follows `dtparam=act_led_trigger=` as on Raspberry Pi OS: `mmc0` (the default) lights it while the microSD card is in use, and `heartbeat`, `timer`, `default-on` and `none` work too. `dtparam=act_led_activelow=` is honoured. For any other trigger the LED stays in its `default-state`.
 
 ### Settings in the startup EEPROM
