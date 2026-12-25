@@ -1076,7 +1076,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
      * reached on, the command buffer records its work (rv_cb_op) and runs it after -commit, in
      * queue order, once the waits are satisfied (rv_q_run) */
     BOOL _rvDefer, _rvDeferCounted;
-    BOOL _rvReady;
+    BOOL _rvQueued, _rvReady;   /* it has its place in the queue; it is committed */
     void *_rvScheduledGroup, *_rvCompletedGroup;
     int _rvOverlap;   /* 1: committed, its last GPU job still runs (rv_overlap_finish) */
     /* WindowServer's encoders that another thread runs (PectinV3DAheadEncoder). What that thread keeps in this object
@@ -1230,7 +1230,7 @@ struct rv_mirror_set;
     PectinV3DDevice *_device;
     mach_port_t _conn;
     NSString *_label;
-    /* deferred execution: committed command buffers that recorded their work, in commit order */
+    /* the enqueued command buffers that have not run yet, in the order they run */
     PectinV3DCommandBuffer *_rvHead, *_rvTail;
     int _rvDeferring;          /* command buffers of this queue that defer and have not run yet */
     pectin_unfair_lock _rvLock;
@@ -9949,17 +9949,20 @@ static void rv_cb_undefer_count(PectinV3DCommandBuffer *cb) {
     rv_q_unlock(q);
     [q release];
 }
-/* Does cb record its work? Yes once it has waited for an unreached value, and when its queue has
- * command buffers that record (their work must run first). Applications only. */
+/* Does cb record its work? Yes once it has waited for an unreached value, and while others of its
+ * queue must run first: those enqueued before it, or, when it has no place yet, all enqueued or
+ * recording ones. Applications only.
+ * Unlike Apple: the work of a command buffer without a place runs before that of one committed earlier
+ * if it was encoded earlier. Metal records everything and runs it in the order of enqueue or commit. */
 static BOOL rv_cb_defers(PectinV3DCommandBuffer *cb) {
     if (gIsWindowServer || !cb) return NO;
     if (cb->_rvDefer) return YES;
     PectinV3DCommandQueue *q = (PectinV3DCommandQueue *)cb->_queue;
     if (!q) return NO;
     rv_q_lock(q);
-    const int d = q->_rvDeferring;
+    const BOOL first = cb->_rvQueued ? q->_rvHead == cb : !q->_rvHead && q->_rvDeferring <= 0;
     rv_q_unlock(q);
-    if (d <= 0) return NO;
+    if (first) return NO;
     rv_cb_set_defer(cb);
     return cb->_rvDefer;
 }
@@ -10186,11 +10189,21 @@ static BOOL rv_cb_step(PectinV3DCommandBuffer *cb, PectinV3DCommandQueue *q) {
 @interface PectinV3DCommandBuffer (PectinDefer)
 - (void)rvFinishDeferred;
 @end
-/* Runs the queue's recorded command buffers in commit order until one waits (or none is left).
- * One runner at a time; a wake-up while it runs makes it look again. */
+/* Takes cb, the first of its queue, off the list. The list's references to cb and q are the caller's now. */
+static void rv_q_pop(PectinV3DCommandQueue *q, PectinV3DCommandBuffer *cb) {
+    rv_q_lock(q);
+    q->_rvHead = cb->_rvNext;
+    if (!q->_rvHead) q->_rvTail = nil;
+    cb->_rvNext = nil;
+    cb->_rvQueued = NO;
+    rv_q_unlock(q);
+}
+/* Runs the queue's recorded command buffers in order until one waits or is not committed yet (or none is
+ * left). One runner at a time; a wake-up while it runs makes it look again. */
 static void rv_q_run(PectinV3DCommandQueue *q) {
     rv_q_lock(q);
     if (q->_rvRunning) { q->_rvKick = 1; rv_q_unlock(q); return; }
+    [q retain];
     q->_rvPosted = 0;
     q->_rvRunning = 1;
     rv_q_unlock(q);
@@ -10198,26 +10211,24 @@ static void rv_q_run(PectinV3DCommandQueue *q) {
         rv_q_lock(q);
         q->_rvKick = 0;
         PectinV3DCommandBuffer *cb = q->_rvHead;
-        if (cb && q->_rvSlots && !cb->_rvReady) cb = nil;
+        if (cb && !cb->_rvReady) cb = nil;
         rv_q_unlock(q);
         /* Bound autorelease lifetime even when producers never let the queue
          * go idle. Recorded ops themselves retain every live argument. */
         BOOL finished = NO;
         if (cb) { @autoreleasepool { finished = rv_cb_step(cb, q); } }
         if (finished) {
-            rv_q_lock(q);
-            q->_rvHead = cb->_rvNext;
-            if (!q->_rvHead) q->_rvTail = nil;
-            cb->_rvNext = nil;
-            rv_q_unlock(q);
+            rv_q_pop(q, cb);
             [cb rvFinishDeferred];
             [cb release];
+            [q release];
             continue;
         }
         rv_q_lock(q);
         if (q->_rvKick) { rv_q_unlock(q); continue; }
         q->_rvRunning = 0;
         rv_q_unlock(q);
+        [q release];
         return;
     }
 }
@@ -10876,11 +10887,13 @@ static int gPectinCommitLog = 0;
 - (void)enqueue {
     PECTIN_TRACE("cb enqueue");
     if (_status >= 1) return;
-    if (_rvCompletedGroup) {
-        PectinV3DCommandQueue *q = (PectinV3DCommandQueue *)_queue;
-        dispatch_semaphore_wait(q->_rvSlots, ~(uint64_t)0);
+    PectinV3DCommandQueue *q = (PectinV3DCommandQueue *)_queue;
+    if (!gIsWindowServer && q) {
+        if (_rvCompletedGroup) dispatch_semaphore_wait(q->_rvSlots, ~(uint64_t)0);
         [self retain];
+        [q retain];
         rv_q_lock(q);
+        _rvQueued = YES;
         if (q->_rvTail) q->_rvTail->_rvNext = self; else q->_rvHead = self;
         q->_rvTail = self;
         rv_q_unlock(q);
@@ -11858,6 +11871,9 @@ static int pectin_present_timing_fd(void) {
         }
     }
     _sigCount = 0;
+    /* It had its place in the queue and ran while it was encoded: those behind it are next. */
+    PectinV3DCommandQueue *queued = _rvQueued ? (PectinV3DCommandQueue *)_queue : nil;
+    if (queued) rv_q_pop(queued, self);
     __atomic_store_n(&_status, (NSUInteger)3, __ATOMIC_RELEASE);
     os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     rv_cb_present(self);   /* the work has run: see rv_cb_add_drawable */
@@ -11895,6 +11911,11 @@ static int pectin_present_timing_fd(void) {
     os_sync_wake_by_address_all(&_status, sizeof(_status), PECTIN_SYNC_WAKE_NONE);
     rv_cb_release_held(self);
     rv_handlers_run(completed, self);
+    }
+    if (queued) {
+        rv_q_run(queued);
+        [queued release];   /* the list's references */
+        [self release];
     }
     if (logIdx) {
         char tmp[96];
@@ -11944,12 +11965,12 @@ static void rv_cb_wait_async(PectinV3DCommandBuffer *cb, id block, BOOL complete
 - (void)__waitUntilScheduledAsync:(void (^)(id))block { rv_cb_wait_async(self, (id)block, NO); }
 - (void)__waitUntilCompletedAsync:(void (^)(id))block { rv_cb_wait_async(self, (id)block, YES); }
 /* -commit of a command buffer that recorded its work: Committed now (committed handlers, and the
- * signals encoded before the recording started, whose work has run), then it is queued and runs
- * in commit order (rv_q_run) */
+ * signals encoded before the recording started, whose work has run), then it runs when its place in
+ * the queue comes up (rv_q_run) */
 - (void)rvCommitDeferred {
     if (_status >= 2) return;
+    [self enqueue];
     if (_rvCompletedGroup) {
-        [self enqueue];
         dispatch_group_enter(_rvScheduledGroup);
         dispatch_group_enter(_rvCompletedGroup);
     }
@@ -11963,21 +11984,12 @@ static void rv_cb_wait_async(PectinV3DCommandBuffer *cb, id block, BOOL complete
         }
     }
     _sigCount = 0;
-    PectinV3DCommandQueue *q = (PectinV3DCommandQueue *)_queue;
-    if (_rvCompletedGroup) {
-        rv_q_lock(q);
-        _rvReady = YES;
-        rv_q_unlock(q);
-        rv_q_request(q);
-        return;
-    }
-    [self retain]; /* the queue's list holds it until it has run */
+    PectinV3DCommandQueue *q = [(PectinV3DCommandQueue *)_queue retain];
     rv_q_lock(q);
-    _rvNext = nil;
-    if (q->_rvTail) q->_rvTail->_rvNext = self; else q->_rvHead = self;
-    q->_rvTail = self;
+    _rvReady = YES;
     rv_q_unlock(q);
-    rv_q_run(q);
+    rv_q_request(q);
+    [q release];
 }
 /* the recorded work has run: Scheduled (drawables presented, scheduled handlers), then Completed
  * or Error (completed handlers), as at the end of -commit */
