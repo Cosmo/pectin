@@ -95,7 +95,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   CHECK([dev supportsTextureSampleCount:4], "sample count 4 YES");
   /* textures */
   MTLTextureDescriptor *bc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA width:64 height:64 mipmapped:NO];
-  CHECK(([dev newTextureWithDescriptor:bc] == nil), "BC1 descriptor refused");
+  CHECK([dev newTextureWithDescriptor:bc] && [dev supportsBCTextureCompression], "BC1 texture made");
   CHECK(([dev newSharedTextureWithHandle:nil] == nil), "shared texture handle nil");
   /* Device limits */
   CHECK([dev maxTextureWidth2D] == 7680 && [dev maxTextureHeight2D] == 7680 &&

@@ -123,6 +123,7 @@ struct mf_air_info {
     * layer of a layered render pass; V3D takes it from a geometry shader, mfv3d adds one), a
     * fragment function's input (flat, the primitive's layer) */
    bool writes_layer, reads_layer;
+   bool writes_stencil;      /* the fragment function returns [[stencil]] */
    /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] */
    bool writes_point_size, reads_point_coord;
    /* reads pointers from an argument buffer (loads go to GPU addresses, not to the buffers bound);
@@ -161,9 +162,14 @@ struct mf_air_linked_function {
    size_t size;
 };
 
+/* 'opencl': an OpenCL kernel, for which Apple's OpenCL binds these buffers of its own (MF_AIR_CL_*) and the
+ * kernel's arguments after them, whose air.location_index counts from 0. */
+#define MF_AIR_CL_RANGE 0       /* uvec3 global offset, uint number of dimensions */
+#define MF_AIR_CL_IMAGES 2      /* per image argument: channel data type, channel order (CL_*) */
+#define MF_AIR_CL_ARGUMENTS 3
 struct nir_shader *mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size,
                                         const char *name, const struct mf_air_constants *constants,
-                                        const struct mf_air_linked_function *linked, unsigned linked_count,
+                                        const struct mf_air_linked_function *linked, unsigned linked_count, bool opencl,
                                         struct mf_air_varyings *varyings, struct mf_air_info *info,
                                         char *err, size_t err_size);
 

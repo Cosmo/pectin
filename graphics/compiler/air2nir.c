@@ -2,6 +2,7 @@
  * See air2nir.h for scope. Uses only the LLVM-C API (Homebrew LLVM 23 reads
  * AIR 2.9 bitcode as-is) and Mesa's nir_builder. */
 #include "air2nir.h"
+#include "air_math.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -115,6 +116,8 @@ struct ctx {
    struct util_dynarray aggphis; /* struct phi_var: struct phi -> nir_variable *[members] */
    bool has_priv;               /* allocas were translated (indirect derefs to lower) */
    bool has_subgroups;          /* subgroup ops emitted (lower reductions/scans/shuffles) */
+   bool has_gradients;
+   bool vertex_stores;   /* stores_device_memory */
    nir_load_const_instr *ib_base_const; /* patched to imageblock_shared_base after globals */
    nir_def *ib_size_def;        /* uvec2(imageblock_w, imageblock_h) from param UBO */
    /* tile function: implicit imageblock members (byte offset -> render target), see
@@ -137,6 +140,7 @@ struct ctx {
    } s32_pub[16];
    nir_def *tile_pos, *tile_ti;   /* tile_thread() */
    struct aval null_tex;        /* texture operand that is a null pointer (get_tex) */
+   bool opencl;                 /* an OpenCL kernel: see mf_air_to_nir_linked */
 };
 
 struct ablock {
@@ -285,7 +289,10 @@ uses_int64(LLVMValueRef fn)
             LLVMValueRef f = LLVMGetCalledValue(i);
             size_t l;
             const char *nm = f ? LLVMGetValueName2(f, &l) : "";
-            if (strncmp(nm, "llvm.lifetime.", 14) && strncmp(nm, "air.is_uniform.", 15))
+            /* (OpenCL's take an element number or count of 64 bits) */
+            const bool index = (!strncmp(nm, "air.vload", 9) || !strncmp(nm, "air.vstore", 10) ||
+                                !strncmp(nm, "air.async_wg_", 13)) && !strstr(nm, "i64");
+            if (strncmp(nm, "llvm.lifetime.", 14) && strncmp(nm, "air.is_uniform.", 15) && !index)
                return true;
             break;
          }
@@ -852,7 +859,8 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
                         !strcmp(kind, "air.imageblock")))
          c->s32_uniform_args |= 1ull << argi;   /* (a buffer argument: its address) */
       int li = md_find(ops, n, "air.location_index");
-      const unsigned loc = li >= 0 ? (unsigned)md_int(ops[li + 1], 0) : 0;
+      unsigned loc = li >= 0 ? (unsigned)md_int(ops[li + 1], 0) : 0;
+      const bool by_value = !strcmp(kind, "air.constant");
       const bool unused = md_find(ops, n, "air.arg_unused") >= 0;
 
       if (!strcmp(kind, "air.vertex_input")) {
@@ -867,7 +875,7 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          c->info->vertex_input_mask |= 1u << loc;
          c->info->vertex_input_components[loc] = glsl_get_vector_elements(gt);
          new_val(c, arg, AV_VALUE)->def = io_load(c, var, ty);
-      } else if (!strcmp(kind, "air.buffer") || !strcmp(kind, "air.indirect_buffer")) {
+      } else if (!strcmp(kind, "air.buffer") || !strcmp(kind, "air.indirect_buffer") || by_value) {
          /* an argument buffer (air.indirect_buffer) is bound like any buffer; the pointers in it are
           * GPU addresses (AV_PTR_GLOBAL) */
          int as = md_find(ops, n, "air.address_space");
@@ -878,6 +886,13 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          /* constant buffers (addrspace 2) become UBOs; device buffers (addrspace 1)
           * become SSBOs in compute kernels (read+write) or UBOs in graphics stages;
           * threadgroup buffers (addrspace 3) map to compute shared memory. */
+         if (c->opencl && space != 3) {
+            loc += MF_AIR_CL_ARGUMENTS;
+            if (loc >= MF_AIR_IB_PARAM_UBO) {
+               fail(c, "more than %u buffer arguments", MF_AIR_IB_PARAM_UBO - MF_AIR_CL_ARGUMENTS);
+               return;
+            }
+         }
          if (space == 3) {
             if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
                fail(c, "threadgroup buffer argument outside compute shader");
@@ -903,7 +918,7 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
             return;
          } else {
             int sz = md_find(ops, n, "air.buffer_size");
-            const bool is_ssbo = (space == 1 && b->shader->info.stage == MESA_SHADER_COMPUTE);
+            const bool is_ssbo = space == 1 && (b->shader->info.stage == MESA_SHADER_COMPUTE || c->vertex_stores);
             struct aval *a = new_val(c, arg, is_ssbo ? AV_PTR_SSBO : AV_PTR_UBO);
             a->res = loc;
             a->offset = nir_imm_int(b, 0);
@@ -1206,7 +1221,9 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
       LLVMTypeRef ty = is_struct ? LLVMStructGetTypeAtIndex(ret, e) : ret;
       if (kind && !strcmp(kind, "air.clip_distance") && b->shader->info.stage == MESA_SHADER_VERTEX) {
          const int idx = md_find(ops, nops, "air.clip_distance_array_size");
-         const int64_t count = idx >= 0 && idx + 1 < nops ? md_int(ops[idx + 1], 0) : 0;
+         /* OpenGL's shaders do not say how many: a float [1] */
+         const int64_t count = idx >= 0 && idx + 1 < nops ? md_int(ops[idx + 1], 0)
+                               : LLVMGetTypeKind(ty) == LLVMArrayTypeKind ? LLVMGetArrayLength(ty) : 0;
          if (count < 1 || count > MAX_CLIP_DISTANCES || LLVMGetTypeKind(ty) != LLVMArrayTypeKind ||
              LLVMGetArrayLength(ty) != count || LLVMGetTypeKind(LLVMGetElementType(ty)) != LLVMFloatTypeKind) {
             fail(c, "unsupported clip distance array");
@@ -1241,7 +1258,12 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
          }
          const unsigned rt = (unsigned)rti;
          var->data.location = FRAG_RESULT_DATA0 + rt;
-         c->info->render_target_mask |= 1u << rt;
+         /* [[index(1)]]: the second source of the blending */
+         int64_t source = 0;
+         if (nops > 2 && md_int_expr(ops[2], &source) && source == 1)
+            var->data.index = 1;
+         else
+            c->info->render_target_mask |= 1u << rt;
       } else if (!strcmp(kind, "air.depth") && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
          const int idx = md_find(ops, nops, "air.depth_qualifier");
          const char *qualifier = idx >= 0 && idx + 1 < nops ? md_str(ops[idx + 1]) : NULL;
@@ -1251,6 +1273,9 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
          }
          var->data.location = FRAG_RESULT_DEPTH;
          b->shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+      } else if (!strcmp(kind, "air.stencil") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
+         var->data.location = FRAG_RESULT_STENCIL;
+         c->info->writes_stencil = true;
       } else if (!strcmp(kind, "air.sample_mask") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
          /* [[sample_mask]]: ANDed with the coverage (nir_to_vir.c emit_frag_end: SETMSF) */
          var->data.location = FRAG_RESULT_SAMPLE_MASK;
@@ -2013,7 +2038,7 @@ parse_tex_dim_suffix(const char *s)
    };
    for (unsigned i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
       size_t n = strlen(tbl[i].tag);
-      if (!strncmp(s, tbl[i].tag, n) && (s[n] == '\0' || s[n] == '.'))
+      if (!strncmp(s, tbl[i].tag, n) && (s[n] == '\0' || s[n] == '.' || !strncmp(s + n, "_grad.", 6)))
          return tbl[i].dim;
    }
    return -1;
@@ -2055,6 +2080,11 @@ sample_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
    nir_def *coord = getd(c, LLVMGetOperand(call, idx++));
    nir_def *layer = di.is_array ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
    nir_def *cmp_ref = is_compare ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
+   /* gradient2d(dx, dy) and its kind: then the min_lod_clamp, the offset and an i32, no level or bias */
+   const bool grad = strstr(name, "_grad.") != NULL;
+   nir_def *ddx = grad ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
+   nir_def *ddy = grad ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
+   LLVMValueRef grad_min_lod = grad ? LLVMGetOperand(call, idx++) : NULL;
    if (c->failed)
       return NULL;
    /* a null texture samples as zero whatever the sampler (may be undef too) */
@@ -2077,10 +2107,10 @@ sample_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
       idx++; /* skip i1 unnormalized/clamp flag */
       offset = idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
    }
-   LLVMValueRef is_lod_v = idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
-   LLVMValueRef bias_or_lod = idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
+   LLVMValueRef is_lod_v = !grad && idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
+   LLVMValueRef bias_or_lod = !grad && idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
    /* min_lod_clamp(m), 0 without one */
-   LLVMValueRef min_lod_v = idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
+   LLVMValueRef min_lod_v = grad ? grad_min_lod : idx < nargs ? LLVMGetOperand(call, idx++) : NULL;
    const bool zero_mlc = !min_lod_v || LLVMGetTypeKind(LLVMTypeOf(min_lod_v)) != LLVMFloatTypeKind ||
                          (LLVMIsAConstantFP(min_lod_v) && LLVMConstRealGetDouble(min_lod_v, &(LLVMBool){0}) == 0.0);
    const bool zero_off = !offset || LLVMIsAConstantAggregateZero(offset) ||
@@ -2100,14 +2130,14 @@ sample_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
       ncoord = di.base_dims + 1;
    }
    const bool non_fs = b->shader->info.stage != MESA_SHADER_FRAGMENT;
-   const bool use_txl = non_fs || is_explicit_lod;
-   const bool use_txb = !use_txl && !zero_bl;
-   unsigned nsrcs = 1 + (!zero_off ? 1 : 0) + ((use_txl || use_txb) ? 1 : 0) + (is_compare ? 1 : 0) + (zero_mlc ? 0 : 1);
+   const bool use_txl = !grad && (non_fs || is_explicit_lod);
+   const bool use_txb = !grad && !use_txl && !zero_bl;
+   unsigned nsrcs = 1 + (!zero_off ? 1 : 0) + (grad ? 2 : (use_txl || use_txb) ? 1 : 0) + (is_compare ? 1 : 0) + (zero_mlc ? 0 : 1);
    nir_tex_instr *t = nir_tex_instr_create(b->shader, nsrcs);
    t->sampler_dim = di.glsl_dim;
    t->is_array = di.is_array;
    t->is_shadow = is_compare;
-   t->op = use_txl ? nir_texop_txl : (use_txb ? nir_texop_txb : nir_texop_tex);
+   t->op = grad ? nir_texop_txd : use_txl ? nir_texop_txl : (use_txb ? nir_texop_txb : nir_texop_tex);
    if (!zero_mlc) {
       nir_def *m = getd(c, min_lod_v);
       if (m && m->bit_size == 16)
@@ -2127,7 +2157,11 @@ sample_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
    }
    if (!zero_off)
       t->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, getd(c, offset));
-   if (use_txl) {
+   if (grad) {
+      c->has_gradients = true;
+      t->src[si++] = nir_tex_src_for_ssa(nir_tex_src_ddx, ddx->bit_size == 16 ? nir_f2f32(b, ddx) : ddx);
+      t->src[si++] = nir_tex_src_for_ssa(nir_tex_src_ddy, ddy->bit_size == 16 ? nir_f2f32(b, ddy) : ddy);
+   } else if (use_txl) {
       /* kernels (no derivatives) sample at LOD 0: bias(b) adds to it (Apple's GPU, r2u/lod.m:
        * bias and level give the same in a kernel) */
       nir_def *lod = !zero_bl ? getd(c, bias_or_lod) : nir_imm_float(b, 0.0f);
@@ -2460,39 +2494,6 @@ imageblock_pixel_offset(struct ctx *c, nir_def *x, nir_def *y)
    return c->ib_base_const ? nir_iadd(b, off, &c->ib_base_const->def) : off;
 }
 
-/* Code run only where 'cond' holds, in either CFG mode: an if in structured NIR, else (one
- * nir_block per LLVM block, before nir_lower_goto_ifs) a block of its own that jumps to a join
- * block, as the float atomic's compare-and-swap loop does. cond_end continues after it. */
-static nir_block *
-cond_begin(struct ctx *c, nir_def *cond)
-{
-   nir_builder *b = &c->b;
-   if (b->impl->structured) {
-      nir_push_if(b, cond);
-      return NULL;
-   }
-   nir_block *then_blk = nir_block_create(b->impl), *join = nir_block_create(b->impl);
-   exec_list_push_tail(&b->impl->body, &then_blk->cf_node.node);
-   then_blk->cf_node.parent = &b->impl->cf_node;
-   exec_list_push_tail(&b->impl->body, &join->cf_node.node);
-   join->cf_node.parent = &b->impl->cf_node;
-   nir_goto_if(b, then_blk, cond, join);
-   b->cursor = nir_after_block(then_blk);
-   return join;
-}
-
-static void
-cond_end(struct ctx *c, nir_block *join)
-{
-   nir_builder *b = &c->b;
-   if (!join) {
-      nir_pop_if(b, NULL);
-      return;
-   }
-   nir_goto(b, join);
-   b->cursor = nir_after_block(join);
-}
-
 static bool
 emit_imageblock_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nargs)
 {
@@ -2569,11 +2570,11 @@ emit_imageblock_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigne
       } else {
          if (val->bit_size != 32)
             val = nir_f2f32(b, val);
-         nir_block *join = cond_begin(c, inside);
+         nir_block *join = mf_if_begin(&c->b, inside);
          nir_image_store(b, nir_imm_int(b, slot), nir_pad_vec4(b, pos), nir_imm_int(b, 0), nir_pad_vec4(b, val),
                          nir_imm_int(b, 0), .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
                          .format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_type = nir_type_float32);
-         cond_end(c, join);
+         mf_if_end(&c->b, join);
          if (slot + 1 > b->shader->info.num_images)
             b->shader->info.num_images = slot + 1;
          b->shader->info.writes_memory = true;
@@ -3472,6 +3473,234 @@ atomic_swap(nir_builder *b, const struct aval *p, nir_def *expected, nir_def *de
                                .atomic_op = nir_atomic_op_cmpxchg);
 }
 
+/* A 32-bit word of one of the buffers Apple's OpenCL binds next to the kernel's arguments. */
+static nir_def *
+opencl_word(struct ctx *c, unsigned buffer, unsigned n, nir_def *offset)
+{
+   c->info->buffer_mask |= 1u << buffer;
+   return nir_load_ubo(&c->b, n, 32, nir_imm_int(&c->b, (int)buffer), offset, .align_mul = 4, .align_offset = 0,
+                       .range_base = 0, .range = ~0u);
+}
+
+/* A device, threadgroup, thread-private or constant pointer moved by 'bytes', 'count' values of 'n' x 'bits' bits
+ * read there. The pieces are at most four components. */
+static nir_def *
+load_elements(struct ctx *c, const struct aval *ptr, nir_def *bytes, unsigned n, unsigned bits)
+{
+   nir_def *out[NIR_MAX_VEC_COMPONENTS];
+   if (bits == 64) {
+      for (unsigned i = 0; i < n; i++) {
+         struct aval p = *ptr;
+         p.offset = nir_iadd_imm(&c->b, nir_iadd(&c->b, ptr->offset, bytes), i * 8);
+         nir_def *v = load_ptr(c, &p, 2, 32, 4);
+         out[i] = nir_pack_64_2x32_split(&c->b, nir_channel(&c->b, v, 0), nir_channel(&c->b, v, 1));
+      }
+      return nir_vec(&c->b, out, n);
+   }
+   for (unsigned i = 0; i < n; i += 4) {
+      struct aval p = *ptr;
+      p.offset = nir_iadd_imm(&c->b, nir_iadd(&c->b, ptr->offset, bytes), i * bits / 8);
+      const unsigned m = n - i < 4 ? n - i : 4;
+      nir_def *v = load_ptr(c, &p, m, bits, bits / 8);
+      for (unsigned k = 0; k < m; k++)
+         out[i + k] = nir_channel(&c->b, v, k);
+   }
+   return nir_vec(&c->b, out, n);
+}
+
+static void
+store_elements(struct ctx *c, const struct aval *ptr, nir_def *bytes, nir_def *v)
+{
+   const unsigned n = v->num_components, size = v->bit_size / 8;
+   if (size == 8) {
+      for (unsigned i = 0; i < n; i++) {
+         struct aval p = *ptr;
+         nir_def *q = nir_channel(&c->b, v, i);
+         p.offset = nir_iadd_imm(&c->b, nir_iadd(&c->b, ptr->offset, bytes), i * 8);
+         store_ptr(c, &p, nir_vec2(&c->b, nir_unpack_64_2x32_split_x(&c->b, q), nir_unpack_64_2x32_split_y(&c->b, q)), 4);
+      }
+      return;
+   }
+   for (unsigned i = 0; i < n; i += 4) {
+      struct aval p = *ptr;
+      p.offset = nir_iadd_imm(&c->b, nir_iadd(&c->b, ptr->offset, bytes), i * size);
+      store_ptr(c, &p, nir_channels(&c->b, v, nir_component_mask(n - i < 4 ? n - i : 4) << i), size);
+   }
+}
+
+/* OpenCL C's vloadn, vstoren, vload_half, async_work_group_copy and their relatives */
+static bool
+emit_opencl_memory(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nargs)
+{
+   nir_builder *b = &c->b;
+   const bool load = starts(name, "air.vload"), store = starts(name, "air.vstore");
+   if (load || store) {
+      const char *form = name + (load ? 9 : 10);
+      const bool half = starts(form, "_half.") || starts(form, "a_half.");
+      nir_def *v = store ? getd(c, LLVMGetOperand(inst, 0)) : NULL;
+      nir_def *index = getd(c, LLVMGetOperand(inst, store));
+      struct aval *ptr = get(c, LLVMGetOperand(inst, store + 1));
+      unsigned n, bits;
+      bool f;
+      if (c->failed)
+         return true;
+      if (!is_mem_ptr(ptr) || !type_shape(LLVMTypeOf(store ? LLVMGetOperand(inst, 0) : inst), &n, &bits, &f)) {
+         fail(c, "%s with an unsupported pointer", name);
+         return true;
+      }
+      if (half)
+         bits = 16;
+      /* vloada_half3 steps over four halves, vload3 over three values */
+      const unsigned step = (form[0] == 'a' && n == 3 ? 4 : n) * bits / 8;
+      nir_def *at = nir_imul_imm(b, nir_u2u32(b, index), step);
+      if (load) {
+         nir_def *r = load_elements(c, ptr, at, n, bits);
+         set_def(c, inst, half ? nir_f2f32(b, r) : r);
+         return true;
+      }
+      if (half) {
+         const char *round = strstr(name, ".rt");
+         v = mf_air_round_half(b, v, round ? round[3] : 'e');
+      }
+      store_elements(c, ptr, at, v);
+      return true;
+   }
+   if (starts(name, "air.async_wg_")) {
+      /* air.async_wg_copy(to, from, count, event), air.async_wg_strided_copy(to, from, count, stride, event): the
+       * work-items share the copy, and it is complete after the barrier of air.wait_wg_events */
+      struct aval *to = get(c, LLVMGetOperand(inst, 0)), *from = get(c, LLVMGetOperand(inst, 1));
+      nir_def *count = getd(c, LLVMGetOperand(inst, 2));
+      const bool strided = starts(name, "air.async_wg_strided_copy.");
+      nir_def *stride = strided ? getd(c, LLVMGetOperand(inst, 3)) : NULL;
+      /* .p<space><type> of each side; three-component vectors are copied as four */
+      const char *type = strstr(name, "copy.p");
+      unsigned n = 1, bits = 0;
+      if (c->failed)
+         return true;
+      if (!type || (sscanf(type + 7, "v%u%*c%u", &n, &bits) != 2 && (n = 1, sscanf(type + 7, "%*c%u", &bits) != 1)) ||
+          !is_mem_ptr(to) || !is_mem_ptr(from)) {
+         fail(c, "%s not supported", name);
+         return true;
+      }
+      n = n == 3 ? 4 : n;
+      const unsigned size = n * bits / 8;
+      if (bits == 64) {
+         n *= 2;
+         bits = 32;
+      }
+      if (n > NIR_MAX_VEC_COMPONENTS) {
+         fail(c, "%s not supported", name);
+         return true;
+      }
+      nir_def *wg = nir_load_workgroup_size(b);
+      nir_def *step = nir_imul(b, nir_imul(b, nir_channel(b, wg, 0), nir_channel(b, wg, 1)), nir_channel(b, wg, 2));
+      count = nir_u2u32(b, count);
+      nir_variable *iv = nir_local_variable_create(nir_shader_get_entrypoint(b->shader), glsl_uint_type(), "copied");
+      nir_store_var(b, iv, nir_load_local_invocation_index(b), 1);
+      struct mf_loop loop = mf_loop_begin(b);
+      nir_def *i = nir_load_var(b, iv);
+      mf_loop_break_if(b, &loop, nir_uge(b, i, count));
+      nir_def *packed = nir_imul_imm(b, i, size);
+      nir_def *spread = stride ? nir_imul(b, packed, nir_u2u32(b, stride)) : packed;
+      const bool gather = from->kind != AV_PTR_SHARED;   /* the stride is the device side's */
+      nir_def *v = load_elements(c, from, gather ? spread : packed, n, bits);
+      store_elements(c, to, gather ? packed : spread, v);
+      nir_store_var(b, iv, nir_iadd(b, i, step), 1);
+      mf_loop_end(b, &loop);
+      set_def(c, inst, nir_imm_int(b, 0));   /* the event: only air.wait_wg_events takes it */
+      return true;
+   }
+   if (!strcmp(name, "air.get_null_wg_event")) {
+      set_def(c, inst, nir_imm_int(b, 0));
+      return true;
+   }
+   if (!strcmp(name, "air.wait_wg_events")) {
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared | nir_var_mem_ssbo);
+      return true;
+   }
+   return false;
+}
+
+/* get_global_id(d) and the other work-item functions of OpenCL C. A dimension past the third reads 1 for
+ * sizes and 0 for the rest. */
+static bool
+emit_opencl_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nargs)
+{
+   nir_builder *b = &c->b;
+   if (!c->opencl)
+      return false;
+   if (!strcmp(name, "air.get_work_dim.i32")) {
+      set_def(c, inst, opencl_word(c, MF_AIR_CL_RANGE, 1, nir_imm_int(b, 12)));
+      return true;
+   }
+   nir_def *v = NULL;
+   bool size = false;
+   if (!strcmp(name, "air.get_global_id.i32") || !strcmp(name, "air.get_global_offset.i32")) {
+      v = opencl_word(c, MF_AIR_CL_RANGE, 3, nir_imm_int(b, 0));
+      if (name[15] == 'i')
+         v = nir_iadd(b, nir_load_global_invocation_id(b, 32), v);
+   } else if (!strcmp(name, "air.get_local_id.i32")) {
+      v = nir_load_local_invocation_id(b);
+   } else if (!strcmp(name, "air.get_group_id.i32")) {
+      v = nir_load_workgroup_id(b);
+   } else if (!strcmp(name, "air.get_global_size.i32")) {
+      v = nir_load_ubo(b, 3, 32, nir_imm_int(b, MF_AIR_IB_PARAM_UBO), nir_imm_int(b, MF_AIR_GRID_PARAM_OFF),
+                       .align_mul = 16, .align_offset = 0, .range_base = 0, .range = ~0u);
+      size = true;
+   } else if (!strcmp(name, "air.get_local_size.i32")) {
+      v = nir_load_workgroup_size(b);
+      size = true;
+   } else if (!strcmp(name, "air.get_num_groups.i32")) {
+      v = nir_load_num_workgroups(b);
+      size = true;
+   }
+   if (v) {
+      nir_def *d = nargs == 1 ? getd(c, LLVMGetOperand(inst, 0)) : NULL;
+      if (!d)
+         return true;
+      set_def(c, inst, nir_bcsel(b, nir_ult_imm(b, d, 3), nir_vector_extract(b, v, nir_umin(b, d, nir_imm_int(b, 2))),
+                                 nir_imm_int(b, size)));
+      return true;
+   }
+   if (starts(name, "air.get_channel_order_") || starts(name, "air.get_channel_data_type_")) {
+      struct aval *tex = nargs ? get(c, LLVMGetOperand(inst, 0)) : NULL;
+      if (!tex || tex->kind != AV_TEXTURE || tex->res == ~0u) {
+         fail(c, "%s of a texture that is not an argument", name);
+         return true;
+      }
+      const bool order = name[16] == 'o';
+      set_def(c, inst, opencl_word(c, MF_AIR_CL_IMAGES, 1, nir_imm_int(b, 8 * tex->res + (order ? 4 : 0))));
+      return true;
+   }
+   if (!strcmp(name, "printf")) {
+      /* Unlike Apple: what a kernel prints is dropped. */
+      set_def(c, inst, nir_imm_int(b, 0));
+      return true;
+   }
+   if (emit_opencl_memory(c, inst, name, nargs))
+      return true;
+   if (starts(name, "air.shuffle.") || starts(name, "air.shuffle2.")) {
+      /* component i is component mask[i] of the one or two vectors, modulo their length */
+      nir_def *v0 = getd(c, LLVMGetOperand(inst, 0)), *v1 = nargs == 3 ? getd(c, LLVMGetOperand(inst, 1)) : NULL;
+      nir_def *mask = getd(c, LLVMGetOperand(inst, nargs - 1));
+      if (c->failed)
+         return true;
+      const unsigned n = v0->num_components == 3 ? 4 : v0->num_components;
+      nir_def *out[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < mask->num_components; i++) {
+         nir_def *m = nir_u2u32(b, nir_channel(b, mask, i)), *k = nir_iand_imm(b, m, n - 1);
+         out[i] = nir_vector_extract(b, v0, k);
+         if (v1)
+            out[i] = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, m, n), 0), nir_vector_extract(b, v1, k), out[i]);
+      }
+      set_def(c, inst, nir_vec(b, out, mask->num_components));
+      return true;
+   }
+   return false;
+}
+
 /* Lower air.atomic.{global,local}.* intrinsics to V3D 7.1 TMU atomics
  * (ssbo_atomic / shared_atomic). Float atomic add is lowered via a CAS loop
  * over cmpxchg because V3D TMU atomics are integer-only. */
@@ -3786,6 +4015,34 @@ air_bit_op(nir_builder *b, nir_def *x, enum air_bit_kind kind)
    return w < 32 ? nir_u2uN(b, r, w) : r;
 }
 
+/* pack_float_to_* / unpack_*_to_float of two 16-bit, 10:10:10:2 and sRGB values (NULL: another one) */
+static nir_def *
+emit_pack(nir_builder *b, const char *name, nir_def *v)
+{
+   static const unsigned rgb10a2[4] = { 10, 10, 10, 2 };
+   const bool pack = starts(name, "air.pack.");
+   name += pack ? 9 : 11;
+   v = !pack ? nir_u2u32(b, v) : v->bit_size == 16 ? nir_f2f32(b, v) : v;
+   if (!pack && starts(name, "unorm.rgb565."))
+      return nir_vec3(b, nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, v, 0, 5)), 1.0 / 31.0),
+                      nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, v, 5, 6)), 1.0 / 63.0),
+                      nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, v, 11, 5)), 1.0 / 31.0));
+   if (starts(name, "snorm2x16."))
+      return pack ? nir_pack_snorm_2x16(b, v) : nir_unpack_snorm_2x16(b, v);
+   if (starts(name, "unorm2x16."))
+      return pack ? nir_pack_unorm_2x16(b, v) : nir_unpack_unorm_2x16(b, v);
+   if (starts(name, "unorm.rgb10a2."))
+      return pack ? nir_format_pack_uint(b, nir_format_float_to_unorm(b, v, rgb10a2), rgb10a2, 4)
+                  : nir_format_unorm_to_float(b, nir_format_unpack_uint(b, v, rgb10a2, 4), rgb10a2);
+   if (starts(name, "unorm4x8.srgb.")) {
+      nir_def *f = pack ? nir_fsat(b, v) : nir_unpack_unorm_4x8(b, v), *rgb = nir_trim_vector(b, f, 3);
+      rgb = pack ? nir_format_linear_to_srgb(b, rgb) : nir_format_srgb_to_linear(b, rgb);
+      f = nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1), nir_channel(b, rgb, 2), nir_channel(b, f, 3));
+      return pack ? nir_pack_unorm_4x8(b, f) : f;
+   }
+   return NULL;
+}
+
 static void
 emit_call(struct ctx *c, LLVMValueRef inst)
 {
@@ -3794,7 +4051,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    size_t len;
    const char *name = LLVMGetValueName2(callee, &len);
    const unsigned nargs = LLVMGetNumArgOperands(inst);
-   if (starts(name, "air.sample_") && !strstr(name, "_grad")) {
+   if (starts(name, "air.sample_")) {
       bool is_cmp = starts(name, "air.sample_compare_");
       int dim = parse_tex_dim_suffix(name + (is_cmp ? 19 : 11));
       if (dim >= 0) {
@@ -3918,6 +4175,37 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          return;
       }
    }
+   if (starts(name, "air.calculate_unclamped_lod_") || starts(name, "air.calculate_clamped_lod_")) {
+      const bool unclamped = name[14] == 'u';
+      const int dim = parse_tex_dim_suffix(name + (unclamped ? 28 : 26));
+      if (dim >= 0) {
+         const struct tex_dim_info di = tex_dim_props(dim);
+         struct aval *tex = get_tex(c, LLVMGetOperand(inst, 0)), *smp = get(c, LLVMGetOperand(inst, 1));
+         if (!tex || tex->kind != AV_TEXTURE || !smp || smp->kind != AV_SAMPLER) {
+            fail(c, "%s without a texture and a sampler", name);
+            return;
+         }
+         if (tex->res == ~0u) {
+            set_def(c, inst, nir_imm_float(b, 0.0f));
+            return;
+         }
+         if (tex->res < 16)
+            c->info->texture_dim[tex->res] = (uint8_t)dim;
+         nir_tex_instr *t = nir_tex_instr_create(b->shader, 1);
+         t->sampler_dim = di.glsl_dim;
+         t->is_array = di.is_array;
+         t->op = nir_texop_lod;
+         t->dest_type = nir_type_float32;
+         t->coord_components = di.base_dims;
+         t->texture_index = tex->res;
+         t->sampler_index = smp->res;
+         t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, getd(c, LLVMGetOperand(inst, 2)));
+         nir_def_init(&t->instr, &t->def, 2, 32);
+         nir_builder_instr_insert(b, &t->instr);
+         set_def(c, inst, nir_channel(b, &t->def, unclamped ? 1 : 0));
+         return;
+      }
+   }
    if (!strcmp(name, "air.get_read_sampler")) {
       struct aval *s = new_val(c, inst, AV_SAMPLER);
       s->res = 0;
@@ -3944,6 +4232,14 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    }
    if (emit_imageblock_call(c, inst, name, nargs))
       return;
+   if (starts(name, "air.atomic.fence")) {
+      nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared | nir_var_mem_ssbo);
+      return;
+   }
+   if (starts(name, "llvm.prefetch."))
+      return;
    if (starts(name, "air.wg.barrier")) {
       nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL,
@@ -3954,6 +4250,8 @@ emit_call(struct ctx *c, LLVMValueRef inst)
        starts(name, "llvm.experimental.noalias.scope.decl"))
       return;
    if (emit_mem_intrinsic(c, inst, name))
+      return;
+   if (emit_opencl_call(c, inst, name, nargs))
       return;
    if (emit_atomic_call(c, inst, name, nargs))
       return;
@@ -3967,9 +4265,14 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          fail(c, "sincos with an unsupported cosine pointer");
          return;
       }
+      nir_def *sine = nir_fsin(b, x), *cosine = nir_fcos(b, x);
+      if (c->opencl && starts(name, "air.sincos.")) {
+         sine = mf_air_precise_math(b, "sin", &x, 1);
+         cosine = mf_air_precise_math(b, "cos", &x, 1);
+      }
       if (cp->kind != AV_NULL_PTR)
-         store_ptr(c, cp, nir_fcos(b, x), 0);
-      set_def(c, inst, nir_fsin(b, x));
+         store_ptr(c, cp, cosine, 0);
+      set_def(c, inst, sine);
       return;
    }
    if ((starts(name, "air.modf.") || starts(name, "air.fast_modf.")) && nargs == 2) {
@@ -3988,18 +4291,52 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       set_def(c, inst, nir_fsub(b, x, tr));
       return;
    }
+   if (starts(name, "air.lgamma_r.") || starts(name, "air.remquo.")) {
+      /* the second result goes through the last argument */
+      nir_def *x = getd(c, LLVMGetOperand(inst, 0)), *y = nargs == 3 ? getd(c, LLVMGetOperand(inst, 1)) : NULL;
+      struct aval *out = get(c, LLVMGetOperand(inst, nargs - 1));
+      if (c->failed)
+         return;
+      if (!is_mem_ptr(out)) {
+         fail(c, "%s with an unsupported pointer", name);
+         return;
+      }
+      nir_def *second, *r;
+      if (y) {
+         r = mf_air_remainder(b, x, y, &second);
+      } else {
+         r = mf_air_math(b, "lgamma", &x, 1, false);
+         second = mf_air_gamma_sign(b, x);
+      }
+      store_ptr(c, out, second, 0);
+      set_def(c, inst, r);
+      return;
+   }
    nir_def *a[4] = { 0 };
    for (unsigned i = 0; i < nargs && i < 4; i++)
       a[i] = getd(c, LLVMGetOperand(inst, i));
    if (c->failed)
       return;
    nir_def *d = NULL;
+   if (c->opencl) {
+      char op[32];
+      const char *type = strchr(name + 4, '.');
+      snprintf(op, sizeof(op), "%.*s", type ? (int)(type - name - 4) : 0, name + 4);
+      d = nargs ? mf_air_precise_math(b, op, a, nargs) : NULL;
+      if (d) {
+         set_def(c, inst, d);
+         return;
+      }
+   }
    /* Test before normalising the intrinsic name. Regular air.sqrt and
     * vector roots retain the existing lowering. */
    const bool compared_fast_root = !strcmp(name, "air.fast_sqrt.f32") && sqrt_feeds_compare(inst);
    char nbuf[96];
-   if (starts(name, "air.fast_")) {
+   if (starts(name, "air.fast_") || starts(name, "air.half_")) {
       snprintf(nbuf, sizeof(nbuf), "air.%s", name + 9);
+      name = nbuf;
+   } else if (starts(name, "air.native_")) {
+      snprintf(nbuf, sizeof(nbuf), "air.%s", name + 11);
       name = nbuf;
    }
    if (starts(name, "air.convert.") && strlen(name) > 16) {
@@ -4008,16 +4345,34 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       const char *q = strchr(name + 14, '.');
       const char sk = q ? q[1] : 0;
       if ((dk == 'f' || dk == 's' || dk == 'u') && (sk == 'f' || sk == 's' || sk == 'u')) {
+         /* OpenCL's have a rounding direction and can clamp */
+         const char *round = strstr(name, ".rt");
+         const unsigned to = result_bits(LLVMTypeOf(inst));
+         if (dk != 'f' && sk != 'f' && strstr(name, ".sat")) {
+            set_def(c, inst, mf_air_int_sat(b, a[0], sk == 's', dk == 's', to));
+            return;
+         }
+         if (dk != 'f' && sk == 'f' && a[0]->bit_size == 32 && ((round && round[3] != 'z') || strstr(name, ".sat"))) {
+            set_def(c, inst, mf_air_float_to_int(b, a[0], round ? round[3] : 'z', dk == 's', to));
+            return;
+         }
          set_def(c, inst, convert(b, a[0], sk, dk, result_bits(LLVMTypeOf(inst))));
          return;
       }
    }
-   if (starts(name, "air.unpack.unorm4x8.")) {
+   if (starts(name, "air.unpack.unorm4x8.") && !strstr(name, ".srgb.")) {
       d = nir_unpack_unorm_4x8(b, nir_u2u32(b, a[0]));
       if (result_bits(LLVMTypeOf(inst)) == 16)
          d = nir_f2f16(b, d);
       set_def(c, inst, d);
       return;
+   }
+   if (starts(name, "air.pack.") || starts(name, "air.unpack.")) {
+      d = emit_pack(b, name, a[0]);
+      if (d) {
+         set_def(c, inst, result_bits(LLVMTypeOf(inst)) == 16 && d->bit_size == 32 && starts(name, "air.unpack.") ? nir_f2f16(b, d) : d);
+         return;
+      }
    }
    if (emit_simd_call(c, inst, name, nargs))
       return;
@@ -4082,7 +4437,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    } else if (starts(name, "air.rotate.")) {
       /* Metal rotate(v, i): bitwise rotate left by (i mod bit_size) */
       const unsigned bits = a[0]->bit_size;
-      nir_def *sh = nir_iand_imm(b, a[1], (int64_t)(bits - 1));
+      nir_def *sh = nir_iand_imm(b, shift_count(b, a[1]), (int64_t)(bits - 1));
       nir_def *rsh = nir_iand_imm(b, nir_ineg(b, sh), (int64_t)(bits - 1));
       d = nir_ior(b, nir_ishl(b, a[0], sh), nir_ushr(b, a[0], rsh));
    } else if (starts(name, "air.ctz."))
@@ -4121,6 +4476,8 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       d = nir_fexp2(b, a[0]);
    else if (starts(name, "air.ldexp."))
       d = nir_ldexp(b, a[0], nir_i2i32(b, a[1]));
+   else if (c->opencl && starts(name, "air.pow."))
+      d = mf_air_math(b, "pow", a, 2, false);
    else if (starts(name, "air.pow.") || starts(name, "air.powr."))
       d = nir_fpow(b, a[0], a[1]);
    else if (starts(name, "air.exp."))
@@ -4212,18 +4569,6 @@ emit_call(struct ctx *c, LLVMValueRef inst)
        * picks between two equivalent ways to compute; "not known" is always a correct answer */
       const unsigned n = LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMVectorTypeKind ? LLVMGetVectorSize(LLVMTypeOf(inst)) : 1;
       d = nir_imm_zero(b, n, result_bits(LLVMTypeOf(inst)));
-   } else if (starts(name, "air.mul_hi.")) {
-      const unsigned bs = a[0]->bit_size;
-      const bool sg = name[11] == 's';
-      if (bs == 32)
-         d = sg ? nir_imul_high(b, a[0], a[1]) : nir_umul_high(b, a[0], a[1]);
-      else if (bs < 32)
-         d = nir_u2uN(b, nir_ushr_imm(b, sg ? nir_imul(b, nir_i2i32(b, a[0]), nir_i2i32(b, a[1]))
-                                            : nir_imul(b, nir_u2u32(b, a[0]), nir_u2u32(b, a[1])), bs), bs);
-      else {
-         fail(c, "AIR intrinsic %s not supported yet", name);
-         return;
-      }
    } else if (starts(name, "llvm.usub.sat."))
       d = nir_isub(b, nir_umax(b, a[0], a[1]), a[1]);
    else if (starts(name, "llvm.uadd.sat."))
@@ -4293,8 +4638,17 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       fail(c, "call to non-inlined function %.60s", name);
       return;
    } else {
-      fail(c, "AIR intrinsic %s not supported yet", name);
-      return;
+      /* air.<function>[.s|.u].<type> */
+      char op[32];
+      const char *type = strchr(name + 4, '.');
+      if (type && type - name - 4 < (ptrdiff_t)sizeof(op)) {
+         snprintf(op, sizeof(op), "%.*s", (int)(type - name - 4), name + 4);
+         d = mf_air_math(b, op, a, nargs, starts(type, ".s."));
+      }
+      if (!d) {
+         fail(c, "AIR intrinsic %s not supported yet", name);
+         return;
+      }
    }
    set_def(c, inst, d);
 }
@@ -4457,6 +4811,13 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
    nir_builder *b = &c->b;
    const LLVMOpcode op = LLVMGetInstructionOpcode(inst);
    c->info->instructions++;
+   /* Without fast math, x - x is not 0 for an infinite x */
+   b->fp_math_ctrl &= ~(nir_fp_preserve_nan | nir_fp_preserve_inf);
+   if (LLVMCanValueUseFastMathFlags(inst)) {
+      const LLVMFastMathFlags flags = LLVMGetFastMathFlags(inst);
+      b->fp_math_ctrl |= (flags & LLVMFastMathNoNaNs ? 0 : nir_fp_preserve_nan) |
+                         (flags & LLVMFastMathNoInfs ? 0 : nir_fp_preserve_inf);
+   }
 #define OPD(i) getd(c, LLVMGetOperand(inst, i))
    switch (op) {
    case LLVMFAdd: set_def(c, inst, nir_fadd(b, OPD(0), OPD(1))); break;
@@ -4765,6 +5126,18 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       }
       if (LLVMGetNumIndices(inst) == 1)
          r->m[LLVMGetIndices(inst)[0]] = OPD(1);
+      else if (LLVMGetNumIndices(inst) == 2) {
+         /* one clip distance into the array in the vertex result, a vector as above */
+         const unsigned m = LLVMGetIndices(inst)[0], i = LLVMGetIndices(inst)[1];
+         LLVMTypeRef at = LLVMStructGetTypeAtIndex(st, m);
+         if (LLVMGetTypeKind(at) == LLVMArrayTypeKind && LLVMGetTypeKind(LLVMGetElementType(at)) == LLVMFloatTypeKind &&
+             LLVMGetArrayLength(at) <= MAX_CLIP_DISTANCES) {
+            const unsigned n = LLVMGetArrayLength(at);
+            nir_def *x = OPD(1), *v = r->m[m] ? r->m[m] : nir_undef(b, nir_round_up_components(n), 32);
+            if (x)
+               r->m[m] = n == 1 ? x : nir_vector_insert_imm(b, v, x, i);
+         }
+      }
       /* Multi-index insertvalue (e.g. padding array [2 x i8] at end of a
        * vertex output struct): preserve all other fields; field remains NULL
        * so any accidental extractvalue will fail cleanly. */
@@ -5590,7 +5963,21 @@ mf_air_to_nir(struct mf_device *dev, const void *bitcode, size_t size, const cha
               const struct mf_air_constants *constants, struct mf_air_varyings *varyings,
               struct mf_air_info *info, char *err, size_t err_size)
 {
-   return mf_air_to_nir_linked(dev, bitcode, size, name, constants, NULL, 0, varyings, info, err, err_size);
+   return mf_air_to_nir_linked(dev, bitcode, size, name, constants, NULL, 0, false, varyings, info, err, err_size);
+}
+
+/* Whether a vertex function stores to device memory. Its device buffers are then SSBOs, as a kernel's. */
+static bool
+stores_device_memory(LLVMValueRef fn)
+{
+   for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb))
+      for (LLVMValueRef i = LLVMGetFirstInstruction(bb); i; i = LLVMGetNextInstruction(i)) {
+         LLVMValueRef p = LLVMIsAStoreInst(i) ? LLVMGetOperand(i, 1)
+                          : LLVMIsAMemSetInst(i) || LLVMIsAMemCpyInst(i) || LLVMIsAMemMoveInst(i) ? LLVMGetOperand(i, 0) : NULL;
+         if (p && LLVMGetPointerAddressSpace(LLVMTypeOf(p)) == 1)
+            return true;
+      }
+   return false;
 }
 
 /* A private array read or written at a run-time index in the list? */
@@ -5691,12 +6078,13 @@ unroll_private_array_loops(nir_shader *s)
 struct nir_shader *
 mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, const char *name,
                      const struct mf_air_constants *constants, const struct mf_air_linked_function *linked,
-                     unsigned linked_count, struct mf_air_varyings *varyings, struct mf_air_info *info,
-                     char *err, size_t err_size)
+                     unsigned linked_count, bool opencl, struct mf_air_varyings *varyings,
+                     struct mf_air_info *info, char *err, size_t err_size)
 {
    struct ctx c;
    memset(&c, 0, sizeof(c));
    memset(info, 0, sizeof(*info));
+   c.opencl = opencl;
    c.vary = varyings;
    c.info = info;
    c.err = err;
@@ -5821,6 +6209,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       }
    }
    t_int64 = uses_int64(fn);
+   c.vertex_stores = stage == MESA_SHADER_VERTEX && stores_device_memory(fn);
    bind_args(&c, fn, md[2]);
    if (!c.failed && LLVMGetTypeKind(ret) != LLVMVoidTypeKind)
       make_outputs(&c, ret, md[1], &outs);
@@ -5862,6 +6251,9 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
 
    if (!c.failed && t_int64 && !lower_int64(c.b.shader))
       fail(&c, "a 64-bit integer operation has no 32-bit form");
+
+   if (!c.failed && c.has_gradients)   /* V3D takes a level only */
+      NIR_PASS(_, c.b.shader, nir_lower_tex, &(nir_lower_tex_options){ .lower_txd = true });
 
    nir_shader *result = NULL;
    if (!c.failed) {

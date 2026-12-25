@@ -121,6 +121,7 @@ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 #include "raster.h"
 #include "arguments.h"
 #include "transfer.h"
+#include "bc67.h"
 #include "integral.h"
 
 @class NSString, NSArray, NSError, Protocol, NSMethodSignature, NSInvocation;
@@ -587,6 +588,9 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     PectinV3DHeap *_rvHeap;          /* retained: gets the memory back on release (WindowServer) */
     uint64_t _rvHeapBytes;           /* allocated for it, at least _allocationBytes */
     uint32_t _rvHeapBefore;          /* the heap's memory given out before it */
+    /* BC6H and BC7: the same texture as RGBA16F or RGBA8, which shaders read. Every copy into the blocks updates it.
+     * Unlike Apple: V3D's texture unit has only BC1 to BC3. */
+    PectinV3DTexture *_rvDecoded;
 }
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -1562,6 +1566,14 @@ static NSUInteger rv_kind_mtl(uint8_t k) {
 static BOOL rv_tex_s8_uif(PectinV3DTexture *t) {
     PectinV3DTexture *root = rv_tex_root(t);
     return root && root->_pixelFormat == 253 && !root->_parentBuf && !root->_iosurface;
+}
+/* What a shader reads of a depth and stencil texture: the depth, or the stencil through a view as X32_Stencil8 (261) */
+static void rv_bind_zs_plane(struct mfcs_texture *mt, PectinV3DTexture *t) {
+    const BOOL combined = rv_tex_root(t)->_pixelFormat == 260;
+    if (mt->pixel_format == 260 && combined) mfcs_bind_depth_plane(mt);
+    else if (mt->pixel_format == 261 && combined) mfcs_bind_stencil_plane(mt, 1);
+    else if (rv_tex_s8_uif(t)) mfcs_bind_stencil_plane(mt, 0);
+    else if (mt->pixel_format == 253) mt->pixel_format = 13;   /* stencil in rows */
 }
 /* Copy samples of such a texture to (load) or from linear rows. 'y' counts through the level's
  * images, as in rv_tex_mem. */
@@ -4355,6 +4367,7 @@ static void rv_arg_sampler(struct mfcs_sampler *ms, uint64_t id) {
 @implementation PectinV3DTexture
 PECTIN_RESOLVE_FALLBACK
 - (void)dealloc {
+    [_rvDecoded release];
     if (_viewOf) {
         /* a view owns only its registration, label and kernel mirror; the storage is the root's */
         retire_texture(self);
@@ -4422,6 +4435,10 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (NSUInteger)setPurgeableState:(NSUInteger)s { return s; }
+/* Whether the GPU is done with it: AppleMetalOpenGLRenderer then writes with replaceRegion:, else through a buffer */
+- (BOOL)isComplete { return mfrp_resource_idle(_boHandle); }
+- (BOOL)isWriteComplete { return mfrp_resource_idle(_boHandle); }
+- (void)waitUntilComplete { mfrp_wait_resource(_boHandle); }
 - (RvSwizzleChannels)swizzle {
     const uint32_t sw = _rvSwizzle ? _rvSwizzle : RV_SWIZZLE_IDENTITY;
     const RvSwizzleChannels c = { (uint8_t)sw, (uint8_t)(sw >> 8), (uint8_t)(sw >> 16), (uint8_t)(sw >> 24) };
@@ -4460,8 +4477,9 @@ PECTIN_RESOLVE_FALLBACK
     else if (vk == RV_TEX_CUBE_ARRAY && sl.length % 6u) why = "a cube array view of slices not a multiple of 6";
     else if (rv_swz_norm(sw) == 0xffffffffu) why = "swizzle channel value above 5 (not a MTLTextureSwizzle)";
     else if (!pectin_same_block(pf, root->_pixelFormat) ||
-             (pectin_compressed(pf) && vk != RV_TEX_2D)) why = "incompatible compressed texture view";
-    else if (pectin_bpp(pf) != pectin_bpp(root->_pixelFormat)) why = "pixel format of another size";
+             (pectin_compressed(pf) && pf >= 186 && vk != RV_TEX_2D)) why = "incompatible compressed texture view";
+    else if (pectin_bpp(pf) != pectin_bpp(root->_pixelFormat) && !(pf == 261 && root->_pixelFormat == 260))
+        why = "pixel format of another size";
     if (why) {
         static int sLogs = 0;
         if (sLogs < 40) {
@@ -4485,14 +4503,15 @@ PECTIN_RESOLVE_FALLBACK
     if (gIsWindowServer) mf_stream_unlock();
     /* the view's first slice in the root; its images follow on every level as in the root */
     const NSUInteger absSlice = _rvKind == RV_TEX_3D ? 0 : _rvBaseSlice + sl.location;
-    basePtr += absSlice * basePitch * baseH;
-    const NSUInteger baseOff = (absBase == 0 ? 0 : root->_rvLvlOff[absBase]) + absSlice * basePitch * baseH;
+    const NSUInteger side = pectin_block(pf).height, baseRows = pectin_blocks(baseH, side);
+    basePtr += absSlice * basePitch * baseRows;
+    const NSUInteger baseOff = (absBase == 0 ? 0 : root->_rvLvlOff[absBase]) + absSlice * basePitch * baseRows;
     PectinV3DTexture *v = [[PectinV3DTexture alloc] init];
     v->_viewOf = [root retain];
     v->_device = root->_device; v->_conn = root->_conn;
     v->_boHandle = root->_boHandle; v->_gpuVa = root->_gpuVa;
     v->_width = baseW; v->_height = baseH; v->_pitch = basePitch;
-    v->_bytesLen = basePitch * pectin_blocks(baseH, pectin_block(pf).height); v->_contents = basePtr;
+    v->_bytesLen = basePitch * baseRows; v->_contents = basePtr;
     v->_iosurface = root->_iosurface; v->_ioLockOpts = root->_ioLockOpts;
     v->_rvSurfKind = root->_rvSurfKind; v->_rvSurfTries = root->_rvSurfTries;
     memcpy(v->_rvSurfName, root->_rvSurfName, sizeof(v->_rvSurfName));
@@ -4509,13 +4528,17 @@ PECTIN_RESOLVE_FALLBACK
     v->_rvLvlPitch[0] = basePitch;
     for (NSUInteger l = 1; l < lv.length && l < RV_MAX_LEVELS; ++l) {
         const NSUInteger rl = absBase + l, rh = root->_height >> rl ? root->_height >> rl : 1;
-        v->_rvLvlOff[l] = root->_rvLvlOff[rl] + absSlice * root->_rvLvlPitch[rl] * rh - baseOff;
+        v->_rvLvlOff[l] = root->_rvLvlOff[rl] + absSlice * root->_rvLvlPitch[rl] * pectin_blocks(rh, side) - baseOff;
         v->_rvLvlPitch[l] = root->_rvLvlPitch[rl];
     }
     v->_rvKind = (uint8_t)vk;
     v->_rvImgs = vk == RV_TEX_CUBE ? 6 : vk == RV_TEX_3D ? 1 : sl.length;   /* cube array: 6 per cube */
     v->_rvDepth = vk == RV_TEX_3D ? ((root->_rvDepth ? root->_rvDepth : 1) >> absBase ? (root->_rvDepth ? root->_rvDepth : 1) >> absBase : 1) : 1;
     v->_rvBaseSlice = absSlice;
+    if (root->_rvDecoded)
+        v->_rvDecoded = [root->_rvDecoded rvViewWithPixelFormat:pectin_decoded_format(pf) textureType:tt
+                                                         levels:(NSRange){ absBase, lv.length }
+                                                         slices:(NSRange){ absSlice, sl.length } swizzle:sw];
     texture_resource_id(v);
     return v;
 }
@@ -4563,6 +4586,36 @@ static void rv_tex_s8_transfer(PectinV3DTexture *t, NSUInteger level, PectinBox 
     for (NSUInteger z = 0; z < box.depth; ++z)
         rv_tex_s8_move(t, level, box.x, (box.z + z) * lh + box.y, box.width, box.height,
                        (uint8_t *)rows + z * host.plane, host.row, load);
+}
+/* The same for blocks the CPU wrote */
+static void rv_tex_decode(PectinV3DTexture *t, MTLRegion region, NSUInteger level, NSUInteger slice, PectinStrides stride,
+                          const uint8_t *blocks) {
+    PectinV3DTexture *texels = t->_rvDecoded;
+    const uint32_t kind = t->_pixelFormat == 151 ? 1u : t->_pixelFormat == 150 ? 2u : 0u;
+    const NSUInteger w = region.size.width, h = region.size.height, words = kind ? 2 : 1;
+    uint32_t *rows = malloc(w * h * words * 4u);
+    if (!rows) return;
+    for (NSUInteger z = 0; z < region.size.depth; ++z) {
+        for (NSUInteger y = 0; y < h; y += 4)
+            for (NSUInteger x = 0; x < w; x += 4) {
+                uint32_t b[4], v[2];
+                BcBlock o;
+                memcpy(b, blocks + z * stride.plane + y / 4 * stride.row + x * 4u, sizeof(b));
+                if (kind) bc6_open(b, kind - 1u, &o);
+                else bc7_open(b, &o);
+                for (uint32_t i = 0; i < 16; ++i) {
+                    const NSUInteger tx = x + (i & 3u), ty = y + (i >> 2);
+                    if (tx >= w || ty >= h) continue;
+                    bc_texel(b, &o, i, kind, v);
+                    memcpy(rows + (ty * w + tx) * words, v, words * 4u);
+                }
+            }
+        MTLRegion part = region;
+        part.size.depth = 1;
+        part.origin.z += z;
+        [texels replaceRegion:part mipmapLevel:level slice:slice withBytes:rows bytesPerRow:w * words * 4u bytesPerImage:0];
+    }
+    free(rows);
 }
 static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger level,
                              NSUInteger slice, PectinStrides stride, const void *input, void *output) {
@@ -4620,6 +4673,7 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
         mfcs_perf_add_sync(rv_uptime_ns() - start, layout.capacity, 0, 1, 0);
         root->_gpuNeedsCpuSync = 0;
     }
+    if (input && t->_rvDecoded) rv_tex_decode(t, region, level, slice, stride, input);
     if (output && uif) rv_tex_s8_transfer(t, level, box, plan.host, output, YES);
     else if (output) pectin_copy_rows(plan, output, plan.host, pixels, plan.texture);
 }
@@ -5506,6 +5560,8 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
 static void rv_tex_s8_store(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
                             NSUInteger rows, PectinV3DBuffer *b, NSUInteger pitch);
 static void rv_blit_tex_wrote(PectinV3DTexture *t, int host, BOOL done);
+static BOOL rv_blit_decode(PectinV3DCommandBuffer *cb, PectinV3DTexture *t, NSUInteger level, NSUInteger img, MTLOrigin o,
+                           NSUInteger w, NSUInteger h, char *why, size_t whyLen);
 static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, NSUInteger dOff, NSUInteger dPitch,
                               PectinV3DBuffer *src, NSUInteger sOff, NSUInteger sPitch, NSUInteger rowBytes,
                               NSUInteger rows, char *why, size_t whyLen);
@@ -5714,6 +5770,11 @@ PECTIN_APP_FALLBACK("blit command encoder")
                 done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w * bpp, h, why, sizeof(why));
                 if (done) rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, w * bpp, h, dm, dPitch);
                 rv_blit_tex_wrote(dst, dHost, done);
+                if (done && dst->_rvDecoded) {
+                    const NSUInteger right = rv_lvl_w(dst, dl) - do_.x, below = rv_lvl_h(dst, dl) - do_.y;
+                    done = rv_blit_decode(_cb, dst, dl, di, do_, w * 4u < right ? w * 4u : right,
+                                          h * 4u < below ? h * 4u : below, why, sizeof(why));
+                }
             }
             [sm release];
             [dm release];
@@ -5782,6 +5843,7 @@ PECTIN_APP_FALLBACK("blit command encoder")
                                                         rows, why, sizeof(why));
                     if (done) rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, rowBytes, rows, dm, dPitch);
                     rv_blit_tex_wrote(dst, dHost, done);
+                    if (done) (void)rv_blit_decode(_cb, dst, dl, di, do_, sz.width, sz.height, why, sizeof(why));
                     if (done && dl == 0) dst->_srcKind |= 2;
                     [dm release];
                 }
@@ -6198,6 +6260,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
     for (int i = 0; i < 16; ++i) {
         PectinV3DTexture *t = texs[i];
         if (!t) continue;
+        if (t->_rvDecoded) t = t->_rvDecoded;
         struct mfcs_texture *mt = &b->textures[i];
         if (t->_parentBuf) {
             uint32_t bh = 0, bva = 0;
@@ -6241,8 +6304,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
                 mt->level_pitch[l] = (uint32_t)t->_rvLvlPitch[l];
             }
         }
-        if (mt->pixel_format == 260 && rv_tex_root(t)->_pixelFormat == 260)
-            mfcs_bind_depth_plane(mt);
+        rv_bind_zs_plane(mt, t);
     }
     if (mfcs_pipeline_reads_addresses((struct mfcs_pipeline *)_pso->_mfcs)) {
         for (uint32_t i = 0; i < _used.n; ++i) rv_mirror_note(&mir, _used.b[i]);
@@ -6547,14 +6609,20 @@ fail:
 #include "mfcs_mip3d_air.h"
 #include "mfcs_fill_buffer_air.h"
 #include "mfcs_copy_bytes_air.h"
+#include "mfcs_decode_bc_air.h"
+#include "mfcs_resolve_air.h"
 /* The plug-in's built-in kernels (graphics/compiler/mfcs_*.metal, AIR built in): translated once
  * by mfcs and run through the compute encoder like an application kernel. */
-enum { RV_BUILTIN_MIP = 0, RV_BUILTIN_FILL = 1, RV_BUILTIN_COPY = 2, RV_BUILTIN_MIP3D = 3, RV_BUILTIN_COUNT };
+enum { RV_BUILTIN_MIP = 0, RV_BUILTIN_FILL = 1, RV_BUILTIN_COPY = 2, RV_BUILTIN_MIP3D = 3, RV_BUILTIN_DECODE_BC = 4,
+       RV_BUILTIN_RESOLVE = 5,
+       RV_BUILTIN_COUNT };
 static const struct { const unsigned char *air; size_t size; const char *name; } kRvBuiltin[RV_BUILTIN_COUNT] = {
     { kMfcsMipAir, sizeof(kMfcsMipAir), MFCS_MIP_KERNEL },
     { kMfcsFillAir, sizeof(kMfcsFillAir), MFCS_FILL_KERNEL },
     { kMfcsCopyAir, sizeof(kMfcsCopyAir), MFCS_COPY_KERNEL },
     { kMfcsMip3DAir, sizeof(kMfcsMip3DAir), MFCS_MIP3D_KERNEL },
+    { kMfcsDecodeAir, sizeof(kMfcsDecodeAir), MFCS_DECODE_KERNEL },
+    { kMfcsResolveAir, sizeof(kMfcsResolveAir), MFCS_RESOLVE_KERNEL },
 };
 static pectin_unfair_lock gRvBuiltinLock = PECTIN_UNFAIR_LOCK_INIT;
 static PectinV3DComputePipelineState *gRvBuiltinPso[RV_BUILTIN_COUNT];
@@ -6633,7 +6701,9 @@ static int rv_tex_region_why(PectinV3DTexture *t, NSUInteger slice, NSUInteger l
     } else if (pectin_compressed(t->_pixelFormat) &&
                (!pectin_block_range(o.x, sz.width, w, pectin_block(t->_pixelFormat).width) ||
                 !pectin_block_range(o.y, sz.height, h, pectin_block(t->_pixelFormat).height))) {
-        snprintf(why, whyLen, "%s region must cover whole compressed blocks or end at the mip edge", side);
+        snprintf(why, whyLen, "%s region (%lu,%lu)+%lux%lu must cover whole compressed blocks or end at the edge of level %lu "
+                 "(%lux%lu)", side, (unsigned long)o.x, (unsigned long)o.y, (unsigned long)sz.width, (unsigned long)sz.height,
+                 (unsigned long)level, (unsigned long)w, (unsigned long)h);
     } else if (o.x > w || sz.width > w - o.x || o.y > h || sz.height > h - o.y) {
         snprintf(why, whyLen, "%s region (%lu,%lu)+%lux%lu is outside level %lu (%lux%lu)", side, (unsigned long)o.x,
                  (unsigned long)o.y, (unsigned long)sz.width, (unsigned long)sz.height, (unsigned long)level,
@@ -6661,7 +6731,8 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
         return nil;
     }
     const PectinBlock block = pectin_block(t->_pixelFormat);
-    const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) + (y / block.height) * lp + (x / block.width) * pectin_bpp(t->_pixelFormat);
+    const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) +
+                          (y / lh * pectin_blocks(lh, block.height) + y % lh / block.height) * lp + (x / block.width) * pectin_bpp(t->_pixelFormat);
     const NSUInteger extent = (rows - 1) * lp + rowBytes;
     if (rv_tex_s8_uif(t)) {
         *host = 1;
@@ -6773,6 +6844,40 @@ static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, 
     [ce setBuffer:nil offset:0 atIndex:1];
     [ce release];
     return ok;
+}
+
+/* The texels of the blocks that a copy wrote to 't': see _rvDecoded. */
+static BOOL rv_blit_decode(PectinV3DCommandBuffer *cb, PectinV3DTexture *t, NSUInteger level, NSUInteger img, MTLOrigin o,
+                           NSUInteger w, NSUInteger h, char *why, size_t whyLen) {
+    PectinV3DTexture *texels = t->_rvDecoded;
+    if (!texels) return YES;
+    const NSUInteger y = img * rv_lvl_h(t, level) + o.y, bpp = pectin_bpp(texels->_pixelFormat);
+    NSUInteger sOff = 0, sPitch = 0, dOff = 0, dPitch = 0;
+    int sHost = 0, dHost = 0;
+    PectinV3DComputePipelineState *pso = rv_builtin_pipeline(RV_BUILTIN_DECODE_BC, t->_device, why, whyLen);
+    PectinV3DBuffer *sm = pso ? rv_tex_mem(t, level, o.x, y, pectin_blocks(w, 4) * 16u, pectin_blocks(h, 4), NO, &sOff,
+                                           &sPitch, &sHost, why, whyLen) : nil;
+    PectinV3DBuffer *dm = sm ? rv_tex_mem(texels, level, o.x, y, w * bpp, h, YES, &dOff, &dPitch, &dHost, why, whyLen) : nil;
+    BOOL done = NO;
+    if (dm) {
+        const uint32_t kind = t->_pixelFormat == 151 ? 1u : t->_pixelFormat == 150 ? 2u : 0u;
+        const uint32_t prm[8] = { 0, 0, (uint32_t)(dPitch >> 2), (uint32_t)(sPitch >> 2), (uint32_t)w, (uint32_t)h, kind, 0 };
+        const int hadErr = cb->_rvErr[0] != 0;
+        PectinV3DComputeCommandEncoder *ce = [[PectinV3DComputeCommandEncoder alloc] init];
+        ce->_cb = cb;
+        [ce setComputePipelineState:pso];
+        [ce setBuffer:dm offset:dOff atIndex:0];
+        [ce setBuffer:sm offset:sOff atIndex:1];
+        [ce setBytes:prm length:sizeof(prm) atIndex:2];
+        [ce dispatchThreads:(MTLSize){ pectin_blocks(w, 4), pectin_blocks(h, 4), 1 }
+            threadsPerThreadgroup:(MTLSize){ 16, 1, 1 }];
+        [ce release];
+        done = hadErr || !cb->_rvErr[0];
+        rv_blit_tex_wrote(texels, dHost, done);
+    }
+    [sm release];
+    [dm release];
+    return done;
 }
 
 @implementation PectinV3DBlitCommandEncoder (PectinBuiltinKernels)
@@ -8698,7 +8803,6 @@ static int gPectinPresentSeq = 0;
     id *_keep;
     NSUInteger _nkeep, _capKeep;
     uint32_t _rtW, _rtH;
-    NSUInteger _fillMode;
     PectinV3DBuffer *_visBuf;   /* visibilityResultBuffer (kept by rvKeep:) */
     uint32_t _draws;
     BOOL _failed, _ended;
@@ -8709,6 +8813,9 @@ static int gPectinPresentSeq = 0;
     PectinV3DTexture *_colorTexs[MFRP_MAX_RTS];
     PectinV3DTexture *_zsTexs[2];
     PectinV3DTexture *_resolveTexs[MFRP_MAX_RTS];   /* 4x: the resolve textures (kept by rvKeep:) */
+    /* the attachments whose format the tile buffer cannot average: kernel pectin_resolve does it after the pass */
+    uint8_t _shaderResolvable, _shaderResolve;
+    NSUInteger _resolveLvl[MFRP_MAX_RTS], _resolveImg[MFRP_MAX_RTS];
     /* tile render pipelines: the pass (continued after -dispatchThreadsPerTile:), its colour
      * attachments' mipmap levels, tile size (0: 32), bound tile pipeline (kept by rvKeep:) and
      * the tile function's bindings */
@@ -8726,6 +8833,7 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
     memset(mt, 0, sizeof(*mt));
     if (!obj || !pectin_is_cls(obj, "PectinV3DTexture")) return;
     PectinV3DTexture *t = (PectinV3DTexture *)obj;
+    if (t->_rvDecoded) t = t->_rvDecoded;
     if (t->_parentBuf) {
         uint32_t bh = 0, bva = 0;
         if (rv_buf_gpu(t->_parentBuf, &bh, &bva)) rv_mirror_note(mir, t->_parentBuf);
@@ -8771,8 +8879,7 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
 /* Attachment setup needs the full image pitch for locating stencil. */
 static void rv_app_shader_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mir) {
     rv_app_tex(mt, obj, mir);
-    if (mt->pixel_format == 260 && rv_tex_root(obj)->_pixelFormat == 260)
-        mfcs_bind_depth_plane(mt);
+    if (mt->handle) rv_bind_zs_plane(mt, (PectinV3DTexture *)obj);
 }
 
 /* Only an owned 2D allocation has a complete write history. Both Metal
@@ -8960,6 +9067,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     _cb = cb;
     _device = dev;
     _st.depth_compare = 7;
+    _st.flip_point_coord = rv_msg_u(desc, @selector(pointCoordYFlipEnabled), 0) ? 1 : 0;   /* OpenGL */
     for (int f = 0; f < 2; ++f) {
         struct mfrp_stencil_face *sf = f ? &_st.stencil_back : &_st.stencil_front;
         sf->compare = 7; sf->read_mask = 0xff; sf->write_mask = 0xff;
@@ -8986,6 +9094,16 @@ PECTIN_APP_FALLBACK("render command encoder")
             id rt = rv_msg_o(a, @selector(resolveTexture));
             [self rvKeep:rt];
             _resolveTexs[i] = (PectinV3DTexture *)rt;
+            if (!mfrp_format_resolves(pd.color[i].pixel_format)) {
+                _shaderResolvable |= 1u << i;
+                _shaderResolve |= pd.color[i].resolve << i;
+                _resolveLvl[i] = rv_msg_u(a, @selector(resolveLevel), 0);
+                _resolveImg[i] = rv_msg_u(a, @selector(resolveSlice), 0);
+                if (_shaderResolve && (layers > 1 || rv_msg_u(a, @selector(resolveDepthPlane), 0)))
+                    bad = "a layered or 3D resolve of this pixel format is not supported";
+                pd.color[i].resolve_handle = pd.color[i].resolve = 0;
+                pd.color[i].store = 1;
+            }
         }
         if (pd.color[i].pixel_format) {
             if (!w || pd.color[i].width < w) w = pd.color[i].width;
@@ -9029,9 +9147,14 @@ PECTIN_APP_FALLBACK("render command encoder")
      * 4x positions are fixed), counter sample buffers (the device has no counter sets) */
     if (!bad && rv_msg_o(desc, @selector(rasterizationRateMap)))
         bad = "rasterizationRateMap: variable rasterization rate is not supported on V3D";
-    if (!bad && [desc respondsToSelector:@selector(getSamplePositions:count:)] &&
-        ((NSUInteger (*)(id, SEL, void *, NSUInteger))objc_msgSend)(desc, @selector(getSamplePositions:count:), NULL, 0))
-        bad = "setSamplePositions:count: custom sample positions are not supported on V3D (programmable sample positions: NO)";
+    if (!bad && [desc respondsToSelector:@selector(getSamplePositions:count:)]) {
+        NSUInteger (*get)(id, SEL, void *, NSUInteger) = (NSUInteger (*)(id, SEL, void *, NSUInteger))objc_msgSend;
+        static const float fixed[4][2] = { { .375f, .125f }, { .875f, .375f }, { .125f, .625f }, { .625f, .875f } };
+        float asked[4][2];
+        const NSUInteger n = get(desc, @selector(getSamplePositions:count:), NULL, 0);
+        if (n && (n != 4 || get(desc, @selector(getSamplePositions:count:), asked, 4) != 4 || memcmp(asked, fixed, sizeof(fixed))))
+            bad = "setSamplePositions:count: custom sample positions are not supported on V3D (programmable sample positions: NO)";
+    }
     {
         id sba = bad ? nil : rv_msg_o(desc, @selector(sampleBufferAttachments));
         for (NSUInteger i = 0; sba && i < 4 && !bad; ++i) {
@@ -9073,16 +9196,17 @@ PECTIN_APP_FALLBACK("render command encoder")
 }
 /* Each parallel sub-encoder starts with fresh draw state but shares the attachments. */
 - (void)rvResetDrawState {
+    const uint8_t flip = _st.flip_point_coord;
     memset(&_st, 0, sizeof(_st));
     _st.used = _used.gpu;
     _st.used_count = _used.n;
     _st.depth_compare = 7;
+    _st.flip_point_coord = flip;
     for (int f = 0; f < 2; ++f) {
         struct mfrp_stencil_face *sf = f ? &_st.stencil_back : &_st.stencil_front;
         sf->compare = 7; sf->read_mask = 0xff; sf->write_mask = 0xff;
     }
     _st.viewport[2] = _rtW; _st.viewport[3] = _rtH; _st.viewport[5] = 1.0;
-    _fillMode = 0;
     _tilePso = nil;   /* (kept by rvKeep:) */
     if (_tileCE) { [_tileCE release]; _tileCE = nil; }
 }
@@ -9149,7 +9273,16 @@ PECTIN_APP_FALLBACK("render command encoder")
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)c { if (r && c) [self setScissorRect:r[0]]; }
 - (void)setCullMode:(NSUInteger)mode { _st.cull_mode = (uint8_t)mode; }
 - (void)setFrontFacingWinding:(NSUInteger)w { _st.winding = (uint8_t)w; }
-- (void)setTriangleFillMode:(NSUInteger)m { _fillMode = m; }
+- (void)setTriangleFillMode:(NSUInteger)m { _st.fill_mode = (uint8_t)m; }
+/* OpenGL's settings (AppleMetalOpenGLRenderer) */
+- (void)setLineWidth:(float)w { _st.line_width = w; }
+- (void)setPointSize:(float)s { _st.point_size = s; }
+- (void)setProvokingVertexMode:(NSUInteger)m { _st.provoking_last = m == 1; }
+- (void)setPrimitiveRestartEnabled:(BOOL)on index:(NSUInteger)index {
+    /* V3D restarts at the largest index of the type only */
+    if (on && index != 0xffff && index != 0xffffffff) [self rvFail:"setPrimitiveRestartEnabled:index: an index other than the largest"];
+    _st.restart = on ? 2 : 1;
+}
 - (void)setDepthClipMode:(NSUInteger)m { _st.depth_clamp = m == 1 ? 1 : 0; }
 - (void)setDepthBias:(float)db slopeScale:(float)ss clamp:(float)cl {
     _st.depth_bias = db; _st.depth_slope = ss; _st.depth_bias_clamp = cl;
@@ -9438,7 +9571,6 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     if (_failed || _ended) return;
     if (!_pass) { [self rvFail:"draw in a render pass that could not be set up"]; return; }
     if (!_st.pipeline) { [self rvFail:"draw without an application render pipeline"]; return; }
-    if (_fillMode != 0) { [self rvFail:"MTLTriangleFillModeLines is not supported"]; return; }
     _st.fs_config_size = 0;
     if (_fragmentConfig) {
         const struct mfcs_buffer *mb = &_st.fs.buffers[0];
@@ -9550,6 +9682,11 @@ static const void *rv_indirect_args(PectinV3DAppRenderEncoder *e, id b, NSUInteg
     }
     a->store = (sa == 1 || sa == 3 || sa == 4) ? 1 : 0;
     a->resolve = (sa == 2 || sa == 3) ? 1 : 0;
+    if (_shaderResolvable & (1u << i)) {
+        _shaderResolve = (_shaderResolve & ~(1u << i)) | (a->resolve << i);
+        a->store |= a->resolve;
+        a->resolve = 0;
+    }
     char err[200];
     if (_pass && !mfrp_pass_set_color_store(_pass, (unsigned)i, a->store, a->resolve, err, sizeof(err))) {
         char m[260];
@@ -9623,6 +9760,28 @@ RV_TILE_SETTERS
         [self rvFail:m];
     }
 }
+- (void)rvShaderResolve:(unsigned)i {
+    char why[300];
+    PectinV3DTexture *d = _resolveTexs[i];
+    PectinV3DComputePipelineState *pso = rv_builtin_pipeline(RV_BUILTIN_RESOLVE, _device, why, sizeof(why));
+    PectinV3DTexture *view = pso ? [d rvViewWithPixelFormat:d->_pixelFormat textureType:2 levels:(NSRange){ _resolveLvl[i], 1 }
+                                                     slices:(NSRange){ _resolveImg[i], 1 } swizzle:0x05040302u] : nil;
+    if (!view) {
+        char m[400];
+        snprintf(m, sizeof(m), "multisample resolve: %s", pso ? "the resolve texture has no view" : why);
+        [self rvFail:m];
+        return;
+    }
+    PectinV3DComputeCommandEncoder *ce = [[PectinV3DComputeCommandEncoder alloc] init];
+    ce->_cb = _cb;
+    [ce setComputePipelineState:pso];
+    [ce setTexture:_colorTexs[i] atIndex:0];
+    [ce setTexture:view atIndex:1];
+    [ce dispatchThreads:(MTLSize){ _colorTexs[i]->_width, _colorTexs[i]->_height, 1 } threadsPerThreadgroup:(MTLSize){ 8, 8, 1 }];
+    [ce endEncoding];
+    [ce release];
+    [view release];
+}
 /* run the pass recorded so far (NO: it failed, with the reason recorded) */
 - (BOOL)rvRunPass {
     struct mfrp_pass *p = _pass;
@@ -9641,7 +9800,7 @@ RV_TILE_SETTERS
     PectinV3DTexture *root = rv_tex_root(_colorTexs[0]);
     BOOL surface = NO;   // its readers are told below, so the GPU must be done
     for (unsigned i = 1; i < MFRP_MAX_RTS; ++i) surface |= rv_tex_surface(_colorTexs[i]) != NULL;
-    if (!_mir.n && !surface && !_visBuf && _cb && root && !root->_parentBuf && !root->_iosurface &&
+    if (!_mir.n && !surface && !_visBuf && !mfrp_pass_writes_memory(p) && _cb && root && !root->_parentBuf && !root->_iosurface &&
         !_resolveTexs[0] && _pd.color[0].store)
         mfrp_enqueue(p, &_cb->_renderTicket);
     uint64_t stored;
@@ -9686,7 +9845,9 @@ RV_TILE_SETTERS
     if (_cb->_gpuStart == 0.0) _cb->_gpuStart = t0;
     _cb->_gpuEnd = t1;
     _cb->_gpuDurationSec += us ? (double)us * 1e-6 : t1 - t0;
-    return YES;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; ++i)
+        if (_shaderResolve & (1u << i)) [self rvShaderResolve:i];
+    return !_failed;
 }
 @end
 
@@ -12318,7 +12479,8 @@ PECTIN_RESOLVE_FALLBACK
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return NO; }
-- (BOOL)isBCTextureCompressionSupported { return NO; }
+- (BOOL)isBCTextureCompressionSupported { return YES; }
+- (BOOL)supportsBCTextureCompression { return YES; }
 - (NSUInteger)location { return 0; }
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)maxTransferRate { return 0; }
@@ -12329,7 +12491,7 @@ PECTIN_RESOLVE_FALLBACK
 - (BOOL)supportsCounterSampling:(NSUInteger)pt { (void)pt; return NO; }
 /* the V3D TMU cannot filter 32-bit float (Mesa v3dvx_formats.c); no multisample textures (C11) */
 - (BOOL)supports32BitFloatFiltering { return NO; }
-- (BOOL)supports32BitMSAA { return NO; }
+- (BOOL)supports32BitMSAA { return YES; }
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
 - (BOOL)supportsFunctionPointersFromRender { return NO; }
@@ -12383,22 +12545,39 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)maxComputeTextures { return 16; }
 - (NSUInteger)maxComputeSamplers { return 16; }
 - (NSUInteger)maxComputeThreadgroupMemory { return MFCS_MAX_THREADGROUP_MEMORY; }
+/* whether 'address' is in a library, and there in a function whose name contains 'function' (NULL: any) */
+static BOOL rv_called_by(const void *address, const char *library, const char *function) {
+    PectinDlInfo info;
+    if (!dladdr(address, &info) || !info.dli_fname) return NO;
+    const char *name = info.dli_fname;
+    for (const char *c = name; *c; ++c) if (*c == '/') name = c + 1;
+    if (strcmp(name, library)) return NO;
+    if (!function) return YES;
+    const size_t n = strlen(function);
+    for (const char *c = info.dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return YES;
+    return NO;
+}
 - (BOOL)supportsFamily:(NSInteger)family {
-    /* Mac1/Mac2 imply BC texture compression (none here: isBCTextureCompressionSupported NO),
-     * Common2 and Common3 more than this device has (indirect
+    /* Mac1/Mac2, Common2 and Common3 imply more than this device has (indirect
      * command buffers): applications get Common1 only. Indirect draws and
      * dispatches themselves work (read at execution time).
-     * WebKit starts WebGL only on Mac2. It asks about BC textures separately.
+     * WebKit starts WebGL only on Mac2.
      * Unlike Apple: WebGL then offers textures of 16384 texels, and creating one larger than
      * RV_MAX_TEX_DIM_2D fails with a WebGL error. */
     if (family == 2002) {
         const char *prog = getprogname();
         return prog && !strcmp(prog, "com.apple.WebKit.GPU");
     }
+    /* AppleMetalOpenGLRenderer takes the limits of one of Apple's GPUs from this.
+     * Unlike Apple: only that caller gets the answer, as the device has not all of Apple7's features. */
+    if (family == 1007) return rv_called_by(__builtin_return_address(0), "AppleMetalOpenGLRenderer", NULL);
+    /* Metal's table of pixel formats has the 16-bit and compressed ones only for these families. */
+    if (family == 1001 || family == 1002)
+        return rv_called_by(__builtin_return_address(0), "Metal", "MTLPixelFormatGetInfo");
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
- * device lacks (BC or PVRTC texture compression) */
+ * device lacks (PVRTC texture compression, indirect command buffers) */
 - (BOOL)supportsFeatureSet:(NSUInteger)fs { (void)fs; return NO; }
 /* V3D's tile buffer holds 1 or 4 samples per pixel (TILE_RENDERING_MODE_CFG multisample_mode_4x);
  * 4x textures, render passes, resolves, sample masks, per-sample shading and texture2d_ms reads */
@@ -12479,7 +12658,7 @@ static BOOL rv_pf_known(NSUInteger pf, BOOL iosurface) {
         case 40: case 41: case 42: case 43: case 240: case 241: case 501: case 562:  /* 16-bit */
         case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65:
         case 70: case 71: case 72: case 73: case 74: case 75: case 80: case 81:
-        case 90: case 91: case 92: case 93: case 94: case 554: case 555:             /* 32-bit */
+        case 84: case 90: case 91: case 92: case 93: case 94: case 554: case 555:             /* 32-bit */
         case 250: case 252: case 253: case 255: case 260:                            /* depth / stencil */
         case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115:
         case 552: case 553: case 123: case 124: case 125:                            /* 64/128-bit */
@@ -12507,10 +12686,7 @@ static const char *rv_tex_desc_refusal(id desc, BOOL iosurface, char *buf, size_
     else if (tt != 4u && sc > 1u)
         snprintf(buf, n, "sample count %lu for a type %lu texture", (unsigned long)sc, (unsigned long)tt);
     else if (tt == 4u && lv > 1u) snprintf(buf, n, "a 4x texture with %lu mipmap levels", (unsigned long)lv);
-    else if (tt == 4u && (pf == 55u || pf == 105u || pf == 125u))
-        snprintf(buf, n, "4x pixel format %lu: 32-bit float formats are not multisampled here (supports32BitMSAA, V3D's "
-                 "tile buffer cannot resolve them)", (unsigned long)pf);
-    else if (pectin_compressed(pf) && kind != RV_TEX_2D)
+    else if (pectin_compressed(pf) && pf >= 186 && kind != RV_TEX_2D)
         snprintf(buf, n, "ASTC sampling requires a 2D texture");
     else if (kind < 0) snprintf(buf, n, "texture type %lu is not supported", (unsigned long)tt);
     else if (iosurface && kind != RV_TEX_2D) snprintf(buf, n, "texture type %lu over an IOSurface (2D only)", (unsigned long)tt);
@@ -12625,6 +12801,15 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
     }
     tex->_rvLevels = levels > 1 ? levels : 1;
     tex->_allocationBytes = total;
+    if (desc && pectin_decoded_format(pf)) {
+        id plain = [desc copy];
+        [plain setPixelFormat:pectin_decoded_format(pf)];
+        id texels = [self newTextureWithDescriptor:plain];
+        [plain release];
+        if (!texels) { [tex release]; return nil; }
+        tex->_rvDecoded = [rv_tex_root(texels) retain];
+        [texels release];
+    }
     bytes = total; /* _bytesLen describes a single level-zero image */
     /* MTLTextureUsageRenderTarget: GPU memory at any size, or every pass on it waits for the CPU */
     const BOOL target = (rv_msg_u(desc, @selector(usage), 0) & 4u) != 0;
@@ -12863,6 +13048,15 @@ static void rv_rp_desc_state(struct mfrp_pipeline_desc *d, id desc) {
     d->sample_count = (uint32_t)rv_msg_u(desc, @selector(rasterSampleCount), 1);
     d->alpha_to_coverage = rv_msg_u(desc, @selector(isAlphaToCoverageEnabled), 0) ? 1 : 0;
     d->alpha_to_one = rv_msg_u(desc, @selector(isAlphaToOneEnabled), 0) ? 1 : 0;
+    if (rv_msg_u(desc, @selector(openGLModeEnabled), 0)) {
+        d->opengl = 1;
+        if (rv_msg_u(desc, @selector(isLogicOperationEnabled), 0))
+            d->logic_op = (uint8_t)(1 + (rv_msg_u(desc, @selector(logicOperation), 2) & 15));
+        d->has_sample_mask = 1;
+        d->sample_mask = (uint8_t)(rv_msg_u(desc, @selector(sampleMask), 15) & 15);
+        d->sample_coverage = [desc sampleCoverage];
+        if (rv_msg_u(desc, @selector(sampleCoverageInvert), 0)) d->sample_coverage = 1.0f - d->sample_coverage;
+    }
     d->depth_format = (uint32_t)rv_msg_u(desc, @selector(depthAttachmentPixelFormat), 0);
     d->stencil_format = (uint32_t)rv_msg_u(desc, @selector(stencilAttachmentPixelFormat), 0);
     d->topology_class = (uint8_t)rv_msg_u(desc, @selector(inputPrimitiveTopology), 0);
@@ -12970,8 +13164,8 @@ static id rv_new_air_render_pipeline(PectinV3DDevice *dev, id desc, NSError **er
     NSString *vn = vf ? rv_msg_o(vf, @selector(name)) : nil, *fn = ff ? rv_msg_o(ff, @selector(name)) : nil;
     d.vs_name = vn ? [vn UTF8String] : "-";
     d.fs_name = fn ? [fn UTF8String] : "-";
-    id vbc = vf ? rv_msg_o(vf, @selector(bitcodeData)) : nil;
-    id fbc = ff ? rv_msg_o(ff, @selector(bitcodeData)) : nil;
+    id vbc = vf ? rv_function_air(vf) : nil;
+    id fbc = ff ? rv_function_air(ff) : nil;
     d.vs_bitcode = vbc ? [vbc bytes] : NULL;
     d.vs_size = vbc ? [vbc length] : 0;
     d.fs_bitcode = fbc ? [fbc bytes] : NULL;
@@ -13818,6 +14012,8 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                       (unsigned)dst->_pixelFormat, e->_airDraws);
     return YES;
 }
+/* a compute pipeline of Apple's OpenCL (AppleMetalOpenGLRenderer) */
+static BOOL rv_opencl(id desc) { return rv_msg_u(desc, @selector(openCLModeEnabled), 0) != 0; }
 /* 'desc' (nil from -newComputePipelineStateWithFunction:): its linkedFunctions are linked in,
  * its label and maxTotalThreadsPerThreadgroup kept */
 static id rv_new_air_compute_pipeline(PectinV3DDevice *dev, id fn, id desc, NSError **err) {
@@ -13841,7 +14037,9 @@ static id rv_new_air_compute_pipeline(PectinV3DDevice *dev, id fn, id desc, NSEr
         snprintf(msg, sizeof(msg), "compute pipeline %s: V3D compute back end unavailable", name);
     } else {
         char emsg[320];
-        struct mfcs_pipeline *mp = mfcs_pipeline_create_linked(bytes, len, name, NULL, linked, nlinked, emsg, sizeof(emsg));
+        struct mfcs_pipeline *mp = rv_opencl(desc)
+            ? mfcs_pipeline_create_opencl(bytes, len, name, emsg, sizeof(emsg))
+            : mfcs_pipeline_create_linked(bytes, len, name, NULL, linked, nlinked, emsg, sizeof(emsg));
         if (mp && mfcs_pipeline_tile_rt_mask(mp)) {
             mfcs_pipeline_destroy(mp);
             mp = NULL;
@@ -14260,7 +14458,7 @@ static void pectin_warn_stub_library(void) {
 }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
     id pso = [self newComputePipelineStateWithFunction:fn error:err];
-    if (refl) *refl = pso ? reflect_compute_pipeline(fn, opts) : nil;
+    if (refl) *refl = pso ? reflect_compute_pipeline(fn, opts, NO) : nil;
     return pso;
 }
 /* A buffer over an IOSurface's memory (shared with every process that has the surface): the
@@ -14552,7 +14750,7 @@ static const char *rv_cs_desc_refusal(id desc) {
 }
 - (id)newComputePipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
     id pso = rv_archive_miss(desc, opts, err) ? nil : [self rvNewCSWithDescriptor:desc error:err];
-    if (refl) *refl = pso ? reflect_compute_pipeline(pectin_cs_desc_fn(desc), opts) : nil;
+    if (refl) *refl = pso ? reflect_compute_pipeline(pectin_cs_desc_fn(desc), opts, rv_opencl(desc)) : nil;
     return pso;
 }
 - (void)newComputePipelineStateWithDescriptor:(id)desc completionHandler:(void (^)(id, NSError *))handler {
@@ -14605,7 +14803,7 @@ static rv_function_encoder_fn rv_function_encoder;
 static id rv_new_function_encoder(id fn, SEL cmd, NSUInteger index, id *reflection, id archives) {
     if ([[fn device] isKindOfClass:[PectinV3DDevice class]]) {
         id list = [objc_getClass("NSMutableArray") array];
-        reflect_function(fn, nil, list);
+        reflect_function(fn, nil, list, 0);
         for (NSUInteger i = 0; i < [list count]; ++i) {
             id binding = [list objectAtIndexedSubscript:i];
             if ([binding type] || [binding index] != index || ![binding bufferStructType]) continue;
@@ -14615,13 +14813,20 @@ static id rv_new_function_encoder(id fn, SEL cmd, NSUInteger index, id *reflecti
     }
     return rv_function_encoder(fn, cmd, index, reflection, archives);
 }
+/* -[MTLFunction reflectionWithOptions:], for the same reason */
+typedef id (*rv_function_reflection_fn)(id, SEL, NSUInteger);
+static rv_function_reflection_fn rv_function_reflection;
+static id rv_reflect_function(id fn, SEL cmd, NSUInteger options) {
+    id reflection = (options & RV_STITCHING_REFLECTION) || ![[fn device] isKindOfClass:[PectinV3DDevice class]]
+        ? nil : reflect_arguments(fn);
+    return reflection ? reflection : rv_function_reflection(fn, cmd, options);
+}
 + (void)initialize {
     if (self != [PectinV3DDevice class]) return;
     void *m = class_getInstanceMethod(objc_getClass("_MTLFunction"), @selector(newArgumentEncoderWithBufferIndex:reflection:binaryArchives:));
     if (m) rv_function_encoder = (rv_function_encoder_fn)method_setImplementation(m, (void *)rv_new_function_encoder);
+    m = class_getInstanceMethod(objc_getClass("_MTLFunction"), @selector(reflectionWithOptions:));
+    if (m) rv_function_reflection = (rv_function_reflection_fn)method_setImplementation(m, (void *)rv_reflect_function);
 }
-- (id)newFunctionWithGLIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
-- (id)newFunctionWithGLCoreIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
-- (id)newFunctionWithGLESIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
 - (id)newFunctionWithIR:(void *)ir { (void)ir; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
 @end

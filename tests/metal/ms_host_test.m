@@ -35,7 +35,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   id<MTLDevice> apple = MTLCreateSystemDefaultDevice();
   CHECK([dev supportsTextureSampleCount:1] && [dev supportsTextureSampleCount:4] && ![dev supportsTextureSampleCount:2] &&
         ![dev supportsTextureSampleCount:8], "sample counts 1 and 4");
-  CHECK(![dev supports32BitMSAA] && ![dev areProgrammableSamplePositionsSupported], "no 32-bit float MSAA, fixed sample positions");
+  CHECK([dev supports32BitMSAA] && ![dev areProgrammableSamplePositionsSupported], "32-bit float MSAA, fixed sample positions");
   MTLSamplePosition mine[4], his[4];
   memset(mine, 0, sizeof(mine)); memset(his, 0, sizeof(his));
   [dev getDefaultSamplePositions:mine count:4];
@@ -55,7 +55,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   CHECK(msd32 && msd32.sampleCount == 4, "4x Depth32Float made");
   CHECK(![dev newTextureWithDescriptor:msd(MTLPixelFormatBGRA8Unorm, 8, 8, 2)], "2 samples refused");
   CHECK(![dev newTextureWithDescriptor:msd(MTLPixelFormatBGRA8Unorm, 8, 8, 8)], "8 samples refused");
-  CHECK(![dev newTextureWithDescriptor:msd(MTLPixelFormatRGBA32Float, 8, 8, 4)], "4x RGBA32Float refused (supports32BitMSAA NO)");
+  CHECK([[dev newTextureWithDescriptor:msd(MTLPixelFormatRGBA32Float, 8, 8, 4)] sampleCount] == 4, "4x RGBA32Float made");
   MTLTextureDescriptor *d = msd(MTLPixelFormatBGRA8Unorm, 8, 8, 4);
   d.textureType = MTLTextureType2DMultisampleArray; d.arrayLength = 2;
   CHECK(![dev newTextureWithDescriptor:d], "a multisample array refused");

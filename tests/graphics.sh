@@ -7,7 +7,7 @@ tests="$root/build/tests/graphics"
 mkdir -p "$tests/out/test"
 cd "$tests"
 python3 -B "$root/tests/graphics/test_shaders.py"
-for name in packets geometry texture_access transfer integral display damage draw pixels blend fragment_inputs image_inputs blit layers resources raster arguments desktop heap_cache diagnostics; do
+for name in packets geometry texture_access transfer integral display damage draw pixels blend fragment_inputs image_inputs blit layers resources raster arguments desktop heap_cache diagnostics bc67; do
     xcrun clang -std=c11 -O2 -Wall -Werror -fsanitize=undefined,address \
         -I"$out/generated" -I"$root/graphics/metal" -I"$root/graphics/metal/freestanding" \
         -I"$out/../mesa/src" -I"$out/mesa-build/src/broadcom/cle" "$root/tests/graphics/test_$name.c" -o "$name"
@@ -50,7 +50,7 @@ xcrun clang $CFLAGS -I"$llvm_inc" -Wl,-dead_strip "$root/tests/graphics/test_uno
 # Assemble synthetic AIR modules with the same LLVM used by the driver.
 read -ra llvm_libs < "$out/llvm-static.libs"
 rm -rf config-cache prepared-cache
-for name in clip config bits grid partial_groups argument_buffer targets address_space read; do
+for name in clip config bits grid partial_groups argument_buffer targets address_space read opencl; do
     "$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/$name.ll" -o "$name.bc"
     # This host-only executable links the local LLVM archives.
     xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip "$root/tests/graphics/test_$name.c" -o "$name" \

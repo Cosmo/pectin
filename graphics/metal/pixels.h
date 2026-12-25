@@ -10,12 +10,14 @@ typedef struct {
     uint8_t width, height;
 } PectinBlock;
 
-// MTLPixelFormatASTC_4x4_sRGB (186) to 12x12_sRGB and ASTC_4x4_LDR (204) to 12x12_LDR.
+// MTLPixelFormatBC1_RGBA (130) to BC7_RGBAUnorm_sRGB (153), ASTC_4x4_sRGB (186) to 12x12_sRGB and ASTC_4x4_LDR (204) to 12x12_LDR.
 static inline PectinBlock pectin_block(size_t format) {
     static const PectinBlock astc[15] = {
         {4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {1, 1}, {8, 5}, {8, 6},
         {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12},
     };
+    if ((format >= 130 && format <= 135) || (format >= 140 && format <= 143) || (format >= 150 && format <= 153))
+        return astc[0]; // BC1 to BC7
     if (format >= 186 && format <= 200) return astc[format - 186];
     if (format >= 204 && format <= 218) return astc[format - 204];
     return (PectinBlock){1, 1};
@@ -33,6 +35,11 @@ static inline size_t pectin_blocks(size_t extent, size_t side) {
     return extent / side + (extent % side != 0);
 }
 
+// BC6H and BC7: the format of their texels (RGBA16Float, RGBA8Unorm, RGBA8Unorm_sRGB); else 0
+static inline size_t pectin_decoded_format(size_t format) {
+    return format == 150 || format == 151 ? 115 : format == 152 ? 70 : format == 153 ? 71 : 0;
+}
+
 // CPU row access for the Metal plug-in. The format is the numeric
 // MTLPixelFormat. The YCbCr widths describe plane zero only.
 static inline size_t pectin_bpp(size_t format) {
@@ -43,6 +50,7 @@ static inline size_t pectin_bpp(size_t format) {
         format == 240 || format == 241 || format == 250 || format == 501 || format == 505 || format == 562) return 2;
     if ((format >= 103 && format <= 105) || format == 110 || (format >= 112 && format <= 115) ||
         format == 260 || format == 552 || format == 553) return 8;
+    if (format == 130 || format == 131 || format == 140 || format == 141) return 8; // BC1 and BC4 blocks
     if (pectin_compressed(format)) return 16; // bytes per compressed block
     if (format >= 123 && format <= 125) return 16;
     return 4;

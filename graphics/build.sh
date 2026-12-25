@@ -36,6 +36,8 @@ LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
   LLVM_INC="$("$LLVM_CONFIG" --includedir)"
   [[ "$ARCH" == arm64 ]] || LLVM_INC="$PROJECT/build/llvm/x86_64/include -I$PROJECT/build/llvm/source/llvm/include"
   "$CC" $CFLAGS -I$LLVM_INC -c "$ROOT/compiler/air2nir.c" -o "$OUT/obj/air2nir.o"
+  "$CC" $CFLAGS -c "$ROOT/compiler/air_math.c" -o "$OUT/obj/air_math.o"
+  "$CC" $CFLAGS -c "$ROOT/compiler/air_bc.c" -o "$OUT/obj/air_bc.o"
   # stitchable-function reflection from AIR (what Metal asks the device compiler for)
   "$CC" $CFLAGS -I$LLVM_INC -c "$ROOT/compiler/air_stitch.c" -o "$OUT/obj/air_stitch.o"
   # the inputs of a pipeline's functions, for Metal's pipeline reflection
@@ -47,7 +49,7 @@ LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
   # Metal compute pipelines from AIR (the Metal plug-in links libair2nir.a)
   "$CC" $CFLAGS -c "$ROOT/compiler/mfcs.c" -o "$OUT/obj/mfcs.o"
   rm -f "$OUT/lib/libair2nir.a"
-  "$AR" rcs "$OUT/lib/libair2nir.a" "$OUT/obj/air2nir.o" "$OUT/obj/air2nir_passes.o" "$OUT/obj/mfcs.o" \
+  "$AR" rcs "$OUT/lib/libair2nir.a" "$OUT/obj/air2nir.o" "$OUT/obj/air_math.o" "$OUT/obj/air_bc.o" "$OUT/obj/air2nir_passes.o" "$OUT/obj/mfcs.o" \
     "$OUT/obj/air_stitch.o" "$OUT/obj/air_reflect.o"
   "$CC" $CFLAGS -c "$ROOT/compiler/mfcs_zstd_stubs.c" -o "$OUT/obj/mfcs_zstd_stubs.o"
   if [[ "$ARCH" != arm64 ]]; then echo "$PROJECT/build/llvm/lib/libllvm.a" > "$OUT/llvm-static.libs"; exit; fi

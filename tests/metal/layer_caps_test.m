@@ -60,8 +60,19 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   MTLTextureDescriptor *ms = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
   ms.textureType = MTLTextureType2DMultisample; ms.sampleCount = 4;
   CHECK([dev newTextureWithDescriptor:ms] != nil, "4x multisample made");
-  MTLTextureDescriptor *bc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA width:64 height:64 mipmapped:NO];
-  CHECK([dev newTextureWithDescriptor:bc] == nil, "BC1 refused");
+  static const uint8_t bcs[] = {130, 131, 132, 133, 134, 135, 140, 141, 142, 143, 150, 151, 152, 153};
+  int bcsMade = 0;
+  for (size_t i = 0; i < sizeof bcs; ++i) {
+    // 22x9 texels: 6x3 blocks
+    const NSUInteger row = 6 * (bcs[i] < 132 || bcs[i] == 140 || bcs[i] == 141 ? 8 : 16);
+    uint8_t in[288], out[288] = {0};
+    for (int n = 0; n < 288; ++n) in[n] = (uint8_t)(n * 37 + bcs[i]);
+    id<MTLTexture> t = [dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)bcs[i] width:22 height:9 mipmapped:YES]];
+    [t replaceRegion:MTLRegionMake2D(0, 0, 22, 9) mipmapLevel:0 withBytes:in bytesPerRow:row];
+    [t getBytes:out bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, 22, 9) mipmapLevel:0];
+    bcsMade += t && !memcmp(in, out, 3 * row);
+  }
+  CHECK(bcsMade == 14, "all 14 BC formats made, written and read back (%d)", bcsMade);
   MTLTextureDescriptor *yp = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500 width:64 height:64 mipmapped:NO];
   CHECK([dev newTextureWithDescriptor:yp] == nil, "2-plane Y'CbCr without an IOSurface refused");
   MTLTextureDescriptor *d32 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:64 height:64 mipmapped:NO];
@@ -94,6 +105,6 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   CHECK(![dev supportsFeatureSet:10000], "macOS_GPUFamily1_v1 NO");
   CHECK([dev supportsTextureSampleCount:1] && [dev supportsTextureSampleCount:4] && ![dev supportsTextureSampleCount:2], "sample counts: 1 and 4");
   CHECK([(id<MTLDevice>)dev argumentBuffersSupport] == MTLArgumentBuffersTier1, "argument buffers Tier 1");
-  CHECK(![(id<MTLDevice>)dev supports32BitFloatFiltering] && ![(id<MTLDevice>)dev supports32BitMSAA], "no 32-bit float filtering, no 32-bit MSAA");
+  CHECK(![(id<MTLDevice>)dev supports32BitFloatFiltering] && [(id<MTLDevice>)dev supports32BitMSAA], "no 32-bit float filtering, 32-bit MSAA");
   printf(fails ? "FAILED: %d\n" : "PASSED\n", fails);
   return fails != 0; } }

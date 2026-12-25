@@ -597,12 +597,9 @@ void describe_gpu(IOService *svc, const v3d::DeviceInfo &gpu) noexcept {
     kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "IOAccelV3DUserClient");
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "PectinMetal");
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "PectinV3DDevice");
-    /* No IOGLBundleName / IOGLESBundleName: OpenGL's gfxInitializeLibrary loads the bundle a
-     * service names, and Apple's GL-on-Metal renderers only run on AMD, NVIDIA, Intel or Apple
-     * GPUs of family Apple5 or later (AppleMetalOpenGLRenderer GLDDeviceRec::initWithDisplayMask
-     * asserts "Unknown GPU!!" otherwise - Photo Booth / ImageKit's CGLQueryRendererInfo aborted on
-     * the V3D application device). V3D has no OpenGL driver, so OpenGL uses its software
-     * renderer, as for any accelerator without one. */
+    /* OpenGL and OpenCL ask the accelerator for their renderer. This one translates both to Metal, as on Apple's
+     * GPUs. */
+    kpi_IORegistryEntry_setPropStr(svc, "IOGLBundleName", "AppleMetalOpenGLRenderer");
     const char *model = "Broadcom VideoCore VII";
     if (gpu.ver == 71u && gpu.iprev == 7u) model = "Broadcom VideoCore VII (V3D 7.1.7)";
     if (gpu.ver == 71u && gpu.iprev == 10u) model = "Broadcom VideoCore VII (V3D 7.1.10)";

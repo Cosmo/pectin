@@ -299,6 +299,44 @@ enum mf_format {
    MF_FORMAT_BGR10A2_UNORM,
    MF_FORMAT_S8,
    MF_FORMAT_RG11B10F,
+   MF_FORMAT_RGB565,
+   MF_FORMAT_RGBA4,
+   MF_FORMAT_RGB5A1,
+   MF_FORMAT_BGR5A1,   /* red and blue exchanged, alpha in the top bit */
+   MF_FORMAT_R8_SINT,
+   MF_FORMAT_RG8_UINT,
+   MF_FORMAT_RG8_SINT,
+   MF_FORMAT_RGBA8_UINT,
+   MF_FORMAT_RGBA8_SINT,
+   MF_FORMAT_R16_UINT,
+   MF_FORMAT_R16_SINT,
+   MF_FORMAT_RG16_SINT,
+   MF_FORMAT_RGBA16_UINT,
+   MF_FORMAT_RGBA16_SINT,
+   MF_FORMAT_R32_SINT,
+   MF_FORMAT_RG32_UINT,
+   MF_FORMAT_RG32_SINT,
+   MF_FORMAT_RGBA32_UINT,
+   MF_FORMAT_RGBA32_SINT,
+   MF_FORMAT_RGB10A2_UINT,
+   /* integers in the tile buffer: the fragment shader converts and blends (mf_format_blends) */
+   MF_FORMAT_R16_UNORM,
+   MF_FORMAT_RG16_UNORM,
+   MF_FORMAT_RGBA16_UNORM,
+   MF_FORMAT_R16_SNORM,
+   MF_FORMAT_RG16_SNORM,
+   MF_FORMAT_RGBA16_SNORM,
+   MF_FORMAT_R8_SNORM,
+   MF_FORMAT_RG8_SNORM,
+   MF_FORMAT_RGBA8_SNORM,
+   /* sampled only */
+   MF_FORMAT_BC1,
+   MF_FORMAT_BC1_SRGB,
+   MF_FORMAT_BC2,
+   MF_FORMAT_BC2_SRGB,
+   MF_FORMAT_BC3,
+   MF_FORMAT_BC3_SRGB,
+   MF_FORMAT_RGB9E5,
    /* the 14 ASTC block sizes in the order of V3D's texture types, then the same in sRGB */
    MF_FORMAT_ASTC_4X4,
    MF_FORMAT_ASTC_12X12 = MF_FORMAT_ASTC_4X4 + 13,
@@ -313,6 +351,8 @@ struct mf_block {
    uint8_t width, height;
 };
 struct mf_block mf_format_block(enum mf_format fmt);
+/* whether V3D blends in the tile buffer (not integers and 32-bit floats) */
+bool mf_format_blends(enum mf_format fmt);
 /* whether the tile buffer can resolve a 4x target of this format (8-bit and 16-bit float) */
 bool mf_format_tlb_resolvable(enum mf_format fmt);
 
@@ -374,6 +414,15 @@ enum mf_attr_type {
    MF_ATTR_USHORT      = 8,
    MF_ATTR_UBYTE       = 9,
    MF_ATTR_UBYTE_SCALED = 10, /* unsigned byte converted to float, 0..255 */
+   MF_ATTR_BYTE,
+   MF_ATTR_BYTE_SCALED,
+   MF_ATTR_USHORT_SCALED,
+   MF_ATTR_SHORT,
+   MF_ATTR_SHORT_SCALED,
+   MF_ATTR_UINT_SCALED,
+   MF_ATTR_INT_SCALED,
+   MF_ATTR_UINT2101010_NORM,
+   MF_ATTR_INT2101010_NORM,
 };
 
 struct mf_stencil_face {
@@ -450,7 +499,7 @@ struct mf_rt_target {
    struct mf_surface surf;        /* surf.bo == NULL: no target in this slot */
    enum mf_load_action load;
    bool store;
-   float clear[4];
+   double clear[4];
    /* 4x multisampled passes (mf_job_begin_targets samples 4): 'surf' holds the samples, as V3D
     * lays them out (v3d_nir_lower_txf_ms.c): an image twice as wide and as tall, sample s of
     * pixel (x, y) at (2x + (s & 1), 2y + (s >> 1)) - surf.width / height are the pixels', the
@@ -671,6 +720,12 @@ struct mf_draw {
    bool front_ccw;                /* false = CW (Metal default), true = CCW */
    uint8_t prim_type;             /* enum mf_prim_type (0 = TRIANGLES) */
    float point_size, line_width;  /* <= 0 -> 1.0 */
+   bool wireframe;                /* triangles as their edges, */
+   bool wirepoints;               /* or their corners */
+   bool opengl_depth;             /* clip space depth is -1 to 1, mapped by zmin + z * (zmax - zmin), instead of 0 to 1 */
+   bool has_sample_mask;          /* the samples a draw may write, else all: */
+   uint8_t sample_mask;
+   float sample_coverage;
    /* indexed draw: when index_bo != NULL, first_vertex = firstIndex, vertex_count = indexCount */
    struct mf_bo *index_bo;
    uint32_t index_offset;         /* byte offset of index buffer start in index_bo */
@@ -759,6 +814,12 @@ struct mf_fs_ms {
     * (v3d_fs_key.is_points) */
    bool points;
    uint8_t clip_distances;
+   uint8_t logic_op;   /* MTLLogicOperation + 1, 0: none */
+   /* the shader blends every target, with PIPE_BLENDFACTOR_* and PIPE_BLEND_* (V3D itself has no second source) */
+   bool software_blend;
+   struct {
+      uint8_t src_rgb, dst_rgb, op_rgb, src_a, dst_a, op_a;
+   } blend[8];
 };
 bool mf_pipeline_compile_fs_targets_cb(struct mf_device *dev, struct nir_shader *fs,
                                        uint32_t num_vattrs, const uint8_t *vattr_components,

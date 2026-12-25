@@ -242,7 +242,9 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
                                                   const struct mf_air_constants *constants,
                                                   const struct mfrp_linked_function *linked, unsigned linked_count,
                                                   char *err, size_t err_size);
-
+/* An OpenCL kernel (MTLComputePipelineDescriptor openCLModeEnabled): see mf_air_to_nir_linked. */
+struct mfcs_pipeline *mfcs_pipeline_create_opencl(const void *bitcode, size_t size, const char *name, char *err,
+                                                  size_t err_size);
 
 /* Function constant values by index (bit i of set: index i has a value; bytes[i]: its
  * little-endian bytes as MTLFunctionConstantValues holds them, vectors packed, zero padded) -
@@ -266,6 +268,11 @@ struct mfrp_pipeline_desc {
    uint32_t depth_format, stencil_format;   /* MTLPixelFormat, 0 = none */
    uint32_t sample_count;     /* rasterSampleCount: 1, or 4 for 4x multisampled passes (V3D has no other) */
    uint8_t alpha_to_coverage, alpha_to_one;   /* alphaToCoverageEnabled, alphaToOneEnabled */
+   uint8_t opengl;            /* openGLModeEnabled: clip space depth from -1 to 1 */
+   uint8_t logic_op;          /* MTLLogicOperation + 1, 0 = none (OpenGL) */
+   uint8_t has_sample_mask;   /* sampleMask and sampleCoverage (OpenGL), else all samples */
+   uint8_t sample_mask;
+   float sample_coverage;
    uint8_t rasterization_enabled;
    uint8_t has_vertex_desc;
    struct mfrp_vertex_attr attr[MFRP_MAX_ATTRS];
@@ -323,6 +330,8 @@ void mfrp_s8_move(void *image, uint32_t width, uint32_t height, uint32_t x, uint
                   void *rows, uint32_t pitch, int load);
 /* Select the depth plane of a native Depth32Float_Stencil8 shader binding. */
 void mfcs_bind_depth_plane(struct mfcs_texture *tex);
+/* The stencil of a texture that the driver allocated (pixel formats 253, 260 and 261), for shader reads. */
+void mfcs_bind_stencil_plane(struct mfcs_texture *tex, int combined);
 
 struct mfrp_attachment {
    uint32_t pixel_format;     /* MTLPixelFormat, 0 = no attachment */
@@ -403,6 +412,13 @@ struct mfrp_draw_state {
    uint32_t used_count;
    /* setVisibilityResultMode: the result's offset + 1, or 0 when samples are not counted */
    uint32_t visibility;
+   uint8_t fill_mode;         /* MTLTriangleFillMode; 2: points (OpenGL) */
+   /* OpenGL's settings. 0: as in Metal */
+   uint8_t provoking_last;    /* flat values come from a primitive's last vertex */
+   uint8_t restart;           /* 1 + whether the largest index restarts a primitive */
+   float line_width, point_size;
+   uint8_t flip_point_coord;  /* [[point_coord]] counts y from the bottom of the render target */
+   uint8_t stencil_step;      /* set by mfrp_draw for a fragment function that returns [[stencil]] */
 };
 
 struct mfrp_draw {
@@ -428,6 +444,9 @@ struct mfrp_output {
                 uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
 };
 void mfrp_track_output(struct mfrp_pass *pass, struct mfrp_output output);
+
+/* whether a 4x pass resolves this pixel format itself (resolve_handle) */
+int mfrp_format_resolves(uint32_t pixel_format);
 
 /* Lets a pass join the compositor's open job on the same surface instead of running as its own job. 'call' takes the
  * pass's recorded job (mfws_call); 'submit' sends off whatever the compositor holds. Both are called under the
@@ -485,6 +504,7 @@ int mfrp_finish(struct mfrp_ticket *ticket);
 /* The MTLCommandBufferError code for a PectinJobFault, and a description of it. */
 long mfrp_metal_error(uint32_t fault, const char **why);
 void mfrp_wait_resource(uint32_t handle);
+int mfrp_resource_idle(uint32_t handle);   /* no pass that uses it is in flight */
 /* The same for an IOSurface, which can be in use under several handles. */
 void mfrp_wait_surface(uint32_t handle, uint32_t sid);
 /* Waits only for passes that may write the buffer, before the CPU reads it. va: its GPU address. */

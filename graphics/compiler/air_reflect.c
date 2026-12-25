@@ -242,9 +242,10 @@ read_input(struct reflection *r, LLVMValueRef node, struct mf_air_binding *b, in
          name = md_str(value), i++;
    }
    b->argument_buffer = !strcmp(kind, "air.indirect_buffer");
-   if (!strcmp(kind, "air.buffer") || b->argument_buffer) {
+   b->by_value = !strcmp(kind, "air.constant");
+   if (!strcmp(kind, "air.buffer") || b->by_value || b->argument_buffer) {
       b->kind = space == 3 ? MF_AIR_THREADGROUP_MEMORY : MF_AIR_BUFFER;
-      b->constant = space == 2;
+      b->constant = space == 2 || b->by_value;
       if (b->constant && b->align < 4)
          b->align = 4;   /* the least offset alignment of a constant buffer */
       describe_value(r, &b->type, type, fields, depth);

@@ -102,7 +102,8 @@ uif_ub_pad(uint32_t height_px, uint32_t uif_block_h)
 static bool
 swap_rb(enum mf_format f)
 {
-   return f == MF_FORMAT_BGRA8_UNORM || f == MF_FORMAT_BGRA8_SRGB || f == MF_FORMAT_BGR10A2_UNORM;
+   return f == MF_FORMAT_BGRA8_UNORM || f == MF_FORMAT_BGRA8_SRGB || f == MF_FORMAT_BGR10A2_UNORM ||
+          f == MF_FORMAT_BGR5A1;
 }
 
 static bool
@@ -111,20 +112,77 @@ is_astc(enum mf_format fmt)
    return fmt >= MF_FORMAT_ASTC_4X4 && fmt <= MF_FORMAT_ASTC_12X12_SRGB;
 }
 
+static bool
+is_bc(enum mf_format fmt)
+{
+   return fmt >= MF_FORMAT_BC1 && fmt <= MF_FORMAT_BC3_SRGB;
+}
+
+static bool
+is_srgb(enum mf_format fmt)
+{
+   return fmt == MF_FORMAT_RGBA8_SRGB || fmt == MF_FORMAT_BGRA8_SRGB || fmt == MF_FORMAT_BC1_SRGB ||
+          fmt == MF_FORMAT_BC2_SRGB || fmt == MF_FORMAT_BC3_SRGB || fmt >= MF_FORMAT_ASTC_4X4_SRGB;
+}
+
+/* Render targets whose tile buffer holds integers */
+static const struct int_target {
+   uint8_t cpp, image, type, bpp;
+} int_targets[] = {
+#define T(format, cpp, image, type, bpp) \
+   [MF_FORMAT_##format] = { cpp, V3D_OUTPUT_IMAGE_FORMAT_##image, V3D_INTERNAL_TYPE_##type, V3D_INTERNAL_BPP_##bpp }
+   T(R8_SINT, 1, R8I, 8I, 32),         T(RG8_UINT, 2, RG8UI, 8UI, 32),          T(RG8_SINT, 2, RG8I, 8I, 32),
+   T(RGBA8_UINT, 4, RGBA8UI, 8UI, 32), T(RGBA8_SINT, 4, RGBA8I, 8I, 32),        T(R16_UINT, 2, R16UI, 16UI, 32),
+   T(R16_SINT, 2, R16I, 16I, 32),      T(RG16_SINT, 4, RG16I, 16I, 32),         T(RGBA16_UINT, 8, RGBA16UI, 16UI, 64),
+   T(R32_SINT, 4, R32I, 32I, 32),      T(RGBA16_SINT, 8, RGBA16I, 16I, 64),     T(RG32_UINT, 8, RG32UI, 32UI, 64),
+   T(RG32_SINT, 8, RG32I, 32I, 64),    T(RGBA32_UINT, 16, RGBA32UI, 32UI, 128), T(RGBA32_SINT, 16, RGBA32I, 32I, 128),
+   T(R16_UNORM, 2, R16UI, 16UI, 32),   T(RGB10A2_UINT, 4, RGB10_A2UI, 16UI, 64), T(RG16_UNORM, 4, RG16UI, 16UI, 32),
+   T(R16_SNORM, 2, R16I, 16I, 32),     T(RGBA16_UNORM, 8, RGBA16UI, 16UI, 64),  T(RG16_SNORM, 4, RG16I, 16I, 32),
+   T(R8_SNORM, 1, R8I, 8I, 32),        T(RGBA16_SNORM, 8, RGBA16I, 16I, 64),    T(RG8_SNORM, 2, RG8I, 8I, 32),
+   T(RGBA8_SNORM, 4, RGBA8I, 8I, 32),  T(R8_UINT, 1, R8UI, 8UI, 32),            T(RG16_UINT, 4, RG16UI, 16UI, 32),
+   T(R32_UINT, 4, R32UI, 32UI, 32),    T(BGR10_XR, 4, R32UI, 32UI, 32),
+#undef T
+};
+
+static const struct int_target *
+int_target(enum mf_format fmt)
+{
+   return fmt < ARRAY_SIZE(int_targets) && int_targets[fmt].cpp ? &int_targets[fmt] : NULL;
+}
+
+/* 1 for unorm, -1 for snorm, 0 for integers */
+static int
+int_target_norm(enum mf_format fmt)
+{
+   return fmt >= MF_FORMAT_R16_UNORM && fmt <= MF_FORMAT_RGBA16_UNORM ? 1
+        : fmt >= MF_FORMAT_R16_SNORM && fmt <= MF_FORMAT_RGBA8_SNORM ? -1 : 0;
+}
+
 static uint32_t
 format_cpp(enum mf_format fmt)
 {
    if (is_astc(fmt))
       return 16;
+   if (int_target(fmt))
+      return int_target(fmt)->cpp;
    switch (fmt) {
-   case MF_FORMAT_R8_UINT:
    case MF_FORMAT_S8:
    case MF_FORMAT_R8_UNORM:  return 1;
    case MF_FORMAT_D16:
    case MF_FORMAT_R16F:
+   case MF_FORMAT_RGB565:
+   case MF_FORMAT_RGBA4:
+   case MF_FORMAT_RGB5A1:
+   case MF_FORMAT_BGR5A1:
    case MF_FORMAT_RG8_UNORM: return 2;
+   case MF_FORMAT_BC1:
+   case MF_FORMAT_BC1_SRGB:
    case MF_FORMAT_RGBA16F:
    case MF_FORMAT_RG32F:     return 8;
+   case MF_FORMAT_BC2:
+   case MF_FORMAT_BC2_SRGB:
+   case MF_FORMAT_BC3:
+   case MF_FORMAT_BC3_SRGB:
    case MF_FORMAT_RGBA32F:   return 16;
    default:                  return 4;
    }
@@ -142,6 +200,13 @@ mf_format_cpp(enum mf_format fmt)
 static void
 rt_internal(enum mf_format f, uint32_t *type, uint32_t *bpp, uint32_t *bytes)
 {
+   const struct int_target *t = int_target(f);
+   if (t) {
+      *type = t->type;
+      *bpp = t->bpp;
+      *bytes = 4u << (t->bpp - V3D_INTERNAL_BPP_32);
+      return;
+   }
    switch (f) {
    case MF_FORMAT_RGBA16F:
    case MF_FORMAT_BGR10A2_UNORM:
@@ -159,16 +224,15 @@ rt_internal(enum mf_format f, uint32_t *type, uint32_t *bpp, uint32_t *bytes)
       *type = V3D_INTERNAL_TYPE_32F; *bpp = V3D_INTERNAL_BPP_64; *bytes = 8; return;
    case MF_FORMAT_R32F:
       *type = V3D_INTERNAL_TYPE_32F; *bpp = V3D_INTERNAL_BPP_32; *bytes = 4; return;
-   case MF_FORMAT_RG16_UINT:
-      *type = V3D_INTERNAL_TYPE_16UI; *bpp = V3D_INTERNAL_BPP_32; *bytes = 4; return;
-   case MF_FORMAT_BGR10_XR:
-   case MF_FORMAT_R32_UINT:
-      *type = V3D_INTERNAL_TYPE_32UI; *bpp = V3D_INTERNAL_BPP_32; *bytes = 4; return;
-   case MF_FORMAT_R8_UINT:
-      *type = V3D_INTERNAL_TYPE_8UI; *bpp = V3D_INTERNAL_BPP_32; *bytes = 4; return;
    default:
       *type = V3D_INTERNAL_TYPE_8; *bpp = V3D_INTERNAL_BPP_32; *bytes = 4; return;
    }
+}
+
+bool
+mf_format_blends(enum mf_format f)
+{
+   return !int_target(f) && f != MF_FORMAT_RGBA32F && f != MF_FORMAT_RG32F && f != MF_FORMAT_R32F;
 }
 
 /* the tile buffer resolves (DECIMATE_MODE_4X, the average of the samples) 8-bit and 16-bit float
@@ -213,16 +277,37 @@ f32_to_f16(float f)
 
 /* Round the scaled value once. A float32 intermediate can turn 0.3f × 255 into a tie. */
 static uint32_t
-unorm8_clear(float v)
+unorm8_clear(double v)
 {
-   return (uint32_t)floor((double)v * 255.0 + 0.5);
+   return (uint32_t)floor(v * 255.0 + 0.5);
+}
+
+/* Shader outputs are limited to the format's range before blending, as on Apple GPUs. */
+static uint32_t
+rt_type_clamp(enum mf_format f, uint32_t type)
+{
+   switch (type) {
+   case V3D_INTERNAL_TYPE_8I:   return V3D_RENDER_TARGET_TYPE_CLAMP_8I_CLAMPED;
+   case V3D_INTERNAL_TYPE_8UI:  return V3D_RENDER_TARGET_TYPE_CLAMP_8UI_CLAMPED;
+   case V3D_INTERNAL_TYPE_16I:   /* the shader writes snorm without sign extension */
+      return int_target_norm(f) ? V3D_RENDER_TARGET_TYPE_CLAMP_16I : V3D_RENDER_TARGET_TYPE_CLAMP_16I_CLAMPED;
+   case V3D_INTERNAL_TYPE_16UI: return V3D_RENDER_TARGET_TYPE_CLAMP_16UI_CLAMPED;
+   case V3D_INTERNAL_TYPE_32I:  return V3D_RENDER_TARGET_TYPE_CLAMP_32I;
+   case V3D_INTERNAL_TYPE_32UI: return V3D_RENDER_TARGET_TYPE_CLAMP_32UI;
+   case V3D_INTERNAL_TYPE_32F:  return V3D_RENDER_TARGET_TYPE_CLAMP_32F;
+   case V3D_INTERNAL_TYPE_16F:
+      return f == MF_FORMAT_RG11B10F ? V3D_RENDER_TARGET_TYPE_CLAMP_16F_CLAMP_POS
+           : f == MF_FORMAT_RGBA16F || f == MF_FORMAT_RG16F || f == MF_FORMAT_R16F ? V3D_RENDER_TARGET_TYPE_CLAMP_16F
+                                                                                 : V3D_RENDER_TARGET_TYPE_CLAMP_16F_CLAMP_NORM;
+   default: return V3D_RENDER_TARGET_TYPE_CLAMP_8;
+   }
 }
 
 /* Clear colour words as the tile buffer holds them (v3dvx_device.c
  * get_hw_clear_color). BGRA targets are swapped by the load/store
  * packets, so the tile buffer is RGBA for them too. */
 static void
-rt_clear_words(enum mf_format f, const float c[4], uint32_t w[4])
+rt_clear_words(enum mf_format f, const double c[4], uint32_t w[4])
 {
    uint32_t type, bpp, bytes;
    rt_internal(f, &type, &bpp, &bytes);
@@ -231,36 +316,55 @@ rt_clear_words(enum mf_format f, const float c[4], uint32_t w[4])
       /* A clear uses round-half-up and has no alpha. Keep the 30-bit word
        * integral throughout, as a float cannot carry every packed value. */
       for (unsigned i = 0; i < 3; i++) {
-         const double code = (double)c[i] * 510.0 + 384.0;
+         const double code = c[i] * 510.0 + 384.0;
          const uint32_t v = !(code > 0) ? 0 : code >= 1023 ? 1023 : (uint32_t)(code + 0.5);
          w[0] |= v << (20 - i * 10);
       }
       return;
    }
    switch (type) {
-   case V3D_INTERNAL_TYPE_16F:
-      w[0] = f32_to_f16(c[0]) | (uint32_t)f32_to_f16(c[1]) << 16;
-      w[1] = f32_to_f16(c[2]) | (uint32_t)f32_to_f16(c[3]) << 16;
+   case V3D_INTERNAL_TYPE_16F: {
+      const uint32_t clamp = rt_type_clamp(f, type);
+      float v[4];
+      for (int i = 0; i < 4; i++) {
+         v[i] = (float)c[i];
+         if (clamp != V3D_RENDER_TARGET_TYPE_CLAMP_16F && !(v[i] > 0.0f))
+            v[i] = 0.0f;
+         if (clamp == V3D_RENDER_TARGET_TYPE_CLAMP_16F_CLAMP_NORM && v[i] > 1.0f)
+            v[i] = 1.0f;
+      }
+      w[0] = f32_to_f16(v[0]) | (uint32_t)f32_to_f16(v[1]) << 16;
+      w[1] = f32_to_f16(v[2]) | (uint32_t)f32_to_f16(v[3]) << 16;
       break;
+   }
    case V3D_INTERNAL_TYPE_32F:
-      memcpy(w, c, bytes);
-      break;
-   case V3D_INTERNAL_TYPE_16UI:
-      for (int i = 0; i < 2; i++) {
-         uint32_t v = !(c[i] > 0) ? 0u : c[i] >= 65535 ? 65535u : (uint32_t)c[i];
-         w[0] |= v << (16 * i);
+      for (uint32_t i = 0; i < bytes / 4; i++) {
+         const float v = (float)c[i];
+         memcpy(&w[i], &v, 4);
       }
       break;
-   case V3D_INTERNAL_TYPE_32UI:
+   case V3D_INTERNAL_TYPE_8I:
    case V3D_INTERNAL_TYPE_8UI:
-      for (int i = 0; i < 4; i++)
-         w[i] = (uint32_t)c[i];
-      if (type == V3D_INTERNAL_TYPE_8UI)
-         w[0] = (w[0] & 0xff) | (w[1] & 0xff) << 8 | (w[2] & 0xff) << 16 | (w[3] & 0xff) << 24;
+   case V3D_INTERNAL_TYPE_16I:
+   case V3D_INTERNAL_TYPE_16UI:
+   case V3D_INTERNAL_TYPE_32I:
+   case V3D_INTERNAL_TYPE_32UI: {
+      const bool is_signed = type == V3D_INTERNAL_TYPE_8I || type == V3D_INTERNAL_TYPE_16I || type == V3D_INTERNAL_TYPE_32I;
+      const unsigned size = type <= V3D_INTERNAL_TYPE_8UI ? 8 : type <= V3D_INTERNAL_TYPE_16UI ? 16 : 32;
+      const int norm = int_target_norm(f);
+      for (unsigned i = 0; i < bytes * 8 / size; i++) {
+         /* RGB10A2_UINT is wider in the tile buffer than in memory */
+         const unsigned bits = f != MF_FORMAT_RGB10A2_UINT ? size : i < 3 ? 10 : 2;
+         const double max = ldexp(1.0, (int)bits - is_signed) - 1.0, min = norm < 0 ? -max : is_signed ? -max - 1.0 : 0.0;
+         const double v = norm ? round(c[i] * max) : c[i];
+         const int64_t code = !(v > min) ? (int64_t)min : v >= max ? (int64_t)max : (int64_t)v;
+         w[i * size / 32] |= ((uint32_t)code & (size == 32 ? ~0u : (1u << size) - 1)) << (i * size % 32);
+      }
       break;
+   }
    default:
       for (int i = 0; i < 4; i++) {
-         const float v = c[i] < 0.0f ? 0.0f : (c[i] > 1.0f ? 1.0f : c[i]);
+         const double v = c[i] < 0.0 ? 0.0 : (c[i] > 1.0 ? 1.0 : c[i]);
          w[0] |= unorm8_clear(v) << (8 * i);
       }
       break;
@@ -270,7 +374,25 @@ rt_clear_words(enum mf_format f, const float c[4], uint32_t w[4])
 static uint32_t
 other_texture_type(enum mf_format fmt)
 {
-   return is_astc(fmt) ? TEXTURE_DATA_FORMAT_ASTC_4X4 + (fmt - MF_FORMAT_ASTC_4X4) % 14 : TEXTURE_DATA_FORMAT_RGBA8;
+   if (is_astc(fmt))
+      return TEXTURE_DATA_FORMAT_ASTC_4X4 + (fmt - MF_FORMAT_ASTC_4X4) % 14;
+   switch (fmt) {
+   case MF_FORMAT_RGB565:      return TEXTURE_DATA_FORMAT_RGB565;
+   case MF_FORMAT_RGBA4:       return TEXTURE_DATA_FORMAT_RGBA4;
+   case MF_FORMAT_RGB5A1:      return TEXTURE_DATA_FORMAT_RGB5_A1;
+   case MF_FORMAT_BGR5A1:      return TEXTURE_DATA_FORMAT_A1_RGB5;
+   case MF_FORMAT_BC1:
+   case MF_FORMAT_BC1_SRGB:    return TEXTURE_DATA_FORMAT_BC1;
+   case MF_FORMAT_BC2:
+   case MF_FORMAT_BC2_SRGB:    return TEXTURE_DATA_FORMAT_BC2;
+   case MF_FORMAT_BC3:
+   case MF_FORMAT_BC3_SRGB:    return TEXTURE_DATA_FORMAT_BC3;
+   case MF_FORMAT_RGB9E5:      return TEXTURE_DATA_FORMAT_RGB9_E5;
+   case MF_FORMAT_R8_SNORM:    return TEXTURE_DATA_FORMAT_R8_SNORM;
+   case MF_FORMAT_RG8_SNORM:   return TEXTURE_DATA_FORMAT_RG8_SNORM;
+   case MF_FORMAT_RGBA8_SNORM: return TEXTURE_DATA_FORMAT_RGBA8_SNORM;
+   default:                    return TEXTURE_DATA_FORMAT_RGBA8;
+   }
 }
 
 /* The TMU addresses texels. The TFU and the tiled image layout address
@@ -282,6 +404,8 @@ mf_format_block(enum mf_format fmt)
       { 4, 4 },  { 5, 4 },  { 5, 5 },  { 6, 5 },   { 6, 6 },   { 8, 5 },   { 8, 6 },
       { 8, 8 },  { 10, 5 }, { 10, 6 }, { 10, 8 },  { 10, 10 }, { 12, 10 }, { 12, 12 },
    };
+   if (is_bc(fmt))
+      return astc[0];
    return is_astc(fmt) ? astc[(fmt - MF_FORMAT_ASTC_4X4) % 14] : (struct mf_block){ 1, 1 };
 }
 
@@ -888,6 +1012,9 @@ mf_job_draw_new_bos(const struct mf_job *job, const struct mf_draw *draw)
       for (uint32_t i = 0; i < u->count; i++) {
          const uint32_t unit = u->data[i] >> 24;
          switch (u->contents[i]) {
+         case QUNIFORM_SSBO_OFFSET:
+            note_bo(&nb, u->data[i] < draw->ubo_count ? draw->ubos[u->data[i]] : NULL);
+            break;
          case QUNIFORM_UBO_ADDR:
             if (unit == 0)
                break;
@@ -936,6 +1063,12 @@ write_uniforms(struct draw_ctx *dc, const struct mf_shader *sh, struct mf_addr *
       case QUNIFORM_CONSTANT:
          mf_cl_u32(cl, data);
          break;
+      case QUNIFORM_BLEND_CONSTANT_R:
+      case QUNIFORM_BLEND_CONSTANT_G:
+      case QUNIFORM_BLEND_CONSTANT_B:
+      case QUNIFORM_BLEND_CONSTANT_A:
+         mf_cl_u32(cl, *(const uint32_t *)&dc->draw->blend_color[u->contents[i] - QUNIFORM_BLEND_CONSTANT_R]);
+         break;
       case QUNIFORM_VIEWPORT_X_SCALE:
          f = dc->vp_scale[0] * granularity;
          mf_cl_u32(cl, *(uint32_t *)&f);
@@ -949,6 +1082,13 @@ write_uniforms(struct draw_ctx *dc, const struct mf_shader *sh, struct mf_addr *
          break;
       case QUNIFORM_VIEWPORT_Z_SCALE:
          mf_cl_u32(cl, *(uint32_t *)&dc->vp_scale[2]);
+         break;
+      case QUNIFORM_SSBO_OFFSET:   /* a vertex function's device buffer has the slot of its UBO */
+         if (data >= dc->draw->ubo_count || !dc->draw->ubos[data]) {
+            fprintf(stderr, "mfv3d: shader writes unbound buffer %u\n", data);
+            return false;
+         }
+         emit_reloc_u32(cl, dc->draw->ubos[data], dc->draw->ubo_offsets[data]);
          break;
       case QUNIFORM_UBO_ADDR:
          /* unit 0 = push constants (unused by Metal), unit n = UBO n-1 */
@@ -1088,9 +1228,7 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       tex.image_width = s->width;
       tex.image_height = s->height;
       tex.texture_base_pointer = mf_addr(s->bo, s->offset);
-      tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
-                           s->format >= MF_FORMAT_ASTC_4X4_SRGB)
-                             ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
+      tex.transfer_func = is_srgb(s->format) ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
       tex.reverse = false;
       tex.r_b_swap = swap_rb(s->format);
       tex.chroma_offset_x = 1;
@@ -1401,42 +1539,51 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
          case MF_ATTR_HALF:
             attr.type = ATTRIBUTE_HALF_FLOAT;
             break;
-         case MF_ATTR_UBYTE:
-         case MF_ATTR_UBYTE_SCALED:
          case MF_ATTR_UBYTE_NORM:
-            attr.type = ATTRIBUTE_BYTE;
-            attr.read_as_int_uint = draw->attr_type[i] == MF_ATTR_UBYTE;
-            attr.normalized_int_type = draw->attr_type[i] == MF_ATTR_UBYTE_NORM;
-            break;
          case MF_ATTR_BYTE_NORM:
+         case MF_ATTR_UBYTE:
+         case MF_ATTR_BYTE:
+         case MF_ATTR_UBYTE_SCALED:
+         case MF_ATTR_BYTE_SCALED:
             attr.type = ATTRIBUTE_BYTE;
-            attr.signed_int_type = true;
-            attr.normalized_int_type = true;
-            break;
-         case MF_ATTR_USHORT:
-            attr.type = ATTRIBUTE_SHORT;
-            attr.read_as_int_uint = true;
             break;
          case MF_ATTR_USHORT_NORM:
-            attr.type = ATTRIBUTE_SHORT;
-            attr.normalized_int_type = true;
-            break;
          case MF_ATTR_SHORT_NORM:
+         case MF_ATTR_USHORT:
+         case MF_ATTR_SHORT:
+         case MF_ATTR_USHORT_SCALED:
+         case MF_ATTR_SHORT_SCALED:
             attr.type = ATTRIBUTE_SHORT;
-            attr.signed_int_type = true;
-            attr.normalized_int_type = true;
             break;
          case MF_ATTR_UINT:
-            attr.type = ATTRIBUTE_INT;
-            attr.read_as_int_uint = true;
-            break;
          case MF_ATTR_INT:
+         case MF_ATTR_UINT_SCALED:
+         case MF_ATTR_INT_SCALED:
             attr.type = ATTRIBUTE_INT;
-            attr.signed_int_type = true;
-            attr.read_as_int_uint = true;
+            break;
+         case MF_ATTR_UINT2101010_NORM:
+         case MF_ATTR_INT2101010_NORM:
+            attr.type = ATTRIBUTE_INT2_10_10_10;
             break;
          default:
             attr.type = ATTRIBUTE_FLOAT;
+            break;
+         }
+         switch (draw->attr_type[i]) {
+         case MF_ATTR_BYTE: case MF_ATTR_BYTE_SCALED: case MF_ATTR_BYTE_NORM:
+         case MF_ATTR_SHORT: case MF_ATTR_SHORT_SCALED: case MF_ATTR_SHORT_NORM:
+         case MF_ATTR_INT: case MF_ATTR_INT_SCALED: case MF_ATTR_INT2101010_NORM:
+            attr.signed_int_type = true;
+            break;
+         }
+         switch (draw->attr_type[i]) {
+         case MF_ATTR_UBYTE: case MF_ATTR_BYTE: case MF_ATTR_USHORT: case MF_ATTR_SHORT:
+         case MF_ATTR_UINT: case MF_ATTR_INT:
+            attr.read_as_int_uint = true;
+            break;
+         case MF_ATTR_UBYTE_NORM: case MF_ATTR_BYTE_NORM: case MF_ATTR_USHORT_NORM: case MF_ATTR_SHORT_NORM:
+         case MF_ATTR_UINT2101010_NORM: case MF_ATTR_INT2101010_NORM:
+            attr.normalized_int_type = true;
             break;
          }
          attr.stride = vb->stride;
@@ -1481,7 +1628,9 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
        * top-left (+Y down), so the bit is inverted (same as v3dvx_cmd_buffer.c). */
       cfg.clockwise_primitives = draw->front_ccw;
       cfg.direct3d_provoking_vertex = draw->provoking_first;
-      cfg.z_clipping_mode = V3D_Z_CLIP_MODE_ZERO_TO_ONE;
+      cfg.direct3d_wireframe_triangles_mode = draw->wireframe;
+      cfg.direct3d_point_fill_mode = draw->wirepoints;
+      cfg.z_clipping_mode = draw->opengl_depth ? V3D_Z_CLIP_MODE_MIN_ONE_TO_ONE : V3D_Z_CLIP_MODE_ZERO_TO_ONE;
       cfg.z_clamp_mode = draw->depth_clamp;
       cfg.enable_depth_offset = draw->depth_bias_enable;
       cfg.depth_test_function = draw->depth_enable ? (enum V3D71_Compare_Function)draw->depth_func
@@ -1599,8 +1748,8 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
     * so without this packet every fragment is masked out (v3dvx_cmd_buffer.c
     * cmd_buffer_emit_sample_state, v3dx_emit.c: mask 0xf when not MSAA). */
    mf_cl_emit(bcl, SAMPLE_STATE, ss) {
-      ss.coverage = 1.0f;
-      ss.mask = 0xf;
+      ss.coverage = draw->has_sample_mask ? draw->sample_coverage : 1.0f;
+      ss.mask = draw->has_sample_mask ? draw->sample_mask : 0xf;
    }
    if (draw->depth_bounds_enable) {
       mf_cl_emit(bcl, DEPTH_BOUNDS_TEST_LIMITS, b) {
@@ -1621,10 +1770,11 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
       mf_cl_emit(bcl, ZERO_ALL_CENTROID_FLAGS, f);
 
    /* scissor = viewport clamped to the framebuffer, and to the draw's scissor */
-   uint32_t x0 = draw->vp_x > 0 ? (uint32_t)draw->vp_x : 0;
-   uint32_t y0 = draw->vp_y > 0 ? (uint32_t)draw->vp_y : 0;
-   const float fx1 = fminf(draw->vp_x + draw->vp_w, (float)job->width);
-   const float fy1 = fminf(draw->vp_y + draw->vp_h, (float)job->height);
+   const float fx0 = fminf(draw->vp_x, draw->vp_x + draw->vp_w), fy0 = fminf(draw->vp_y, draw->vp_y + draw->vp_h);
+   uint32_t x0 = fx0 > 0 ? (uint32_t)fx0 : 0;
+   uint32_t y0 = fy0 > 0 ? (uint32_t)fy0 : 0;
+   const float fx1 = fminf(fmaxf(draw->vp_x, draw->vp_x + draw->vp_w), (float)job->width);
+   const float fy1 = fminf(fmaxf(draw->vp_y, draw->vp_y + draw->vp_h), (float)job->height);
    uint32_t x1 = fx1 > 0.0f ? (uint32_t)fx1 : 0;
    uint32_t y1 = fy1 > 0.0f ? (uint32_t)fy1 : 0;
    if (draw->has_scissor) {
@@ -1658,8 +1808,9 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
       clip.viewport_z_scale_zc_to_zs = dc.vp_scale[2];
    }
    mf_cl_emit(bcl, CLIPPER_Z_MIN_MAX_CLIPPING_PLANES, clip) {
-      clip.minimum_zw = fminf(zmin, zmax);
-      clip.maximum_zw = fmaxf(zmin, zmax);
+      const float near = draw->opengl_depth ? 2.0f * zmin - zmax : zmin;
+      clip.minimum_zw = fminf(near, zmax);
+      clip.maximum_zw = fmaxf(near, zmax);
    }
    mf_cl_emit(bcl, VIEWPORT_OFFSET, vp) {
       float fx = dc.vp_translate[0], fy = dc.vp_translate[1];
@@ -1764,6 +1915,8 @@ pack_clear_color_rgba8(const float c[4], uint32_t *out)
 static uint32_t
 rt_img_format(enum mf_format f)
 {
+   if (int_target(f))
+      return int_target(f)->image;
    switch (f) {
    case MF_FORMAT_RG16F:         return V3D_OUTPUT_IMAGE_FORMAT_RG16F;
    case MF_FORMAT_R16F:          return V3D_OUTPUT_IMAGE_FORMAT_R16F;
@@ -1772,15 +1925,15 @@ rt_img_format(enum mf_format f)
    case MF_FORMAT_R32F:          return V3D_OUTPUT_IMAGE_FORMAT_R32F;
    case MF_FORMAT_R8_UNORM:      return V3D_OUTPUT_IMAGE_FORMAT_R8;
    case MF_FORMAT_RG8_UNORM:     return V3D_OUTPUT_IMAGE_FORMAT_RG8;
+   case MF_FORMAT_RGB565:        return V3D_OUTPUT_IMAGE_FORMAT_BGR565;
+   case MF_FORMAT_RGBA4:         return V3D_OUTPUT_IMAGE_FORMAT_ABGR4444;
+   case MF_FORMAT_RGB5A1:        return V3D_OUTPUT_IMAGE_FORMAT_ABGR1555;
+   case MF_FORMAT_BGR5A1:        return V3D_OUTPUT_IMAGE_FORMAT_RGBA5551;
    case MF_FORMAT_BGR10A2_UNORM:
    case MF_FORMAT_RGB10A2_UNORM: return V3D_OUTPUT_IMAGE_FORMAT_RGB10_A2;
    case MF_FORMAT_RG11B10F:      return V3D_OUTPUT_IMAGE_FORMAT_R11F_G11F_B10F;
    case MF_FORMAT_RGBA8_SRGB:
    case MF_FORMAT_BGRA8_SRGB:    return V3D_OUTPUT_IMAGE_FORMAT_SRGB8_ALPHA8;
-   case MF_FORMAT_RG16_UINT: return V3D_OUTPUT_IMAGE_FORMAT_RG16UI;
-   case MF_FORMAT_BGR10_XR:
-   case MF_FORMAT_R32_UINT: return V3D_OUTPUT_IMAGE_FORMAT_R32UI;
-   case MF_FORMAT_R8_UINT:  return V3D_OUTPUT_IMAGE_FORMAT_R8UI;
    case MF_FORMAT_RGBA16F:  return V3D_OUTPUT_IMAGE_FORMAT_RGBA16F;
    case MF_FORMAT_S8:       return V3D_OUTPUT_IMAGE_FORMAT_S8;
    case MF_FORMAT_D32F:     return V3D_OUTPUT_IMAGE_FORMAT_D32F;
@@ -2360,17 +2513,12 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
          const enum mf_format f = t && t->surf.bo ? t->surf.format : MF_FORMAT_RGBA8_UNORM;
          uint32_t type, bpp, bytes, w[4];
          rt_internal(f, &type, &bpp, &bytes);
-         rt_clear_words(f, t ? t->clear : (const float[4]){ 0, 0, 0, 0 }, w);
+         rt_clear_words(f, t ? t->clear : (const double[4]){ 0, 0, 0, 0 }, w);
          const uint32_t stride = v3d_compute_rt_row_row_stride_128_bits(job->tile_w, v3d_internal_bpp_words(bpp));
          mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1, rt) {
             rt.clear_color_low_bits = w[0];
             rt.internal_bpp = bpp;
-            rt.internal_type_and_clamping = type == V3D_INTERNAL_TYPE_16F ? V3D_RENDER_TARGET_TYPE_CLAMP_16F
-                                          : type == V3D_INTERNAL_TYPE_32F ? V3D_RENDER_TARGET_TYPE_CLAMP_32F
-                                          : type == V3D_INTERNAL_TYPE_16UI ? V3D_RENDER_TARGET_TYPE_CLAMP_16UI
-                                          : type == V3D_INTERNAL_TYPE_32UI ? V3D_RENDER_TARGET_TYPE_CLAMP_32UI
-                                          : type == V3D_INTERNAL_TYPE_8UI ? V3D_RENDER_TARGET_TYPE_CLAMP_8UI
-                                                                          : V3D_RENDER_TARGET_TYPE_CLAMP_8;
+            rt.internal_type_and_clamping = rt_type_clamp(f, type);
             rt.stride = stride;
             rt.base_address = base;
             rt.render_target_number = i;
@@ -2828,9 +2976,7 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          tex.image_width = s->width;
          tex.image_height = s->height;
          tex.texture_base_pointer = mf_addr(s->bo, s->offset);
-         tex.transfer_func = (s->format == MF_FORMAT_RGBA8_SRGB || s->format == MF_FORMAT_BGRA8_SRGB ||
-                           s->format >= MF_FORMAT_ASTC_4X4_SRGB)
-                                ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
+         tex.transfer_func = is_srgb(s->format) ? TRANSFER_FUNC_SRGB : TRANSFER_FUNC_NONE;
          tex.reverse = false;
          tex.r_b_swap = swap_rb(s->format);
          tex.chroma_offset_x = 1;

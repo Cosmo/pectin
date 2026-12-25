@@ -46,6 +46,7 @@ struct mf_air_binding {
    uint32_t index, count;
    uint32_t access;                     /* MTLBindingAccess: 0 read, 1 read and write, 2 write */
    int used, constant;
+   int by_value;                        /* an OpenCL kernel's argument that is not a pointer: a constant buffer */
    uint32_t size, align;                /* of a buffer or threadgroup memory */
    int argument_buffer;                 /* the same */
    struct mf_air_type type;             /* of a texture without its data_type and access */

@@ -29,9 +29,11 @@
 #include "compiler/nir/nir_builtin_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "compiler/nir/nir_format_convert.h"
+#include "util/blend.h"
 #include "util/box.h"
 #include "util/hash_table.h"
 #include "util/mesa-blake3.h"
+#include "air_bc.h"
 #include "util/half_float.h"
 
 #define MFCS_PARAM_UBO 31          /* NIR UBO index of mfcs' parameter block */
@@ -160,19 +162,25 @@ enum fmt_id {
    F_GBGR422,   /* MTLPixelFormatGBGR422 (240): bytes Y'0 Cb Y'1 Cr ('yuvs'); read-only */
    F_BGRG422,   /* MTLPixelFormatBGRG422 (241): bytes Cb Y'0 Cr Y'1 ('2vuy'); read-only */
    F_R32UI,     /* MTLPixelFormatR32Uint (53): written (VideoToolbox packs 4 Y' or 2 CbCr per texel) */
-   F_D32F,      /* MTLPixelFormatDepth32Float (252): read and sampled as (d, d, d, 1); not written */
+   F_D32F,      /* MTLPixelFormatDepth32Float (252): read and sampled as (d, d, d, 1) */
    F_D16,       /* MTLPixelFormatDepth16Unorm (250) */
    F_RG16UI,    /* RG16Uint jump-flood coordinates */
+   F_RGB10A2UI,
+   F_S8,        /* stencil in V3D's UIF layout; the pitch parameter holds uif_param */
    F_INT,       /* every other integer format: fmt_desc.nc channels of .bits bits, .sgn signed */
    F_ASTC,      /* 16 bytes per block, TMU only */
    F_RG11B10F,
+   F_RGB9E5,
+   F_SNORM,     /* fmt_desc.nc channels of .bits bits */
+   F_PACKED16,  /* B5G6R5, A1BGR5, ABGR4 and BGR5A1 */
+   F_BC,        /* BC1 to BC5 (fmt_desc.nc): bpp bytes per block of 4 x 4 */
    F_COUNT
 };
 
 struct fmt_desc {
    uint32_t mtl;
    uint8_t id, bpp, srgb, has_alpha;
-   uint8_t nc, bits, sgn;   /* F_INT */
+   uint8_t nc, bits, sgn;   /* F_INT, F_SNORM, F_BC */
 };
 
 static const struct fmt_desc k_formats[] = {
@@ -204,6 +212,14 @@ static const struct fmt_desc k_formats[] = {
    { 207, F_ASTC, 16, 0, 1 }, { 208, F_ASTC, 16, 0, 1 }, { 210, F_ASTC, 16, 0, 1 }, { 211, F_ASTC, 16, 0, 1 },
    { 213, F_ASTC, 16, 0, 1 }, { 214, F_ASTC, 16, 0, 1 }, { 215, F_ASTC, 16, 0, 1 }, { 216, F_ASTC, 16, 0, 1 },
    { 217, F_ASTC, 16, 0, 1 }, { 218, F_ASTC, 16, 0, 1 },
+   { 12, F_SNORM, 1, 0, 0, 1, 8 },     { 32, F_SNORM, 2, 0, 0, 2, 8 },   { 72, F_SNORM, 4, 0, 1, 4, 8 },
+   { 22, F_SNORM, 2, 0, 0, 1, 16 },    { 62, F_SNORM, 4, 0, 0, 2, 16 },  { 112, F_SNORM, 8, 0, 1, 4, 16 },
+   { 93, F_RGB9E5, 4, 0, 0 },
+   { 40, F_PACKED16, 2, 0, 0 }, { 41, F_PACKED16, 2, 0, 1 }, { 42, F_PACKED16, 2, 0, 1 }, { 43, F_PACKED16, 2, 0, 1 },
+   { 130, F_BC, 8, 0, 1, 1 },   { 131, F_BC, 8, 1, 1, 1 },  { 132, F_BC, 16, 0, 1, 2 },  { 133, F_BC, 16, 1, 1, 2 },
+   { 134, F_BC, 16, 0, 1, 3 },  { 135, F_BC, 16, 1, 1, 3 }, { 140, F_BC, 8, 0, 0, 4 },   { 141, F_BC, 8, 0, 0, 4, 0, 1 },
+   { 142, F_BC, 16, 0, 0, 5 },  { 143, F_BC, 16, 0, 0, 5, 0, 1 },
+   { 91, F_RGB10A2UI, 4, 0, 1 },         { 253, F_S8, 1, 0, 0 },
 };
 
 static bool
@@ -215,7 +231,7 @@ fmt_is_422(const struct fmt_desc *f)
 static bool
 fmt_is_int(const struct fmt_desc *f)
 {
-   return f && (f->id == F_INT || f->id == F_RG16UI || f->id == F_R32UI);
+   return f && (f->id == F_INT || f->id == F_RG16UI || f->id == F_R32UI || f->id == F_RGB10A2UI || f->id == F_S8);
 }
 
 static const struct fmt_desc *
@@ -234,6 +250,17 @@ astc_format(const struct fmt_desc *f)
 {
    const unsigned i = f->mtl - (f->srgb ? 186 : 204);
    return (f->srgb ? MF_FORMAT_ASTC_4X4_SRGB : MF_FORMAT_ASTC_4X4) + i - (i > 5);
+}
+
+/* The bits of F_PACKED16's red, green, blue and alpha: each one's first bit and their number */
+static const uint8_t (*
+packed16_bits(const struct fmt_desc *f))[2]
+{
+   static const uint8_t bits[4][4][2] = {
+      { { 11, 5 }, { 5, 6 }, { 0, 5 }, { 0, 0 } }, { { 11, 5 }, { 6, 5 }, { 1, 5 }, { 0, 1 } },
+      { { 12, 4 }, { 8, 4 }, { 4, 4 }, { 0, 4 } }, { { 10, 5 }, { 5, 5 }, { 0, 5 }, { 15, 1 } },
+   };
+   return bits[f->mtl - 40];
 }
 
 /* ---- pipelines and variants ------------------------------------------------ */
@@ -486,10 +513,9 @@ mfcs_pipeline_create(const void *bitcode, size_t size, const char *name,
    return mfcs_pipeline_create_linked(bitcode, size, name, constants, NULL, 0, err, err_size);
 }
 
-struct mfcs_pipeline *
-mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
-                            const struct mf_air_constants *constants, const struct mfrp_linked_function *linked,
-                            unsigned linked_count, char *err, size_t err_size)
+static struct mfcs_pipeline *
+pipeline_create(const void *bitcode, size_t size, const char *name, const struct mf_air_constants *constants,
+                const struct mfrp_linked_function *linked, unsigned linked_count, bool opencl, char *err, size_t err_size)
 {
    err[0] = 0;
    if (!g_ok) {
@@ -518,7 +544,7 @@ mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
    pthread_mutex_lock(&g_lock);
    const uint64_t translate_start = mf_perf_now_ns();
    p->tmpl = mf_air_to_nir_linked(&g_dev, bitcode, size, name, constants, (const struct mf_air_linked_function *)linked,
-                                  linked_count, &vary, &p->info, err, err_size);
+                                  linked_count, opencl, &vary, &p->info, err, err_size);
    mf_perf_record_setup(mf_perf_now_ns() - translate_start, 0);
    pthread_mutex_unlock(&g_lock);
    if (!p->tmpl) {
@@ -540,6 +566,20 @@ mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
          p->tex_read_mask, p->tex_write_mask, p->tex_query_mask, p->smp_mask,
          p->info.inline_sampler_count, p->retile_ok ? "re-tileable" : "fixed threadgroup shape");
    return p;
+}
+
+struct mfcs_pipeline *
+mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
+                            const struct mf_air_constants *constants, const struct mfrp_linked_function *linked,
+                            unsigned linked_count, char *err, size_t err_size)
+{
+   return pipeline_create(bitcode, size, name, constants, linked, linked_count, false, err, err_size);
+}
+
+struct mfcs_pipeline *
+mfcs_pipeline_create_opencl(const void *bitcode, size_t size, const char *name, char *err, size_t err_size)
+{
+   return pipeline_create(bitcode, size, name, NULL, NULL, 0, true, err, err_size);
 }
 
 struct mfcs_pipeline *
@@ -822,13 +862,45 @@ fetch_422(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, 
    return nir_vec4(b, cr, yv, cb, nir_imm_float(b, 1.0f));
 }
 
+/* Byte offset of pixel (x, y) in a UIF image with one byte per pixel (v3d_get_uif_pixel_offset in Mesa's v3d_tiling.c) */
+static nir_def *
+uif_s8_offset(nir_builder *b, nir_def *x, nir_def *y, nir_def *layout)
+{
+   nir_def *rows = nir_iand_imm(b, layout, 0x7fffffff), *xor = nir_ushr_imm(b, layout, 31);
+   nir_def *bx = nir_ushr_imm(b, x, 4), *by = nir_ushr_imm(b, y, 4), *column = nir_ushr_imm(b, bx, 2);
+   by = nir_ixor(b, by, nir_ishl_imm(b, nir_iand(b, nir_iand_imm(b, column, 1), xor), 4));
+   nir_def *block = nir_iadd(b, nir_imul(b, column, nir_ishl_imm(b, nir_iadd_imm(b, rows, -1), 2)),
+                             nir_iadd(b, bx, nir_ishl_imm(b, by, 2)));
+   nir_def *utile = nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, y, 8), 4), nir_ishl_imm(b, nir_iand_imm(b, x, 8), 3));
+   nir_def *in_utile = nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, y, 7), 3), nir_iand_imm(b, x, 7));
+   return nir_iadd(b, nir_ishl_imm(b, block, 8), nir_ior(b, utile, in_utile));
+}
+
+static uint32_t
+uif_param(const struct mfcs_texture *t)
+{
+   if (t->pixel_format != 253)
+      return t->pitch;
+   const uint32_t f = t->kind == MFCS_TEX_2D_MS ? 2 : 1;
+   struct mf_surface s;
+   mf_surface_init_uif(&s, NULL, 0, t->width * f, t->height * f, MF_FORMAT_S8);
+   return s.padded_height_ub | (s.tiling == MF_TILING_UIF_XOR ? 1u << 31 : 0);
+}
+
 static nir_def *
 fetch_at(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, unsigned t, nir_def *x, nir_def *y,
          nir_def *w_tex, nir_def *pitch, nir_def *base_off)
 {
    if (fmt_is_422(f))
       return fetch_422(b, lc, f, t, x, y, w_tex, pitch, base_off);
-   nir_def *addr = nir_iadd(b, nir_imul(b, y, pitch), nir_imul_imm(b, x, f->bpp));
+   const bool bc = f->id == F_BC;
+   nir_def *tx = nir_iand_imm(b, x, 3), *ty = nir_iand_imm(b, y, 3);
+   if (bc) {
+      x = nir_ushr_imm(b, x, 2);
+      y = nir_ushr_imm(b, y, 2);
+   }
+   nir_def *addr = f->id == F_S8 ? uif_s8_offset(b, x, y, pitch)
+                                 : nir_iadd(b, nir_imul(b, y, pitch), nir_imul_imm(b, x, f->bpp));
    if (base_off && !def_is_const_zero(base_off))
       addr = nir_iadd(b, base_off, addr);
    nir_def *zero = nir_imm_float(b, 0.0f), *one = nir_imm_float(b, 1.0f);
@@ -874,6 +946,13 @@ fetch_at(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, u
       break;
    case F_R32UI:
       r = nir_vec4(b, w, nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 1));
+      break;
+   case F_S8:
+      r = nir_vec4(b, nir_iand_imm(b, w, 255), nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 1));
+      break;
+   case F_RGB10A2UI:
+      r = nir_vec4(b, nir_ubitfield_extract_imm(b, w, 0, 10), nir_ubitfield_extract_imm(b, w, 10, 10),
+                   nir_ubitfield_extract_imm(b, w, 20, 10), nir_ushr_imm(b, w, 30));
       break;
    case F_INT: {
       nir_def *c[4] = { nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 1) };
@@ -932,6 +1011,35 @@ fetch_at(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, u
             nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w, i * 10, 10)), 1.0 / 1023.0);
       c[3] = nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w, 30, 2)), 1.0 / 3.0);
       r = nir_vec(b, c, 4);
+      break;
+   }
+   case F_SNORM: {
+      nir_def *c[4] = { zero, zero, zero, one };
+      const int max = (1 << (f->bits - 1)) - 1;
+      for (unsigned i = 0; i < f->nc; i++) {
+         nir_def *word = v2 ? nir_channel(b, v2, i * f->bits / 32) : w;
+         c[i] = nir_ibitfield_extract(b, word, nir_imm_int(b, i * f->bits % 32), nir_imm_int(b, f->bits));
+         c[i] = nir_fmul_imm(b, nir_i2f32(b, nir_imax(b, c[i], nir_imm_int(b, -max))), 1.0 / max);
+      }
+      r = nir_vec(b, c, 4);
+      break;
+   }
+   case F_PACKED16: {
+      nir_def *c[4] = { zero, zero, zero, one };
+      for (unsigned i = 0; i < 4; i++) {
+         const uint8_t *at = packed16_bits(f)[i];
+         if (at[1])
+            c[i] = nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w, at[0], at[1])), 1.0 / ((1 << at[1]) - 1));
+      }
+      r = nir_vec(b, c, 4);
+      break;
+   }
+   case F_BC:
+      r = mf_bc_texel(b, f->nc, f->sgn, v4 ? v4 : v2, tx, ty);
+      break;
+   case F_RGB9E5: {
+      nir_def *c = nir_format_unpack_r9g9b9e5(b, w);
+      r = nir_vec4(b, nir_channel(b, c, 0), nir_channel(b, c, 1), nir_channel(b, c, 2), one);
       break;
    }
    case F_RG11B10F: {
@@ -1043,10 +1151,12 @@ tex_layers(nir_builder *b, const struct lower_ctx *lc, unsigned t, bool is_3d, n
 
 /* byte offset of image 'layer' of a level (h rows of 'pitch' bytes each) */
 static nir_def *
-layer_off(nir_builder *b, nir_def *base_off, nir_def *layer, nir_def *h, nir_def *pitch)
+layer_off(nir_builder *b, const struct fmt_desc *f, nir_def *base_off, nir_def *layer, nir_def *h, nir_def *pitch)
 {
    if (!layer)
       return base_off;
+   if (f->id == F_BC)
+      h = nir_ushr_imm(b, nir_iadd_imm(b, h, 3), 2);
    return nir_iadd(b, base_off, nir_imul(b, layer, nir_imul(b, h, pitch)));
 }
 
@@ -1076,7 +1186,7 @@ sample_level(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *
    nir_def *mp = mip_param(b, lc, t, lod_i);
    nir_def *w = nir_channel(b, mp, 0), *h = is_1d ? nir_imm_int(b, 1) : nir_channel(b, mp, 1);
    nir_def *pitch = nir_channel(b, mp, 2), *base_off = nir_channel(b, mp, 3);
-   base_off = layer_off(b, base_off, layer, nir_channel(b, mp, 1), pitch);
+   base_off = layer_off(b, f, base_off, layer, nir_channel(b, mp, 1), pitch);
    nir_def *u = nir_channel(b, coord, 0);
    nir_def *v = is_1d ? nir_imm_float(b, 0.5f) : nir_channel(b, coord, 1);
    if (s->normalized) {
@@ -1126,7 +1236,9 @@ sample_3d(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, 
    struct sampler_key sr = *s;   /* outside in r: the border colour of r's address mode */
    if (s->addr_r == MFCS_ADDR_CLAMP_BORDER)
       sr.addr_s = MFCS_ADDR_CLAMP_BORDER;
-   nir_def *r = nir_fmul(b, nir_channel(b, coord, 2), nir_u2f32(b, d));
+   nir_def *r = nir_channel(b, coord, 2);
+   if (s->normalized)
+      r = nir_fmul(b, r, nir_u2f32(b, d));
    if (off && off->num_components > 2)
       r = nir_fadd(b, r, nir_i2f32(b, nir_channel(b, off, 2)));
    r = nir_fmin(b, nir_fmax(b, r, nir_imm_float(b, -1e7f)), nir_imm_float(b, 1e7f));
@@ -1173,7 +1285,7 @@ static nir_def *
 cube_fetch(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, unsigned t, nir_def *face,
            nir_def *x, nir_def *y, nir_def *n, nir_def *pitch, nir_def *base_off)
 {
-   return tex_compare(b, lc, fetch_at(b, lc, f, t, x, y, n, pitch, layer_off(b, base_off, face, n, pitch)));
+   return tex_compare(b, lc, fetch_at(b, lc, f, t, x, y, n, pitch, layer_off(b, f, base_off, face, n, pitch)));
 }
 
 /* For seamless cube filtering, map taps beyond one edge to the adjacent face.
@@ -1251,7 +1363,7 @@ sample_cube(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f
    nir_def *mp = mip_param(b, lc, t, lod_i);
    nir_def *n = nir_channel(b, mp, 0), *pitch = nir_channel(b, mp, 2);
    /* a cube array's cube: its six faces from image 'first' (6 * index) on */
-   nir_def *base_off = layer_off(b, nir_channel(b, mp, 3), first, n, pitch);
+   nir_def *base_off = layer_off(b, f, nir_channel(b, mp, 3), first, n, pitch);
    nir_def *face, *s, *tt;
    cube_face(b, nir_channel(b, coord, 0), nir_channel(b, coord, 1), nir_channel(b, coord, 2), &face, &s, &tt);
    nir_def *fn = nir_u2f32(b, n), *zero = nir_imm_int(b, 0), *nm1 = nir_iadd_imm(b, n, -1);
@@ -1307,7 +1419,7 @@ gather_cube(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr *tex
 {
    nir_def *mp = mip_param(b, lc, t, NULL);
    nir_def *n = nir_channel(b, mp, 0), *pitch = nir_channel(b, mp, 2);
-   nir_def *base_off = layer_off(b, nir_channel(b, mp, 3), cube_first(b, lc, tex, t, coord), n, pitch);
+   nir_def *base_off = layer_off(b, f, nir_channel(b, mp, 3), cube_first(b, lc, tex, t, coord), n, pitch);
    nir_def *face, *s, *tt;
    cube_face(b, nir_channel(b, coord, 0), nir_channel(b, coord, 1), nir_channel(b, coord, 2), &face, &s, &tt);
    nir_def *fn = nir_u2f32(b, n);
@@ -1347,7 +1459,7 @@ gather_2d(nir_builder *b, const struct lower_ctx *lc, const nir_tex_instr *tex, 
 {
    nir_def *mp = mip_param(b, lc, t, NULL);
    nir_def *w = nir_channel(b, mp, 0), *h = nir_channel(b, mp, 1), *pitch = nir_channel(b, mp, 2);
-   nir_def *base_off = layer_off(b, nir_channel(b, mp, 3), sample_layer(b, lc, tex, t, coord), h, pitch);
+   nir_def *base_off = layer_off(b, f, nir_channel(b, mp, 3), sample_layer(b, lc, tex, t, coord), h, pitch);
    nir_def *u = nir_channel(b, coord, 0), *v = nir_channel(b, coord, 1);
    if (s->normalized) {
       u = nir_fmul(b, u, nir_u2f32(b, w));
@@ -1404,6 +1516,13 @@ store_texel_at(nir_builder *b, const struct fmt_desc *f, nir_def *idx, nir_def *
    case F_RG32F:
       nir_store_ssbo(b, nir_vec2(b, c[0], c[1]), idx, addr, .align_mul = 8, .write_mask = 3);
       break;
+   case F_RGB10A2UI: {
+      nir_def *word = nir_ishl_imm(b, nir_umin_imm(b, c[3], 3), 30);
+      for (unsigned i = 0; i < 3; i++)
+         word = nir_ior(b, word, nir_ishl_imm(b, nir_umin_imm(b, c[i], 1023), 10 * i));
+      nir_store_ssbo(b, word, idx, addr, .align_mul = 4, .write_mask = 1);
+      break;
+   }
    case F_RG16UI: {
       nir_def *rg = nir_ior(b, nir_umin(b, c[0], nir_imm_int(b, 65535)),
                             nir_ishl_imm(b, nir_umin(b, c[1], nir_imm_int(b, 65535)), 16));
@@ -1466,6 +1585,41 @@ store_texel_at(nir_builder *b, const struct fmt_desc *f, nir_def *idx, nir_def *
       nir_store_ssbo(b, wv, idx, addr, .align_mul = 4, .write_mask = 1);
       break;
    }
+   case F_SNORM: {
+      nir_def *wd[2] = { NULL, NULL };
+      const int max = (1 << (f->bits - 1)) - 1;
+      for (unsigned i = 0; i < f->nc; i++) {
+         nir_def *q = nir_fmin(b, nir_fmax(b, c[i], nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f));
+         q = nir_iand_imm(b, nir_f2i32(b, nir_fround_even(b, nir_fmul_imm(b, q, max))), (1u << f->bits) - 1);
+         q = nir_ishl_imm(b, q, i * f->bits % 32);
+         nir_def **d = &wd[i * f->bits / 32];
+         *d = *d ? nir_ior(b, *d, q) : q;
+      }
+      nir_def *v = nir_vec(b, wd, f->bpp == 8 ? 2 : 1);
+      nir_store_ssbo(b, f->bpp == 1 ? nir_u2u8(b, v) : f->bpp == 2 ? nir_u2u16(b, v) : v, idx, addr,
+                     .align_mul = f->bpp, .write_mask = f->bpp == 8 ? 3 : 1);
+      break;
+   }
+   case F_PACKED16: {
+      nir_def *v = nir_imm_int(b, 0);
+      for (unsigned i = 0; i < 4; i++) {
+         const uint8_t *at = packed16_bits(f)[i];
+         nir_def *q = nir_f2u32(b, nir_fround_even(b, nir_fmul_imm(b, nir_fsat(b, c[i]), (1 << at[1]) - 1)));
+         v = nir_ior(b, v, nir_ishl_imm(b, q, at[0]));
+      }
+      nir_store_ssbo(b, nir_u2u16(b, v), idx, addr, .align_mul = 2, .write_mask = 1);
+      break;
+   }
+   case F_RGB9E5:
+      nir_store_ssbo(b, nir_format_pack_r9g9b9e5(b, val), idx, addr, .align_mul = 4, .write_mask = 1);
+      break;
+   case F_D32F:
+      nir_store_ssbo(b, c[0], idx, addr, .align_mul = 4, .write_mask = 1);
+      break;
+   case F_D16:
+      nir_store_ssbo(b, nir_u2u16(b, nir_pack_unorm_2x16(b, nir_vec2(b, c[0], c[0]))), idx, addr, .align_mul = 2,
+                     .write_mask = 1);
+      break;
    case F_RG11B10F:
       nir_store_ssbo(b, nir_format_pack_11f11f10f(b, val), idx, addr, .align_mul = 4, .write_mask = 1);
       break;
@@ -1484,7 +1638,7 @@ store_texel(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f
       in = nir_iand(b, in, nir_ult(b, layer, tex_layers(b, lc, t, is_3d, lod)));
    nir_push_if(b, in);
    nir_def *addr = nir_iadd(b, nir_imul(b, y, nir_channel(b, pr, 2)), nir_imul_imm(b, x, f->bpp));
-   nir_def *base_off = layer_off(b, nir_channel(b, pr, 3), layer, nir_channel(b, pr, 1), nir_channel(b, pr, 2));
+   nir_def *base_off = layer_off(b, f, nir_channel(b, pr, 3), layer, nir_channel(b, pr, 1), nir_channel(b, pr, 2));
    if (!def_is_const_zero(base_off))
       addr = nir_iadd(b, base_off, addr);
    nir_def *idx = nir_imm_int(b, MFCS_TEX_SSBO_BASE + (int)t);
@@ -1501,6 +1655,15 @@ smp_key(struct lower_ctx *lc, unsigned s)
    if (k == ~0u || !lc->smp[k].used)
       return NULL;
    return &lc->smp[k];
+}
+
+static nir_def *
+tex_levels(nir_builder *b, const struct lower_ctx *lc, unsigned slot)
+{
+   if (!lc->ubo)
+      return nir_iadd_imm(b, nir_channel(b, param(b, PARAM_TEX + 16 * (lc->tex_param_base + slot), 4), 3), 1);
+   return lc->mip_used && slot < MFCS_MAX_TEXTURES
+             ? nir_iadd_imm(b, param(b, rp_mip_slot(lc, slot) + 15 * 16, 1), 1) : nir_imm_int(b, 1);
 }
 
 /* The implicit LOD of a fragment function's sample: log2 of the larger footprint (texels per
@@ -1610,6 +1773,23 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
    case F_R16F:     *mf = MF_FORMAT_R16F; s = r; break;
    case F_RGB10A2:  *mf = f->mtl == 94 ? MF_FORMAT_BGR10A2_UNORM : MF_FORMAT_RGB10A2_UNORM; break;
    case F_RG11B10F: *mf = MF_FORMAT_RG11B10F; s = rgb; break;
+   case F_RGB9E5:   *mf = MF_FORMAT_RGB9E5; s = rgb; break;
+   case F_PACKED16:
+      *mf = f->mtl == 40 ? MF_FORMAT_RGB565 : f->mtl == 41 ? MF_FORMAT_RGB5A1
+          : f->mtl == 42 ? MF_FORMAT_RGBA4 : MF_FORMAT_BGR5A1;
+      s = f->mtl == 40 ? rgb : rgba;
+      break;
+   case F_BC:
+      if (f->nc > 3)
+         return 0;
+      *mf = MF_FORMAT_BC1 + (f->nc - 1) * 2 + f->srgb;
+      break;
+   case F_SNORM:
+      if (f->bits != 8)
+         return 0;
+      *mf = f->nc == 1 ? MF_FORMAT_R8_SNORM : f->nc == 2 ? MF_FORMAT_RG8_SNORM : MF_FORMAT_RGBA8_SNORM;
+      s = f->nc == 1 ? r : f->nc == 2 ? rg : rgba;
+      break;
    case F_RGBA32F:  *mf = MF_FORMAT_RGBA32F; *is32 = true; break;
    case F_RG32F:    *mf = MF_FORMAT_RG32F; *is32 = true; s = rg; break;
    case F_R32F:     *mf = MF_FORMAT_R32F; *is32 = true; s = r; break;
@@ -1624,7 +1804,7 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
 /* Is a texture of type 'kind' (MFCS_TEX_*) what a function argument of type 'dim' (MF_AIR_TEX_*)
  * takes? Metal requires the types to match; anything else is refused, not read as something else. */
 static bool
-tex_kind_ok(uint8_t dim, uint8_t kind, const char **want)
+tex_kind_ok(uint8_t dim, const struct mfcs_texture *tex, const char **want)
 {
    static const char *names[] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array" };
    uint8_t k;
@@ -1639,7 +1819,11 @@ tex_kind_ok(uint8_t dim, uint8_t kind, const char **want)
    default: k = MFCS_TEX_2D; break;
    }
    *want = names[k];
-   return kind == k;
+   /* OpenCL's 1D images are 2D textures one row high */
+   if (tex->height == 1 && ((k == MFCS_TEX_1D && tex->kind == MFCS_TEX_2D) ||
+                            (k == MFCS_TEX_1D_ARRAY && tex->kind == MFCS_TEX_2D_ARRAY)))
+      return true;
+   return tex->kind == k;
 }
 
 static const char *
@@ -1691,6 +1875,25 @@ swz_apply(nir_builder *b, nir_def *res, uint32_t app, bool integer)
            : nir_imm_float(b, s == 5 ? 1.0f : 0.0f);
    }
    return nir_vec(b, c, n);
+}
+
+/* The opposite, for a value a kernel writes: channel c goes to the format channel the swizzle names.
+ * A format channel that no swizzle channel names takes its own channel of the value. */
+static nir_def *
+swz_store(nir_builder *b, nir_def *val, uint32_t app)
+{
+   if (!app)
+      return val;
+   nir_def *c[4] = { NULL };
+   for (unsigned i = 0; i < 4 && i < val->num_components; i++) {
+      const unsigned s = (app >> (8 * i)) & 0xffu;
+      if (s >= 2 && !c[s - 2])
+         c[s - 2] = nir_channel(b, val, i);
+   }
+   for (unsigned i = 0; i < 4; i++)
+      if (!c[i])
+         c[i] = nir_channel(b, val, i);
+   return nir_vec(b, c, 4);
 }
 
 static const struct sampler_key *smp_key(struct lower_ctx *lc, unsigned s);
@@ -1877,10 +2080,21 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
             c[n++] = nir_imm_int(b, 0);
          res = t->def.num_components == 1 ? c[0] : nir_vec(b, c, t->def.num_components < 3 ? t->def.num_components : 3);
       } else if (t->op == nir_texop_query_levels) {
-         res = lc->ubo && lc->mip_used && slot < MFCS_MAX_TEXTURES
-                  ? nir_iadd_imm(b, param(b, rp_mip_slot(lc, slot) + 15 * 16, 1), 1)
-                  : lc->ubo ? nir_imm_int(b, 1)
-                  : nir_iadd_imm(b, nir_channel(b, param(b, PARAM_TEX + 16 * (lc->tex_param_base + slot), 4), 3), 1);
+         res = tex_levels(b, lc, slot);
+      } else if (t->op == nir_texop_lod) {
+         /* clamped to the sampler's range and the texture's levels, and as computed; kernels have no derivatives */
+         const struct sampler_key *s = smp_key(lc, t->sampler_index);
+         const int ci = nir_tex_instr_src_index(t, nir_tex_src_coord);
+         if (!s) {
+            snprintf(lc->err, lc->err_size, "sampler %u: no sampler bound", t->sampler_index);
+            lc->failed = true;
+            return false;
+         }
+         nir_def *lod = b->shader->info.stage == MESA_SHADER_FRAGMENT
+                           ? implicit_lod(b, lc, t, slot, s, t->src[ci].src.ssa, is_1d) : nir_imm_float(b, 0.0f);
+         nir_def *in = nir_fmin(b, nir_fmax(b, lod, nir_imm_float(b, smp_lod_min_f(s))), nir_imm_float(b, smp_lod_max_f(s)));
+         nir_def *last = nir_i2f32(b, nir_iadd_imm(b, tex_levels(b, lc, slot), -1));
+         res = nir_vec2(b, nir_fmin(b, nir_fmax(b, in, nir_imm_float(b, 0.0f)), last), lod);
       } else if (!f && lc->unbound_zero && t->texture_index < MFCS_MAX_TEXTURES) {
          res = nir_imm_zero(b, t->def.num_components, t->def.bit_size);
       } else if (!f) {
@@ -1947,7 +2161,7 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
             x = nir_imin(b, nir_imax(b, x, nir_imm_int(b, 0)), nir_iadd_imm(b, w, -1));
             y = is_1d ? y : nir_imin(b, nir_imax(b, y, nir_imm_int(b, 0)), nir_iadd_imm(b, h, -1));
             if (layer)
-               base_off = layer_off(b, base_off, nir_umin(b, layer, nir_iadd_imm(b, tex_layers(b, lc, slot, is_3d, lod), -1)),
+               base_off = layer_off(b, f, base_off, nir_umin(b, layer, nir_iadd_imm(b, tex_layers(b, lc, slot, is_3d, lod), -1)),
                                     h, pitch);
             res = nir_bcsel(b, in, fetch_at(b, lc, f, slot, x, y, w, pitch, base_off), nir_imm_vec4(b, 0, 0, 0, 0));
          } else {
@@ -2038,11 +2252,6 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
       lc->failed = true;
       return false;
    }
-   if (f->id == F_D32F || f->id == F_D16) {
-      snprintf(lc->err, lc->err_size, "texture %u (write): depth textures cannot be written by a kernel", slot);
-      lc->failed = true;
-      return false;
-   }
    if (val->bit_size != 32)
       val = int_val ? nir_u2u32(b, val) : nir_f2f32(b, val);
    const enum glsl_sampler_dim idim = nir_intrinsic_image_dim(in);
@@ -2052,6 +2261,8 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
     * x, y, 6 * index + face (air2nir) | 3D x, y, z */
    nir_def *wy = i1d ? nir_imm_int(b, 0) : nir_channel(b, coord, 1);
    nir_def *wl = (i3d || iarr || icube) ? nir_channel(b, coord, i1d ? 1 : 2) : NULL;
+   if (lc->tex_swz && slot < MFCS_MAX_TEXTURES)
+      val = swz_store(b, val, lc->tex_swz[slot]);
    store_texel(b, lc, f, slot, nir_channel(b, coord, 0), wy, lod, val, wl, i3d);
    nir_instr_remove(instr);
    return true;
@@ -4349,7 +4560,7 @@ static uint32_t
 tex_byte_span(const struct mfcs_texture *bt)
 {
    const struct fmt_desc *fmt = fmt_lookup(bt->pixel_format);
-   const uint32_t side = fmt && fmt->id == F_ASTC ? mf_format_block(astc_format(fmt)).height : 1;
+   const uint32_t side = !fmt ? 1 : fmt->id == F_BC ? 4 : fmt->id == F_ASTC ? mf_format_block(astc_format(fmt)).height : 1;
    const uint32_t ly0 = bt->layers > 1 ? bt->layers : 1;
    /* a 4x multisample texture has twice as many rows as pixels (V3D's sample layout) */
    uint32_t span = bt->pitch * ((bt->height + side - 1) / side) * ly0 * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
@@ -4585,7 +4796,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          }
       }
       const char *want = NULL;
-      if (!tex_kind_ok(p->info.texture_dim[t], bt->kind, &want)) {
+      if (!tex_kind_ok(p->info.texture_dim[t], bt, &want)) {
          snprintf(err, err_size, "%s: texture %u is a %s texture, the kernel takes a %s texture", p->name, t,
                   tex_kind_name(bt->kind), want);
          return 0;
@@ -4594,7 +4805,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
           prefer_raster_reads(bt, tgs, tpg, grid))
          key.raster_reads |= 1u << t;
       key.tex_fmt[t] = f ? (uint8_t)(f - k_formats + 1) : 0;
-      key.tex_swz[t] = (p->tex_read_mask & (1u << t)) ? swz_norm(bt->swizzle) : 0;
+      key.tex_swz[t] = ((p->tex_read_mask | p->tex_write_mask) & (1u << t)) ? swz_norm(bt->swizzle) : 0;
       if (key.tex_swz[t] == 0xffffffffu) {
          snprintf(err, err_size, "%s: texture %u swizzle %08x is not a MTLTextureSwizzleChannels", p->name, t,
                   bt->swizzle);
@@ -4670,7 +4881,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       const uint32_t lvls = bt->levels > 1 ? (bt->levels < MFCS_MAX_LEVELS ? bt->levels : MFCS_MAX_LEVELS) : 1;
       pw[(PARAM_TEX + 16 * t) / 4 + 0] = bt->width;
       pw[(PARAM_TEX + 16 * t) / 4 + 1] = bt->height;
-      pw[(PARAM_TEX + 16 * t) / 4 + 2] = bt->pitch;
+      pw[(PARAM_TEX + 16 * t) / 4 + 2] = uif_param(bt);
       pw[(PARAM_TEX + 16 * t) / 4 + 3] = lvls - 1u;
       pw[(CS_PARAM_TEX_LAYERS + 16 * t) / 4] = bt->layers > 1 ? bt->layers : 1;
       for (uint32_t l = 0; l < MFCS_MAX_LEVELS; l++) {
@@ -4921,6 +5132,46 @@ rp_lower_point_size(nir_shader *vs)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/* V3D's fragment shaders cannot write stencil. The draw is made in steps: step 0 draws everything else and
+ * clears the stencil, step 1 + n draws only where bit n of the returned value is set, and sets that bit. */
+static void
+rp_lower_stencil(nir_shader *fs, unsigned step)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+   nir_variable *var = nir_find_variable_with_location(fs, nir_var_shader_out, FRAG_RESULT_STENCIL);
+   if (step && var) {
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_demote_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, nir_load_var(&b, var), 1u << (step - 1)), 0));
+      fs->info.fs.uses_discard = true;
+   }
+   nir_foreach_shader_out_variable_safe(out, fs) {
+      if (out != var && !step)
+         continue;
+      out->data.mode = nir_var_shader_temp;
+      if (out->data.location != FRAG_RESULT_SAMPLE_MASK)
+         fs->info.outputs_written &= ~BITFIELD64_BIT(out->data.location);
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+   nir_fixup_deref_modes(fs);
+   NIR_PASS(_, fs, nir_lower_global_vars_to_local);
+   NIR_PASS(_, fs, nir_lower_vars_to_ssa);
+}
+
+/* [[point_coord]] with its origin at the lower left corner (the render pass's pointCoordYFlipEnabled) */
+static bool
+rp_flip_point_coord(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   const nir_variable *var = nir_intrinsic_get_var(in, 0);
+   if (!var || var->data.mode != nir_var_shader_in || var->data.location != VARYING_SLOT_PNTC || in->def.num_components != 2)
+      return false;
+   b->cursor = nir_after_instr(&in->instr);
+   nir_def *flipped = nir_vec2(b, nir_channel(b, &in->def, 0), nir_fsub_imm(b, 1.0, nir_channel(b, &in->def, 1)));
+   nir_def_rewrite_uses_after(&in->def, flipped);
+   return true;
+}
+
 #define RP_ARENA_SIZE (256u << 10)
 #define RP_NUM_SMP (MFCS_MAX_SAMPLERS + MF_AIR_MAX_INLINE_SAMPLERS)
 #define RP_ZERO_BYTES (16u << 10)
@@ -4948,8 +5199,37 @@ rp_rt_format(uint32_t mtl, bool *ok)
    case 90:  return MF_FORMAT_RGB10A2_UNORM;
    case 94:  return MF_FORMAT_BGR10A2_UNORM;
    case 92:  return MF_FORMAT_RG11B10F;
+   case 40:  return MF_FORMAT_RGB565;
+   case 41:  return MF_FORMAT_RGB5A1;
+   case 42:  return MF_FORMAT_RGBA4;
+   case 43:  return MF_FORMAT_BGR5A1;
    case 53:  return MF_FORMAT_R32_UINT;
    case 13:  return MF_FORMAT_R8_UINT;
+   case 14:  return MF_FORMAT_R8_SINT;
+   case 23:  return MF_FORMAT_R16_UINT;
+   case 24:  return MF_FORMAT_R16_SINT;
+   case 33:  return MF_FORMAT_RG8_UINT;
+   case 34:  return MF_FORMAT_RG8_SINT;
+   case 54:  return MF_FORMAT_R32_SINT;
+   case 64:  return MF_FORMAT_RG16_SINT;
+   case 73:  return MF_FORMAT_RGBA8_UINT;
+   case 74:  return MF_FORMAT_RGBA8_SINT;
+   case 91:  return MF_FORMAT_RGB10A2_UINT;
+   case 103: return MF_FORMAT_RG32_UINT;
+   case 104: return MF_FORMAT_RG32_SINT;
+   case 113: return MF_FORMAT_RGBA16_UINT;
+   case 114: return MF_FORMAT_RGBA16_SINT;
+   case 123: return MF_FORMAT_RGBA32_UINT;
+   case 124: return MF_FORMAT_RGBA32_SINT;
+   case 20:  return MF_FORMAT_R16_UNORM;
+   case 60:  return MF_FORMAT_RG16_UNORM;
+   case 110: return MF_FORMAT_RGBA16_UNORM;
+   case 12:  return MF_FORMAT_R8_SNORM;
+   case 32:  return MF_FORMAT_RG8_SNORM;
+   case 72:  return MF_FORMAT_RGBA8_SNORM;
+   case 22:  return MF_FORMAT_R16_SNORM;
+   case 62:  return MF_FORMAT_RG16_SNORM;
+   case 112: return MF_FORMAT_RGBA16_SNORM;
    default:  *ok = false; return MF_FORMAT_RGBA8_UNORM;
    }
 }
@@ -4967,7 +5247,14 @@ rp_vertex_format(uint8_t f, uint8_t *type)
    case 25: *type = MF_ATTR_HALF; return 2;
    case 26: *type = MF_ATTR_HALF; return 3;
    case 27: *type = MF_ATTR_HALF; return 4;
+   case 45: *type = MF_ATTR_UBYTE; return 1;
    case 1:  *type = MF_ATTR_UBYTE; return 2;
+   case 2:  *type = MF_ATTR_UBYTE; return 3;
+   case 3:  *type = MF_ATTR_UBYTE; return 4;
+   case 46: *type = MF_ATTR_BYTE; return 1;
+   case 4:  *type = MF_ATTR_BYTE; return 2;
+   case 5:  *type = MF_ATTR_BYTE; return 3;
+   case 6:  *type = MF_ATTR_BYTE; return 4;
    case 47: *type = MF_ATTR_UBYTE_NORM; return 1;
    case 7:  *type = MF_ATTR_UBYTE_NORM; return 2;
    case 8:  *type = MF_ATTR_UBYTE_NORM; return 3;
@@ -4976,7 +5263,14 @@ rp_vertex_format(uint8_t f, uint8_t *type)
    case 10: *type = MF_ATTR_BYTE_NORM; return 2;
    case 11: *type = MF_ATTR_BYTE_NORM; return 3;
    case 12: *type = MF_ATTR_BYTE_NORM; return 4;
+   case 49: *type = MF_ATTR_USHORT; return 1;
    case 13: *type = MF_ATTR_USHORT; return 2;
+   case 14: *type = MF_ATTR_USHORT; return 3;
+   case 15: *type = MF_ATTR_USHORT; return 4;
+   case 50: *type = MF_ATTR_SHORT; return 1;
+   case 16: *type = MF_ATTR_SHORT; return 2;
+   case 17: *type = MF_ATTR_SHORT; return 3;
+   case 18: *type = MF_ATTR_SHORT; return 4;
    case 51: *type = MF_ATTR_USHORT_NORM; return 1;
    case 19: *type = MF_ATTR_USHORT_NORM; return 2;
    case 20: *type = MF_ATTR_USHORT_NORM; return 3;
@@ -4985,6 +5279,8 @@ rp_vertex_format(uint8_t f, uint8_t *type)
    case 22: *type = MF_ATTR_SHORT_NORM; return 2;
    case 23: *type = MF_ATTR_SHORT_NORM; return 3;
    case 24: *type = MF_ATTR_SHORT_NORM; return 4;
+   case 40: *type = MF_ATTR_INT2101010_NORM; return 4;
+   case 41: *type = MF_ATTR_UINT2101010_NORM; return 4;
    case 36: *type = MF_ATTR_UINT; return 1;
    case 37: *type = MF_ATTR_UINT; return 2;
    case 38: *type = MF_ATTR_UINT; return 3;
@@ -5008,11 +5304,27 @@ rp_blend_factor(uint8_t f)
    return f < 15 ? map[f] : 0xff;
 }
 
-/* The tile buffer keeps an alpha for RG11B10Float, which has none: blending reads 1. */
+/* MTLBlendFactor -> PIPE_BLENDFACTOR_*, for blending in the shader */
+static uint8_t
+rp_software_blend_factor(uint8_t f)
+{
+   static const uint8_t map[19] = {
+      PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_SRC_COLOR, PIPE_BLENDFACTOR_INV_SRC_COLOR,
+      PIPE_BLENDFACTOR_SRC_ALPHA, PIPE_BLENDFACTOR_INV_SRC_ALPHA, PIPE_BLENDFACTOR_DST_COLOR,
+      PIPE_BLENDFACTOR_INV_DST_COLOR, PIPE_BLENDFACTOR_DST_ALPHA, PIPE_BLENDFACTOR_INV_DST_ALPHA,
+      PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE, PIPE_BLENDFACTOR_CONST_COLOR, PIPE_BLENDFACTOR_INV_CONST_COLOR,
+      PIPE_BLENDFACTOR_CONST_ALPHA, PIPE_BLENDFACTOR_INV_CONST_ALPHA, PIPE_BLENDFACTOR_SRC1_COLOR,
+      PIPE_BLENDFACTOR_INV_SRC1_COLOR, PIPE_BLENDFACTOR_SRC1_ALPHA, PIPE_BLENDFACTOR_INV_SRC1_ALPHA,
+   };
+   return f < 19 ? map[f] : PIPE_BLENDFACTOR_ONE;
+}
+
+/* The tile buffer keeps an alpha for some formats that have none: blending reads 1. */
 static uint8_t
 rp_target_blend_factor(enum mf_format format, uint8_t f)
 {
-   if (format == MF_FORMAT_RG11B10F && f >= 8 && f <= 10)
+   if ((format == MF_FORMAT_RG11B10F || format == MF_FORMAT_RGB565 || format == MF_FORMAT_R8_UNORM ||
+        format == MF_FORMAT_RG8_UNORM) && f >= 8 && f <= 10)
       f = f == 8;
    return rp_blend_factor(f);
 }
@@ -5059,8 +5371,9 @@ struct rp_key {
     * the draw's primitives, which the layer geometry shader takes in; 0: no geometry shader */
    uint8_t layer_prim;
    /* a point draw whose vertex function writes [[point_size]] or whose fragment function reads
-    * [[point_coord]]: rp_lower_point_size, FS compiled with is_points */
+    * [[point_coord]]: rp_lower_point_size, FS compiled with is_points; 2 with rp_flip_point_coord */
    uint8_t points;
+   uint8_t stencil_step;   /* mfrp_draw_state.stencil_step */
    uint32_t raster_fragment_mask;
    struct vertex_bindings vertex;
    uint8_t fs_tex[MFCS_MAX_TEXTURES];
@@ -5097,6 +5410,7 @@ struct rp_variant {
 struct mfrp_pipeline {
    char name[160];
    bool qc_fixed_position;
+   bool vertex_only;   /* rasterizationEnabled NO */
    struct rp_stage vs, fs;
    bool cacheable;
    uint8_t digest[32];   /* names the translated pair on disk (rp_disk_key), if cacheable */
@@ -5106,6 +5420,9 @@ struct mfrp_pipeline {
    /* rasterSampleCount (1 or 4) and its alpha to coverage / alpha to one (struct mf_fs_ms) */
    uint32_t samples;
    struct mf_fs_ms ms;
+   bool opengl, has_sample_mask;
+   uint8_t sample_mask;
+   float sample_coverage;
    uint8_t topology_class;       /* mfrp_pipeline_desc.topology_class */
    /* vertex attribute records, in attribute-location order */
    uint32_t nattrs;
@@ -5186,8 +5503,8 @@ rp_scan_tmu(nir_shader *s, uint32_t *tex_ok, uint32_t *smp_ok, uint32_t tex_smp[
             const uint32_t tb = 1u << (t->texture_index & 31);
             tex_seen |= tb;
             const bool sampled = t->op == nir_texop_tex || t->op == nir_texop_txb || t->op == nir_texop_txl ||
-                                 t->op == nir_texop_txd;
-            if (sampled) {
+                                 t->op == nir_texop_txd, lod = t->op == nir_texop_lod;
+            if (sampled || lod) {
                smp_seen |= 1u << (t->sampler_index & 31);
                if ((t->texture_index & 31) < MFCS_MAX_TEXTURES)
                   tex_smp[t->texture_index & 31] |= 1u << (t->sampler_index & 31);
@@ -5200,7 +5517,7 @@ rp_scan_tmu(nir_shader *s, uint32_t *tex_ok, uint32_t *smp_ok, uint32_t tex_smp[
                             nir_tex_instr_src_index(t, nir_tex_src_min_lod) < 0;
             if (!ok) {
                tex_bad |= tb;
-               if (sampled)
+               if (sampled || lod)
                   smp_bad |= 1u << (t->sampler_index & 31);
             }
          }
@@ -5437,6 +5754,23 @@ rp_null_fs(struct mf_air_info *info)
    return b.shader;
 }
 
+/* rasterizationEnabled NO: the vertex function runs for what it writes to buffers. Every vertex is
+ * put outside the view volume, so the binner drops the primitives. */
+static void
+rp_outside_view(nir_shader *vs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(vs);
+   nir_variable *pos = nir_find_variable_with_location(vs, nir_var_shader_out, VARYING_SLOT_POS);
+   if (!pos) {
+      pos = nir_variable_create(vs, nir_var_shader_out, glsl_vec4_type(), "air.position");
+      pos->data.location = VARYING_SLOT_POS;
+      vs->info.outputs_written |= VARYING_BIT_POS;
+   }
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_store_var(&b, pos, nir_imm_vec4(&b, -3.0f, -3.0f, -3.0f, 1.0f), 0xf);
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 static bool
 rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *err, size_t err_size)
 {
@@ -5455,13 +5789,13 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
    if (!hit) {
       pthread_mutex_lock(&g_front_lock);
       p->vs.tmpl = mf_air_to_nir_linked(&g_dev, d->vs_bitcode, d->vs_size, d->vs_name, vs_fc,
-                                        (const struct mf_air_linked_function *)d->vs_linked, d->vs_linked_count,
+                                        (const struct mf_air_linked_function *)d->vs_linked, d->vs_linked_count, false,
                                         &vary, &p->vs.info, err, err_size);
       if (p->vs.tmpl && !d->fs_bitcode)
          p->fs.tmpl = rp_null_fs(&p->fs.info);
       else if (p->vs.tmpl)
          p->fs.tmpl = mf_air_to_nir_linked(&g_dev, d->fs_bitcode, d->fs_size, d->fs_name, fs_fc,
-                                           (const struct mf_air_linked_function *)d->fs_linked, d->fs_linked_count,
+                                           (const struct mf_air_linked_function *)d->fs_linked, d->fs_linked_count, false,
                                            &vary, &p->fs.info, err, err_size);
       pthread_mutex_unlock(&g_front_lock);
    } else {
@@ -5470,6 +5804,9 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
    const uint64_t t_air = rp_now_us() - t0;
    if (!p->vs.tmpl || !p->fs.tmpl)
       return false;
+   p->vertex_only = !d->rasterization_enabled;
+   if (p->vertex_only)
+      rp_outside_view(p->vs.tmpl);
    if (p->vs.info.stage != MESA_SHADER_VERTEX || p->fs.info.stage != MESA_SHADER_FRAGMENT) {
       snprintf(err, err_size, "%s / %s are not a vertex and a fragment function", d->vs_name, d->fs_name);
       return false;
@@ -5523,13 +5860,18 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
          }
          const unsigned n = p->nattrs++;
          p->attr_loc[n] = (uint8_t)loc;
-         /* UChar2 can feed either integer or floating-point shader inputs.
+         /* The integer formats can feed either integer or floating-point shader inputs.
           * The latter need numeric conversion without normalization. */
-         if (type == MF_ATTR_UBYTE) {
+         static const uint8_t scaled[] = {
+            [MF_ATTR_UBYTE] = MF_ATTR_UBYTE_SCALED,   [MF_ATTR_BYTE] = MF_ATTR_BYTE_SCALED,
+            [MF_ATTR_USHORT] = MF_ATTR_USHORT_SCALED, [MF_ATTR_SHORT] = MF_ATTR_SHORT_SCALED,
+            [MF_ATTR_UINT] = MF_ATTR_UINT_SCALED,     [MF_ATTR_INT] = MF_ATTR_INT_SCALED,
+         };
+         if (type < ARRAY_SIZE(scaled) && scaled[type]) {
             nir_variable *input = nir_find_variable_with_location(p->vs.tmpl, nir_var_shader_in,
                                                                    VERT_ATTRIB_GENERIC0 + loc);
             if (input && glsl_get_base_type(input->type) == GLSL_TYPE_FLOAT)
-               type = MF_ATTR_UBYTE_SCALED;
+               type = scaled[type];
          }
          p->attr_type[n] = type;
          p->attr_comps[n] = (uint8_t)comps;
@@ -5605,9 +5947,11 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
       snprintf(err, err_size, "GPU back end not initialised");
       return NULL;
    }
-   if (!d->rasterization_enabled) {
-      snprintf(err, err_size, "render pipelines with rasterization disabled are not supported yet");
-      return NULL;
+   struct mfrp_pipeline_desc vertex_only;
+   if (!d->rasterization_enabled && d->fs_bitcode) {
+      vertex_only = *d;
+      vertex_only.fs_bitcode = NULL;
+      d = &vertex_only;
    }
    if (d->sample_count > 1 && d->sample_count != 4) {
       snprintf(err, err_size, "%u samples per pixel: V3D rasterises 1 or 4 (rasterSampleCount)", d->sample_count);
@@ -5627,6 +5971,11 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
    p->topology_class = d->topology_class;
    p->ms.alpha_to_coverage = p->ms.msaa && d->alpha_to_coverage;
    p->ms.alpha_to_one = d->alpha_to_one != 0;
+   p->ms.logic_op = d->logic_op;
+   p->opengl = d->opengl;
+   p->has_sample_mask = p->ms.msaa && d->has_sample_mask;
+   p->sample_mask = d->sample_mask;
+   p->sample_coverage = d->sample_coverage;
    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
       p->color[i] = d->color[i];
       if (!d->fs_bitcode)
@@ -5647,16 +5996,29 @@ mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_s
          free(p);
          return NULL;
       }
-      if (d->color[i].blend && (rp_blend_factor(d->color[i].src_rgb) == 0xff ||
-                                rp_blend_factor(d->color[i].dst_rgb) == 0xff ||
-                                rp_blend_factor(d->color[i].src_a) == 0xff ||
-                                rp_blend_factor(d->color[i].dst_a) == 0xff || d->color[i].op_rgb > 4 ||
-                                d->color[i].op_a > 4)) {
-         snprintf(err, err_size, "colour attachment %u: dual-source blending is not supported", i);
+      const struct mfrp_color_desc *c = &d->color[i];
+      if (c->blend && (c->src_rgb > 18 || c->dst_rgb > 18 || c->src_a > 18 || c->dst_a > 18 || c->op_rgb > 4 ||
+                       c->op_a > 4)) {
+         snprintf(err, err_size, "colour attachment %u: unknown blend factor or operation", i);
          free(p);
          return NULL;
       }
+      /* a tile with one or two half floats does not get the source alpha either */
+      const bool no_alpha = (p->rt_fmt[i] == MF_FORMAT_R16F || p->rt_fmt[i] == MF_FORMAT_RG16F) &&
+                            (c->src_rgb == 4 || c->src_rgb == 5 || c->dst_rgb == 4 || c->dst_rgb == 5);
+      p->ms.software_blend |= p->color[i].blend && (!mf_format_blends(p->rt_fmt[i]) || no_alpha || c->src_rgb > 14 ||
+                                                    c->dst_rgb > 14 || c->src_a > 14 || c->dst_a > 14);
       p->nrt = i + 1;
+   }
+   for (unsigned i = 0; p->ms.software_blend && i < p->nrt; i++) {
+      const struct mfrp_color_desc *c = &p->color[i];
+      const bool on = c->blend;
+      p->ms.blend[i].src_rgb = on ? rp_software_blend_factor(c->src_rgb) : PIPE_BLENDFACTOR_ONE;
+      p->ms.blend[i].dst_rgb = on ? rp_software_blend_factor(c->dst_rgb) : PIPE_BLENDFACTOR_ZERO;
+      p->ms.blend[i].op_rgb = on ? c->op_rgb : PIPE_BLEND_ADD;   /* MTLBlendOperation has the same order */
+      p->ms.blend[i].src_a = on ? rp_software_blend_factor(c->src_a) : PIPE_BLENDFACTOR_ONE;
+      p->ms.blend[i].dst_a = on ? rp_software_blend_factor(c->dst_a) : PIPE_BLENDFACTOR_ZERO;
+      p->ms.blend[i].op_a = on ? c->op_a : PIPE_BLEND_ADD;
    }
    memcpy(p->layout, d->layout, sizeof(p->layout));
 
@@ -6157,6 +6519,11 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    fs->info.num_images = 0;
    nir_validate_shader(fs, "mfrp fs");
 
+   if (p->fs.info.writes_stencil)
+      rp_lower_stencil(fs, key->stencil_step);
+   if (key->points == 2)
+      NIR_PASS(_, fs, nir_shader_intrinsics_pass, rp_flip_point_coord, nir_metadata_control_flow, NULL);
+
    nir_shader *vs = rp_clone_template(&p->vs);
    NIR_PASS(_, vs, nir_lower_returns);
    NIR_PASS(_, vs, nir_shader_intrinsics_pass, rp_lower_base_vertex, nir_metadata_control_flow, NULL);
@@ -6647,9 +7014,10 @@ rp_share_key(const struct mfrp_pipeline_desc *d, struct rp_keybuf *k)
    RP_KB(k, d->depth_format);
    RP_KB(k, d->stencil_format);
    RP_KB(k, d->sample_count);
-   const uint8_t f[6] = { d->alpha_to_coverage, d->alpha_to_one, d->rasterization_enabled, d->has_vertex_desc,
-                          d->topology_class, d->fs_config };
+   const uint8_t f[10] = { d->alpha_to_coverage, d->alpha_to_one, d->rasterization_enabled, d->has_vertex_desc,
+                          d->topology_class, d->fs_config, d->opengl, d->logic_op, d->has_sample_mask, d->sample_mask };
    RP_KB(k, f);
+   RP_KB(k, d->sample_coverage);
    for (unsigned i = 0; i < MFRP_MAX_ATTRS; i++) {
       RP_KB(k, d->attr[i].format);
       RP_KB(k, d->attr[i].buffer);
@@ -6863,6 +7231,7 @@ rp_config_key(const struct mfrp_draw_state *st, struct rp_key *key)
 {
    key->fs_config_size = MIN2(st->fs_config_size, MFRP_MAX_CONFIG);
    memcpy(key->fs_config, st->fs_config, key->fs_config_size);
+   key->stencil_step = st->stencil_step;
 }
 
 /* Which of the values that the fragment function reads are 0 or 1 in this draw. */
@@ -8089,6 +8458,29 @@ mfrp_wait_resource(uint32_t handle)
    pthread_mutex_unlock(&g_lock);
 }
 
+int
+mfrp_format_resolves(uint32_t pixel_format)
+{
+   bool ok;
+   const enum mf_format f = rp_rt_format(pixel_format, &ok);
+   return ok && mf_format_tlb_resolvable(f);
+}
+
+int
+mfrp_resource_idle(uint32_t handle)
+{
+   if (!handle || !in_flight_count) return true;
+   bool idle = true;
+   pthread_mutex_lock(&g_lock);
+   for (unsigned i = 0; idle && i < in_flight_count; ++i) {
+      for (const struct rp_chunk *c = in_flight[i]->wraps; idle && c; c = c->next)
+         for (uint32_t b = 0; idle && b < c->used; ++b)
+            idle = c->bo[b].handle != handle;
+   }
+   pthread_mutex_unlock(&g_lock);
+   return idle;
+}
+
 void
 mfrp_wait_surface(uint32_t handle, uint32_t sid)
 {
@@ -8202,6 +8594,19 @@ mfcs_bind_depth_plane(struct mfcs_texture *tex)
    tex->pitch /= 2;
    for (unsigned l = 0; l < tex->levels; ++l)
       tex->level_pitch[l] /= 2;
+}
+
+void
+mfcs_bind_stencil_plane(struct mfcs_texture *tex, int combined)
+{
+   if (tex->kind != MFCS_TEX_2D && tex->kind != MFCS_TEX_2D_MS) {
+      tex->handle = 0;
+      return;
+   }
+   if (combined)
+      tex->offset += tex->pitch * tex->height * (tex->kind == MFCS_TEX_2D_MS ? 2 : 1) / 2;
+   tex->pixel_format = 253;
+   tex->levels = 1;
 }
 
 static bool
@@ -8654,7 +9059,7 @@ mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size)
       rts[i].load = a->load == 1 ? MF_LOAD_LOAD : a->load == 2 ? MF_LOAD_CLEAR : MF_LOAD_DONT_CARE;
       rts[i].store = a->store != 0;
       for (int c = 0; c < 4; c++)
-         rts[i].clear[c] = (float)a->clear[c];
+         rts[i].clear[c] = a->clear[c];
       nrt = i + 1;
    }
    ps->width = d->width;
@@ -8740,7 +9145,7 @@ rp_stage_key(const struct mfrp_pipeline *p, const struct rp_stage *st, const str
          return 0;
       }
       const char *want = NULL;
-      if (!tex_kind_ok(st->info.texture_dim[t], bt->kind, &want)) {
+      if (!tex_kind_ok(st->info.texture_dim[t], bt, &want)) {
          snprintf(err, err_size, "%s: %s texture %u is a %s texture, the function takes a %s texture", p->name, what,
                   t, tex_kind_name(bt->kind), want);
          return 0;
@@ -9170,6 +9575,9 @@ rp_write_visibility_locked(struct mfrp_pass *ps)
    return true;
 }
 
+static int rp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
+                   size_t err_size);
+
 int
 mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
           size_t err_size)
@@ -9180,6 +9588,34 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       snprintf(err, err_size, "draw without a pass or pipeline");
       return 0;
    }
+   if (!rp_ensure_translated(p, err, err_size))
+      return 0;
+   if (!p->fs.info.writes_stencil || !st->stencil_enabled)
+      return rp_draw(ps, st, dr, err, err_size);
+   struct mfrp_draw_state step = *st;
+   struct mfrp_stencil_face *face[2] = { &step.stencil_front, &step.stencil_back };
+   const uint8_t mask[2] = { st->stencil_front.write_mask, st->stencil_back.write_mask };
+   for (unsigned i = 0; i < 2; i++)
+      if (face[i]->compare != 7 || face[i]->pass != 2 || st->depth_compare != 7 || st->depth_bounds) {
+         snprintf(err, err_size, "%s: [[stencil]] is supported with passing tests and the operation replace only", p->name);
+         return 0;
+      }
+   for (unsigned n = 0; n <= 8; n++) {
+      step.stencil_step = (uint8_t)n;
+      step.stencil_ref_front = step.stencil_ref_back = n ? 255 : 0;
+      step.depth_write = !n && st->depth_write;
+      for (unsigned i = 0; i < 2; i++)
+         face[i]->write_mask = n ? mask[i] & (1u << (n - 1)) : mask[i];
+      if ((!n || (mask[0] | mask[1]) & (1u << (n - 1))) && !rp_draw(ps, &step, dr, err, err_size))
+         return 0;
+   }
+   return 1;
+}
+
+static int
+rp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err, size_t err_size)
+{
+   struct mfrp_pipeline *p = st->pipeline;
    if (ps->nrt && ps->rts[0].surf.bo && p->nrt &&
        ((p->rt_fmt[0] == MF_FORMAT_BGR10_XR) != (ps->rts[0].surf.format == MF_FORMAT_BGR10_XR))) {
       snprintf(err, err_size, "BGR10_XR pipeline and render pass formats must match");
@@ -9196,7 +9632,8 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    if (!rp_ensure_translated(p, err, err_size))
       return 0;
    bool ok;
-   const uint8_t prim = rp_prim(dr->primitive, &ok);
+   /* (points: every vertex runs, also those of an incomplete primitive) */
+   const uint8_t prim = rp_prim(p->vertex_only ? 0 : dr->primitive, &ok);
    if (!ok) {
       snprintf(err, err_size, "primitive type %u is not supported", dr->primitive);
       return 0;
@@ -9212,7 +9649,8 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
                             : prim == MF_PRIM_LINES || prim == MF_PRIM_LINE_STRIP ? MF_GS_PRIM_LINES
                             : prim == MF_PRIM_TRIANGLE_STRIP                     ? MF_GS_PRIM_TRIANGLE_STRIP
                                                                                   : MF_GS_PRIM_TRIANGLES);
-   key.points = prim == MF_PRIM_POINTS && (p->vs.info.writes_point_size || p->fs.info.reads_point_coord);
+   key.points = (prim == MF_PRIM_POINTS || st->fill_mode == 2) && (p->vs.info.writes_point_size || p->fs.info.reads_point_coord)
+                   ? 1 + (st->flip_point_coord && p->fs.info.reads_point_coord) : 0;
    /* the draw's own sampler state (TMU units take it from here) */
    struct sampler_key fs_smp_full[RP_NUM_SMP];
    memcpy(fs_smp_full, key.fs_smp, sizeof(fs_smp_full));
@@ -9271,11 +9709,11 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
          const struct mfcs_texture *vt = &st->vs.textures[t], *ft = &st->fs.textures[t];
          pw[(PARAM_TEX + 16 * t) / 4 + 0] = vt->width;
          pw[(PARAM_TEX + 16 * t) / 4 + 1] = vt->height;
-         pw[(PARAM_TEX + 16 * t) / 4 + 2] = vt->pitch;
+         pw[(PARAM_TEX + 16 * t) / 4 + 2] = uif_param(vt);
          pw[(PARAM_TEX + 16 * t) / 4 + 3] = vt->layers > 1 ? vt->layers : 1;
          pw[(PARAM_TEX + 16 * (MFCS_MAX_TEXTURES + t)) / 4 + 0] = ft->width;
          pw[(PARAM_TEX + 16 * (MFCS_MAX_TEXTURES + t)) / 4 + 1] = ft->height;
-         pw[(PARAM_TEX + 16 * (MFCS_MAX_TEXTURES + t)) / 4 + 2] = ft->pitch;
+         pw[(PARAM_TEX + 16 * (MFCS_MAX_TEXTURES + t)) / 4 + 2] = uif_param(ft);
          pw[(PARAM_TEX + 16 * (MFCS_MAX_TEXTURES + t)) / 4 + 3] = ft->layers > 1 ? ft->layers : 1;
       }
       for (uint32_t sl = 0; sl < nslots; sl++) {
@@ -9291,7 +9729,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
             const uint32_t cl = l < lvls ? l : lvls - 1u;
             mt[l * 4 + 0] = bt->width >> cl ? bt->width >> cl : 1;
             mt[l * 4 + 1] = bt->height >> cl ? bt->height >> cl : 1;
-            mt[l * 4 + 2] = cl == 0 ? bt->pitch : bt->level_pitch[cl];
+            mt[l * 4 + 2] = cl == 0 ? uif_param(bt) : bt->level_pitch[cl];
             mt[l * 4 + 3] = cl == 0 ? 0 : (bt->level_offset[cl] >= bt->offset ? bt->level_offset[cl] - bt->offset : 0);
          }
          mt[15 * 4] = lvls - 1u;
@@ -9342,7 +9780,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
                                     ((c->write_mask << 1) & 4) | ((c->write_mask << 3) & 8));
       if (p->rt_fmt[i] == MF_FORMAT_BGR10_XR)
          rts[i].write_mask = (c->write_mask & 14u) ? 1 : 0;
-      rts[i].blend = c->blend != 0;
+      rts[i].blend = c->blend != 0 && !p->ms.software_blend;
       rts[i].src_rgb = rp_target_blend_factor(p->rt_fmt[i], c->src_rgb);
       rts[i].dst_rgb = rp_target_blend_factor(p->rt_fmt[i], c->dst_rgb);
       rts[i].mode_rgb = c->op_rgb;
@@ -9418,7 +9856,15 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    d.instance_count = dr->instance_count;
    d.first_instance = dr->base_instance;
    d.base_vertex = dr->base_vertex;
-   d.provoking_first = true;   /* Metal: the first vertex of a primitive provides [[flat]] values */
+   d.provoking_first = !st->provoking_last;   /* Metal: the first vertex of a primitive provides [[flat]] values */
+   d.wireframe = st->fill_mode != 0;
+   d.wirepoints = st->fill_mode == 2;
+   d.opengl_depth = p->opengl;
+   d.line_width = st->line_width;
+   d.point_size = st->point_size;
+   d.has_sample_mask = p->has_sample_mask;
+   d.sample_mask = p->sample_mask;
+   d.sample_coverage = p->sample_coverage;
    if (dr->indexed) {
       if (!dr->index.handle) {
          snprintf(err, err_size, "%s: index buffer has no GPU memory", p->name);
@@ -9429,7 +9875,7 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
       d.index_buffer_size = dr->index.size;
       d.index_type = dr->index_type == 1 ? MF_INDEX_U32 : MF_INDEX_U16;
       /* Metal restarts line and triangle strips at index 0xFFFF / 0xFFFFFFFF */
-      d.primitive_restart = dr->primitive == 2 || dr->primitive == 4;
+      d.primitive_restart = st->restart ? st->restart == 2 : dr->primitive == 2 || dr->primitive == 4;
    }
    /* vertex attributes: Metal buffer slot -> vertex buffer slot (main + 4 extra) */
    {

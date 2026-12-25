@@ -54,6 +54,9 @@ Copyright © 2017 Broadcom
 Copyright © 2010 Intel Corporation
   src/util/register_allocate.c
 
+Copyright (C) 2014 Intel Corporation
+  src/util/format/texcompress_bptc_tmp.h
+
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the "Software"),
 to deal in the Software without restriction, including without limitation

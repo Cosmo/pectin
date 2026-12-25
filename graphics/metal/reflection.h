@@ -2,7 +2,9 @@
 // AIR has the names, slots and types (air_reflect.h). SceneKit binds its buffers by them.
 #pragma once
 #include "air_reflect.h"
+#include "opengl.h"
 
+enum { REFLECT_BY_VALUE = 22 };  // the binding type of an OpenCL kernel's argument that is not a pointer
 enum { REFLECT_OPTIONS = 1 | 2 | 4 };  // MTLPipelineOptionBindingInfo, BufferTypeInfo and FailOnBinaryArchiveMiss. Metal does the same for all.
 
 @interface NSObject (PectinReflection)
@@ -107,7 +109,8 @@ static id reflect_binding(const struct mf_air_binding *b) {
     id binding = nil;
     switch (b->kind) {
     case MF_AIR_BUFFER:
-        binding = [[objc_getClass("MTLBufferBindingInternal") alloc] initWithName:name type:0 access:b->access isActive:b->used != 0
+        binding = [[objc_getClass("MTLBufferBindingInternal") alloc] initWithName:name
+            type:b->by_value ? REFLECT_BY_VALUE : 0 access:b->access isActive:b->used != 0
             locationIndex:b->index arraySize:b->count dataType:b->type.data_type pixelFormat:0 aluType:0
             isConstantBuffer:b->constant != 0 dataSize:b->size alignment:b->align];
         break;
@@ -161,8 +164,9 @@ static void reflect_vertex_buffers(id descriptor, uint32_t attributes, id list) 
 }
 
 // Append the function's own bindings to the list. NO if its AIR can't be read.
-static BOOL reflect_function(id function, id descriptor, id list) {
-    id bitcode = [function respondsToSelector:@selector(bitcodeData)] ? [function bitcodeData] : nil;
+// first_buffer: the slot of the function's buffer 0
+static BOOL reflect_function(id function, id descriptor, id list, uint32_t first_buffer) {
+    id bitcode = rv_function_air(function);
     if (!bitcode) return NO;
     char why[160] = "";
     NSString *name = [function name];
@@ -171,6 +175,7 @@ static BOOL reflect_function(id function, id descriptor, id list) {
     if (!reflection) return NO;
     if (descriptor) reflect_vertex_buffers(descriptor, reflection->attributes, list);
     for (uint32_t i = 0; i < reflection->count; ++i) {
+        if (reflection->bindings[i].kind == MF_AIR_BUFFER) reflection->bindings[i].index += first_buffer;
         id binding = reflect_binding(&reflection->bindings[i]);
         [list addObject:binding];
         [binding release];
@@ -194,8 +199,8 @@ static id reflect_render_pipeline(id descriptor, NSUInteger options) {
     if (!(options & REFLECT_OPTIONS)) return nil;
     id vertex = [descriptor vertexFunction], fragment = [descriptor fragmentFunction];
     id vertex_list = [objc_getClass("NSMutableArray") array], fragment_list = [objc_getClass("NSMutableArray") array];
-    if (!vertex || !reflect_function(vertex, descriptor, vertex_list) ||
-        (fragment && !reflect_function(fragment, nil, fragment_list)))
+    if (!vertex || !reflect_function(vertex, descriptor, vertex_list, 0) ||
+        (fragment && !reflect_function(fragment, nil, fragment_list, 0)))
         return nil;
     id reflection = [[objc_getClass("MTLRenderPipelineReflectionInternal") alloc] init];
     if (!reflection) return nil;
@@ -208,10 +213,43 @@ static id reflect_render_pipeline(id descriptor, NSUInteger options) {
     return [reflection autorelease];
 }
 
-static id reflect_compute_pipeline(id function, NSUInteger options) {
+// The three buffers of Apple's OpenCL (MF_AIR_CL_* in air2nir.h), which looks at the second and the third to see whether
+// the kernel prints and uses images. The kernel's own buffers come behind them.
+// Unlike Apple: the first in the list, not the last. What a kernel prints is dropped, so it never needs a buffer.
+static void reflect_opencl_buffers(id list) {
+    static const char *const names[] = {"__global_offset_and_num_dims", "__printf_buffer", "__image_order_data_type_table"};
+    BOOL images = NO;
+    for (id binding in list) images |= [binding type] == 2;
+    for (uint32_t i = 0; i < 3; ++i) {
+        id binding = [[objc_getClass("MTLBufferBindingInternal") alloc] initWithName:reflect_string(names[i]) type:0
+            access:i == 1 isActive:i == 0 || (i == 2 && images) locationIndex:i arraySize:1 dataType:i == 1 ? 45 : 33
+            pixelFormat:0 aluType:0 isConstantBuffer:NO dataSize:i == 1 ? 1 : 4 alignment:i == 1 ? 1 : 4];
+        [binding setIsArgument:YES];
+        [list insertObject:binding atIndex:i];
+        [binding release];
+    }
+}
+
+// -[MTLFunction reflectionWithOptions:], which Apple's OpenCL reads a kernel's arguments from. Autoreleased
+static id reflect_arguments(id function) {
+    id list = [objc_getClass("NSMutableArray") array];
+    if (!reflect_function(function, nil, list, 0)) return nil;
+    id reflection = [[objc_getClass("MTLFunctionReflectionInternal") alloc] init];
+    if (!reflection) return nil;
+    reflect_store(reflection, "_bindings", list);
+    reflect_store(reflection, "_arguments", list);
+    return [reflection autorelease];
+}
+
+static id reflect_compute_pipeline(id function, NSUInteger options, BOOL opencl) {
     if (!function || !(options & REFLECT_OPTIONS)) return nil;
     id list = [objc_getClass("NSMutableArray") array];
-    if (!reflect_function(function, nil, list)) return nil;
+    if (!reflect_function(function, nil, list, opencl ? 3 : 0)) return nil;
+    if (opencl) {
+        for (id binding in list)
+            if ([binding type] == REFLECT_BY_VALUE) reflect_number(binding, "_type", 0, sizeof(uint64_t));
+        reflect_opencl_buffers(list);
+    }
     id reflection = [[objc_getClass("MTLComputePipelineReflectionInternal") alloc] init];
     if (!reflection) return nil;
     reflect_store(reflection, "_bindings", list);

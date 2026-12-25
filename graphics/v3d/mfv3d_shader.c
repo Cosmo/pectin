@@ -1257,12 +1257,41 @@ rt_pipe_format(enum mf_format f, bool *is_f32, bool *is_uint)
    case MF_FORMAT_R32F:          *is_f32 = true; return PIPE_FORMAT_R32_FLOAT;
    case MF_FORMAT_R8_UNORM:      return PIPE_FORMAT_R8_UNORM;
    case MF_FORMAT_RG8_UNORM:     return PIPE_FORMAT_R8G8_UNORM;
+   case MF_FORMAT_RGB565:        return PIPE_FORMAT_B5G6R5_UNORM;
+   case MF_FORMAT_RGBA4:         return PIPE_FORMAT_A4B4G4R4_UNORM;
+   case MF_FORMAT_RGB5A1:
+   case MF_FORMAT_BGR5A1:        return PIPE_FORMAT_A1B5G5R5_UNORM;
    case MF_FORMAT_BGR10A2_UNORM:
    case MF_FORMAT_RGB10A2_UNORM: return PIPE_FORMAT_R10G10B10A2_UNORM;
    case MF_FORMAT_RG11B10F:      return PIPE_FORMAT_R11G11B10_FLOAT;
    case MF_FORMAT_RGBA8_SRGB:
    case MF_FORMAT_BGRA8_SRGB:    return PIPE_FORMAT_R8G8B8A8_SRGB;
    case MF_FORMAT_RG16_UINT:     *is_uint = true; return PIPE_FORMAT_R16G16_UINT;
+   case MF_FORMAT_R8_SINT:       *is_uint = true; return PIPE_FORMAT_R8_SINT;
+   case MF_FORMAT_RG8_UINT:      *is_uint = true; return PIPE_FORMAT_R8G8_UINT;
+   case MF_FORMAT_RG8_SINT:      *is_uint = true; return PIPE_FORMAT_R8G8_SINT;
+   case MF_FORMAT_RGBA8_UINT:    *is_uint = true; return PIPE_FORMAT_R8G8B8A8_UINT;
+   case MF_FORMAT_RGBA8_SINT:    *is_uint = true; return PIPE_FORMAT_R8G8B8A8_SINT;
+   case MF_FORMAT_R16_UINT:      *is_uint = true; return PIPE_FORMAT_R16_UINT;
+   case MF_FORMAT_R16_SINT:      *is_uint = true; return PIPE_FORMAT_R16_SINT;
+   case MF_FORMAT_RG16_SINT:     *is_uint = true; return PIPE_FORMAT_R16G16_SINT;
+   case MF_FORMAT_RGBA16_UINT:   *is_uint = true; return PIPE_FORMAT_R16G16B16A16_UINT;
+   case MF_FORMAT_RGBA16_SINT:   *is_uint = true; return PIPE_FORMAT_R16G16B16A16_SINT;
+   case MF_FORMAT_R32_SINT:      *is_uint = true; return PIPE_FORMAT_R32_SINT;
+   case MF_FORMAT_RG32_UINT:     *is_uint = true; return PIPE_FORMAT_R32G32_UINT;
+   case MF_FORMAT_RG32_SINT:     *is_uint = true; return PIPE_FORMAT_R32G32_SINT;
+   case MF_FORMAT_RGBA32_UINT:   *is_uint = true; return PIPE_FORMAT_R32G32B32A32_UINT;
+   case MF_FORMAT_RGBA32_SINT:   *is_uint = true; return PIPE_FORMAT_R32G32B32A32_SINT;
+   case MF_FORMAT_RGB10A2_UINT:  *is_uint = true; return PIPE_FORMAT_R10G10B10A2_UINT;
+   case MF_FORMAT_R16_UNORM:     *is_uint = true; return PIPE_FORMAT_R16_UNORM;
+   case MF_FORMAT_RG16_UNORM:    *is_uint = true; return PIPE_FORMAT_R16G16_UNORM;
+   case MF_FORMAT_RGBA16_UNORM:  *is_uint = true; return PIPE_FORMAT_R16G16B16A16_UNORM;
+   case MF_FORMAT_R16_SNORM:     *is_uint = true; return PIPE_FORMAT_R16_SNORM;
+   case MF_FORMAT_RG16_SNORM:    *is_uint = true; return PIPE_FORMAT_R16G16_SNORM;
+   case MF_FORMAT_RGBA16_SNORM:  *is_uint = true; return PIPE_FORMAT_R16G16B16A16_SNORM;
+   case MF_FORMAT_R8_SNORM:      *is_uint = true; return PIPE_FORMAT_R8_SNORM;
+   case MF_FORMAT_RG8_SNORM:     *is_uint = true; return PIPE_FORMAT_R8G8_SNORM;
+   case MF_FORMAT_RGBA8_SNORM:   *is_uint = true; return PIPE_FORMAT_R8G8B8A8_SNORM;
    case MF_FORMAT_BGR10_XR:
    case MF_FORMAT_R32_UINT:      *is_uint = true; return PIPE_FORMAT_R32_UINT;
    case MF_FORMAT_R8_UINT:       *is_uint = true; return PIPE_FORMAT_R8_UINT;
@@ -1432,6 +1461,21 @@ lower_alpha_to_one(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* RGB10A2_UINT is 16 bits wide in the tile buffer; the store would cut off the higher bits. */
+static bool
+clamp_rgb10a2_uint(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const int rt = nir_intrinsic_has_io_semantics(in) ? (int)nir_intrinsic_io_semantics(in).location - FRAG_RESULT_DATA0 : -1;
+   if (in->intrinsic != nir_intrinsic_store_output || rt < 0 || rt > 7 || !(*(const uint8_t *)data & (1u << rt)))
+      return false;
+   nir_def *v = in->src[0].ssa, *c[4];
+   b->cursor = nir_before_instr(&in->instr);
+   for (unsigned i = 0; i < v->num_components; i++)
+      c[i] = nir_umin_imm(b, nir_channel(b, v, i), nir_intrinsic_component(in) + i < 3 ? 1023 : 3);
+   nir_src_rewrite(&in->src[0], nir_vec(b, c, v->num_components));
+   return true;
+}
+
 static bool
 fs_stage(struct mf_device *dev, nir_shader *fs,
          uint32_t num_vattrs, const uint8_t *vattr_components,
@@ -1457,9 +1501,14 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
     * alpha to coverage read the shader's alpha); with more outputs: output 0's alone (mfrp
     * refuses that together with alpha to coverage) */
    const uint64_t data_out = fs->info.outputs_written & BITFIELD64_RANGE(FRAG_RESULT_DATA0, 8);
-   const bool a2one_tlb = ms && ms->alpha_to_one && !(data_out & ~BITFIELD64_BIT(FRAG_RESULT_DATA0));
+   const bool a2one_tlb = ms && ms->alpha_to_one && !ms->software_blend && !(data_out & ~BITFIELD64_BIT(FRAG_RESULT_DATA0));
    if (ms && ms->alpha_to_one && !a2one_tlb)
       NIR_PASS(_, fs, nir_shader_intrinsics_pass, lower_alpha_to_one, nir_metadata_control_flow, NULL);
+   uint8_t rgb10a2_uint = 0;
+   for (uint32_t i = 0; rt_formats && i < nrt && i < 8; i++)
+      rgb10a2_uint |= (rt_formats[i] == MF_FORMAT_RGB10A2_UINT) << i;
+   if (rgb10a2_uint)
+      NIR_PASS(_, fs, nir_shader_intrinsics_pass, clamp_rgb10a2_uint, nir_metadata_control_flow, &rgb10a2_uint);
    struct v3d_fs_key fk;
    memset(&fk, 0, sizeof(fk));
    fk.base.sampler_is_32b = tex_32bit_mask;
@@ -1467,8 +1516,14 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
    fk.cbufs = (depth_only || fs->info.outputs_written == 0) ? 0x0 : (rt_mode == 2 ? 0x3 : 0x1);
    fk.swap_color_rb = swap_rb ? 0x1 : 0x0;
    /* A zeroed key means PIPE_LOGICOP_CLEAR (0): the compiler would then read
-    * the TLB and write 0. Metal has no logic ops: always COPY. */
-   fk.logicop_func = PIPE_LOGICOP_COPY;
+    * the TLB and write 0. */
+   static const uint8_t logic_ops[17] = {
+      PIPE_LOGICOP_COPY, PIPE_LOGICOP_CLEAR, PIPE_LOGICOP_SET, PIPE_LOGICOP_COPY, PIPE_LOGICOP_COPY_INVERTED,
+      PIPE_LOGICOP_NOOP, PIPE_LOGICOP_INVERT, PIPE_LOGICOP_AND, PIPE_LOGICOP_NAND, PIPE_LOGICOP_OR, PIPE_LOGICOP_NOR,
+      PIPE_LOGICOP_XOR, PIPE_LOGICOP_EQUIV, PIPE_LOGICOP_AND_REVERSE, PIPE_LOGICOP_AND_INVERTED,
+      PIPE_LOGICOP_OR_REVERSE, PIPE_LOGICOP_OR_INVERTED,
+   };
+   fk.logicop_func = logic_ops[ms && ms->logic_op < 17 ? ms->logic_op : 0];
    /* RT 0 format, needed by framebuffer fetch (TLB reads, nir_to_vir.c
     * vir_emit_tlb_color_read). BGRA surfaces are swapped by the TLB
     * load/store packets, so the shader sees RGBA. */
@@ -1499,7 +1554,20 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
          if (f32 || uint_ || rt_formats[i] == MF_FORMAT_RGBA8_UNORM || rt_formats[i] == MF_FORMAT_BGRA8_UNORM ||
              rt_formats[i] == MF_FORMAT_R8_UNORM || rt_formats[i] == MF_FORMAT_RG8_UNORM)
             fk.f32_color_rb |= 1u << i;
+         if (rt_formats[i] >= MF_FORMAT_R16_UNORM && rt_formats[i] <= MF_FORMAT_RGBA8_SNORM)
+            fk.norm_16 |= 1u << i;
+         if (rt_formats[i] >= MF_FORMAT_R16_SNORM && rt_formats[i] <= MF_FORMAT_RGBA8_SNORM)
+            fk.snorm |= 1u << i;
+         if (ms && ms->software_blend) {
+            fk.blend[i].rgb_func = ms->blend[i].op_rgb;
+            fk.blend[i].rgb_src_factor = ms->blend[i].src_rgb;
+            fk.blend[i].rgb_dst_factor = ms->blend[i].dst_rgb;
+            fk.blend[i].alpha_func = ms->blend[i].op_a;
+            fk.blend[i].alpha_src_factor = ms->blend[i].src_a;
+            fk.blend[i].alpha_dst_factor = ms->blend[i].dst_a;
+         }
       }
+      fk.software_blend = ms && ms->software_blend;
    }
    fk.is_points = ms && ms->points;
    /* Mesa lowers the enabled clip planes to interpolated inputs and discards. */
