@@ -38,7 +38,12 @@ mount_image() {
     info=$(diskutil info -plist "$device")
     [ "$(echo "$info" | plutil -extract BusProtocol raw -)" = "Disk Image" ]
     [ "$(echo "$info" | plutil -extract VolumeUUID raw -)" = "$uuid" ]
-    mount_apfs -o "$mode,nobrowse,owners" "/dev/$device" "$target"
+    # On a read-only volume, mount_apfs warns that it cannot store information about the image file there.
+    # diskutil would mount as the user who attached the image, who may not open these folders.
+    result=0
+    message=$(mount_apfs -o "$mode,nobrowse,owners" "/dev/$device" "$target" 2>&1) || result=$?
+    echo "$message" | grep -Fv "cannot propagate backing store information" | grep . >&2 || true
+    [ "$result" = 0 ]
     mounted="$target $mounted"
     info=$(diskutil info -plist "$target")
     [ "$(echo "$info" | plutil -extract DeviceIdentifier raw -)" = "$device" ]
