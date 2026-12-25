@@ -7098,8 +7098,9 @@ struct mfrp_pass {
 /* job pools (control lists, tile state) reused across passes */
 #define RP_MAX_POOLS 16
 #define RP_APP_POOLS 4   /* an application's pools can hold the large lists */
-/* Keep one pool available for building the next pass. Submitted passes
- * retain their job, tile memory, uploads, pinned images and BO wrappers. */
+/* A pass has a pool from mfrp_pass_begin until it retires. An application that encodes on several threads can have
+ * many passes open, so only its submitted passes stay below RP_APP_POOLS. One pool is left for building the next pass.
+ * Submitted passes retain their job, tile memory, uploads, pinned images and BO wrappers. */
 static struct mfrp_pass *in_flight[RP_MAX_POOLS - 1];
 static _Atomic unsigned in_flight_count;
 static void rp_retire_locked(void);
@@ -7118,9 +7119,9 @@ rp_window_server(void)
 }
 
 static unsigned
-rp_pool_limit(void)
+rp_in_flight_limit(void)
 {
-   return rp_window_server() ? RP_MAX_POOLS : RP_APP_POOLS;
+   return (rp_window_server() ? RP_MAX_POOLS : RP_APP_POOLS) - 1;
 }
 
 /* A capacity break stores the current attachment and reloads it. Keep
@@ -7141,10 +7142,10 @@ rp_compact(const struct mfrp_pass_desc *d, uint32_t nrt)
 static struct mf_job_pool *
 rp_pool_get(bool compact)
 {
-   /* Reuse a matching idle pool first. Keep the pool limit across
-    * both classes. Only resize an idle slot when all slots exist. */
+   /* Reuse a matching idle pool first. Only resize an idle slot when
+    * all slots exist. */
    unsigned empty = RP_MAX_POOLS, idle = RP_MAX_POOLS, pick = RP_MAX_POOLS;
-   for (unsigned i = 0; i < rp_pool_limit(); i++) {
+   for (unsigned i = 0; i < RP_MAX_POOLS; i++) {
       if (g_rp_pool_busy[i])
          continue;
       if (!g_rp_pools[i]) {
@@ -8373,7 +8374,7 @@ rp_share(struct mfrp_pass *ps)
 {
    if (!ps->share || !g_call_job || ps->writes_memory || ps->failed || !rp_can_queue(ps) || !rp_wait_inputs(ps))
       return false;
-   if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
+   if (in_flight_count == rp_in_flight_limit()) rp_retire_locked();
    if (!g_call_job(ps->share, &ps->job, &ps->receipt))
       return false;
    ps->shared = true;
@@ -8391,7 +8392,7 @@ rp_submit_render(struct mfrp_pass *ps, struct mf_submit_cl *sub)
       return false;
    rp_mark_store(ps, true);
    if (rp_can_queue(ps)) {
-      if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
+      if (in_flight_count == rp_in_flight_limit()) rp_retire_locked();
 #if PECTIN_GRAPHICS_DIAGNOSTICS
       /* A traced pass runs alone, so that its copies and its job can be timed apart. */
       const bool traced = mf_perf_tracing();
@@ -8548,7 +8549,7 @@ mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size)
    memset(rts, 0, sizeof(rts));
    uint32_t nrt = 0;
    pthread_mutex_lock(&g_lock);
-   if (in_flight_count == rp_pool_limit() - 1) rp_retire_locked();
+   if (in_flight_count == rp_in_flight_limit()) rp_retire_locked();
    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
       const struct mfrp_attachment *a = &d->color[i];
       if (!a->pixel_format)
