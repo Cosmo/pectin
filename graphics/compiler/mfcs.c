@@ -7142,10 +7142,11 @@ rp_compact(const struct mfrp_pass_desc *d, uint32_t nrt)
 static struct mf_job_pool *
 rp_pool_get(bool compact)
 {
-   /* Reuse a matching idle pool first. Only resize an idle slot when
-    * all slots exist. */
-   unsigned empty = RP_MAX_POOLS, idle = RP_MAX_POOLS, pick = RP_MAX_POOLS;
+   /* Reuse a matching idle pool first. Resize an idle one rather than
+    * have more pools than passes in flight need. */
+   unsigned empty = RP_MAX_POOLS, idle = RP_MAX_POOLS, pick = RP_MAX_POOLS, pools = 0;
    for (unsigned i = 0; i < RP_MAX_POOLS; i++) {
+      pools += g_rp_pools[i] != NULL;
       if (g_rp_pool_busy[i])
          continue;
       if (!g_rp_pools[i]) {
@@ -7159,7 +7160,7 @@ rp_pool_get(bool compact)
       }
    }
    if (pick == RP_MAX_POOLS) {
-      pick = empty != RP_MAX_POOLS ? empty : idle;
+      pick = empty != RP_MAX_POOLS && (idle == RP_MAX_POOLS || pools <= rp_in_flight_limit()) ? empty : idle;
       if (pick == RP_MAX_POOLS)
          return NULL;
       if (g_rp_pools[pick]) {
