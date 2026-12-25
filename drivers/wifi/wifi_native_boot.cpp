@@ -417,10 +417,18 @@ void service_power(NativeStation &station) noexcept {
         target = endpoint.power_target;
         endpoint.power_pending = false;
     }
+    const bool in_use = endpoint.associated || endpoint.connected || endpoint.join_pending;
+    const bool announce = endpoint.announce_pending && !in_use;
+    endpoint.announce_pending = false;
     kpi_IOLockUnlock(endpoint.lock);
-    if (!pending) return;
-    const bool ok = station.radio.set_radio_power(target);
-    klog("[pectin:wifi] native radio power=%u ok=%u\n", target, ok);
+    bool ok = true;
+    if (pending) {
+        ok = station.radio.set_radio_power(target);
+        klog("[pectin:wifi] native radio power=%u ok=%u\n", target, ok);
+    }
+    // When the interface attaches after airportd has started, airportd refuses to auto-join until it hears that
+    // the driver is available. It missed the first message, so repeat it when macOS asks for the radio to be on.
+    if (announce && target && ok) (void)publish_mac80211_availability(true);
 }
 
 void service_country(NativeStation &station) noexcept {
