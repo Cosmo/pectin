@@ -2246,9 +2246,11 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    /* op(0)=tex, op(1)=read_sampler, [op(2)=i32 mode if depth], coord, [layer/face], [offset], lod;
     * multisampled: coord, sample, (an i32 1).
     * Shaders from the iOS simulator arrive without the read sampler and the offset. */
-   const bool has_sampler =
-      di.is_depth || (nargs > 1 && LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(call, 1))) == LLVMPointerTypeKind);
-   unsigned idx = di.is_depth ? 3 : has_sampler ? 2 : 1;
+   const bool has_sampler = nargs > 1 && LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(call, 1))) == LLVMPointerTypeKind;
+   unsigned idx = has_sampler ? 2 : 1;
+   /* depth coordinates are always vectors, the mode is not */
+   if (di.is_depth && idx < nargs && LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(call, idx))) != LLVMVectorTypeKind)
+      idx++;
    nir_def *coord = getd(c, LLVMGetOperand(call, idx++));
    if (is_ms) {
       nir_def *sample = idx < nargs ? getd(c, LLVMGetOperand(call, idx)) : NULL;

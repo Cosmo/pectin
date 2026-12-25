@@ -15,6 +15,8 @@ declare { <4 x float>, i8 } @air.read_texture_cube.v4f32(ptr addrspace(1), ptr a
 declare { <4 x float>, i8 } @air.read_texture_cube.v4f32.plain(ptr addrspace(1), <2 x i32>, i32, i32, i32, i32)
 declare { <4 x float>, i8 } @air.read_texture_2d_ms.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32)
 declare { <4 x float>, i8 } @air.read_texture_2d_ms.v4f32.plain(ptr addrspace(1), <2 x i32>, i32, i32)
+declare { float, i8 } @air.read_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x i32>, <2 x i32>, i32, i32)
+declare { float, i8 } @air.read_depth_2d.f32.plain(ptr addrspace(1), i32, <2 x i32>, i32, i32, i32)
 
 define void @read_2d_sampler(ptr addrspace(1) %t, ptr addrspace(1) %out) {
   %s = call ptr addrspace(2) @air.get_read_sampler()
@@ -106,7 +108,22 @@ define void @read_2d_ms_plain(ptr addrspace(1) %t, ptr addrspace(1) %out) {
   ret void
 }
 
-!air.kernel = !{!10, !13, !16, !19, !22, !25, !28, !31, !34, !37, !40, !43}
+define void @read_depth_sampler(ptr addrspace(1) %t, ptr addrspace(1) %out) {
+  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call { float, i8 } @air.read_depth_2d.f32(ptr addrspace(1) %t, ptr addrspace(2) %s, i32 1, <2 x i32> <i32 5, i32 9>, <2 x i32> zeroinitializer, i32 2, i32 0)
+  %v = extractvalue { float, i8 } %r, 0
+  store float %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+define void @read_depth_plain(ptr addrspace(1) %t, ptr addrspace(1) %out) {
+  %r = call { float, i8 } @air.read_depth_2d.f32.plain(ptr addrspace(1) %t, i32 1, <2 x i32> <i32 5, i32 9>, i32 2, i32 0, i32 0)
+  %v = extractvalue { float, i8 } %r, 0
+  store float %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+!air.kernel = !{!10, !13, !16, !19, !22, !25, !28, !31, !34, !37, !40, !43, !46, !49}
 !0 = !{}
 !1 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4"}
 !10 = !{ptr @read_2d_sampler, !0, !11}
@@ -145,3 +162,9 @@ define void @read_2d_ms_plain(ptr addrspace(1) %t, ptr addrspace(1) %out) {
 !43 = !{ptr @read_2d_ms_plain, !0, !44}
 !44 = !{!45, !1}
 !45 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d_ms<float, read>"}
+!46 = !{ptr @read_depth_sampler, !0, !47}
+!47 = !{!48, !1}
+!48 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d<float, sample>"}
+!49 = !{ptr @read_depth_plain, !0, !50}
+!50 = !{!51, !1}
+!51 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d<float, sample>"}

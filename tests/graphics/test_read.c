@@ -40,6 +40,7 @@ main(void)
    } reads[] = {
       { "2d", 2, nir_tex_src_lod },       { "2d_i16", 2, nir_tex_src_lod }, { "2d_array", 3, nir_tex_src_lod },
       { "3d", 3, nir_tex_src_lod },       { "cube", 3, nir_tex_src_lod },   { "2d_ms", 2, nir_tex_src_ms_index },
+      { "depth", 2, nir_tex_src_lod },
    };
    static const uint32_t coord[] = { 5, 9, 3 }, level[] = { 2 };
    static char bc[65536];
