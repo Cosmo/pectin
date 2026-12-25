@@ -201,7 +201,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
  * A pass records draws into one V3D render job and runs it (synchronously)
  * at mfrp_pass_end.
  * ------------------------------------------------------------------------ */
-#define MFRP_MAX_RTS 4
+#define MFRP_MAX_RTS 8
 #define MFRP_MAX_ATTRS 16
 
 struct mfrp_color_desc {

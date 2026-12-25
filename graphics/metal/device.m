@@ -8998,11 +8998,6 @@ PECTIN_APP_FALLBACK("render command encoder")
             _colorImg[i] = rv_msg_u(a, @selector(slice), 0) + rv_msg_u(a, @selector(depthPlane), 0);
         }
     }
-    for (unsigned i = MFRP_MAX_RTS; i < 8 && atts && !bad; ++i) {
-        id a = [atts objectAtIndexedSubscript:i];
-        if (a && rv_msg_o(a, @selector(texture)))
-            bad = "colour attachments 4-7: V3D render passes have 4 (maxColorAttachments)";
-    }
     id da = rv_msg_o(desc, @selector(depthAttachment)), sa = rv_msg_o(desc, @selector(stencilAttachment));
     for (int z = 0; z < 2 && !bad; ++z) {
         id za = z ? sa : da;
@@ -12394,8 +12389,8 @@ PECTIN_RESOLVE_FALLBACK
      * command buffers): applications get Common1 only. Indirect draws and
      * dispatches themselves work (read at execution time).
      * WebKit starts WebGL only on Mac2. It asks about BC textures separately.
-     * Unlike Apple: WebGL then offers textures of 16384 texels and eight color targets, and creating more than
-     * RV_MAX_TEX_DIM_2D or MFRP_MAX_RTS fails with a WebGL error. */
+     * Unlike Apple: WebGL then offers textures of 16384 texels, and creating one larger than
+     * RV_MAX_TEX_DIM_2D fails with a WebGL error. */
     if (family == 2002) {
         const char *prog = getprogname();
         return prog && !strcmp(prog, "com.apple.WebKit.GPU");
@@ -12991,14 +12986,6 @@ static id rv_new_air_render_pipeline(PectinV3DDevice *dev, id desc, NSError **er
         rv_rp_linked(desc, @selector(fragmentLinkedFunctions), "fragment", fs_linked, &d.fs_linked_count, why, sizeof(why));
     d.vs_linked = vs_linked;
     d.fs_linked = fs_linked;
-    unsigned rt_over = 0;
-    {
-        id atts = rv_msg_o(desc, @selector(colorAttachments));
-        for (unsigned i = MFRP_MAX_RTS; i < 8 && atts; ++i) {
-            id a = [atts objectAtIndexedSubscript:i];
-            if (a && rv_msg_u(a, @selector(pixelFormat), 0)) rt_over = i;
-        }
-    }
     /* what the descriptor asks for that V3D cannot do, before anything is translated - a
      * post-tessellation vertex function ([[patch]]: Apple reports its patchType, 1 triangle /
      * 2 quad), vertex amplification (no multiview), dynamic libraries */
@@ -13017,9 +13004,6 @@ static id rv_new_air_render_pipeline(PectinV3DDevice *dev, id desc, NSError **er
                  "not supported on V3D", d.vs_name, d.fs_name, (unsigned long)ampl);
     } else if (dyl) {
         snprintf(msg, sizeof(msg), "render pipeline (%s, %s): %s", d.vs_name, d.fs_name, dyl);
-    } else if (rt_over) {
-        snprintf(msg, sizeof(msg), "render pipeline (%s, %s): colour attachment %u: V3D render pipelines have %u "
-                 "(maxColorAttachments)", d.vs_name, d.fs_name, rt_over, (unsigned)MFRP_MAX_RTS);
     } else if (!linked_ok) {
         snprintf(msg, sizeof(msg), "render pipeline (%s, %s): %s", d.vs_name, d.fs_name, why);
     } else if (!mfcs_init(gDev.conn)) {

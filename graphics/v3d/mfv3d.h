@@ -444,7 +444,7 @@ struct mf_cl {
 
 enum mf_load_action { MF_LOAD_DONT_CARE, MF_LOAD_LOAD, MF_LOAD_CLEAR };
 
-#define MF_MAX_RTS 4
+#define MF_MAX_RTS 8
 /* One colour target of a general render pass. */
 struct mf_rt_target {
    struct mf_surface surf;        /* surf.bo == NULL: no target in this slot */

@@ -93,6 +93,27 @@ const tests = {
     fill(gl)
     gl.readBuffer(gl.COLOR_ATTACHMENT1)
   }],
+  'all targets': [[0, 128, 255], gl => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer())
+    const all = Array.from({length: gl.getParameter(gl.MAX_DRAW_BUFFERS)}, (_, n) => n)
+    for (const n of all) {
+      const t = gl.createTexture()
+      gl.bindTexture(gl.TEXTURE_2D, t)
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 64, 64)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + n, gl.TEXTURE_2D, t, 0)
+    }
+    gl.drawBuffers(all.map(n => gl.COLOR_ATTACHMENT0 + n))
+    program(gl, 'color = vec4(0, 128. / 255., 1, 1);' + all.slice(1).map(n => `o${n} = vec4(${n * 16}. / 255., 128. / 255., 1, 1);`).join(''),
+      all.slice(1).map(n => `layout(location = ${n}) out vec4 o${n};`).join(''))
+    fill(gl)
+    for (const n of all) {
+      const pixel = new Uint8Array(4)
+      gl.readBuffer(gl.COLOR_ATTACHMENT0 + n)
+      gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel)
+      if (pixel[0] != n * 16) throw `target ${n}: ${pixel}`
+    }
+    gl.readBuffer(gl.COLOR_ATTACHMENT0)
+  }],
   'visible samples': [[0, 255, 0], async gl => {
     gl.enable(gl.DEPTH_TEST)
     const seen = []
