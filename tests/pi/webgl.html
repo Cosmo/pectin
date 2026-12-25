@@ -206,6 +206,31 @@ const tests = {
     gl.disable(gl.STENCIL_TEST)
     fill(gl)
   }],
+  'compressed textures': [[0, 255, 0], gl => {
+    const etc = [0x01, 0x7e, 0x04, 0x02, 0xfe, 0x00, 0x1f, 0xc0], astc = [0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]
+    const pvrtc = Array(4).fill([0, 0, 0, 0, 0xe0, 0x83, 0xe0, 0x83]).flat()
+    const flat = 'uniform highp sampler2D t;', layers = 'uniform highp sampler2DArray t;'
+    for (const [extension, format, size, bytes, declaration] of [
+      ['etc', 'COMPRESSED_RGB8_ETC2', 4, etc, flat], ['etc', 'COMPRESSED_RGB8_ETC2', 4, etc, layers],
+      ['astc', 'COMPRESSED_RGBA_ASTC_4x4_KHR', 4, astc, flat], ['astc', 'COMPRESSED_RGBA_ASTC_4x4_KHR', 4, astc, layers],
+      ['pvrtc', 'COMPRESSED_RGBA_PVRTC_4BPPV1_IMG', 8, pvrtc, flat],
+    ]) {
+      const e = gl.getExtension('WEBGL_compressed_texture_' + extension)
+      if (!e) throw `no ${extension}`
+      const array = declaration == layers, target = array ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D
+      gl.bindTexture(target, gl.createTexture())
+      gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      if (array) gl.compressedTexImage3D(target, 0, e[format], size, size, 1, 0, new Uint8Array(bytes))
+      else gl.compressedTexImage2D(target, 0, e[format], size, size, 0, new Uint8Array(bytes))
+      program(gl, `color = texture(t, vec${array ? '3(.5, .5, 0)' : '2(.5)'});`, declaration)
+      fill(gl)
+      const got = new Uint8Array(4)
+      gl.readPixels(20, 40, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, got)
+      if (got[0] > 4 || got[1] < 251 || got[2] > 4) throw `${format}${array ? ', array' : ''}: ${got}`
+    }
+    program(gl, 'color = vec4(0, 1, 0, 1);')
+    fill(gl)
+  }],
   'not a number': [[0, 255, 0], gl => {
     program(gl, 'float zero = z - z, n = zero / zero; color = vec4(0, isnan(n), 0, 1);', 'uniform float z;')
     fill(gl)

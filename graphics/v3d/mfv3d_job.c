@@ -18,6 +18,7 @@
 #include "broadcom/common/v3d_tiling.h"
 #include "broadcom/common/v3d_util.h"
 #include "broadcom/compiler/v3d_compiler.h"
+#include "util/format_rgb9e5.h"
 
 #define DIV_ROUND_UP_U(a, b) (((a) + (b) - 1) / (b))
 #define ALIGN_U(a, b) (((a) + (b) - 1) / (b) * (b))
@@ -119,10 +120,17 @@ is_bc(enum mf_format fmt)
 }
 
 static bool
+is_etc(enum mf_format fmt)
+{
+   return fmt >= MF_FORMAT_ETC2_RGB8 && fmt <= MF_FORMAT_EAC_RG11_SNORM;
+}
+
+static bool
 is_srgb(enum mf_format fmt)
 {
    return fmt == MF_FORMAT_RGBA8_SRGB || fmt == MF_FORMAT_BGRA8_SRGB || fmt == MF_FORMAT_BC1_SRGB ||
-          fmt == MF_FORMAT_BC2_SRGB || fmt == MF_FORMAT_BC3_SRGB || fmt >= MF_FORMAT_ASTC_4X4_SRGB;
+          fmt == MF_FORMAT_BC2_SRGB || fmt == MF_FORMAT_BC3_SRGB || fmt == MF_FORMAT_ETC2_RGB8_SRGB ||
+          fmt == MF_FORMAT_ETC2_RGB8A1_SRGB || fmt == MF_FORMAT_ETC2_RGBA8_SRGB || fmt >= MF_FORMAT_ASTC_4X4_SRGB;
 }
 
 /* Render targets whose tile buffer holds integers */
@@ -140,7 +148,7 @@ static const struct int_target {
    T(R16_SNORM, 2, R16I, 16I, 32),     T(RGBA16_UNORM, 8, RGBA16UI, 16UI, 64),  T(RG16_SNORM, 4, RG16I, 16I, 32),
    T(R8_SNORM, 1, R8I, 8I, 32),        T(RGBA16_SNORM, 8, RGBA16I, 16I, 64),    T(RG8_SNORM, 2, RG8I, 8I, 32),
    T(RGBA8_SNORM, 4, RGBA8I, 8I, 32),  T(R8_UINT, 1, R8UI, 8UI, 32),            T(RG16_UINT, 4, RG16UI, 16UI, 32),
-   T(R32_UINT, 4, R32UI, 32UI, 32),    T(BGR10_XR, 4, R32UI, 32UI, 32),
+   T(R32_UINT, 4, R32UI, 32UI, 32),    T(BGR10_XR, 4, R32UI, 32UI, 32),         T(RGB9E5, 4, R32UI, 32UI, 32),
 #undef T
 };
 
@@ -163,6 +171,8 @@ format_cpp(enum mf_format fmt)
 {
    if (is_astc(fmt))
       return 16;
+   if (is_etc(fmt))
+      return fmt <= MF_FORMAT_ETC2_RGB8A1_SRGB || fmt == MF_FORMAT_EAC_R11 || fmt == MF_FORMAT_EAC_R11_SNORM ? 8 : 16;
    if (int_target(fmt))
       return int_target(fmt)->cpp;
    switch (fmt) {
@@ -322,6 +332,11 @@ rt_clear_words(enum mf_format f, const double c[4], uint32_t w[4])
       }
       return;
    }
+   if (f == MF_FORMAT_RGB9E5) {
+      const float rgb[3] = { (float)c[0], (float)c[1], (float)c[2] };
+      w[0] = float3_to_rgb9e5(rgb);
+      return;
+   }
    switch (type) {
    case V3D_INTERNAL_TYPE_16F: {
       const uint32_t clamp = rt_type_clamp(f, type);
@@ -387,6 +402,16 @@ other_texture_type(enum mf_format fmt)
    case MF_FORMAT_BC2_SRGB:    return TEXTURE_DATA_FORMAT_BC2;
    case MF_FORMAT_BC3:
    case MF_FORMAT_BC3_SRGB:    return TEXTURE_DATA_FORMAT_BC3;
+   case MF_FORMAT_ETC2_RGB8:
+   case MF_FORMAT_ETC2_RGB8_SRGB:   return TEXTURE_DATA_FORMAT_RGB8_ETC2;
+   case MF_FORMAT_ETC2_RGB8A1:
+   case MF_FORMAT_ETC2_RGB8A1_SRGB: return TEXTURE_DATA_FORMAT_RGB8_PUNCHTHROUGH_ALPHA1;
+   case MF_FORMAT_ETC2_RGBA8:
+   case MF_FORMAT_ETC2_RGBA8_SRGB:  return TEXTURE_DATA_FORMAT_RGBA8_ETC2_EAC;
+   case MF_FORMAT_EAC_R11:          return TEXTURE_DATA_FORMAT_R11_EAC;
+   case MF_FORMAT_EAC_R11_SNORM:    return TEXTURE_DATA_FORMAT_SIGNED_R11_EAC;
+   case MF_FORMAT_EAC_RG11:         return TEXTURE_DATA_FORMAT_RG11_EAC;
+   case MF_FORMAT_EAC_RG11_SNORM:   return TEXTURE_DATA_FORMAT_SIGNED_RG11_EAC;
    case MF_FORMAT_RGB9E5:      return TEXTURE_DATA_FORMAT_RGB9_E5;
    case MF_FORMAT_R8_SNORM:    return TEXTURE_DATA_FORMAT_R8_SNORM;
    case MF_FORMAT_RG8_SNORM:   return TEXTURE_DATA_FORMAT_RG8_SNORM;
@@ -404,7 +429,7 @@ mf_format_block(enum mf_format fmt)
       { 4, 4 },  { 5, 4 },  { 5, 5 },  { 6, 5 },   { 6, 6 },   { 8, 5 },   { 8, 6 },
       { 8, 8 },  { 10, 5 }, { 10, 6 }, { 10, 8 },  { 10, 10 }, { 12, 10 }, { 12, 12 },
    };
-   if (is_bc(fmt))
+   if (is_bc(fmt) || is_etc(fmt))
       return astc[0];
    return is_astc(fmt) ? astc[(fmt - MF_FORMAT_ASTC_4X4) % 14] : (struct mf_block){ 1, 1 };
 }

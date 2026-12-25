@@ -1292,6 +1292,7 @@ rt_pipe_format(enum mf_format f, bool *is_f32, bool *is_uint)
    case MF_FORMAT_R8_SNORM:      *is_uint = true; return PIPE_FORMAT_R8_SNORM;
    case MF_FORMAT_RG8_SNORM:     *is_uint = true; return PIPE_FORMAT_R8G8_SNORM;
    case MF_FORMAT_RGBA8_SNORM:   *is_uint = true; return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case MF_FORMAT_RGB9E5:        *is_uint = true; return PIPE_FORMAT_R9G9B9E5_FLOAT;
    case MF_FORMAT_BGR10_XR:
    case MF_FORMAT_R32_UINT:      *is_uint = true; return PIPE_FORMAT_R32_UINT;
    case MF_FORMAT_R8_UINT:       *is_uint = true; return PIPE_FORMAT_R8_UINT;
@@ -1554,7 +1555,8 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
          if (f32 || uint_ || rt_formats[i] == MF_FORMAT_RGBA8_UNORM || rt_formats[i] == MF_FORMAT_BGRA8_UNORM ||
              rt_formats[i] == MF_FORMAT_R8_UNORM || rt_formats[i] == MF_FORMAT_RG8_UNORM)
             fk.f32_color_rb |= 1u << i;
-         if (rt_formats[i] >= MF_FORMAT_R16_UNORM && rt_formats[i] <= MF_FORMAT_RGBA8_SNORM)
+         if ((rt_formats[i] >= MF_FORMAT_R16_UNORM && rt_formats[i] <= MF_FORMAT_RGBA8_SNORM) ||
+             rt_formats[i] == MF_FORMAT_RGB9E5)
             fk.norm_16 |= 1u << i;
          if (rt_formats[i] >= MF_FORMAT_R16_SNORM && rt_formats[i] <= MF_FORMAT_RGBA8_SNORM)
             fk.snorm |= 1u << i;

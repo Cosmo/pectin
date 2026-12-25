@@ -169,6 +169,7 @@ enum fmt_id {
    F_S8,        /* stencil in V3D's UIF layout; the pitch parameter holds uif_param */
    F_INT,       /* every other integer format: fmt_desc.nc channels of .bits bits, .sgn signed */
    F_ASTC,      /* 16 bytes per block, TMU only */
+   F_ETC,       /* ETC2 and EAC, 'bpp' bytes per block of 4 x 4, TMU only. fmt_desc.nc: from MF_FORMAT_ETC2_RGB8 */
    F_RG11B10F,
    F_RGB9E5,
    F_SNORM,     /* fmt_desc.nc channels of .bits bits */
@@ -180,7 +181,7 @@ enum fmt_id {
 struct fmt_desc {
    uint32_t mtl;
    uint8_t id, bpp, srgb, has_alpha;
-   uint8_t nc, bits, sgn;   /* F_INT, F_SNORM, F_BC */
+   uint8_t nc, bits, sgn;   /* F_INT, F_SNORM, F_BC, F_ETC */
 };
 
 static const struct fmt_desc k_formats[] = {
@@ -220,6 +221,9 @@ static const struct fmt_desc k_formats[] = {
    { 134, F_BC, 16, 0, 1, 3 },  { 135, F_BC, 16, 1, 1, 3 }, { 140, F_BC, 8, 0, 0, 4 },   { 141, F_BC, 8, 0, 0, 4, 0, 1 },
    { 142, F_BC, 16, 0, 0, 5 },  { 143, F_BC, 16, 0, 0, 5, 0, 1 },
    { 91, F_RGB10A2UI, 4, 0, 1 },         { 253, F_S8, 1, 0, 0 },
+   { 170, F_ETC, 8, 0, 0, 6 },  { 172, F_ETC, 8, 0, 0, 7 },  { 174, F_ETC, 16, 0, 0, 8 }, { 176, F_ETC, 16, 0, 0, 9 },
+   { 178, F_ETC, 16, 0, 1, 4 }, { 179, F_ETC, 16, 1, 1, 5 }, { 180, F_ETC, 8, 0, 0, 0 },  { 181, F_ETC, 8, 1, 0, 1 },
+   { 182, F_ETC, 8, 0, 1, 2 },  { 183, F_ETC, 8, 1, 1, 3 },
 };
 
 static bool
@@ -232,6 +236,13 @@ static bool
 fmt_is_int(const struct fmt_desc *f)
 {
    return f && (f->id == F_INT || f->id == F_RG16UI || f->id == F_R32UI || f->id == F_RGB10A2UI || f->id == F_S8);
+}
+
+/* its blocks are only read by the TMU, in 2D textures */
+static bool
+fmt_is_tmu_only(const struct fmt_desc *f)
+{
+   return f && (f->id == F_ASTC || f->id == F_ETC);
 }
 
 static const struct fmt_desc *
@@ -1763,6 +1774,10 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
    *is32 = false;
    switch (f->id) {
    case F_ASTC:     *mf = astc_format(f); break;
+   case F_ETC:
+      *mf = MF_FORMAT_ETC2_RGB8 + f->nc;
+      s = f->nc < 2 ? rgb : f->nc < 6 ? rgba : f->nc < 8 ? r : rg;
+      break;
    case F_RGBA8:    *mf = f->srgb ? MF_FORMAT_RGBA8_SRGB : MF_FORMAT_RGBA8_UNORM; break;
    case F_BGRA8:    *mf = f->srgb ? MF_FORMAT_BGRA8_SRGB : MF_FORMAT_BGRA8_UNORM; break;
    case F_R8:       if (f->srgb) return 0; *mf = MF_FORMAT_R8_UNORM; s = r; break;
@@ -2101,8 +2116,8 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
          snprintf(lc->err, lc->err_size, "texture %u: no texture bound or unsupported pixel format", slot);
          lc->failed = true;
          return false;
-      } else if (f->id == F_ASTC) {
-         snprintf(lc->err, lc->err_size, "texture %u: ASTC requires a native 2D TMU read or sample", slot);
+      } else if (fmt_is_tmu_only(f)) {
+         snprintf(lc->err, lc->err_size, "texture %u: format %u requires a native 2D TMU read or sample", slot, f->mtl);
          lc->failed = true;
          return false;
       } else if (fmt_is_int(f) ? (t->dest_type != nir_type_uint32 && t->dest_type != nir_type_int32) || t->is_shadow
@@ -4560,7 +4575,7 @@ static uint32_t
 tex_byte_span(const struct mfcs_texture *bt)
 {
    const struct fmt_desc *fmt = fmt_lookup(bt->pixel_format);
-   const uint32_t side = !fmt ? 1 : fmt->id == F_BC ? 4 : fmt->id == F_ASTC ? mf_format_block(astc_format(fmt)).height : 1;
+   const uint32_t side = !fmt ? 1 : fmt->id == F_BC || fmt->id == F_ETC ? 4 : fmt->id == F_ASTC ? mf_format_block(astc_format(fmt)).height : 1;
    const uint32_t ly0 = bt->layers > 1 ? bt->layers : 1;
    /* a 4x multisample texture has twice as many rows as pixels (V3D's sample layout) */
    uint32_t span = bt->pitch * ((bt->height + side - 1) / side) * ly0 * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
@@ -4769,8 +4784,8 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          snprintf(err, err_size, "%s: texture %u pixel format %u is not supported", p->name, t, bt->pixel_format);
          return 0;
       }
-      if (f && f->id == F_ASTC && (p->tex_write_mask & (1u << t))) {
-         snprintf(err, err_size, "%s: texture %u (ASTC) cannot be written", p->name, t);
+      if (fmt_is_tmu_only(f) && (p->tex_write_mask & (1u << t))) {
+         snprintf(err, err_size, "%s: texture %u (compressed) cannot be written", p->name, t);
          return 0;
       }
       if (fmt_is_422(f) && (p->tex_write_mask & (1u << t))) {
@@ -5199,6 +5214,7 @@ rp_rt_format(uint32_t mtl, bool *ok)
    case 90:  return MF_FORMAT_RGB10A2_UNORM;
    case 94:  return MF_FORMAT_BGR10A2_UNORM;
    case 92:  return MF_FORMAT_RG11B10F;
+   case 93:  return MF_FORMAT_RGB9E5;
    case 40:  return MF_FORMAT_RGB565;
    case 41:  return MF_FORMAT_RGB5A1;
    case 42:  return MF_FORMAT_RGBA4;
@@ -5490,7 +5506,7 @@ rp_scan_textures(nir_shader *s, uint32_t *tex_mask, uint32_t *smp_mask)
 /* Which fragment texture slots are only ever sampled/read in ways the TMU path
  * takes (rp_tmu_try), and which argument samplers are only used with them. */
 static void
-rp_scan_tmu(nir_shader *s, uint32_t *tex_ok, uint32_t *smp_ok, uint32_t tex_smp[MFCS_MAX_TEXTURES])
+rp_scan_tmu(nir_shader *s, unsigned units, uint32_t *tex_ok, uint32_t *smp_ok, uint32_t tex_smp[MFCS_MAX_TEXTURES])
 {
    uint32_t tex_bad = 0, smp_bad = 0, tex_seen = 0, smp_seen = 0;
    memset(tex_smp, 0, MFCS_MAX_TEXTURES * sizeof(tex_smp[0]));
@@ -5557,8 +5573,16 @@ rp_scan_tmu(nir_shader *s, uint32_t *tex_ok, uint32_t *smp_ok, uint32_t tex_smp[
          }
       }
    }
-   if (npairs > MF_MAX_DRAW_TEXTURES)
+   if (npairs > units)
       *tex_ok = *smp_ok = 0;
+}
+
+uint32_t
+mfcs_pipeline_unsampled_textures(const struct mfcs_pipeline *p)
+{
+   uint32_t tmu, smp, tex_smp[MFCS_MAX_TEXTURES];
+   rp_scan_tmu(p->tmpl, MF_CS_MAX_TEXTURES, &tmu, &smp, tex_smp);
+   return p->tex_read_mask & ~tmu;
 }
 
 /* Applications and WindowServer keep many specialized PSOs. Retain their
@@ -5915,7 +5939,7 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
    p->fs.read_only = !p->fs.tmpl->info.writes_memory;
    rp_scan_textures(p->vs.tmpl, &p->vs.tex_mask, &p->vs.smp_mask);
    rp_scan_textures(p->fs.tmpl, &p->fs.tex_mask, &p->fs.smp_mask);
-   rp_scan_tmu(p->fs.tmpl, &p->fs.tmu_tex_mask, &p->fs.tmu_smp_mask, p->fs.tmu_tex_smp);
+   rp_scan_tmu(p->fs.tmpl, MF_MAX_DRAW_TEXTURES, &p->fs.tmu_tex_mask, &p->fs.tmu_smp_mask, p->fs.tmu_tex_smp);
    logf_("mfrp: pipeline %s: VS %u / FS %u LLVM instructions, %u varyings, RTs %u, buffers vs 0x%x fs 0x%x, "
          "textures vs 0x%x fs 0x%x, fb fetch 0x%x, attributes %u (AIR translated in %llu ms)", p->name,
          p->vs.info.instructions, p->fs.info.instructions, vary.count, p->nrt, p->vs.info.buffer_mask,
@@ -6964,6 +6988,15 @@ rp_ensure_translated(struct mfrp_pipeline *p, char *err, size_t err_size)
    }
    pthread_mutex_unlock(&p->lock);
    return true;
+}
+
+uint32_t
+mfrp_pipeline_unsampled_textures(struct mfrp_pipeline *p, int stage)
+{
+   char err[256];
+   if (!rp_ensure_translated(p, err, sizeof(err)))
+      return 0;
+   return stage ? p->fs.tex_mask & ~p->fs.tmu_tex_mask : p->vs.tex_mask;
 }
 
 /* the bytes that make two deferred pipeline descriptions the same pipeline */

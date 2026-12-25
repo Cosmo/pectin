@@ -165,6 +165,8 @@ uint32_t mfcs_pipeline_imageblock_pixel_bytes(const struct mfcs_pipeline *p);
 uint32_t mfcs_pipeline_tile_rt_mask(const struct mfcs_pipeline *p);
 #define MFCS_TILE_RT_SLOT(n) (15u - (n))   /* = air2nir.h MF_AIR_TILE_RT_SLOT */
 uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p);
+/* the textures it reads in ways the texture unit does not take from compressed blocks (not 2D, offsets, gathers) */
+uint32_t mfcs_pipeline_unsampled_textures(const struct mfcs_pipeline *p);
 /* its kernel reads pointers from an argument buffer: mfcs_bindings.used matters */
 int mfcs_pipeline_reads_addresses(const struct mfcs_pipeline *p);
 /* Texture or sampler number i that the function reads from the argument buffer bound at 'buffer', 'offset' bytes
@@ -433,6 +435,8 @@ struct mfrp_draw {
 
 /* as mfcs_pipeline_arg_resource, for a stage: 0 vertex, 1 fragment */
 int mfrp_pipeline_arg_resource(const struct mfrp_pipeline *p, int stage, uint32_t i, struct mfcs_arg_resource *out);
+/* as mfcs_pipeline_unsampled_textures, for a stage */
+uint32_t mfrp_pipeline_unsampled_textures(struct mfrp_pipeline *p, int stage);
 
 struct mfrp_pass;
 struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size);

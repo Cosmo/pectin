@@ -490,6 +490,27 @@ static void astc_sizes(void)
    CHECK(!fmt_lookup(191) && !fmt_lookup(209) && !fmt_lookup(222));
 }
 
+/* Every ETC2 and EAC format has blocks of 4 x 4 */
+static void etc_sizes(void)
+{
+   static const struct { unsigned mtl, bytes; bool srgb; } sizes[] = {
+      { 170, 8, false },  { 172, 8, false }, { 174, 16, false }, { 176, 16, false }, { 178, 16, false },
+      { 179, 16, true },  { 180, 8, false }, { 181, 8, true },   { 182, 8, false },  { 183, 8, true },
+   };
+   for (unsigned i = 0; i < 10; i++) {
+      const struct fmt_desc *desc = fmt_lookup(sizes[i].mtl);
+      enum mf_format f;
+      bool wide;
+      uint8_t swizzle[4];
+      CHECK(desc && desc->srgb == sizes[i].srgb && desc->bpp == sizes[i].bytes);
+      CHECK(tmu_format(desc, &f, swizzle, &wide) && !wide && mf_format_cpp(f) == sizes[i].bytes);
+      const struct mf_block b = mf_format_block(f);
+      CHECK(b.width == 4 && b.height == 4);
+      const struct mfcs_texture t = { .width = 129, .height = 65, .pitch = 1024, .pixel_format = desc->mtl };
+      CHECK(tex_byte_span(&t) == 1024 * 17);
+   }
+}
+
 int main(void)
 {
    mf_offline_init(&gpu);
@@ -517,6 +538,7 @@ int main(void)
    CHECK(src);
    astc_mips();
    astc_sizes();
+   etc_sizes();
    chain = (struct mfcs_texture){ .handle = src->handle, .va = src->offset,
       .width = 64, .height = 32, .pitch = 256, .pixel_format = 70, .gen = 1, .levels = 3,
       .level_offset = { 0, 8192, 10240 }, .level_pitch = { 256, 128, 64 } };
