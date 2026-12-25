@@ -9883,6 +9883,7 @@ static BOOL rv_rec_ptr_arg(id inv, SEL sel, NSUInteger idx, NSUInteger nargs, si
         }
         [inv setArgument:&cp atIndex:(NSInteger)i];
     }
+    [inv setTarget:nil];   /* it would keep this recorder, which keeps the invocation */
     [inv retainArguments];
     if (!rv_rec_grow((void ***)&_inv, &_ninv, &_capInv)) { [self rvRecFail:"deferred command buffer: out of memory"]; return; }
     _inv[_ninv++] = [inv retain];
