@@ -693,10 +693,13 @@ static inline uint64_t rv_uptime_ns(void) {
 static inline PectinV3DTexture *rv_tex_root(PectinV3DTexture *t) {
     return (t && t->_viewOf) ? t->_viewOf : t;
 }
+static inline void *rv_tex_surface(PectinV3DTexture *t) {
+    PectinV3DTexture *root = rv_tex_root(t);
+    return !root ? NULL : root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
+}
 static inline uint32_t rv_ws_surface_id(PectinV3DTexture *t) {
     if (!gIsWindowServer) return 0;
-    PectinV3DTexture *root = rv_tex_root(t);
-    void *surface = root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
+    void *surface = rv_tex_surface(t);
     return surface ? IOSurfaceGetID(surface) : 0;
 }
 static inline void rv_tex_refresh_iosurf(PectinV3DTexture *t) {
@@ -710,11 +713,11 @@ static inline void rv_tex_refresh_iosurf(PectinV3DTexture *t) {
         r->_contentGen = ++gPectinTexGen;
     }
 }
-/* The GPU has written the surface under r. Other processes, such as the iOS Simulator's display, look for new contents
+/* Metal has written the surface under r. Other processes, such as the iOS Simulator's display, look for new contents
  * by its seed, and a write lock raises that. Unlike Apple: not in WindowServer, which copies the whole
  * picture to the display when the seed of its own surface has changed (rv_sd_take). */
 static void rv_tex_raise_seed(PectinV3DTexture *r) {
-    void *surface = r->_iosurface;
+    void *surface = rv_tex_surface(r);
     const uint32_t options = 2u; /* kIOSurfaceLockAvoidSync */
     if (surface && !gIsWindowServer && IOSurfaceLock(surface, options, NULL) == KERN_SUCCESS)
         IOSurfaceUnlock(surface, options, NULL);
@@ -722,6 +725,7 @@ static void rv_tex_raise_seed(PectinV3DTexture *r) {
 static inline void rv_tex_mark_cpu_wrote(PectinV3DTexture *t) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
+    rv_tex_raise_seed(r);
     r->_cpuDirty = 1;
     r->_gpuNeedsCpuSync = 0;
     r->_uifDirty = 1;
@@ -9615,7 +9619,9 @@ RV_TILE_SETTERS
     // Mirrors require CPU writeback now. A private target can keep the
     // tile lists, constants and texture copies alive until its last use.
     PectinV3DTexture *root = rv_tex_root(_colorTexs[0]);
-    if (!_mir.n && _cb && root && !root->_parentBuf && !root->_iosurface &&
+    BOOL surface = NO;   // its readers are told below, so the GPU must be done
+    for (unsigned i = 1; i < MFRP_MAX_RTS; ++i) surface |= rv_tex_surface(_colorTexs[i]) != NULL;
+    if (!_mir.n && !surface && _cb && root && !root->_parentBuf && !root->_iosurface &&
         !_resolveTexs[0] && _pd.color[0].store)
         mfrp_enqueue(p, &_cb->_renderTicket);
     uint64_t stored;
@@ -10386,10 +10392,7 @@ static bool rv_ahead_run(const struct mf_stream_op *op) {
  * completes, as IOGPU's fences keep them (IOGPU::createIOFence, IOSurface::createFenceWithTransaction). WindowServer's
  * recorded work runs after its commit, so a pool must not hand such a surface back to its producer before that. */
 static void *rv_object_surface(id o) {
-    if (o && pectin_is_cls(o, "PectinV3DTexture")) {
-        PectinV3DTexture *root = rv_tex_root((PectinV3DTexture *)o);
-        return root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
-    }
+    if (o && pectin_is_cls(o, "PectinV3DTexture")) return rv_tex_surface((PectinV3DTexture *)o);
     if (o && pectin_is_cls(o, "PectinV3DBuffer")) return ((PectinV3DBuffer *)o)->_iosurface;
     return NULL;
 }

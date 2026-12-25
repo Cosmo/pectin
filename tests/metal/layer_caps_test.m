@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 static int fails = 0;
@@ -32,6 +33,20 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     [(id<MTLCommandBuffer>)cb commit];
     CHECK(gPresents == 1, "presented by commit (CAMetalDrawable -present called %d time)", gPresents);
   }
+  // Other processes look for new contents by a surface's seed. Apple's driver raises it by one for each write.
+  IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+      (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @48, (id)kIOSurfaceBytesPerElement: @4,
+      (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+  MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:48 mipmapped:NO];
+  id<MTLTexture> st = [dev newTextureWithDescriptor:sd iosurface:surface plane:0];
+  static uint32_t pixels[64 * 48];
+  uint32_t seed = IOSurfaceGetSeed(surface);
+  [st replaceRegion:MTLRegionMake2D(0, 0, 64, 48) mipmapLevel:0 withBytes:pixels bytesPerRow:64 * 4];
+  CHECK(st && IOSurfaceGetSeed(surface) == seed + 1, "a write raises the surface's seed by one");
+  [st getBytes:pixels bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 48) mipmapLevel:0];
+  CHECK(IOSurfaceGetSeed(surface) == seed + 1, "a read does not");
+  st = nil;
+  CFRelease(surface);
   // Unsupported application descriptors
   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:YES];
   id ok2d = [dev newTextureWithDescriptor:td];
