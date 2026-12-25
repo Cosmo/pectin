@@ -4808,7 +4808,7 @@ static id pectin_lib_new_fn_named(PectinV3DLibrary *lib, NSString *name, NSStrin
 - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
 @end
 
-@interface PectinV3DBinaryArchive : NSObject { @public PectinV3DDevice *_device; NSString *_label; } @end
+@interface PectinV3DBinaryArchive : NSObject { @public PectinV3DDevice *_device; NSString *_label; BOOL _filled; } @end
 @implementation PectinV3DBinaryArchive
 PECTIN_RESOLVE_FALLBACK
 - (void)dealloc { if (_label) [_label release]; [super dealloc]; }
@@ -4820,10 +4820,10 @@ PECTIN_RESOLVE_FALLBACK
 }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
-- (BOOL)addRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; if (e) *e = nil; return YES; }
-- (BOOL)addComputePipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; if (e) *e = nil; return YES; }
-- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; if (e) *e = nil; return YES; }
-- (BOOL)addFunctionWithDescriptor:(id)d library:(id)l error:(NSError **)e { (void)d; (void)l; if (e) *e = nil; return YES; }
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; _filled = YES; if (e) *e = nil; return YES; }
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; _filled = YES; if (e) *e = nil; return YES; }
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; _filled = YES; if (e) *e = nil; return YES; }
+- (BOOL)addFunctionWithDescriptor:(id)d library:(id)l error:(NSError **)e { (void)d; (void)l; _filled = YES; if (e) *e = nil; return YES; }
 - (BOOL)serializeToURL:(id)u error:(NSError **)e { (void)u; if (e) *e = nil; return YES; }
 @end
 
@@ -12783,6 +12783,25 @@ static NSError *rv_make_error(NSInteger code, const char *msg) {
                                      forKey:[strCls stringWithUTF8String:"NSLocalizedDescription"]];
     return [errCls errorWithDomain:[strCls stringWithUTF8String:"MTLLibraryErrorDomain"] code:code userInfo:dict];
 }
+/* MTLPipelineOptionFailOnBinaryArchiveMiss: a descriptor that brings archives gets its pipeline only from them,
+ * without archives the option does nothing. RenderBox asks for its general shaders this way and builds small ones
+ * on nil. Apple's archives have no V3D code, so only one the client added functions to can hold the pipeline.
+ * Unlike Apple: such an archive counts as holding every pipeline, because it does not keep what was added.
+ * Unlike Apple: WindowServer always gets the pipeline. On nil QuartzCore builds it on another thread and draws
+ * with a general shader until then. */
+static BOOL rv_archive_miss(id desc, NSUInteger opts, NSError **err) {
+    enum { FAIL_ON_MISS = 1 << 2 };
+    if (!(opts & FAIL_ON_MISS) || gDev.isWindowServer) return NO;
+    NSArray *archives = rv_msg_o(desc, @selector(binaryArchives));
+    const NSUInteger n = [archives count];
+    if (!n) return NO;
+    for (NSUInteger i = 0; i < n; ++i) {
+        id a = [archives objectAtIndexedSubscript:i];
+        if (pectin_is_cls(a, "PectinV3DBinaryArchive") && ((PectinV3DBinaryArchive *)a)->_filled) return NO;
+    }
+    if (err) *err = rv_make_error(3, "Unable to find the pipeline's functions in binary archives.");
+    return YES;
+}
 /* Descriptor state of a render pipeline (everything but the functions) for mfrp. */
 static void rv_rp_desc_state(struct mfrp_pipeline_desc *d, id desc) {
     d->rasterization_enabled = [desc respondsToSelector:@selector(isRasterizationEnabled)]
@@ -14180,7 +14199,7 @@ static void pectin_warn_stub_library(void) {
     (void)desc; if (err) *err = nil; return [self newDefaultLibrary];
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    id pso = [self newRenderPipelineStateWithDescriptor:desc error:err];
+    id pso = rv_archive_miss(desc, opts, err) ? nil : [self newRenderPipelineStateWithDescriptor:desc error:err];
     if (refl) *refl = pso ? reflect_render_pipeline(desc, opts) : nil;
     return pso;
 }
@@ -14379,9 +14398,9 @@ static id rv_new_tile_pipeline(PectinV3DDevice *dev, id desc, NSError **err) {
     return [self newRenderPipelineStateWithTileDescriptor:desc options:0 reflection:NULL error:err];
 }
 - (id)newRenderPipelineStateWithTileDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    (void)opts;
     if (refl) *refl = nil;
     if (err) *err = nil;
+    if (rv_archive_miss(desc, opts, err)) return nil;
     return rv_new_tile_pipeline(self, desc, err);
 }
 - (void)newRenderPipelineStateWithTileDescriptor:(id)desc completionHandler:(void (^)(id, NSError *))handler {
@@ -14447,10 +14466,11 @@ static const char *rv_desc_dylibs(id desc, SEL which, const char *what, char *wh
 /* What a compute pipeline descriptor asks for beyond its function that V3D does not do: NULL,
  * else the reason (stage input attributes - a kernel's [[stage_in]] fetched through
  * stageInputDescriptor; mfcs has no vertex fetch for compute. dynamic libraries.) Read and
- * honoured elsewhere: label, maxTotalThreadsPerThreadgroup, linkedFunctions (rv_new_air_compute_pipeline).
+ * honoured elsewhere: label, maxTotalThreadsPerThreadgroup, linkedFunctions (rv_new_air_compute_pipeline),
+ * binaryArchives (rv_archive_miss).
  * Hints that change nothing here: threadGroupSizeIsMultipleOfThreadExecutionWidth,
  * requiredThreadsPerThreadgroup (Apple keeps maxTotalThreadsPerThreadgroup), buffers' mutability,
- * binaryArchives, shaderValidation, supportIndirectCommandBuffers (the pipeline answers NO: no
+ * shaderValidation, supportIndirectCommandBuffers (the pipeline answers NO: no
  * indirect command buffers), supportAddingBinaryFunctions / maxCallStackDepth (no function pointers). */
 static const char *rv_cs_desc_refusal(id desc) {
     static char why[160];
@@ -14483,7 +14503,7 @@ static const char *rv_cs_desc_refusal(id desc) {
     return [self rvNewCSWithDescriptor:desc error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    id pso = [self rvNewCSWithDescriptor:desc error:err];
+    id pso = rv_archive_miss(desc, opts, err) ? nil : [self rvNewCSWithDescriptor:desc error:err];
     if (refl) *refl = pso ? reflect_compute_pipeline(pectin_cs_desc_fn(desc), opts) : nil;
     return pso;
 }

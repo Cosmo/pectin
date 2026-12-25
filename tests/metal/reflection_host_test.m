@@ -1,5 +1,6 @@
 // Host test: the pipeline reflection equals Apple's for the same functions. The Mac has no V3D, so the
-// methods that create the pipeline are replaced and only the reflection is the driver's.
+// methods that create the pipeline are replaced and only the reflection is the driver's. Also: which pipelines
+// come back when they may only be taken from binary archives.
 // usage: reflection_host_test DRIVER [METALLIB...] also compares every kernel of these libraries.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -177,7 +178,7 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     attribute(two, 9, MTLVertexFormatFloat, 24, 25);
     NSArray *pipelines = @[one, two, pipeline(@"plain", @"nothing"), pipeline(@"plain", @"f"),
                            pipeline(@"plain", @"bindless")];
-    for (NSUInteger i = 0; i < pipelines.count; ++i) for (NSUInteger options = 0; options < 4; ++options) {
+    for (NSUInteger i = 0; i < pipelines.count; ++i) for (NSUInteger options = 0; options < 8; ++options) {
         MTLRenderPipelineReflection *a = nil, *b = nil;
         [dev newRenderPipelineStateWithDescriptor:pipelines[i] options:options reflection:&a error:&e];
         id<MTLRenderPipelineState> state = [apple newRenderPipelineStateWithDescriptor:pipelines[i] options:options reflection:&b error:&e];
@@ -188,13 +189,43 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
     id<MTLFunction> k = [lib newFunctionWithName:@"k"];
     MTLComputePipelineDescriptor *kd = [MTLComputePipelineDescriptor new];
     kd.computeFunction = k;
-    for (NSUInteger options = 0; options < 4; ++options) {
+    for (NSUInteger options = 0; options < 8; ++options) {
         MTLComputePipelineReflection *a = nil, *b = nil, *c = nil;
         [dev newComputePipelineStateWithFunction:k options:options reflection:&a error:&e];
         [apple newComputePipelineStateWithFunction:k options:options reflection:&b error:&e];
         [dev newComputePipelineStateWithDescriptor:kd options:options reflection:&c error:&e];
         CHECK(same(a, b, @"compute") && same(c, b, @"compute") && same_bindings(a.bindings, b.bindings),
               "compute pipeline, options %lu: %lu bindings", options, b.bindings.count);
+    }
+    // A pipeline that may only come from its archives: nil when they do not have it, made as usual without archives
+    for (int step = 0; step < 3; ++step) {
+        int made[2][4];
+        NSArray *devices = @[dev, apple];
+        for (int d = 0; d < 2; ++d) {
+            MTLRenderPipelineDescriptor *render = [two copy];
+            MTLComputePipelineDescriptor *compute = [kd copy];
+            if (step) {
+                id<MTLBinaryArchive> archive = [devices[d] newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&e];
+                if (step == 2) {
+                    [archive addRenderPipelineFunctionsWithDescriptor:render error:&e];
+                    [archive addComputePipelineFunctionsWithDescriptor:compute error:&e];
+                }
+                render.binaryArchives = compute.binaryArchives = @[archive];
+            }
+            NSError *re = nil, *ce = nil;
+            const MTLPipelineOption fail = MTLPipelineOptionFailOnBinaryArchiveMiss;
+            MTLRenderPipelineReflection *rr = nil;
+            MTLComputePipelineReflection *cr = nil;
+            made[d][0] = [devices[d] newRenderPipelineStateWithDescriptor:render options:fail reflection:&rr error:&re] != nil;
+            made[d][1] = [devices[d] newComputePipelineStateWithDescriptor:compute options:fail reflection:&cr error:&ce] != nil;
+            CHECK(made[d][0] == (re == nil) && made[d][1] == (ce == nil) && made[d][0] == (rr != nil) && made[d][1] == (cr != nil),
+                  "%s: an error instead of a pipeline and its reflection", d ? "Apple" : "driver");
+            made[d][2] = [devices[d] newRenderPipelineStateWithDescriptor:render options:0 reflection:nil error:&re] != nil;
+            made[d][3] = [devices[d] newComputePipelineStateWithDescriptor:compute options:0 reflection:nil error:&ce] != nil;
+        }
+        CHECK(!memcmp(made[0], made[1], sizeof(made[0])), "%s: only from archives %d %d, Apple %d %d; otherwise %d %d, Apple %d %d",
+              step == 0 ? "no archive" : step == 1 ? "empty archive" : "archive with the pipelines",
+              made[0][0], made[0][1], made[1][0], made[1][1], made[0][2], made[0][3], made[1][2], made[1][3]);
     }
     MTLComputePipelineReflection *a = nil, *b = nil;
     id<MTLFunction> bindless = [lib newFunctionWithName:@"bindless_kernel"];
