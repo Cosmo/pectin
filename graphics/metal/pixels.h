@@ -5,9 +5,28 @@
 #include <stdint.h>
 #include <string.h>
 
-// MTLPixelFormatASTC_8x8_sRGB and MTLPixelFormatASTC_8x8_LDR.
-static inline size_t pectin_block_side(size_t format) {
-    return format == 194 || format == 212 ? 8 : 1;
+// Texels per stored element: the block of a compressed texture, else 1 x 1.
+typedef struct {
+    uint8_t width, height;
+} PectinBlock;
+
+// MTLPixelFormatASTC_4x4_sRGB (186) to 12x12_sRGB and ASTC_4x4_LDR (204) to 12x12_LDR.
+static inline PectinBlock pectin_block(size_t format) {
+    static const PectinBlock astc[15] = {
+        {4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {1, 1}, {8, 5}, {8, 6},
+        {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12},
+    };
+    if (format >= 186 && format <= 200) return astc[format - 186];
+    if (format >= 204 && format <= 218) return astc[format - 204];
+    return (PectinBlock){1, 1};
+}
+
+static inline bool pectin_compressed(size_t format) {
+    return pectin_block(format).width > 1;
+}
+
+static inline bool pectin_same_block(size_t a, size_t b) {
+    return pectin_block(a).width == pectin_block(b).width && pectin_block(a).height == pectin_block(b).height;
 }
 
 static inline size_t pectin_blocks(size_t extent, size_t side) {
@@ -21,10 +40,10 @@ static inline size_t pectin_bpp(size_t format) {
         format == 500 || format == 502 || format == 503) return 1;
     if (format == 20 || (format >= 22 && format <= 25) ||
         (format >= 30 && format <= 34) || (format >= 40 && format <= 43) ||
-        format == 240 || format == 241 || format == 501 || format == 505 || format == 562) return 2;
+        format == 240 || format == 241 || format == 250 || format == 501 || format == 505 || format == 562) return 2;
     if ((format >= 103 && format <= 105) || format == 110 || (format >= 112 && format <= 115) ||
         format == 260 || format == 552 || format == 553) return 8;
-    if (pectin_block_side(format) > 1) return 16; // bytes per compressed block
+    if (pectin_compressed(format)) return 16; // bytes per compressed block
     if (format >= 123 && format <= 125) return 16;
     return 4;
 }

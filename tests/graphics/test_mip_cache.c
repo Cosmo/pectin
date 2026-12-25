@@ -446,7 +446,7 @@ static void astc_mips(void)
    bool wide;
    uint8_t swizzle[4];
    CHECK(desc && tmu_format(desc, &sampled, swizzle, &wide));
-   CHECK(!wide && sampled == MF_FORMAT_ASTC_8X8_SRGB && mf_format_cpp(sampled) == 16);
+   CHECK(!wide && sampled == MF_FORMAT_ASTC_4X4_SRGB + 7 && mf_format_cpp(sampled) == 16);
    struct mfrp_pass *pass = calloc(1, sizeof(*pass));
    char err[128];
    CHECK(pass);
@@ -461,6 +461,33 @@ static void astc_mips(void)
       CHECK(copy->iis == t.level_pitch[l] / 16);
    }
    rp_pass_free_locked(pass);
+}
+
+/* Metal's number, V3D's texture type and the block of every ASTC size */
+static void astc_sizes(void)
+{
+   static const struct { unsigned mtl, type, w, h; } sizes[] = {
+      { 204, 64, 4, 4 },   { 205, 65, 5, 4 },   { 206, 66, 5, 5 },   { 207, 67, 6, 5 },   { 208, 68, 6, 6 },
+      { 210, 69, 8, 5 },   { 211, 70, 8, 6 },   { 212, 71, 8, 8 },   { 213, 72, 10, 5 },  { 214, 73, 10, 6 },
+      { 215, 74, 10, 8 },  { 216, 75, 10, 10 }, { 217, 76, 12, 10 }, { 218, 77, 12, 12 },
+   };
+   for (unsigned i = 0; i < 28; i++) {
+      const bool srgb = i >= 14;
+      const struct fmt_desc *desc = fmt_lookup(sizes[i % 14].mtl - (srgb ? 18 : 0));
+      enum mf_format f;
+      bool wide;
+      uint8_t swizzle[4];
+      CHECK(desc && desc->srgb == srgb && desc->bpp == 16 && tmu_format(desc, &f, swizzle, &wide) && !wide);
+      CHECK((f >= MF_FORMAT_ASTC_4X4_SRGB) == srgb && mf_format_cpp(f) == 16);
+      CHECK(64 + (f - MF_FORMAT_ASTC_4X4) % 14 == sizes[i % 14].type);
+      const struct mf_block b = mf_format_block(f);
+      CHECK(b.width == sizes[i % 14].w && b.height == sizes[i % 14].h);
+      struct mf_miptree mt;
+      CHECK(mf_miptree_layout(&mt, 129, 65, f, 8));
+      const struct mfcs_texture t = { .width = 129, .height = 65, .pitch = 1024, .pixel_format = desc->mtl };
+      CHECK(tex_byte_span(&t) == 1024 * ((65 + b.height - 1) / b.height));
+   }
+   CHECK(!fmt_lookup(191) && !fmt_lookup(209) && !fmt_lookup(222));
 }
 
 int main(void)
@@ -489,6 +516,7 @@ int main(void)
    src = mf_bo_create(&g_dev, 16384, "mip_test");
    CHECK(src);
    astc_mips();
+   astc_sizes();
    chain = (struct mfcs_texture){ .handle = src->handle, .va = src->offset,
       .width = 64, .height = 32, .pitch = 256, .pixel_format = 70, .gen = 1, .levels = 3,
       .level_offset = { 0, 8192, 10240 }, .level_pitch = { 256, 128, 64 } };

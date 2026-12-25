@@ -66,6 +66,28 @@ int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   CHECK([dev newTextureWithDescriptor:yp] == nil, "2-plane Y'CbCr without an IOSurface refused");
   MTLTextureDescriptor *d32 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:64 height:64 mipmapped:NO];
   CHECK([dev newTextureWithDescriptor:d32] != nil, "Depth32Float made");
+  MTLTextureDescriptor *d16 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm width:9 height:7 mipmapped:NO];
+  id<MTLTexture> z = [dev newTextureWithDescriptor:d16];
+  uint16_t zin[63], zout[63] = {0};
+  for (int i = 0; i < 63; ++i) zin[i] = (uint16_t)(i * 1031);
+  [z replaceRegion:MTLRegionMake2D(0, 0, 9, 7) mipmapLevel:0 withBytes:zin bytesPerRow:18];
+  [z getBytes:zout bytesPerRow:18 fromRegion:MTLRegionMake2D(0, 0, 9, 7) mipmapLevel:0];
+  CHECK(z && !memcmp(zin, zout, sizeof zin), "Depth16Unorm made, written and read back");
+  // 25x23 texels in blocks of 6x5: 5 blocks across, 5 down
+  MTLTextureDescriptor *as = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_6x5_LDR width:25 height:23 mipmapped:NO];
+  id<MTLTexture> astc = [dev newTextureWithDescriptor:as];
+  uint8_t ain[400], aout[400] = {0};
+  for (int i = 0; i < 400; ++i) ain[i] = (uint8_t)(i * 7 + 1);
+  [astc replaceRegion:MTLRegionMake2D(0, 0, 25, 23) mipmapLevel:0 withBytes:ain bytesPerRow:80];
+  [astc getBytes:aout bytesPerRow:80 fromRegion:MTLRegionMake2D(0, 0, 25, 23) mipmapLevel:0];
+  CHECK(astc && !memcmp(ain, aout, sizeof ain), "ASTC 6x5 made, written and read back");
+  int made = 0;
+  for (NSUInteger f = MTLPixelFormatASTC_4x4_sRGB; f <= MTLPixelFormatASTC_12x12_LDR; ++f) {
+    if (f == 191 || (f > MTLPixelFormatASTC_12x12_sRGB && f < MTLPixelFormatASTC_4x4_LDR) || f == 209) continue;
+    as.pixelFormat = f;
+    made += [dev newTextureWithDescriptor:as] != nil;
+  }
+  CHECK(made == 28, "all 28 ASTC LDR and sRGB formats made (%d)", made);
   // Application feature queries
   CHECK([dev supportsFamily:MTLGPUFamilyCommon1] && ![dev supportsFamily:MTLGPUFamilyCommon2] && ![dev supportsFamily:MTLGPUFamilyCommon3] &&
         ![dev supportsFamily:MTLGPUFamilyMac2] && ![dev supportsFamily:MTLGPUFamilyApple1] && ![dev supportsFamily:MTLGPUFamilyMetal3], "families: Common1 only");

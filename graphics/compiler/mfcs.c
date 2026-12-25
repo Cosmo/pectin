@@ -164,7 +164,7 @@ enum fmt_id {
    F_D16,       /* MTLPixelFormatDepth16Unorm (250) */
    F_RG16UI,    /* RG16Uint jump-flood coordinates */
    F_INT,       /* every other integer format: fmt_desc.nc channels of .bits bits, .sgn signed */
-   F_ASTC_8X8,  /* 16 bytes per block, TMU only */
+   F_ASTC,      /* 16 bytes per block, TMU only */
    F_RG11B10F,
    F_COUNT
 };
@@ -180,7 +180,7 @@ static const struct fmt_desc k_formats[] = {
    { 20, F_R16UN, 2, 0, 0 },   { 25, F_R16F, 2, 0, 0 },   { 30, F_RG8, 2, 0, 0 },
    { 31, F_RG8, 2, 1, 0 },     { 55, F_R32F, 4, 0, 0 },   { 60, F_RG16UN, 4, 0, 0 },
    { 63, F_RG16UI, 4, 0, 0 },
-   { 194, F_ASTC_8X8, 16, 1, 1 }, { 212, F_ASTC_8X8, 16, 0, 1 },
+   { 194, F_ASTC, 16, 1, 1 },  { 212, F_ASTC, 16, 0, 1 },
    { 65, F_RG16F, 4, 0, 0 },   { 70, F_RGBA8, 4, 0, 1 },  { 71, F_RGBA8, 4, 1, 1 },
    { 80, F_BGRA8, 4, 0, 1 },   { 81, F_BGRA8, 4, 1, 1 },  { 90, F_RGB10A2, 4, 0, 1 },
    { 105, F_RG32F, 8, 0, 0 },  { 110, F_RGBA16UN, 8, 0, 1 }, { 115, F_RGBA16F, 8, 0, 1 },
@@ -197,6 +197,13 @@ static const struct fmt_desc k_formats[] = {
    { 113, F_INT, 8, 0, 1, 4, 16, 0 },  { 114, F_INT, 8, 0, 1, 4, 16, 1 },
    { 123, F_INT, 16, 0, 1, 4, 32, 0 }, { 124, F_INT, 16, 0, 1, 4, 32, 1 },
    { 94, F_RGB10A2, 4, 0, 1 },         { 92, F_RG11B10F, 4, 0, 0 },
+   { 186, F_ASTC, 16, 1, 1 }, { 187, F_ASTC, 16, 1, 1 }, { 188, F_ASTC, 16, 1, 1 }, { 189, F_ASTC, 16, 1, 1 },
+   { 190, F_ASTC, 16, 1, 1 }, { 192, F_ASTC, 16, 1, 1 }, { 193, F_ASTC, 16, 1, 1 }, { 195, F_ASTC, 16, 1, 1 },
+   { 196, F_ASTC, 16, 1, 1 }, { 197, F_ASTC, 16, 1, 1 }, { 198, F_ASTC, 16, 1, 1 }, { 199, F_ASTC, 16, 1, 1 },
+   { 200, F_ASTC, 16, 1, 1 }, { 204, F_ASTC, 16, 0, 1 }, { 205, F_ASTC, 16, 0, 1 }, { 206, F_ASTC, 16, 0, 1 },
+   { 207, F_ASTC, 16, 0, 1 }, { 208, F_ASTC, 16, 0, 1 }, { 210, F_ASTC, 16, 0, 1 }, { 211, F_ASTC, 16, 0, 1 },
+   { 213, F_ASTC, 16, 0, 1 }, { 214, F_ASTC, 16, 0, 1 }, { 215, F_ASTC, 16, 0, 1 }, { 216, F_ASTC, 16, 0, 1 },
+   { 217, F_ASTC, 16, 0, 1 }, { 218, F_ASTC, 16, 0, 1 },
 };
 
 static bool
@@ -218,6 +225,15 @@ fmt_lookup(uint32_t mtl)
       if (k_formats[i].mtl == mtl)
          return &k_formats[i];
    return NULL;
+}
+
+/* MTLPixelFormatASTC_4x4_sRGB (186) .. 12x12_sRGB and ASTC_4x4_LDR (204) .. 12x12_LDR list the
+ * block sizes in V3D's order, with one number left out after 6x6. */
+static enum mf_format
+astc_format(const struct fmt_desc *f)
+{
+   const unsigned i = f->mtl - (f->srgb ? 186 : 204);
+   return (f->srgb ? MF_FORMAT_ASTC_4X4_SRGB : MF_FORMAT_ASTC_4X4) + i - (i > 5);
 }
 
 /* ---- pipelines and variants ------------------------------------------------ */
@@ -1583,7 +1599,7 @@ tmu_format(const struct fmt_desc *f, enum mf_format *mf, uint8_t sw[4], bool *is
    const uint8_t *s = rgba;
    *is32 = false;
    switch (f->id) {
-   case F_ASTC_8X8: *mf = f->srgb ? MF_FORMAT_ASTC_8X8_SRGB : MF_FORMAT_ASTC_8X8; break;
+   case F_ASTC:     *mf = astc_format(f); break;
    case F_RGBA8:    *mf = f->srgb ? MF_FORMAT_RGBA8_SRGB : MF_FORMAT_RGBA8_UNORM; break;
    case F_BGRA8:    *mf = f->srgb ? MF_FORMAT_BGRA8_SRGB : MF_FORMAT_BGRA8_UNORM; break;
    case F_R8:       if (f->srgb) return 0; *mf = MF_FORMAT_R8_UNORM; s = r; break;
@@ -1871,7 +1887,7 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
          snprintf(lc->err, lc->err_size, "texture %u: no texture bound or unsupported pixel format", slot);
          lc->failed = true;
          return false;
-      } else if (f->id == F_ASTC_8X8) {
+      } else if (f->id == F_ASTC) {
          snprintf(lc->err, lc->err_size, "texture %u: ASTC requires a native 2D TMU read or sample", slot);
          lc->failed = true;
          return false;
@@ -4333,7 +4349,7 @@ static uint32_t
 tex_byte_span(const struct mfcs_texture *bt)
 {
    const struct fmt_desc *fmt = fmt_lookup(bt->pixel_format);
-   const uint32_t side = fmt && fmt->id == F_ASTC_8X8 ? 8 : 1;
+   const uint32_t side = fmt && fmt->id == F_ASTC ? mf_format_block(astc_format(fmt)).height : 1;
    const uint32_t ly0 = bt->layers > 1 ? bt->layers : 1;
    /* a 4x multisample texture has twice as many rows as pixels (V3D's sample layout) */
    uint32_t span = bt->pitch * ((bt->height + side - 1) / side) * ly0 * (bt->kind == MFCS_TEX_2D_MS ? 2 : 1);
@@ -4542,7 +4558,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          snprintf(err, err_size, "%s: texture %u pixel format %u is not supported", p->name, t, bt->pixel_format);
          return 0;
       }
-      if (f && f->id == F_ASTC_8X8 && (p->tex_write_mask & (1u << t))) {
+      if (f && f->id == F_ASTC && (p->tex_write_mask & (1u << t))) {
          snprintf(err, err_size, "%s: texture %u (ASTC) cannot be written", p->name, t);
          return 0;
       }
@@ -8176,7 +8192,8 @@ rp_zs_attachment(struct mfrp_pass *ps, const struct mfrp_attachment *a, bool ste
       return true;
    const char *name = stencil ? "stencil" : "depth";
    const bool combined = a->pixel_format == 260;
-   if (!combined && a->pixel_format != (stencil ? 253 : 252)) {
+   const enum mf_format fmt = stencil ? MF_FORMAT_S8 : a->pixel_format == 250 ? MF_FORMAT_D16 : MF_FORMAT_D32F;
+   if (!combined && a->pixel_format != (stencil ? 253 : fmt == MF_FORMAT_D16 ? 250 : 252)) {
       snprintf(err, err_size, "%s attachment format %u does not support load/store", name, a->pixel_format);
       return false;
    }
@@ -8190,7 +8207,7 @@ rp_zs_attachment(struct mfrp_pass *ps, const struct mfrp_attachment *a, bool ste
                      a->pitch < mfrp_zs_pitch(a->width * f, a->height * f))) ||
        (stencil && !combined &&
         (a->offset % 64 || a->layer_stride % 64 || a->pitch < mfrp_s8_pitch(a->width * f, a->height * f))) ||
-       pitch < (uint64_t)f * a->width * (combined || !stencil ? 4 : 1) ||
+       pitch < (uint64_t)f * a->width * mf_format_cpp(combined ? MF_FORMAT_D32F : fmt) ||
        end > UINT32_MAX || end > (uint64_t)UINT32_MAX + 1 - a->va ||
        (ps->layers > 1 && (a->layer_stride % 16 || a->layer_stride < image))) {
       snprintf(err, err_size, "%s attachment has invalid GPU memory or layout", name);
@@ -8203,10 +8220,9 @@ rp_zs_attachment(struct mfrp_pass *ps, const struct mfrp_attachment *a, bool ste
    }
    struct mf_zs_target *t = &ps->zs[stencil];
    if (stencil)
-      mf_surface_init_uif(&t->surf, bo, a->offset + (combined ? image / 2 : 0), a->width * f, a->height * f,
-                          MF_FORMAT_S8);
+      mf_surface_init_uif(&t->surf, bo, a->offset + (combined ? image / 2 : 0), a->width * f, a->height * f, fmt);
    else
-      mf_surface_init_raster(&t->surf, bo, a->offset, a->width, a->height, pitch, MF_FORMAT_D32F);
+      mf_surface_init_raster(&t->surf, bo, a->offset, a->width, a->height, pitch, fmt);
    t->load = a->load == 1;
    t->store = a->store != 0;
    t->layer_stride = a->layer_stride;

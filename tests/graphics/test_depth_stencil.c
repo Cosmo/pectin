@@ -199,6 +199,37 @@ int main(void)
    pd.stencil.layer_stride = 12288 + 16;
    CHECK(!mfrp_pass_begin(&pd, err, sizeof(err)));
 
+   /* Depth16Unorm: two bytes a pixel, loaded and stored as Z16. */
+   for (unsigned f = 1; f <= 2; f++) {
+      pd.layers = 1;
+      pd.samples = f * f;
+      memset(&pd.stencil, 0, sizeof(pd.stencil));
+      pd.depth = (struct mfrp_attachment){
+         .pixel_format = 250, .handle = bo->handle, .va = bo->offset, .width = pd.width, .height = pd.height,
+         .offset = 4096, .pitch = 192 * f, .load = 1, .store = 1
+      };
+      pass = mfrp_pass_begin(&pd, err, sizeof(err));
+      CHECK(pass && pass->zs_fmt == MF_FORMAT_D16);
+      const uint8_t *z = pass->job.indirect.base;
+      CHECK(mfrp_pass_end(pass, NULL, err, sizeof(err)));
+      CHECK(!mf_validate_submit(&g_dev, &gpu.cl[gpu.cl_count - 1], gpu.bos, gpu.bo_count, NULL, stderr));
+      z += V3D71_TILE_COORDINATES_IMPLICIT_length;
+      struct V3D71_LOAD_TILE_BUFFER_GENERAL zl;
+      CHECK(*z == V3D71_LOAD_TILE_BUFFER_GENERAL_opcode);
+      V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(z, &zl);
+      CHECK(zl.buffer_to_load == Z && zl.input_image_format == V3D_OUTPUT_IMAGE_FORMAT_D16);
+      CHECK(zl.memory_format == V3D_MEMORY_FORMAT_RASTER && zl.height_in_ub_or_stride == 192 * f);
+      z += V3D71_LOAD_TILE_BUFFER_GENERAL_length + V3D71_END_OF_LOADS_length;
+      struct V3D71_STORE_TILE_BUFFER_GENERAL zs;
+      CHECK(*z == V3D71_STORE_TILE_BUFFER_GENERAL_opcode);
+      V3D71_STORE_TILE_BUFFER_GENERAL_unpack(z, &zs);
+      CHECK(zs.buffer_to_store == Z && zs.output_image_format == V3D_OUTPUT_IMAGE_FORMAT_D16);
+      CHECK(zs.address == bo->offset + 4096 && zs.height_in_ub_or_stride == 192 * f);
+      pd.depth.pitch = 128 * f; /* 65 pixels need 130 bytes */
+      CHECK(!mfrp_pass_begin(&pd, err, sizeof(err)));
+   }
+   pd.samples = 1;
+
    /* A Stencil8 alone with narrow last tiles (131 = 2 x 64 + 3, 156 = 4 x 32 + 28). */
    pd.layers = 1;
    pd.width = 131;
