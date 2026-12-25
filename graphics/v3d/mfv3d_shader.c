@@ -219,7 +219,7 @@ keep_half_roundings(nir_shader *nir)
 }
 
 static void
-prepare_nir(nir_shader *nir)
+prepare_render(nir_shader *nir)
 {
    nir->info.separate_shader = true;
    /* gl_FragCoord / point coord are FS inputs on V3D, not system values
@@ -264,6 +264,15 @@ prepare_nir(nir_shader *nir)
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
+static void
+prepare_kernel(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   keep_half_roundings(nir);
+   v3d_optimize_nir(NULL, nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
 static bool
 upload(struct mf_device *dev, struct mf_shader *sh, const uint64_t *code, uint32_t size,
        const char *name)
@@ -289,6 +298,7 @@ upload(struct mf_device *dev, struct mf_shader *sh, const uint64_t *code, uint32
  * instructions, register spilling) takes seconds on the Pi, so compiled
  * programs are kept: in memory for the process, and on disk, like Apple's
  * own Metal shader cache, in the process's Darwin user cache directory.
+ * Prepared shaders are kept on disk too (prepare_stored).
  *
  * An entry is found by a hash of everything the program depends on: the
  * NIR handed to v3d_compile() (serialized), the v3d key, the GPU's device
@@ -315,7 +325,7 @@ upload(struct mf_device *dev, struct mf_shader *sh, const uint64_t *code, uint32
 #define MF_CACHE_MAGIC "MFV3DSC1"
 #define MF_CACHE_MAX_CODE (16u << 20)
 #define MF_CACHE_MAX_UNIFORMS (1u << 20)
-#define MF_CACHE_DEFAULT_MAX (64ull << 20)
+#define MF_CACHE_DEFAULT_MAX (128ull << 20)
 /* leftovers of writers that died between create and rename */
 #define MF_CACHE_TMP_MAX_AGE 600
 
@@ -958,8 +968,54 @@ mf_air_cache_write(struct mf_device *dev, const uint8_t digest[32], const void *
    cache_write(sc, path, &h, data, n, NULL);
 }
 
-/* A compiled program for (nir, key), from memory or disk. The caller owns the
- * returned code (malloc) and prog_data (ralloc). */
+/* Runs prepare on nir, or takes its result from disk. Preparing a large shader takes longer than loading its
+ * compiled program, which is found by the prepared shader. */
+static void
+prepare_stored(struct mf_device *dev, nir_shader *nir, void (*prepare)(nir_shader *))
+{
+   struct mf_shader_cache *sc = shader_cache(dev);
+   bool stored = false;
+   if (sc && sc->have_build_id) {
+      pthread_mutex_lock(&sc->lock);
+      stored = sc->dir != NULL;
+      pthread_mutex_unlock(&sc->lock);
+   }
+   struct blob b;
+   blob_init(&b);
+   if (stored)
+      nir_serialize(&b, nir, false);
+   if (!stored || b.out_of_memory) {
+      blob_finish(&b);
+      prepare(nir);
+      return;
+   }
+   blake3_hash digest;
+   struct mesa_blake3 h;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, "prepared", 8);
+   _mesa_blake3_update(&h, b.data, b.size);
+   _mesa_blake3_final(&h, digest);
+   blob_finish(&b);
+   size_t n = 0;
+   void *data = mf_air_cache_read(dev, digest, &n);
+   if (!data) {
+      prepare(nir);
+      blob_init(&b);
+      nir_serialize(&b, nir, false);
+      if (b.out_of_memory) {
+         blob_finish(&b);
+         return;
+      }
+      blob_finish_get_buffer(&b, &data, &n);
+      mf_air_cache_write(dev, digest, data, n);
+   }
+   /* also after preparing it here, so that both ways find the same program */
+   struct blob_reader reader;
+   blob_reader_init(&reader, data, n);
+   nir_shader_replace(nir, nir_deserialize(NULL, nir->options, &reader));
+   free(data);
+}
+
 /* Memory part of the lookup; sc->lock held. */
 static bool
 mem_lookup_locked(struct mf_shader_cache *sc, mesa_shader_stage stage, const blake3_hash key,
@@ -1382,7 +1438,7 @@ fs_stage(struct mf_device *dev, nir_shader *fs,
    out->rt_uint = rt_mode != 0;
 
    /* Fragment shader first: the VS key needs the FS input slots. */
-   prepare_nir(fs);
+   prepare_stored(dev, fs, prepare_render);
    if (!(ms && ms->msaa) && (fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
       NIR_PASS(_, fs, nir_shader_intrinsics_pass, lower_single_sample_mask, nir_metadata_control_flow, NULL);
    /* alpha to one with output 0 the only colour output: the compiler's (at the TLB write, after
@@ -1560,7 +1616,7 @@ vs_compile(struct mf_device *dev, nir_shader *vs, uint32_t tex_32bit_mask, struc
 static bool
 vs_stage(struct mf_device *dev, nir_shader *vs, uint32_t tex_32bit_mask, struct mf_render_pipeline *out, FILE *log)
 {
-   prepare_nir(vs);
+   prepare_stored(dev, vs, prepare_render);
    nir_shader *vs_bin = nir_shader_clone(NULL, vs);
    if (!cs_compile(dev, vs_bin, tex_32bit_mask, &out->cs, log)) {
       ralloc_free(vs);
@@ -1796,9 +1852,9 @@ mf_pipeline_compile_vs_stage(struct mf_device *dev, struct nir_shader *vs, struc
 }
 
 void
-mf_vs_prepare(struct nir_shader *vs)
+mf_vs_prepare(struct mf_device *dev, struct nir_shader *vs)
 {
-   prepare_nir(vs);
+   prepare_stored(dev, vs, prepare_render);
 }
 
 bool
@@ -1967,10 +2023,7 @@ mf_compute_compile(struct mf_device *dev, struct nir_shader *cs, uint32_t tex_32
    NIR_PASS(_, cs, nir_shader_intrinsics_pass, add_group_base, nir_metadata_control_flow, NULL);
    NIR_PASS(_, cs, nir_lower_vars_to_ssa);
    NIR_PASS(_, cs, nir_lower_system_values);
-   NIR_PASS(_, cs, nir_lower_alu_to_scalar, NULL, NULL);
-   keep_half_roundings(cs);
-   v3d_optimize_nir(NULL, cs);
-   nir_shader_gather_info(cs, nir_shader_get_entrypoint(cs));
+   prepare_stored(dev, cs, prepare_kernel);
 
    struct v3d_key key;
    memset(&key, 0, sizeof(key));

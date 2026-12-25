@@ -6160,7 +6160,7 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    vs->info.num_textures = 0;
    vs->info.num_images = 0;
    nir_validate_shader(vs, "mfrp vs");
-   mf_vs_prepare(vs);
+   mf_vs_prepare(&g_dev, vs);
    struct mf_fs_ms ms = p->ms;
    ms.points = key->points;
    ms.clip_distances = vs->info.clip_distance_array_size;

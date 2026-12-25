@@ -386,7 +386,7 @@ main(int argc, char **argv)
       memset(&lpipe, 0, sizeof(lpipe));
       const enum mf_format fmts[1] = { MF_FORMAT_RGBA8_UNORM };
       nir_shader *lvs = make_vs_layer(&dev);
-      mf_vs_prepare(lvs);
+      mf_vs_prepare(&dev, lvs);
       bool lok = mf_pipeline_compile_fs_targets_cb(&dev, make_fs(&dev), 2, comps, fmts, 1, 0, NULL, NULL, NULL, &lpipe,
                                                    NULL) &&
                  mf_pipeline_compile_layered_vertex(&dev, lvs, MF_GS_PRIM_TRIANGLES, &lpipe, stderr);
@@ -468,7 +468,7 @@ main(int argc, char **argv)
       bool pok = mf_pipeline_compile(&dev, make_vs_psiz(&dev, false), make_fs(&dev), 2, comps, false, false, &ppipe,
                                      NULL);
       nir_shader *plvs = make_vs_psiz(&dev, true);
-      mf_vs_prepare(plvs);
+      mf_vs_prepare(&dev, plvs);
       const bool plok = mf_pipeline_compile_fs_targets_cb(&dev, make_fs(&dev), 2, comps, fmts, 1, 0, NULL, NULL, NULL,
                                                           &plpipe, NULL) &&
                         mf_pipeline_compile_layered_vertex(&dev, plvs, MF_GS_PRIM_POINTS, &plpipe, stderr);

@@ -715,7 +715,7 @@ bool mf_pipeline_compile_vs_stage(struct mf_device *dev, struct nir_shader *vs, 
  * render VS with mf_pipeline_compile_vs_with_cs() (consumes vs, takes over
  * cs, finishes the pipeline; on failure the pipeline is destroyed). The
  * result is the same as mf_pipeline_compile_vs_stage(). */
-void mf_vs_prepare(struct nir_shader *vs);
+void mf_vs_prepare(struct mf_device *dev, struct nir_shader *vs);
 bool mf_pipeline_compile_cs(struct mf_device *dev, struct nir_shader *vs_bin, struct mf_shader *cs, FILE *log);
 bool mf_pipeline_compile_vs_with_cs(struct mf_device *dev, struct nir_shader *vs, struct mf_shader *cs,
                                     struct mf_render_pipeline *out, FILE *log);
