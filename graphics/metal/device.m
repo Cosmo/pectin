@@ -710,6 +710,15 @@ static inline void rv_tex_refresh_iosurf(PectinV3DTexture *t) {
         r->_contentGen = ++gPectinTexGen;
     }
 }
+/* The GPU has written the surface under r. Other processes, such as the iOS Simulator's display, look for new contents
+ * by its seed, and a write lock raises that. Unlike Apple: not in WindowServer, which copies the whole
+ * picture to the display when the seed of its own surface has changed (rv_sd_take). */
+static void rv_tex_raise_seed(PectinV3DTexture *r) {
+    void *surface = r->_iosurface;
+    const uint32_t options = 2u; /* kIOSurfaceLockAvoidSync */
+    if (surface && !gIsWindowServer && IOSurfaceLock(surface, options, NULL) == KERN_SUCCESS)
+        IOSurfaceUnlock(surface, options, NULL);
+}
 static inline void rv_tex_mark_cpu_wrote(PectinV3DTexture *t) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
@@ -730,6 +739,7 @@ static inline void rv_tex_new_contents(PectinV3DTexture *t) {
 static inline void rv_tex_finish_gpu_draw(PectinV3DTexture *t, int skippedPostSync, uint64_t gen) {
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r) return;
+    rv_tex_raise_seed(r);
     r->_cpuDirty = 0;
     r->_gpuNeedsCpuSync = skippedPostSync ? 1 : 0;
     r->_uifDirty = 1;
