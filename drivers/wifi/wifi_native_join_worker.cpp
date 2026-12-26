@@ -1,5 +1,6 @@
 #include "wifi_native_wcl_join.hpp"
 #include "wifi_native_wcl_scan.hpp"
+#include "wifi_native_channels.hpp"
 #include "cyw43455_link.hpp"
 
 namespace pectin::wifi::native {
@@ -34,10 +35,27 @@ bool begin_wcl_native_join(ControlLink &radio, ByteView wire, const uint8_t *pmk
     };
     if (beacon_len) *beacon_len = 0;
     BeaconCapture cap{beacon_out, beacon_len};
+    uint16_t candidate_channels[10]{};
+    unsigned candidate_channel_count = 0;
+    for (unsigned index = 0; index < request.candidate_count && candidate_channel_count < 10u; ++index) {
+        WclJoinCandidate cand{};
+        if (!request.candidate_at(index, cand)) continue;
+        const unsigned ch = wcl_primary_channel(cand.chanspec);
+        if (!ch) continue;
+        const uint16_t band = (cand.chanspec & 0xc000u) == 0xc000u ? kChannel5Ghz : kChannel2Ghz;
+        const uint16_t spec = primary_scan_chanspec(ch, band);
+        if (!spec) continue;
+        bool duplicate = false;
+        for (unsigned j = 0; j < candidate_channel_count; ++j)
+            if (candidate_channels[j] == spec) { duplicate = true; break; }
+        if (!duplicate) candidate_channels[candidate_channel_count++] = spec;
+    }
     StationBss station{};
     if (!radio.join_native(request.ssid, rsn, kAnyBssid, station, sae, open, pmk, pmk_len,
                            pmk_passphrase, rank, &request,
-                           beacon_out ? capture_selected_beacon : nullptr, &cap)) return false;
+                           beacon_out ? capture_selected_beacon : nullptr, &cap,
+                           candidate_channel_count ? candidate_channels : nullptr,
+                           candidate_channel_count)) return false;
     mem_copy(&selected, &station, sizeof(selected));
     return true;
 }

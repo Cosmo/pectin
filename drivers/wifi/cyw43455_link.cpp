@@ -492,7 +492,8 @@ bool ControlLink::join_personal(ByteView ssid, ByteView rsn, const uint8_t *want
 bool ControlLink::join_native(ByteView ssid, ByteView rsn, const uint8_t *wanted_bssid,
                               StationBss &bss, bool sae, bool open, const uint8_t *pmk, unsigned pmk_len,
                               bool /*pmk_passphrase*/, CandidateRank rank, void *rank_context,
-                              ScanReport on_selected, void *selected_context) noexcept {
+                              ScanReport on_selected, void *selected_context,
+                              const uint16_t *scan_channels, unsigned scan_channel_count) noexcept {
     last_join_fail_step_ = 0;
     if (!ssid.count || ssid.count > 32 || !ssid.bytes) { last_join_fail_step_ = 1; return false; }
     constexpr uint8_t kDefaultWpa2Rsn[]{
@@ -508,10 +509,16 @@ bool ControlLink::join_native(ByteView ssid, ByteView rsn, const uint8_t *wanted
     sae_event_logs_ = 0;
     last_disconnect_reason_ = 0;
     last_disconnect_deauth_ = true;
-    PersonalScan scan{ssid, wanted_bssid, bss, sae_, open_, rank, rank_context, on_selected, selected_context};
-    if (!passive_scan(nullptr, select_personal_bss, &scan) || !scan.found ||
-        !station_join_chanspec(bss)) {
-        last_join_fail_step_ = scan.found ? 4 : 3;
+    PersonalScan scan_state{ssid, wanted_bssid, bss, sae_, open_, rank, rank_context, on_selected, selected_context};
+    if (scan_channels && scan_channel_count > 0) {
+        const EscanTarget targeted{false, scan_channels, scan_channel_count, nullptr, 0};
+        for (unsigned attempt = 0; attempt < 2 && !scan_state.found; ++attempt)
+            (void)scan(nullptr, select_personal_bss, &scan_state, nullptr, &targeted);
+    }
+    for (unsigned attempt = 0; attempt < 2 && !scan_state.found; ++attempt)
+        (void)passive_scan(nullptr, select_personal_bss, &scan_state);
+    if (!scan_state.found || !station_join_chanspec(bss)) {
+        last_join_fail_step_ = scan_state.found ? 4 : 3;
         klog("[pectin:wifi] no matching BSS for %s (requested=%012llx)\n",
              open_ ? "Open" : (sae_ ? "WPA3-SAE" : "WPA2-PSK"),
              static_cast<unsigned long long>(mac_number(wanted_bssid)));

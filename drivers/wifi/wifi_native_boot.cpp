@@ -36,6 +36,11 @@ struct NativeStation {
     ControlLink radio{bus};
     Wpa2Supplicant wpa2;
     PendingEapolReply pending_eapol{};
+    uint8_t last_join_request[kWclAssociateBytes]{};
+    bool have_last_join{};
+    bool join_retry_pending{};
+    bool wpa2_mic_mismatch{};
+    uint8_t join_retries{};
     bool roam_pending{};
     uint64_t tx_ok{};
     uint64_t rx_ok{};
@@ -235,6 +240,7 @@ void receive_frame(void *context, ByteView frame) noexcept {
                 flush_pending_eapol(station);
             }
         } else if (res.action == Wpa2Supplicant::Action::MicMismatch) {
+            station.wpa2_mic_mismatch = true;
             klog("[pectin:wifi] native WPA2 EAPOL MIC mismatch (wrong password?)\n");
         }
         erase_secret(&res, sizeof(res));
@@ -255,6 +261,7 @@ void receive_frame(void *context, ByteView frame) noexcept {
 [[gnu::cold, clang::minsize]] void dispose(NativeStation *station) noexcept {
     station->wpa2.reset();
     erase_secret(&station->pending_eapol, sizeof(station->pending_eapol));
+    erase_secret(station->last_join_request, sizeof(station->last_join_request));
     erase_secret(station->endpoint.cached_pmk, sizeof(station->endpoint.cached_pmk));
     erase_secret(station->endpoint.key_ring, sizeof(station->endpoint.key_ring));
     if (station->endpoint.lock) kpi_IOLockFree(station->endpoint.lock);
@@ -389,6 +396,11 @@ void service_leave_and_abort(NativeStation &station, ControlLink::Station &prev_
                          prev_state == ControlLink::Station::Connected);
     station.wpa2.reset();
     erase_secret(&station.pending_eapol, sizeof(station.pending_eapol));
+    erase_secret(station.last_join_request, sizeof(station.last_join_request));
+    station.have_last_join = false;
+    station.join_retry_pending = false;
+    station.wpa2_mic_mismatch = false;
+    station.join_retries = 0;
     (void)station.radio.disconnect();
     kpi_IOLockLock(endpoint.lock);
     endpoint.associated = false;
@@ -483,9 +495,11 @@ void service_join(NativeStation &station, ControlLink::Station &prev_state) noex
     bool pmk_pass = false;
     uint8_t old_bssid[6];
     bool was_up = false;
+    bool pending = false;
+    bool is_retry = false;
     kpi_IOLockLock(endpoint.lock);
-    const bool pending = endpoint.join_pending;
-    if (pending) {
+    if (endpoint.join_pending) {
+        pending = true;
         mem_copy(request, endpoint.join_request, sizeof(request));
         pmk_len = endpoint.cached_pmk_len;
         pmk_pass = endpoint.cached_pmk_passphrase;
@@ -493,10 +507,24 @@ void service_join(NativeStation &station, ControlLink::Station &prev_state) noex
         was_up = endpoint.associated || endpoint.connected;
         mem_copy(old_bssid, endpoint.active_bss.bssid, sizeof(old_bssid));
         endpoint.join_pending = false;
+    } else if (station.join_retry_pending && station.have_last_join && endpoint.radio_up) {
+        pending = true;
+        is_retry = true;
+        mem_copy(request, station.last_join_request, sizeof(request));
+        pmk_len = endpoint.cached_pmk_len;
+        pmk_pass = endpoint.cached_pmk_passphrase;
+        if (pmk_len) mem_copy(pmk, endpoint.cached_pmk, pmk_len);
     }
     kpi_IOLockUnlock(endpoint.lock);
     if (!pending) return;
 
+    station.join_retry_pending = false;
+    station.wpa2_mic_mismatch = false;
+    if (!is_retry) {
+        mem_copy(station.last_join_request, request, sizeof(request));
+        station.have_last_join = true;
+        station.join_retries = 0;
+    }
     station.roam_pending = false;
     station.wpa2.reset();
     erase_secret(&station.pending_eapol, sizeof(station.pending_eapol));
@@ -531,6 +559,9 @@ void service_join(NativeStation &station, ControlLink::Station &prev_state) noex
         const uint8_t *fail_bssid = (read_wcl_join_request({request, sizeof(request)}, parsed) == JoinRequestResult::Valid &&
                                      parsed.candidate_at(0, cand)) ? cand.bssid : kAnyBssid;
         klog("[pectin:wifi] native WCL join submit failed\n");
+        erase_secret(station.last_join_request, sizeof(station.last_join_request));
+        station.have_last_join = false;
+        station.join_retries = 0;
         post_assoc_failure(endpoint, 1, 1, fail_bssid);
         prev_state = ControlLink::Station::Idle;
         return;
@@ -591,6 +622,10 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
              static_cast<unsigned long long>(mac_number(bssid)), host_rsn);
         post_assoc_success(endpoint, bssid, host_rsn);
     } else if (cur == ControlLink::Station::Connected) {
+        erase_secret(station.last_join_request, sizeof(station.last_join_request));
+        station.have_last_join = false;
+        station.join_retry_pending = false;
+        station.join_retries = 0;
         int16_t rssi = 0, noise = 0;
         uint32_t rate = 0;
         const bool got_rssi = station.radio.read_rssi(rssi);
@@ -639,6 +674,9 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
         kpi_IOLockLock(endpoint.lock);
         const bool during_join = !endpoint.connect_complete_sent;
         const bool was_associated = endpoint.associated;
+        const bool can_retry = during_join && !station.wpa2_mic_mismatch && station.have_last_join &&
+                               station.join_retries < 2u && endpoint.radio_up &&
+                               !endpoint.leave_pending && !endpoint.join_abort_pending && !endpoint.join_pending;
         endpoint.associated = false;
         endpoint.connected = false;
         endpoint.connect_complete_sent = false;
@@ -648,6 +686,21 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
         endpoint.active_beacon_len = 0;
         endpoint.active_rsn_len = 0;
         kpi_IOLockUnlock(endpoint.lock);
+        if (can_retry) {
+            ++station.join_retries;
+            klog("[pectin:wifi] native WCL transient join failure (reason=%u assoc=%u), retrying (%u/2)\n",
+                 reason, was_associated, station.join_retries);
+            station.wpa2.reset();
+            erase_secret(&station.pending_eapol, sizeof(station.pending_eapol));
+            (void)station.radio.disconnect();
+            kpi_IOSleep(100);
+            station.join_retry_pending = true;
+            prev_state = ControlLink::Station::Idle;
+            return;
+        }
+        erase_secret(station.last_join_request, sizeof(station.last_join_request));
+        station.have_last_join = false;
+        station.join_retries = 0;
         if (during_join && was_associated) {
             klog("[pectin:wifi] native WCL handshake failed reason=%u bssid=%012llx\n",
                  reason, static_cast<unsigned long long>(mac_number(bssid)));
@@ -798,7 +851,7 @@ void worker(void *context) noexcept {
             station->reported_rx = station->rx_ok;
         }
         if (irq_ok) {
-            if (tx_state == TxRingState::More || rx_more) continue;
+            if (tx_state == TxRingState::More || rx_more || station->join_retry_pending) continue;
             if (station->irq.rearm_after_drain()) {
                 const uint64_t wait_ms = (tx_state == TxRingState::Retry) ? 1u
                     : ((st == ControlLink::Station::Joining || st == ControlLink::Station::Associated) ? 50u
