@@ -10,8 +10,9 @@ struct Request {
     raster_image::Request raster;
     uint64_t address;
     uint32_t stride, port, slot, context, profiles;
+    uint32_t link_hz;
     uint8_t vic;
-    bool later, hdmi, capable;
+    bool later, hdmi, capable, hdr;
 };
 
 struct Values {
@@ -34,19 +35,19 @@ struct Values {
         },
         [](const Request& r, Values& draft) noexcept {
             if (r.hdmi && !board_signal::metadata(r.raster.h.active, r.raster.v.active,
-                                                   r.vic, draft.frame)) return Stage::unsupported;
-            draft.high = board_signal::high_requested(r.raster.hz, r.capable);
+                                                   r.vic, r.hdr, draft.frame)) return Stage::unsupported;
+            draft.high = board_signal::high_requested(r.link_hz, r.capable);
             return Stage::ok;
         },
         [](const Request& r, Values& draft) noexcept {
-            draft.plan = transmit_values::make_plan(r.raster.hz);
+            draft.plan = transmit_values::make_plan(r.link_hz);
             return draft.plan.divider && draft.plan.profile < r.profiles ? Stage::ok : Stage::phy;
         },
         [](const Request& r, Values& draft) noexcept {
             draft.channel = scanout_image::channel(r.later, r.port);
             draft.slot = r.slot % scanout_image::capacity;
             return scanout_image::compose(r.later, r.port, r.raster.h.active, r.raster.v.active,
-                r.address, r.stride, r.context, draft.plane) ? Stage::ok : Stage::plane;
+                r.address, r.stride, r.context, r.hdr, draft.plane) ? Stage::ok : Stage::plane;
         }) == Stage::ok;
 }
 } // namespace pectin::board_mode

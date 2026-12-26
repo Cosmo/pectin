@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "hdr.hpp"
 #include "overscan.hpp"
 
 namespace pectin::mbox {
@@ -58,6 +59,10 @@ struct EdidTiming {
     uint8_t flags;
     uint8_t vic;
     bool preferred;
+    uint8_t hdr_peak;             /* shown as HDR10 with this peak brightness (EDID code), 0: SDR */
+
+    // Clock of the cable, in characters per second. Ten bits per color need a quarter more.
+    constexpr uint32_t link_hz() const noexcept { return hdr_peak ? pclk_hz + pclk_hz / 4u : pclk_hz; }
 };
 
 struct EdidMode {
@@ -86,6 +91,7 @@ struct EdidMode {
     bool is_hdmi;
     bool scdc_supported;
     display::overscan::Sink scan;
+    display::hdr::Sink hdr;
     /* 16.16 fixed-point CIE 1931 chromaticity coordinates (0..65535) */
     uint32_t red_x, red_y;
     uint32_t green_x, green_y;

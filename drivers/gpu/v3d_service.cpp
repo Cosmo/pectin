@@ -38,6 +38,7 @@ inline constexpr uint32_t kUcInstanceSize  = 0x200u;
 inline constexpr uint32_t kUcTaskOffset    = 0x180u;
 
 ServiceClass<kSgxInstanceSize> profilerNode{};
+ServiceClass<kSgxInstanceSize> scaler{};
 ServiceClass<kSvcInstanceSize> accelerator{};
 ServiceClass<kUcInstanceSize> clients{};
 Publication live{};
@@ -167,6 +168,7 @@ void publish_client_usage() noexcept {
 }
 
 const OSMetaClass *sgx_getMetaClass(const void *) noexcept { return profilerNode.type.as_meta(); }
+const OSMetaClass *scaler_getMetaClass(const void *) noexcept { return scaler.type.as_meta(); }
 
 /* =========================================================================
  * IOAccelV3DUserClient virtual methods
@@ -304,7 +306,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 return v3d::import_iosurface(static_cast<uint32_t>(args->scalarInput[0]), task,
                                              uc_owner(self), buffer);
             });
-        case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO([display]) -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size */
+        case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO([display]) -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size[, [5]=nits of white in HDR10, 0 in SDR] */
             if (!args->scalarOutput || args->scalarOutputCount < 5u) return kIOReturnBadArgument;
             display::FramebufferDesc fb{};
             /* not the physical address: a generation that changes when the framebuffer is replaced */
@@ -313,7 +315,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             args->scalarOutput[2] = fb.height;
             args->scalarOutput[3] = fb.stride;
             args->scalarOutput[4] = fb.size;
-            args->scalarOutputCount = 5u;
+            if (args->scalarOutputCount > 5u) args->scalarOutput[5] = fb.hdr_white;
+            args->scalarOutputCount = args->scalarOutputCount > 5u ? 6u : 5u;
             return kIOReturnSuccess;
         }
         case PECTIN_FRAMEBUFFER_VA:
@@ -442,7 +445,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
         }
         case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch, display) -> index, gpu va, size, handle
                      *                 (1, surface, index[, seqno, display]): drawn, or being drawn by that job.
-                     *                 (2, surface, index, 0, display): given up. Bit 8 requests a full redraw after history loss.
+                     *                 (2, surface, index, 0, display): given up. Bit 8 requests a full redraw after history loss, bits 16 and up are the nits of white in HDR10.
                      *                 (3, surface, 0): has a new picture that its next swap must copy.
                      *                 (4, surface, 0) -> ticket: its picture is drawn later, a swap has to wait.
                      *                 (5, surface, ticket): drawn or given up. Carries out a swap that waited.
@@ -513,7 +516,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 (void)display::direct_finish(task, owner, which, sid, buf.index, false, 0ULL);
                 return kIOReturnNoMemory;
             }
-            args->scalarOutput[0] = buf.index | (lost ? 0x100u : 0u);
+            args->scalarOutput[0] = buf.index | (lost ? 0x100u : 0u) | buf.hdr_white << 16;
             args->scalarOutput[1] = res.gpu_va;
             args->scalarOutput[2] = buf.size;
             args->scalarOutput[3] = res.handle;
@@ -559,10 +562,12 @@ AcceleratorBase accelerator_base() noexcept {
             kpi::kVtableSlotsIOAccelerator, kpi_IOAccelerator_ctor};
 }
 
-bool define_classes(const OSMetaClass *base_meta, bool &hasNode) noexcept {
+bool define_classes(const OSMetaClass *base_meta, bool &hasNode, bool &hasScaler) noexcept {
     void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     hasNode =
         profilerNode.type.init("PectinPi5SGXNode", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
+    hasScaler =
+        scaler.type.init("AppleM2ScalerParavirtDriver", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
     if (!clients.type.init("IOAccelV3DUserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize, uc_alloc) ||
         !accelerator.type.init("PectinV3DAccelerator", base_meta, kSvcInstanceSize, svc_alloc)) {
         if (mod) kpi_OSMetaClass_postModLoad(mod);
@@ -639,6 +644,23 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
     return publish_node(sgx, resources) ? sgx : resources;
 }
 
+/* QuartzCore offers HDR modes only on a Mac whose scaler processes HDR, which it looks up by this name in a
+ * virtual machine. This one only says so and cannot be opened.
+ * Unlike Apple: PectinMetal keeps the work itself on the GPU. */
+void publish_scaler(IOService *resources) noexcept {
+    if (!scaler.prepare(kpi_vtable_IOService, kpi::kVtableSlotsIOService,
+                        [](auto *m) { permanent_methods(m, scaler_getMetaClass); })) return;
+    auto *node = scaler.create(kpi_IOService_ctor);
+    if (!node || !kpi_IOService_init(node, nullptr)) return;
+    kpi_IORegistryEntry_setName(node, "AppleM2ScalerParavirtDriver", nullptr);
+    if (OSDictionary *can = kpi_OSDictionary_withCapacity(1u)) {
+        kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesHDR", kpi_OSBoolean_withBoolean(true));
+        kpi_IORegistryEntry_setPropObj(node, "IOSurfaceAcceleratorCapabilitiesDict", reinterpret_cast<OSObject *>(can));
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(can));
+    }
+    (void)publish_node(node, resources);
+}
+
 IOService *publish_accelerator() noexcept {
     (void)hevc::service::init();
     if (!g_client_lock) g_client_lock = kpi_IOLockAlloc();
@@ -648,8 +670,8 @@ IOService *publish_accelerator() noexcept {
         if (g_client_usage) mem_zero(g_client_usage, bytes);
     }
     const auto base = accelerator_base();
-    bool hasNode = false;
-    if (!define_classes(base.meta, hasNode)) return nullptr;
+    bool hasNode = false, hasScaler = false;
+    if (!define_classes(base.meta, hasNode, hasScaler)) return nullptr;
     if (!accelerator.prepare(base.table, base.slots, [](auto *m) {
         permanent_methods(m, svc_getMetaClass);
         set_vslot(m, kpi::kSlotNewUserClient4, svc_newUserClient4);
@@ -664,6 +686,7 @@ IOService *publish_accelerator() noexcept {
     describe_gpu(svc, gpu);
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
+    if (hasScaler) publish_scaler(resources);
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");

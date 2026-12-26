@@ -28,6 +28,7 @@ std::map<uint64_t, uint32_t> registers;
 
 using Checks = hdmi_kms::ModeWaits;
 constexpr auto avi = hdmi_kms::calc::AviLocation::mask;
+using HdrPacket = hdmi_kms::calc::HdrLocation;
 
 // Each check can remain unmatched or match on its first or final sample.
 // FIFO bit zero represents the initial read, followed by up to eleven polls.
@@ -38,6 +39,7 @@ struct WaitModel {
     unsigned valve_writes = 0, scheduler_writes = 0, fifo_reads = 0;
     unsigned packet_words = 0, enables = 0, arms = 0;
     unsigned stop = 0, scheduler = 0, idle = 0, active = 0;
+    enum { none, waiting, sent } hdr = none;   // the HDR packet goes before the AVI one
 
     bool matches(Checks::Check which, unsigned &count, unsigned budget) {
         ++count;
@@ -57,6 +59,11 @@ struct WaitModel {
             return matches(Checks::scheduler, scheduler, 201) == hdmi ? word | mask : word & ~mask;
         }
         if (off == 0xcc) {
+            if (hdr == waiting) return 0;
+            if (hdr == sent) {
+                hdr = none;
+                return HdrPacket::mask;
+            }
             if (enables) return matches(Checks::avi_active, active, 51) ? avi : 0;
             return matches(Checks::avi_idle, idle, 51) ? 0 : avi;
         }
@@ -74,7 +81,10 @@ struct WaitModel {
         if (base == valve.base && off == 4) ++valve_writes;
         if (base == h.hdmi.base && off == 0xe8) ++scheduler_writes;
         if (base == h.hdmi.base && off == 0xc4 && (value & avi)) ++enables;
-        if (base == h.packet.base) {
+        if (base == h.hdmi.base && off == 0xc4 && hdr == waiting && (value & HdrPacket::mask)) hdr = sent;
+        if (base == h.packet.base && hdr == waiting) {
+            assert(off >= HdrPacket::byte_offset && off < HdrPacket::byte_offset + 0x24);
+        } else if (base == h.packet.base) {
             assert(idle && !(faults & Checks::avi_idle) && !enables);
             ++packet_words;
         }
@@ -221,9 +231,9 @@ static Plan test_plan(uint32_t hz) noexcept {
 }
 }
 namespace pectin::board_signal {
-static bool test_avi(uint16_t width, uint16_t height, uint8_t vic, avi_image::Image &frame) noexcept {
+static bool test_avi(uint16_t width, uint16_t height, uint8_t vic, bool hdr, avi_image::Image &frame) noexcept {
     using namespace hdmi_kms::calc;
-    if (failure != Failure::avi) return metadata(width, height, vic, frame);
+    if (failure != Failure::avi) return metadata(width, height, vic, hdr, frame);
     injected = true;
     return false;
 }
@@ -246,6 +256,7 @@ void request(bool accept, mbox::EdidTiming t = mode, bool notify = true,
              uint64_t pa = 0x100000000ull, unsigned stride = 7680, unsigned slot = 0x600) {
     trace = {.accept = accept, .notify = notify};
     trace.waits.expected_slot = slot;
+    if (t.hdr_peak) trace.waits.hdr = WaitModel::waiting;
     const uint32_t initial = notify ? 0xaaaaaaaau : 0x55555555u;
     registers[banks::dvp_controller.base + 4] = initial;
     hdmi_kms::ModeSetResult out;
@@ -257,7 +268,7 @@ void request(bool accept, mbox::EdidTiming t = mode, bool notify = true,
     if (ok) {
         assert(out.ok && out.pclk_hz == t.pclk_hz && out.hvs_d0 == (chip == 0x54));
         assert(trace.writes && trace.clocks);
-        if (t.pclk_hz == 148'500'000) {
+        if (t.pclk_hz == 148'500'000 && !t.hdr_peak) {
             const auto& device = port ? banks::hdmi1 : banks::hdmi0;
             assert(registers.at(device.phy.base + 0x2c) == 0x407);
             assert(registers.at(device.rm.base + 0x18) == 0x98100000);
@@ -582,6 +593,28 @@ int main(int argc, char **argv) {
     assert(trace.scdc); // Clear the high-rate configuration on return.
     clock_ceiling = 700'000'000;
 
+    // HDR10 needs 5/4 of the clock for ten bits, and leaves nothing behind for the SDR mode after it.
+    auto hdr = mode;
+    hdr.hdr_peak = 0x62;
+    const auto check_depth = [&](bool ten) {
+        assert((registers.at(h.hdmi.base + 0x18c) & 0x70f) == (ten ? 0x205u : 0x200u));
+        assert((registers.at(h.hdmi.base + 0x198) & 0xffff) == (ten ? 0x0510u : 0x0010u));
+        assert(trace.rates[0] == (ten ? 187'481'250u : 149'985'000u));
+        const auto packets = registers.at(h.hdmi.base + 0xc4);
+        assert((packets & avi) && ((packets & HdrPacket::mask) != 0) == ten);
+        // BT.2020 in the AVI frame: extended colorimetry, then its code in the next byte
+        assert(((registers.at(h.packet.base + 2 * 0x24 + 4) & 0x60c00000u) == 0x60c00000u) == ten);
+        const auto light = display::hdr::infoframe(hdr.hdr_peak);
+        for (unsigned i = 0; ten && i < 9; ++i)
+            assert(registers.at(h.packet.base + HdrPacket::byte_offset + 4 * i) == light.words[i]);
+    };
+    request(true, hdr);
+    check_depth(true);
+    request(true);
+    check_depth(false);
+    hdr.pclk_hz = 594'000'000;   // 742.5 MHz through the cable
+    request(false, hdr);
+
     // A caller may reuse its request during the callback. Program the validated snapshot.
     static auto caller = mode;
     const auto mutate = []() noexcept {
@@ -595,7 +628,7 @@ int main(int argc, char **argv) {
     assert(caller.width == 640 && trace.callbacks == 1 && !engine.held);
     scanout_image::Image plane{};
     assert(scanout_image::compose(
-        chip == 0x54, port, mode.width, mode.height, 0x100000000ull, 7680, display::hvs::context, plane));
+        chip == 0x54, port, mode.width, mode.height, 0x100000000ull, 7680, display::hvs::context, false, plane));
     for (unsigned i = 0; i < 8; ++i) assert(snapshot.hvs_primary[i] == plane.words[i]);
 
     // DVI skips both AVI waits. Reuse an HDMI result to catch stale bits.

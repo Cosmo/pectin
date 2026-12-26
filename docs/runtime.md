@@ -174,7 +174,7 @@ Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md
 
 ### Desktop compositing
 
-macOS runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
+macOS runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer, to the brightness service and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
 
 This identity changes how the desktop is drawn.
 
@@ -185,7 +185,8 @@ This identity changes how the desktop is drawn.
 - **Shared buffers.** QuartzCore writes the vertices and constants of successive passes into different parts of the same buffer. WindowServer's buffers are GPU memory, so a pass reads them in place, and the CPU fills the free part while earlier passes are still queued. A buffer that wraps memory the driver did not allocate is copied before each pass that uses it, which has to wait for the earlier ones. Render targets are GPU memory at any size.
 - **Scaled modes.** A desktop smaller than the output is drawn straight into the display's back buffer, as one at full size is. The display hardware scales it. A surface larger than the output is still copied.
 - **Cursor.** The display driver publishes a dedicated cursor plane, as Apple silicon does, and one layer for the desktop.
-- **Color.** The desktop is composited with 8 bits per channel instead of half-float. The HDMI output was already limited to 8 bits. Extended-range content is clipped when drawn instead of when converted.
+- **Color.** The desktop is composited with 8 bits per channel instead of half-float, and extended-range content is clipped when drawn.
+- **HDR.** On an HDR10 display, System Settings > Displays offers High Dynamic Range. It is off by default. When it is on, the desktop is drawn in half-float, and the GPU converts it to the 10-bit HDR10 signal. The modes must fit HDMI's 600 MHz at 10 bits, such as 2560x1440 at 60 Hz, but not 4K at 60 Hz.
 
 **Set the compression preference on an existing drive before its first start with a kernel that includes this change.** Run this on the Pi while the old kernel is active. It has no effect there.
 

@@ -10,7 +10,9 @@ struct Header {
     uint32_t alpha;
 };
 
-constexpr Header primary(bool later) noexcept
+constexpr uint32_t format_mask = 31, bgra8888 = 7, bgrx1010102 = 16;
+
+constexpr Header primary(bool later, bool ten_bits = false) noexcept
 {
     // D0 moves the blend mode from word 2 to word 0.
     constexpr Header c0{0x6000c007u, 0x4000fff0u};
@@ -20,7 +22,8 @@ constexpr Header primary(bool later) noexcept
     constexpr uint32_t span_bits = 0x3fu << 24;
     constexpr uint32_t span = 8u + 1u; // Plane words followed by the terminal.
     return {
-        (firmware.command & ~span_bits) | (span << 24),
+        (firmware.command & ~(span_bits | format_mask)) | (span << 24) |
+            (ten_bits ? bgrx1010102 : bgra8888),
         firmware.alpha,
     };
 }

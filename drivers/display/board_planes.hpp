@@ -63,10 +63,10 @@ static_assert(((opaque_plane::prefetch(false, 0) | opaque_plane::prefetch(false,
                & descriptor.high_mask) == 0);
 
 [[nodiscard]] constexpr bool compose(bool later, uint32_t port, uint32_t width,
-    uint32_t height, uint64_t base, uint32_t stride, uint32_t context, Image& image) noexcept {
+    uint32_t height, uint64_t base, uint32_t stride, uint32_t context, bool ten_bits, Image& image) noexcept {
     if (port > 1 || !plane_program::project<descriptor>({{width, height}, stride}, context, base, image))
         return false;
-    const auto header = opaque_plane::primary(later);
+    const auto header = opaque_plane::primary(later, ten_bits);
     image.words[0] = header.command;
     image.words[2] = header.alpha;
     image.words[descriptor.high_index] |= opaque_plane::prefetch(false, port);

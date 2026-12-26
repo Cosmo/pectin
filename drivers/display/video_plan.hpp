@@ -62,6 +62,7 @@ struct Raster {
 struct AviSelection {
     bool a0;
     uint32_t aspect, r, vic = UINT32_MAX;
+    bool bt2020 = false;
 };
 
 struct Avi {
@@ -71,7 +72,7 @@ struct Avi {
 
 [[nodiscard]] constexpr bool avi(AviSelection s, Avi& out) noexcept {
     Avi result;
-    if (!hdmi_packets::avi_frame(s.a0, s.aspect, s.r, s.vic, result.frame) ||
+    if (!hdmi_packets::avi_frame(s.a0, s.aspect, s.r, s.vic, result.frame, s.bt2020) ||
         !avi_image::encode(result.frame.bytes, result.image))
         return false;
     out = result;
@@ -80,7 +81,7 @@ struct Avi {
 
 [[nodiscard]] constexpr bool avi(AviSelection s, avi_image::Image& out) noexcept {
     hdmi_packets::AviFrame frame;
-    return hdmi_packets::avi_frame(s.a0, s.aspect, s.r, s.vic, frame) &&
+    return hdmi_packets::avi_frame(s.a0, s.aspect, s.r, s.vic, frame, s.bt2020) &&
            avi_image::encode(frame.bytes, out);
 }
 

@@ -4,9 +4,9 @@
 #include <string.h>
 #include "../../drivers/gpu/jobs.h"
 
-static uint64_t info[] = {0, 100, 8, 448, 3584};
+static uint64_t info[] = {0, 100, 8, 448, 3584, 0};
 static uint64_t gpu[] = {42, 0x10000, 4096};
-static unsigned reads, calls, change_at, words = 5;
+static unsigned reads, calls, change_at, words = 6;
 static int map_status, gpu_status;
 static size_t length = 4096;
 
@@ -18,7 +18,7 @@ static unsigned current[2] = {front, back};   // the buffer behind each memory t
 
 static int query(unsigned method, uint64_t *output, unsigned *count) {
     if (method == PECTIN_FRAMEBUFFER_INFO) {
-        assert(*count == 5);
+        assert(*count == 6);
         if (++reads == change_at) ++info[0];
         *count = words;
         memcpy(output, info, words * sizeof(uint64_t));
@@ -72,9 +72,9 @@ static void change_mode(PectinDisplay *screen) {
 int main(void) {
     (void)release;
     PectinDisplay screen = {0};
-    words = 4;
-    assert(pectin_refresh_display(&screen, 72) == PectinDisplayRetry);
     words = 5;
+    assert(pectin_refresh_display(&screen, 72) == PectinDisplayRetry);
+    words = 6;
     for (unsigned i = 1; i < 5; ++i) {
         const uint64_t saved = info[i];
         info[i] = 0;
@@ -98,6 +98,12 @@ int main(void) {
     assert(pectin_refresh_display(&screen, 72) == PectinDisplayReplaced);
     assert(screen.cpu[0] == buffers[front] && screen.handle == 42 && screen.gpuVa == 0x10000);
     assert(pectin_refresh_display(&screen, 72) == PectinDisplayCurrent && calls == 3);
+    info[5] = 200;   // HDR, and later another brightness of its white, with the same buffers
+    assert(pectin_refresh_display(&screen, 72) == PectinDisplayCurrent && calls == 3);
+    assert(screen.mode.white == 200);
+    info[5] = 0;
+    assert(pectin_refresh_display(&screen, 72) == PectinDisplayCurrent && calls == 3);
+    assert(screen.mode.white == 0);
     length = 3583;
     pectin_display_back(&screen, 72);
     assert(!screen.cpu[1]);

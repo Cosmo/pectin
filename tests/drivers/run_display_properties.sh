@@ -18,3 +18,8 @@ xcrun clang++ -std=c++20 -Idrivers/display -Wall -Wextra -Werror \
     tests/drivers/edid_extension_test.cpp -o "$work/extension"
 "$work/extension"
 echo "PASS EDID block count and DisplayID extension"
+xcrun clang++ -std=c++20 -Idrivers/display -Iplatform/bcm2712 -Wall -Wextra -Werror \
+    -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    tests/drivers/hdr_test.cpp -o "$work/hdr"
+"$work/hdr"
+echo "PASS HDR display data, InfoFrame and pointer colors"

@@ -4,6 +4,7 @@
 typedef struct {
     uint64_t generation;
     uint32_t width, height, pitch, size;
+    uint32_t white;  // nits of the desktop's white in HDR10, 0 in SDR
 } PectinDisplayMode;
 
 typedef struct {
@@ -17,15 +18,15 @@ typedef struct {
 
 static inline bool pectin_display_mode(mach_port_t connection, unsigned index, PectinDisplayMode *mode) {
     const uint64_t which = index;
-    uint64_t info[5] = {0};
-    uint32_t count = 5;
+    uint64_t info[6] = {0};
+    uint32_t count = 6;
     if (IOConnectCallScalarMethod(connection, PECTIN_FRAMEBUFFER_INFO, &which, 1,
-                                  info, &count) != KERN_SUCCESS || count != 5) return false;
+                                  info, &count) != KERN_SUCCESS || count != 6) return false;
     for (unsigned i = 1; i < 5; ++i)
         if (!info[i] || info[i] > UINT32_MAX) return false;
-    // The scanout target holds one BGRA8 word per pixel, possibly with row padding.
+    // The scanout target holds one BGRA8 or BGR10A2 word per pixel, possibly with row padding.
     if (info[3] < 4 * info[1] || info[4] < info[3] * info[2]) return false;
-    *mode = (PectinDisplayMode){info[0], info[1], info[2], info[3], info[4]};
+    *mode = (PectinDisplayMode){info[0], info[1], info[2], info[3], info[4], (uint32_t)info[5]};
     return true;
 }
 
@@ -65,7 +66,10 @@ typedef enum { PectinDisplayRetry, PectinDisplayCurrent, PectinDisplayReplaced }
 static inline PectinDisplayChange pectin_refresh_display(PectinDisplay *display, mach_port_t connection) {
     PectinDisplayMode next, observed;
     if (!pectin_display_mode(connection, display->index, &next)) return PectinDisplayRetry;
-    if (display->cpu[0] && pectin_same_mode(display->mode, next)) return PectinDisplayCurrent;
+    if (display->cpu[0] && pectin_same_mode(display->mode, next)) {
+        display->mode.white = next.white;
+        return PectinDisplayCurrent;
+    }
     uint8_t *cpu = pectin_map_plane(connection, display->index, 0, next);
     if (!cpu) return PectinDisplayRetry;
 

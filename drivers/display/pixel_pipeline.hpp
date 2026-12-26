@@ -25,7 +25,8 @@ constexpr void store(const auto& region, const uint32_t (&words)[N]) noexcept {
 
 } // namespace detail
 
-[[nodiscard]] constexpr bool core(const auto& hdmi, const auto& dvp, const auto& image) noexcept {
+[[nodiscard]] constexpr bool core(const auto& hdmi, const auto& dvp, const auto& image,
+                                  bool ten_bits) noexcept {
     if (!hdmi.valid() || !dvp.valid()) return false;
     constexpr uint32_t format = scheduler::manual_format | scheduler::ignore_vsync_predictions;
     if (!operations::replace<hdmi_bytes, 0xe8, format>(hdmi, format)) return false;
@@ -35,8 +36,10 @@ constexpr void store(const auto& region, const uint32_t (&words)[N]) noexcept {
     detail::store<hdmi_bytes, 0xf8>(hdmi, {image.y2});
     detail::store<hdmi_bytes, 0x104>(hdmi, {image.y2alt});
 
-    if (!operations::replace<hdmi_bytes, 0x18c, 0x70f>(hdmi, 0x200) ||
-        !operations::replace<hdmi_bytes, 0x198, 0xffff>(hdmi, 0x10) ||
+    // The color depth, for the packer and for the packet that announces it.
+    const uint32_t depth = ten_bits ? 5 : 0;
+    if (!operations::replace<hdmi_bytes, 0x18c, 0x70f>(hdmi, 0x200 | depth) ||
+        !operations::replace<hdmi_bytes, 0x198, 0xffff>(hdmi, 0x10 | depth << 8) ||
         !operations::replace<hdmi_bytes, 0x194, 0x80000000u>(hdmi, 0x80000000u) ||
         !operations::replace<hdmi_bytes, 0x114, 0xf>(hdmi, 0)) return false;
     detail::store<dvp_bytes, 0xbc>(dvp, {0});

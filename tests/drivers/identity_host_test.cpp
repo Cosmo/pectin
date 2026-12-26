@@ -27,7 +27,7 @@ static int present(const char *name) {
 
 int main() {
     defaults = 1;
-    assert(!present("WindowServer"));
+    assert(!present("WindowServer") && !present("corebrightnessd"));
     assert(present("bluetoothd"));
     // Only exact names match.
     const char *others[] = {"", "W", "WindowServe", "WindowServer2", "windowserver", "Finder"};

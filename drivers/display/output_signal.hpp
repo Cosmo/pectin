@@ -19,6 +19,7 @@ inline constexpr LaneDrive kLaneProfiles[] = {
     {0x848f8700u, 0x849f8f00u},
 };
 using AviLocation = packet::Slot<2, 2>;
+using HdrLocation = packet::Slot<7, 7>;
 
 [[nodiscard]] constexpr raster_image::Request raster_input(const Timing& t) noexcept {
     return {
@@ -34,14 +35,14 @@ using AviLocation = packet::Slot<2, 2>;
 
 namespace pectin::board_signal {
 
-[[nodiscard]] constexpr bool metadata(uint16_t width, uint16_t height, uint8_t vic,
+[[nodiscard]] constexpr bool metadata(uint16_t width, uint16_t height, uint8_t vic, bool hdr,
                                       avi_image::Image& output) noexcept {
     using native_plan::Aspect;
     const auto shape = native_plan::aspect(width, height, true);
     const uint32_t picture = shape == Aspect::ratio_4_3 ? 1u :
                              shape == Aspect::ratio_16_9 ? 2u : 0u;
     // Keep A0 clear and R at 8. AVI version 2 has a seven-bit VIC.
-    return video_plan::avi({false, picture, 8, vic <= 127 ? vic : 0u}, output);
+    return video_plan::avi({false, picture, 8, vic <= 127 ? vic : 0u, hdr}, output);
 }
 
 [[nodiscard]] constexpr bool high_requested(uint32_t hz, bool capable) noexcept {

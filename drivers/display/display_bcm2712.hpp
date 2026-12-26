@@ -18,6 +18,7 @@ struct FramebufferDesc {
     uint32_t height;
     uint32_t stride;
     uint32_t size;
+    uint32_t hdr_white = 0u;   /* scanned out as HDR10 with this many nits for the desktop's white, 0 for SDR */
 };
 
 struct BootHdmiScanout {
@@ -79,6 +80,7 @@ struct ScanoutBuffer {
     uint32_t front;   /* buffer scanned out */
     uint64_t phys;    /* physical address of `index` */
     uint32_t size;    /* stride * height */
+    uint32_t hdr_white;   /* as in FramebufferDesc: holds 10-bit PQ pixels when not 0 */
 };
 /* Waits (up to timeout_us) until the previous flip has been taken over by the display. */
 ScanoutResult scanout_acquire(uintptr_t owner, uint64_t timeout_us, ScanoutBuffer &out) noexcept;

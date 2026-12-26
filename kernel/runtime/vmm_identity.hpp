@@ -7,6 +7,8 @@ namespace pectin::vmm_identity {
 //
 // WindowServer: 26B131 QuartzCore composites virtual displays in RGBA16Float
 // and real ones in BGRA8, which is what the HVS scans out.
+// corebrightnessd: sets how bright the display gets itself, in a virtual machine
+// it leaves that to the host.
 // bluetoothd: opens the UART transport only on real hardware.
 constexpr bool native(const char *process, bool bluetooth) noexcept {
     const auto is = [process](const char *name) {
@@ -14,7 +16,7 @@ constexpr bool native(const char *process, bool bluetooth) noexcept {
         while (name[i] && process[i] == name[i]) ++i;
         return process[i] == name[i];
     };
-    return is("WindowServer") || (bluetooth && is("bluetoothd"));
+    return is("WindowServer") || is("corebrightnessd") || (bluetooth && is("bluetoothd"));
 }
 
 // Called once the onboard Bluetooth controller is registered.

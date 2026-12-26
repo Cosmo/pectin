@@ -93,7 +93,7 @@ static void start_output(uint32_t port, const mbox::EdidTiming& t, bool hdmi,
                          const board_mode::Values& values, ModeSetResult& out) noexcept {
     if (!state.regions.ready(port)) return;
     // Once programming starts, only a confirmed stop can drop this demand.
-    state.rate[port] = t.pclk_hz;
+    state.rate[port] = t.link_hz();
     const auto& shared = state.regions.shared();
     const auto& local = state.regions.local(port);
     const auto& controller = shared.dvp_controller;
@@ -107,13 +107,13 @@ static void start_output(uint32_t port, const mbox::EdidTiming& t, bool hdmi,
     SinkPhase before{};
     if (values.high) {
         // A live retry is still required regardless of this initial ACK.
-        before = state.sinks[port].prepare(t.pclk_hz, values.high, mbox::scdc_write, kpi_IOSleep);
+        before = state.sinks[port].prepare(t.link_hz(), values.high, mbox::scdc_write, kpi_IOSleep);
         if (!operations::replace_word(local.hdmi, 0x1e4, 1, 1)) return;
     }
     out.vco_div = values.plan.divider;
     out.rm_offset = values.plan.count;
     if (!power_up(local.phy, local.rm, values.plan) ||
-        !pixel_pipeline::core(local.hdmi, local.dvp, values.image) ||
+        !pixel_pipeline::core(local.hdmi, local.dvp, values.image, t.hdr_peak != 0) ||
         !pixel_pipeline::valve(local.pixelvalve, values.image.counts) ||
         !pixel_pipeline::colour(local.csc, local.dvp, local.hdmi)) return;
     complete_output(port, t, hdmi, values, out, before);

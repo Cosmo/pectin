@@ -229,11 +229,11 @@ static void cursor_plane() {
     auto move = frame;
     move.destination.x += 8;
     assert(cache.refresh(move, src) == Snapshot::geometry);
-    cache.upload(pixels);
+    cache.upload(pixels, 0);
     assert(!pixels[0] && !pixels[1] && pixels[2] == 0x80332b22 && pixels[16+3] == 0xff000006);
     raw[3] = 0xff000007; // same surface, new frame
     assert(cache.refresh(move, src) == Snapshot::bitmap);
-    cache.upload(pixels);
+    cache.upload(pixels, 0);
     assert(pixels[2] == 0xff000007);
     src.bytes = 43;
     assert(!frame.accepts(src, bgra));
@@ -259,7 +259,7 @@ static void cursor_plane() {
         pixels[end] = 0xff3377aa;
         assert(cache.refresh(size, all) == Snapshot::bitmap);
         pixels[end] = 0;
-        cache.upload(pixels);
+        cache.upload(pixels, 0);
         assert(pixels[(n-1) * (row_bytes(n)/4) + n-1] == 0xff3377aa);
     }
     // Same 128px surface on a 1080p output with multiple logical modes.
@@ -276,7 +276,7 @@ static void cursor_plane() {
         assert(size.accepts(full, bgra));
         const auto change = cache.refresh(size, full);
         assert(change == (first ? Snapshot::bitmap : Snapshot::geometry));
-        if (first) cache.upload(pixels);
+        if (first) cache.upload(pixels, 0);
         first = false;
         for (unsigned i = 0; i < 128 * 128; ++i) assert(pixels[i] == pattern[i]);
         size.destination.x = 50;

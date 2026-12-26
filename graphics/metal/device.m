@@ -562,6 +562,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     NSUInteger _allocationBytes; // complete mip chain for owned textures
     NSUInteger _rvLvlOff[RV_MAX_LEVELS], _rvLvlPitch[RV_MAX_LEVELS];
     /* GPU-to-GPU dirty tracking & persistent UIF shadow cache generation (always on root) */
+    float _hdrWhite; // nits of 1.0 in an HDR display's buffer (BGR10A2)
     uint8_t _cpuDirty;
     uint8_t _gpuNeedsCpuSync;
     uint32_t _lastIosurfSeed;
@@ -1270,6 +1271,8 @@ static struct {
 } gDev;
 static PectinDisplay gDisplay;
 static PectinDisplay gSecondDisplay = {.index = 1};   /* only drawn to directly, see rv_direct_target */
+/* A display shows HDR: WindowServer composites for it in BT.2020 half-float, with values above white */
+static inline bool rv_hdr_desktop(void) { return gDisplay.mode.white || gSecondDisplay.mode.white; }
 
 
 /* Present diagnostics -> /private/tmp/pectin_present.log (WindowServer only, capped). */
@@ -2025,6 +2028,7 @@ typedef struct {
     float sdfK;            /* Uniform blend_arg[0].x (RV_BF_SDFU smoothing width) */
     int sdfPath;           /* 1 = float SDF path: stage 0 yields (distance, nx, ny, 1) in float */
     int floatOut;          /* SDF path writes raw half4 values into an RGBA16Float target ("Xhfcu") */
+    int hdr;               /* unbounded pipeline while a display shows HDR: images are not clamped either */
     int unbounded;         /* pipeline output stage has unbounded_range ("X...u"): in-shader blends keep RGB unclamped */
     float vb[14];          /* VariableBlurUniforms (fragment buffer 1): max_blur, noise, divide, offset, dx, dy,
                             * fade_mul, fade_add, fill_radius, fill_darken/lighten/normal_opacity, high_quality */
@@ -7918,12 +7922,14 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
     }
     /* videocolor: a Y'CbCr surface is converted to the display's colour space by the image's colour program, and so
      * is the ramp of a gradient, which SwiftUI interpolates in a perceptual colour space. Images and windows have
-     * such programs too; they are drawn without. "videocolor" in pectin_off: off. */
+     * such programs too; for an SDR display they are drawn without, for an HDR one the colours need them.
+     * "videocolor" in pectin_off: off. */
+    R.hdr = R.unbounded && rv_hdr_desktop();
     if (pso->_rvVs == RV_VS_QC_SPC || pso->_rvVs == RV_VS_QC_GEN) {
         const uint8_t *cp = NULL; NSUInteger cl = 0;
         for (int k = 0; k < 2; ++k) {
             PectinV3DTexture *ct = k ? tex1 : tex0;
-            if (!ct || !(ct->_rvYccOrder ? !ct->_rvYccRaw : ct->_pixelFormat == 115u && ct->_height == 1) || !(cops[k][0] | cops[k][1] | cops[k][2] | cops[k][3] | cops[k][4] | cops[k][5]) ||
+            if (!ct || !(ct->_rvYccOrder ? !ct->_rvYccRaw : R.hdr || (ct->_pixelFormat == 115u && ct->_height == 1)) || !(cops[k][0] | cops[k][1] | cops[k][2] | cops[k][3] | cops[k][4] | cops[k][5]) ||
                 rv_off_word("videocolor")) continue;
             if (!cp && _fbufs[4] && _fbufs[4]->_contents && _foffs[4] < _fbufs[4]->_length && !(_foffs[4] & 3u)) {
                 cp = (const uint8_t *)_fbufs[4]->_contents + _foffs[4]; cl = _fbufs[4]->_length - _foffs[4];
@@ -11446,17 +11452,18 @@ static kern_return_t rv_direct_call(uint64_t op, uint32_t sid, uint64_t a, uint6
     uint32_t n = out ? 4u : 0u;
     return IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 5u, out, out ? &n : NULL);
 }
-struct rv_direct { PectinV3DTexture *texture; PectinDisplay *display; int buffer, lost; };
+struct rv_direct { PectinV3DTexture *texture; PectinDisplay *display; int buffer, lost; uint32_t white; };
 static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uint32_t w, uint32_t h) {
     static PectinV3DTexture *textures[2][2];
     static double retry[2];
-    struct rv_direct none = {0};
+    struct rv_direct none = {.white = gDisplay.mode.white};
     uint64_t out[4] = {0};
     if (rv_off_word("directdisplay") || rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u) return none;
     const unsigned which = (unsigned)out[0];
     PectinDisplay *display = which ? &gSecondDisplay : &gDisplay;
     pectin_follow(display, w != display->mode.width || h != display->mode.height);
     const PectinDisplayMode mode = display->mode;
+    none.white = mode.white;
     const double now = rv_host_seconds();
     const BOOL native = w == mode.width && h == mode.height;
     const uint32_t pitch = native ? mode.pitch : (w * 4u + 63u) & ~63u;   /* Raster::for_copy */
@@ -11470,7 +11477,8 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
         return none;
     }
     const int lost = (out[0] & 0x100u) != 0;   /* a job failed: no telling what the buffers hold */
-    out[0] &= ~(uint64_t)0x100u;
+    const uint32_t white = display->mode.white = none.white = (uint32_t)(out[0] >> 16);
+    out[0] &= 0xffu;
     const int i = out[0] ? 1 : 0;
     if (i) pectin_display_back(display, gDev.conn);
     uint8_t *cpu = display->cpu[i];
@@ -11483,15 +11491,16 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
         none.lost = lost;
         return none;
     }
-    if (t->_boHandle && (t->_boHandle != (uint32_t)out[3] || t->_width != w || t->_height != h || t->_pitch != pitch))
+    const NSUInteger format = white ? 94u : 80u;
+    if (t->_boHandle && (t->_boHandle != (uint32_t)out[3] || t->_pixelFormat != format || t->_width != w || t->_height != h || t->_pitch != pitch))
         mfws_onepass_forget(t->_boHandle);
     t->_device = dev; t->_conn = gDev.conn;
     t->_width = w; t->_height = h; t->_pitch = pitch;
-    t->_pixelFormat = 80u; t->_bytesLen = (NSUInteger)pitch * h;
+    t->_pixelFormat = format; t->_hdrWhite = (float)white; t->_bytesLen = (NSUInteger)pitch * h;
     t->_boHandle = (uint32_t)out[3]; t->_gpuVa = (uint32_t)out[1];
     t->_contents = cpu; t->_iosurface = NULL; t->_parentBuf = nil;
     t->_cpuDirty = 0; t->_gpuNeedsCpuSync = 0;
-    return (struct rv_direct){t, display, i, lost};
+    return (struct rv_direct){t, display, i, lost, white};
 }
 
 /* overlap: the commit that draws a finished desktop picture does not wait for the GPU. The kernel flips to
@@ -11549,7 +11558,8 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     }
     // Write the display's back buffer directly when there is one. Otherwise
     // convert RGhA at surface size. The framebuffer that receives the swap
-    // owns the output timing and scaling, and copies BGRA surfaces itself.
+    // owns the output timing and scaling, and copies BGRA surfaces itself on
+    // an SDR display. An HDR one needs every surface converted.
     os_unfair_lock_lock(&gScanoutStagesLock);
     struct Stage {
         uint32_t sid;
@@ -11562,7 +11572,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     int fresh = 0;   /* the stage does not hold the surface's previous conversion */
     struct Conversion {
         PectinDisplayMode mode;
-        uint32_t sid, handle, va, width, height;
+        uint32_t sid, handle, va, width, height, white;
     };
     static struct Conversion history[2][2];   /* what each display's buffers hold */
     static uint32_t lastSource; // diagnostic comparison only, under gScanoutStagesLock
@@ -11576,17 +11586,17 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     struct Conversion *held = direct ? &history[which][directIndex] : NULL;
     const uint64_t acquireTime = rv_uptime_ns() - acquireStart;
     if (lost || !direct) memset(history, 0, sizeof(history));
-    if (bgra && !direct) {
+    if (bgra && !direct && !target.white) {
         rv_direct_call(3, sid, 0, 0, 0, NULL);
         os_unfair_lock_unlock(&gScanoutStagesLock);
         return;
     }
     if (direct) {
-        next = (struct Conversion){target.display->mode, sid, direct->_boHandle, direct->_gpuVa, width, height};
+        next = (struct Conversion){target.display->mode, sid, direct->_boHandle, direct->_gpuVa, width, height, target.white};
         const struct Conversion prev = *held;
         otherSlot = history[which][1 - directIndex].sid == sid;
         remapped = prev.handle != next.handle || prev.va != next.va || prev.width != width || prev.height != height ||
-                   !pectin_same_mode(prev.mode, next.mode);
+                   prev.white != target.white || !pectin_same_mode(prev.mode, next.mode);
         fresh = prev.sid != sid || remapped;
         // Consume both the selected buffer and the old location of this surface, on either display.
         // Only a successful handoff can establish the next reusable conversion.
@@ -11607,10 +11617,14 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
             if (stages[i].lastUse < slot->lastUse) slot = &stages[i];
         }
         if (slot->sid != sid || !slot->texture || slot->texture->_width != width ||
-            slot->texture->_height != height) {
+            slot->texture->_height != height || slot->texture->_hdrWhite != (float)target.white) {
             if (slot->texture) mfws_onepass_forget(slot->texture->_boHandle);
             [slot->texture release];
             slot->texture = pectin_create_present_stage(device, width, height);
+            if (slot->texture && target.white) {
+                slot->texture->_pixelFormat = 94u;
+                slot->texture->_hdrWhite = (float)target.white;
+            }
             slot->sid = sid;
             fresh = 1;
         }
@@ -11623,14 +11637,14 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (rv_off_word("stagedamage")) nrects = -1;
         int converted;
         /* onepass: in the job that is still open, or (0) as its own job */
-        const bool fused = !fresh && rv_gpu_onepass(source, stage, rects, nrects);
+        const bool fused = !fresh && !target.white && rv_gpu_onepass(source, stage, rects, nrects);
         mfcs_perf_scanout(acquireTime, direct ? directIndex : -1, fresh, nrects < 0, fused,
                           lastSource == sid, otherSlot, lost, remapped);
         lastSource = sid;
         if (fused) {
             converted = 1;
         } else if (mfws_submit(), nrects >= 0) {
-            converted = rv_gpu_copy_tiles(source, stage, rects, nrects) ||
+            converted = (!target.white && rv_gpu_copy_tiles(source, stage, rects, nrects)) ||
                         rv_gpu_copy_rects(source, stage, rects, nrects);
         } else {
             const float rect[4] = {0, 0, (float)(width - 1), (float)(height - 1)};
@@ -11641,7 +11655,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (converted) {
             const uint64_t seq = direct && mayOverlap && !rv_off_word("overlap") && rv_overlap_queue() ? mfws_submit_nowait() : 0;
             if (!seq) mfws_flush();
-            rv_gpu_onepass_pair(source, stage);
+            if (!target.white) rv_gpu_onepass_pair(source, stage);
             if (direct) {
                 const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, which, NULL);
                 if (seq && rc != KERN_SUCCESS) mfws_flush();
@@ -11661,7 +11675,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
             static uint32_t sLogW = 0, sLogH = 0;
             if (rc != KERN_SUCCESS || sequence <= 8u || width != sLogW || height != sLogH) {
                 sLogW = width; sLogH = height;
-                PECTIN_PRESENT_LOG("dual scanout %ux%u surface=%u -> BGRA BO=%u pitch=%u rc=0x%x",
+                PECTIN_PRESENT_LOG("dual scanout %ux%u surface=%u -> BO=%u pitch=%u rc=0x%x",
                                   width, height, sid, stage->_boHandle, stage->_pitch, rc);
             }
         } else {
@@ -12537,11 +12551,32 @@ static id rv_addon_desktop_device(mach_port_t port) {
     return make ? make(port) : nil;
 }
 
+/* The kernel announces a scaler that processes HDR, without which QuartzCore offers no HDR modes, but nothing
+ * can use it. QuartzCore's own setting makes it adapt HDR videos on the GPU. */
+static void rv_hdr_videos_on_gpu(void) {
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    const char *(*value)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugValueEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    void (*setValue)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugValue");
+    if (!option || !value || !setOption || !setValue) return;
+    const unsigned forced = 62, which = 65, gpu = 2;
+    const char *a = option(forced), *b = value(which);
+    if (!a || strcmp(a, "CA_FORCE_PREFERRED_TONEMAP_ACCELERATOR") || !b || strcmp(b, "CA_PREFERRED_TONEMAP_ACCELERATOR")) {
+        pectin_public_log("QuartzCore has no setting for HDR videos on the GPU");
+        return;
+    }
+    setValue(which, gpu);
+    setOption(forced, 1);
+}
+
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port options:(uint64_t)opts {
     (void)opts;
+    rv_hdr_videos_on_gpu();
     const char *prog = getprogname();
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }

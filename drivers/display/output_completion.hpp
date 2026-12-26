@@ -20,9 +20,9 @@ constexpr operations::Wait window(uint32_t milliseconds) noexcept {
     return ready;
 }
 
-[[nodiscard]] static bool publish_avi(const DisplayPort<MmioRegion>& port,
-                                      const avi_image::Image& frame, ModeWaits& waits) noexcept {
-    using Slot = calc::AviLocation;
+template<class Slot>
+[[nodiscard]] static operations::Transfer publish(const DisplayPort<MmioRegion>& port,
+                                                  const avi_image::Image& frame) noexcept {
     constexpr auto& resources = bcm2712_resources::hdmi0;
     static_assert(resources.hdmi.size == bcm2712_resources::hdmi1.hdmi.size &&
                   resources.packet.size == bcm2712_resources::hdmi1.packet.size);
@@ -31,9 +31,14 @@ constexpr operations::Wait window(uint32_t milliseconds) noexcept {
         Slot::byte_offset, packet::group_bytes, Slot::mask
     };
     constexpr uint32_t enable = packet::configuration_only_bit;
-    if (!operations::replace_word(port.hdmi, layout.config, enable, enable)) return false;
-    const auto transfer = operations::upload<layout>(port.hdmi, port.packet,
+    if (!operations::replace_word(port.hdmi, layout.config, enable, enable)) return {};
+    return operations::upload<layout>(port.hdmi, port.packet,
         operations::TrustedImage{frame}, window(50), window(50), kpi_IOSleep);
+}
+
+[[nodiscard]] static bool publish_avi(const DisplayPort<MmioRegion>& port,
+                                      const avi_image::Image& frame, ModeWaits& waits) noexcept {
+    const auto transfer = publish<calc::AviLocation>(port, frame);
     if (transfer.inactive.count) waits.record(ModeWaits::avi_idle, transfer.inactive.matched);
     if (transfer.active.count) waits.record(ModeWaits::avi_active, transfer.active.matched);
     return transfer.phase == operations::Phase::complete;
@@ -74,6 +79,11 @@ static void complete_output(uint32_t port, const mbox::EdidTiming& t, bool hdmi,
     shared.hd.wr32(video_offset, start & ~video::blank_pixels);
 
     if (!output::schedule(local.hdmi, hdmi, out.waits)) return;
+    if (t.hdr_peak) {
+        const auto frame = display::hdr::infoframe(t.hdr_peak);
+        if (output::publish<calc::HdrLocation>(local, frame).phase != operations::Phase::complete)
+            klog("[pectin:kms] port %u: no confirmation for the HDR metadata\n", port);
+    }
     if (hdmi && !output::publish_avi(local, values.frame, out.waits)) return;
     if (!output::align_fifo(local.hdmi, out.waits)) return;
 
@@ -90,9 +100,10 @@ static void complete_output(uint32_t port, const mbox::EdidTiming& t, bool hdmi,
     out.hvs_ctrl0 = shared.hvs.rd32(values.channel.control0);
     out.ok = display_guard::confirmed(true, values.high, acknowledged);
     klog("[pectin:kms] port %u %ux%u %u mHz pixel %u kHz chip %02x div %u mult %u "
-         "SCDC required %u accepted %u ctrl0 %08x\n",
+         "SCDC required %u accepted %u ctrl0 %08x hdr %u\n",
          port, t.width, t.height, t.refresh_mhz, t.pclk_hz / 1000, state.chip,
-         out.vco_div, out.rm_offset, values.high, acknowledged, out.hvs_ctrl0);
+         out.vco_div, out.rm_offset, values.high, acknowledged, out.hvs_ctrl0,
+         unsigned(t.hdr_peak));
 }
 
 } // namespace pectin::hdmi_kms::native

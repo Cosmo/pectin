@@ -103,11 +103,12 @@ static bool prepare_output(uint32_t port, const BootTarget& target,
 
     const auto& t = target.timing;
     const bool capable = target.hdmi && target.scdc;
-    if (!display_guard::permits(t.pclk_hz, 0, capable)) return false;
+    if (!display_guard::permits(t.link_hz(), 0, capable)) return false;
     constexpr auto profiles = sizeof(calc::kLaneProfiles) / sizeof(calc::kLaneProfiles[0]);
     return board_mode::prepare({
         calc::raster_input(t), target.address, target.stride, port, target.slot,
-        display::hvs::context, profiles, t.vic, state.chip == 0x54, target.hdmi, capable
+        display::hvs::context, profiles, t.link_hz(), t.vic, state.chip == 0x54, target.hdmi, capable,
+        t.hdr_peak != 0
     }, values);
 }
 
@@ -164,7 +165,7 @@ public:
         const auto other = port ^ 1u;
         const auto peer = state.firmware[other] ? ClockPeer::firmware :
                           state.rate[other] ? ClockPeer::native : ClockPeer::untracked;
-        ClockBus bus{t.pclk_hz, peer, state.rate[other]};
+        ClockBus bus{t.link_hz(), peer, state.rate[other]};
         if (peer == ClockPeer::firmware && !bus.reserve_firmware()) return false;
         const auto plan = bus.prepare();
         if (!plan.ready()) return false;
@@ -215,8 +216,8 @@ bool set_boot_pair(uint32_t primary, const BootTarget (&targets)[2],
     }
     if (!separate(targets[0], targets[1])) return false;
 
-    const auto a = targets[0].timing.pclk_hz;
-    const auto b = targets[1].timing.pclk_hz;
+    const auto a = targets[0].timing.link_hz();
+    const auto b = targets[1].timing.link_hz();
     ClockBus bus{a, ClockPeer::paired, b};
     const auto plan = bus.prepare();
     const auto result = paired_start::run(plan.ready(),

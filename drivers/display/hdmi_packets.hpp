@@ -116,10 +116,15 @@ constexpr bool audio_frame(uint32_t sample_hz, AudioFrame& out) noexcept {
     return true;
 }
 
-constexpr bool avi_frame(bool a0, uint32_t aspect, uint32_t r, uint32_t vic, AviFrame& out) noexcept {
+constexpr bool avi_frame(bool a0, uint32_t aspect, uint32_t r, uint32_t vic, AviFrame& out,
+                         bool bt2020 = false) noexcept {
     if (aspect > 2 || (r != 0 && r != 8) || vic > 127) return false;
     AviFrame frame{{0x82, 2, 13, 0, static_cast<uint8_t>(a0 ? 0x10 : 0),
                     static_cast<uint8_t>((aspect << 4) | r), 8, static_cast<uint8_t>(vic)}};
+    if (bt2020) { // extended colorimetry, BT.2020 RGB
+        frame.bytes[5] |= 0xc0;
+        frame.bytes[6] |= 0x60;
+    }
     detail::checksum(frame);
     out = frame;
     return true;

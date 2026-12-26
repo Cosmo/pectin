@@ -798,6 +798,13 @@ fetch_at(nir_builder *b, unsigned t, unsigned fmt, nir_def *base, nir_def *x, ni
       /* memory is B G R A */
       return nir_vec4(b, nir_channel(b, c, 2), nir_channel(b, c, 1), nir_channel(b, c, 0), nir_channel(b, c, 3));
    }
+   if (fmt == MFWS_FMT_BGR10A2) {
+      nir_def *w = ubo_load(b, 1, 2 + t, nir_iadd(b, row, nir_ishl_imm(b, x, 2)));
+      nir_def *c[3];
+      for (int i = 0; i < 3; i++)
+         c[i] = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, w, 20 - 10 * i), 0x3ff)), 1.0 / 1023.0);
+      return nir_vec4(b, c[0], c[1], c[2], nir_fmul_imm(b, nir_u2f32(b, nir_ushr_imm(b, w, 30)), 1.0 / 3.0));
+   }
    if (fmt == MFWS_FMT_XR10)
       return xr10_decode(b, ubo_load(b, 1, 2 + t, nir_iadd(b, row, nir_ishl_imm(b, x, 2))));
    if (fmt == MFWS_FMT_XR10_2P) {
@@ -1230,7 +1237,8 @@ color_opcode(nir_builder *b, unsigned op, nir_def *c, int off)
 #undef PX
 }
 
-/* A program works on the colour without its alpha. Y'CbCr has alpha 1, so nothing has to be divided by it. */
+/* A program works on the colour without its alpha. Y'CbCr has alpha 1, and the alpha of an opaque image means nothing,
+ * so there is nothing to divide by. */
 static nir_def *
 color_program(nir_builder *b, uint64_t key, unsigned s, nir_def *t)
 {
@@ -1240,7 +1248,7 @@ color_program(nir_builder *b, uint64_t key, unsigned s, nir_def *t)
    const uint32_t prog = g_cprogs[id - 1];
    const int block = (int)PARAM_STRIDE * (s && KEY_CPROG(key, 0) ? 2 : 1);
    nir_def *c = nir_channels(b, t, 0x7), *a = nir_channel(b, t, 3);
-   const bool premultiplied = !mfws_fmt_is_ycc((int)KEY_FMT(key, s));
+   const bool premultiplied = !mfws_fmt_is_ycc((int)KEY_FMT(key, s)) && KEY_IN(key, s) != MFWS_IN_XRG;
    if (premultiplied)
       c = nir_fmul(b, c, nir_frcp(b, nir_fmax(b, a, nir_imm_float(b, 1e-4f))));
    for (int k = 0; k < MFWS_CPROG_OPS; k++)
@@ -2299,6 +2307,12 @@ build_fs(uint64_t key)
       out = col;
       break;
    }
+   if (KEY_OP(key) == MFWS_OP_COPY_CLAMP && KEY_CPROG(key, 0)) {
+      nir_def *c = nir_channels(&b, out, 0x7);
+      for (int k = 0; k < MFWS_CPROG_OPS; k++)
+         c = color_opcode(&b, (g_cprogs[KEY_CPROG(key, 0) - 1] >> (5 * k)) & 31u, c, (int)PARAM_STRIDE + k * 7 * 16);
+      out = with_alpha(&b, c, one);
+   }
    if (KEY_SB(key) != SB_HW || xr)
       /* the uber shader feeds Bvcm the unclamped stage result (its alpha is the blend weight) */
       out = shader_blend(&b, KEY_SB(key), (raw_out || KEY_SB(key) == SB_VCM) ? out : nir_fsat(&b, out), dst, raw_out);
@@ -2844,6 +2858,7 @@ begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const flo
                           dst->fmt == MFWS_FMT_RGBA8     ? MF_FORMAT_RGBA8_UNORM
                           : xr_u32                       ? MF_FORMAT_R32_UINT
                           : dst->fmt == MFWS_FMT_RGBA16F ? MF_FORMAT_RGBA16F
+                          : dst->fmt == MFWS_FMT_BGR10A2   ? MF_FORMAT_BGR10A2_UNORM
                                                          : MF_FORMAT_BGRA8_UNORM);
    struct mf_surface surf1;
    /* A BGRA8 target needs no second render target: copy_locked stores its tiles twice. */
@@ -3544,8 +3559,11 @@ draw_locked(const struct mfws_draw *d)
       return decline("sdf-out-target", d);
    if (d->blend == MFWS_BLEND_SDFU && n.op != MFWS_OP_SDF_OUT)
       return decline("sdfu-op", d);
+   const bool hdr10 = dfmt == MFWS_FMT_BGR10A2;
+   if (hdr10 && (n.op != MFWS_OP_COPY_CLAMP || d->blend != MFWS_BLEND_NONE))
+      return decline("hdr10-op", d);
    const uint32_t dbpp = f16 ? 8u : 4u;
-   if (!d->dst.handle || !d->dst.va || (dfmt != MFWS_FMT_BGRA8 && dfmt != MFWS_FMT_RGBA8 && !xr && !f16) ||
+   if (!d->dst.handle || !d->dst.va || (dfmt != MFWS_FMT_BGRA8 && dfmt != MFWS_FMT_RGBA8 && !xr && !f16 && !hdr10) ||
        d->dst.bpp == 1 || d->dst.width > 8192 || d->dst.height > 8192 || d->dst.pitch < d->dst.width * dbpp ||
        (d->dst.bo_offset & 3u) != 0 ||
        (uint64_t)d->dst.bo_offset + (uint64_t)d->dst.pitch * d->dst.height > d->dst.len ||
@@ -4287,7 +4305,7 @@ mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4])
    if (dfmt == MFWS_FMT_RG16U && !all_zero)
       return 0; /* only zero clears for unsigned integer targets */
    const bool can_hw_clear = dfmt == MFWS_FMT_BGRA8 || dfmt == MFWS_FMT_RGBA8 || f16_zero ||
-                             dfmt == MFWS_FMT_RG16U;
+                             dfmt == MFWS_FMT_RG16U || dfmt == MFWS_FMT_BGR10A2;
    const uint32_t dbpp = dfmt == MFWS_FMT_RGBA16F ? 8u : 4u;
    if (can_hw_clear && dst->handle && dst->va && dst->bpp != 1 && dst->width <= 8192 && dst->height <= 8192 &&
        dst->pitch >= dst->width * dbpp && (dst->bo_offset & 3u) == 0 &&

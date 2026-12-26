@@ -1389,6 +1389,152 @@ gradient_program(uint32_t conn, int hardware)
    return bad;
 }
 
+/* An opaque window brighter than white on an HDR desktop: its alpha is ignored, and nothing is clamped */
+static int
+hdr_window(uint32_t conn, int hardware)
+{
+   enum { n = 64 };
+   struct mf_bo *src = mf_bo_create(&g_dev, n * n * 8, "hdr window"), *dst = mf_bo_create(&g_dev, n * n * 8, "hdr desktop");
+   if (!src || !dst) return 2;
+   static const float matrix[3][3] = { { 0.5f, 0.25f, 0.25f }, { -0.25f, 1.25f, 0 }, { 0, 0.5f, 0.75f } };
+   float params[MFWS_CPROG_OPS][7][4] = { 0 };
+   for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k) params[0][k][c] = matrix[c][k];
+   __fp16 *in = src->map;
+   for (int i = 0; i < n * n; ++i) {
+      const float v[4] = { 4.0f * (i % n) / n, 4.0f * (i / n) / n, 1.5f, (i & 1) ? 0.0f : 0.5f };
+      for (int c = 0; c < 4; ++c) in[4 * i + c] = (__fp16)v[c];
+   }
+   if (hardware && !g_dev.ops->bo_sync(g_dev.backend, src)) return 2;
+   struct mfws_draw d = { .dst = surf(dst, n, n, n * 8, 8), .op = MFWS_OP_IMG, .in = { MFWS_IN_XRG },
+      .tex = { surf(src, n, n, n * 8, 8) }, .blend = MFWS_BLEND_NONE, .write_mask = 15, .unbounded = 1,
+      .clip_x1 = n, .clip_y1 = n };
+   d.dst.fmt = MFWS_FMT_RGBA16F;
+   d.tex[0].fmt = MFWS_FMT_RGBA16F_RAW;
+   d.tex[0].cprog = 1;
+   d.tex[0].cparams = &params[0][0][0];
+   static const float one[4] = { 1, 1, 1, 1 };
+   struct mfws_vertex v[4];
+   rect(v, 0, 0, n, n, 0, 0, n, n, one);
+   d.verts = v; d.count = 4; d.strip = 1;
+   if (!mfws_draw(conn, &d)) return 2;
+   mfws_flush();
+   int bad = 0;
+   const __fp16 *out = dst->map;
+   for (int i = 0; hardware && i < n * n; ++i) {
+      for (int c = 0; c < 3; ++c) {
+         const float want = matrix[c][0] * in[4 * i] + matrix[c][1] * in[4 * i + 1] + matrix[c][2] * in[4 * i + 2];
+         if (fabsf(out[4 * i + c] - want) > 0.01f && !bad++) printf("%d.%d: %g, not %g\n", i, c, (float)out[4 * i + c], want);
+      }
+      if (out[4 * i + 3] != 1 && !bad++) printf("%d: alpha %g\n", i, (float)out[4 * i + 3]);
+   }
+   mf_bo_destroy(&g_dev, src);
+   mf_bo_destroy(&g_dev, dst);
+   puts(bad ? "FAIL opaque window on an HDR desktop" : "PASS opaque window on an HDR desktop");
+   return bad != 0;
+}
+
+/* The 10-bit picture macOS makes of an HDR video */
+static int
+ten_bit_image(uint32_t conn, int hardware)
+{
+   enum { n = 64 };
+   struct mf_bo *src = mf_bo_create(&g_dev, n * n * 4, "10-bit image"), *dst = mf_bo_create(&g_dev, n * n * 8, "desktop");
+   if (!src || !dst) return 2;
+   uint32_t *in = src->map;
+   for (uint32_t i = 0; i < n * n; ++i) in[i] = (i * 1023 / (n * n - 1)) << 20 | (1023 - i % 1024) << 10 | i * 7 % 1024 | 3u << 30;
+   if (hardware && !g_dev.ops->bo_sync(g_dev.backend, src)) return 2;
+   struct mfws_draw d = { .dst = surf(dst, n, n, n * 8, 8), .op = MFWS_OP_IMG, .in = { MFWS_IN_TEX },
+      .tex = { surf(src, n, n, n * 4, 4) }, .blend = MFWS_BLEND_NONE, .write_mask = 15, .clip_x1 = n, .clip_y1 = n };
+   d.dst.fmt = MFWS_FMT_RGBA16F;
+   d.tex[0].fmt = MFWS_FMT_BGR10A2;
+   static const float one[4] = { 1, 1, 1, 1 };
+   struct mfws_vertex v[4];
+   rect(v, 0, 0, n, n, 0, 0, n, n, one);
+   d.verts = v; d.count = 4; d.strip = 1;
+   if (!mfws_draw(conn, &d)) return 2;
+   mfws_flush();
+   int bad = 0;
+   const __fp16 *out = dst->map;
+   for (int i = 0; hardware && i < n * n; ++i) for (int c = 0; c < 4; ++c) {
+      const float want = c == 3 ? 1 : (in[i] >> (20 - 10 * c) & 1023) / 1023.0f;
+      if (fabsf(out[4 * i + c] - want) > 0.0006f && !bad++) printf("%d.%d: %g, not %g\n", i, c, (float)out[4 * i + c], want);
+   }
+   mf_bo_destroy(&g_dev, src);
+   mf_bo_destroy(&g_dev, dst);
+   puts(bad ? "FAIL 10-bit image" : "PASS 10-bit image");
+   return bad != 0;
+}
+
+/* What an HDR display shows of the desktop: whole and in parts, from 16-bit floats and from BGRA */
+static double
+hdr10_code(double v, double white)
+{
+   const double light = v > 0.04045 ? pow((v + 0.055) / 1.055, 2.4) : fmax(v, 0) / 12.92;
+   const double y = pow(light * white / 10000, 0.1593017578125);
+   return 1023 * pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
+}
+
+static int
+hdr10_display(uint32_t conn, int hardware)
+{
+   enum { n = 64 };
+   struct mf_bo *f16 = mf_bo_create(&g_dev, n * n * 8, "hdr desktop"), *bgra = mf_bo_create(&g_dev, n * n * 4, "sdr desktop"),
+                *dst = mf_bo_create(&g_dev, n * n * 4, "hdr10");
+   if (!f16 || !bgra || !dst) return 2;
+   __fp16 *half = f16->map;
+   uint32_t *bytes = bgra->map;
+   for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) {
+      const int i = y * n + x;
+      /* up to 1.8, about four times the light of white, and a little below black */
+      const float v[4] = { 1.8f * x / (n - 1), 1.8f * y / (n - 1), 1.1f * ((x ^ y) & 31) / 31 - 0.1f, (x & 3) / 3.0f };
+      for (int c = 0; c < 4; ++c) half[4 * i + c] = (__fp16)v[c];
+      bytes[i] = (uint32_t)(x * 4) << 16 | (uint32_t)(y * 4) << 8 | (uint32_t)((x ^ y) * 4) | (uint32_t)(x & 1) << 31;
+   }
+   memset(dst->map, 0x55, n * n * 4);
+   if (hardware && (!g_dev.ops->bo_sync(g_dev.backend, f16) || !g_dev.ops->bo_sync(g_dev.backend, bgra) ||
+                    !g_dev.ops->bo_sync(g_dev.backend, dst))) return 2;
+   int bad = 0;
+   for (int pass = 0; pass < 3; ++pass) {   /* everything after a clear, then a part of it from BGRA, then with another white */
+      const float white = pass == 2 ? 417 : 203;
+      const int x0 = pass ? 13 : 0, y0 = pass ? 21 : 0, x1 = pass ? 50 : n, y1 = pass ? 47 : n;
+      struct mfws_draw d = { .dst = surf(dst, n, n, n * 4, 4), .op = MFWS_OP_COPY_CLAMP, .in = { MFWS_IN_TEX },
+         .tex = { pass == 1 ? surf(bgra, n, n, n * 4, 4) : surf(f16, n, n, n * 8, 8) }, .blend = MFWS_BLEND_NONE,
+         .write_mask = 15, .copy_edge = 1, .copy_rc = { 0, 0, n - 1, n - 1 }, .clip_x1 = n, .clip_y1 = n };
+      d.dst.fmt = MFWS_FMT_BGR10A2;
+      if (pass != 1) d.tex[0].fmt = MFWS_FMT_RGBA16F_RAW;
+      float params[MFWS_CPROG_FLOATS];
+      mfws_hdr10_colors(&d.tex[0], white, params);
+      static const float black[4] = { 0, 0, 0, 1 }, one[4] = { 1, 1, 1, 1 };
+      if (!pass && !mfws_clear(conn, &d.dst, black)) return 2;
+      struct mfws_vertex v[4];
+      rect(v, x0, y0, x1, y1, x0, y0, x1, y1, one);
+      d.verts = v; d.count = 4; d.strip = 1;
+      if (!mfws_draw(conn, &d)) return 2;
+      mfws_flush();
+      if (!hardware) continue;
+      static uint32_t kept[n * n];
+      const uint32_t *got = dst->map;
+      double worst = 0;
+      for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) {
+         const uint32_t p = got[y * n + x];
+         if (x < x0 || x >= x1 || y < y0 || y >= y1) { bad += p != kept[y * n + x]; continue; }
+         for (int c = 0; c < 3; ++c) {
+            const double v = pass == 1 ? (bytes[y * n + x] >> (16 - 8 * c) & 255) / 255.0 : half[4 * (y * n + x) + c];
+            worst = fmax(worst, fabs((p >> (20 - 10 * c) & 1023) - hdr10_code(v, white)));
+         }
+         bad += p >> 30 != 3;
+      }
+      printf("hdr10 pass %d: at most %.2f of 1023 off\n", pass, worst);
+      bad += worst > 2;
+      memcpy(kept, got, sizeof(kept));
+   }
+   mf_bo_destroy(&g_dev, f16);
+   mf_bo_destroy(&g_dev, bgra);
+   mf_bo_destroy(&g_dev, dst);
+   if (!bad) puts("PASS desktop picture for an HDR display");
+   return bad != 0;
+}
+
 /* Jobs with a large CPU texture take turns with a few upload buffers, each with the bytes of its draw. */
 /* the bytes that the last job names for one of its buffers */
 static uint32_t
@@ -1572,7 +1718,8 @@ main(int argc, char **argv)
    if (hw && argc > 2 && !strcmp(argv[2], "--coverage")) return coverage_test(conn, 1);
    if (hw && argc > 2 && !strcmp(argv[2], "--short")) return short_draws(conn, 1);
    if (hw && argc > 2 && !strcmp(argv[2], "--gradient")) return gradient_program(conn, 1);
-   if (!hw && (coverage_test(conn, 0) || gradient_program(conn, 0))) return 1;
+   if (hw && argc > 2 && !strcmp(argv[2], "--hdr")) return hdr_window(conn, 1) || ten_bit_image(conn, 1) || hdr10_display(conn, 1);
+   if (!hw && (coverage_test(conn, 0) || gradient_program(conn, 0) || hdr_window(conn, 0) || ten_bit_image(conn, 0) || hdr10_display(conn, 0))) return 1;
    struct mf_bo *target = mf_bo_create(&g_dev, W * 4 * H, "target");
    struct mf_bo *tex = mf_bo_create(&g_dev, TW * 4 * TH, "tex");
    struct mf_bo *mask = mf_bo_create(&g_dev, TW * TH, "mask");
@@ -3334,7 +3481,7 @@ main(int argc, char **argv)
    }
    if (!hw) {
       printf("offline: %u CL submit(s) encoded\n", off.cl_count);
-      if (off.cl_count < 20 || off.cl_count > 36) {
+      if (off.cl_count < 20 || off.cl_count > 38) {
          printf("FAIL expected batched jobs across Wave 1-6 targets\n");
          g_fail++;
       }

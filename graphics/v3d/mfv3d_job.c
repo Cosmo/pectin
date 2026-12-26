@@ -889,8 +889,8 @@ job_begin_cfg(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *job
    job->width = dim_s->width;
    job->height = dim_s->height;
 
-   /* 32bpp or 64bpp (RGBA16F) color, 1 or 2 RTs, no MSAA, no double buffer */
-   const bool is_f16 = color && color->format == MF_FORMAT_RGBA16F;
+   /* 32bpp or 64bpp (RGBA16F, BGR10A2) color, 1 or 2 RTs, no MSAA, no double buffer */
+   const bool is_f16 = color && (color->format == MF_FORMAT_RGBA16F || color->format == MF_FORMAT_BGR10A2_UNORM);
    const uint32_t nrt = color1 ? 2u : 1u;
    const uint32_t max_bpp = is_f16 ? V3D_INTERNAL_BPP_64 : V3D_INTERNAL_BPP_32;
    const uint32_t total_bpp = (is_f16 ? 8u : 4u) + (color1 ? 4u : 0u);
@@ -2564,17 +2564,22 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
       }
    }
    if (!job->general) {
-      uint32_t clear_word = 0;
-      pack_clear_color_rgba8(job->clear_color, &clear_word);
-      const bool is_f16 = job->has_color && job->color.format == MF_FORMAT_RGBA16F;
+      uint32_t clear_words[4] = { 0 };
+      const bool ten_bits = job->has_color && job->color.format == MF_FORMAT_BGR10A2_UNORM;
+      const bool is_f16 = ten_bits || (job->has_color && job->color.format == MF_FORMAT_RGBA16F);
+      if (ten_bits)
+         rt_clear_words(job->color.format, (const double[4]){ job->clear_color[0], job->clear_color[1],
+                                                              job->clear_color[2], job->clear_color[3] }, clear_words);
+      else if (!is_f16)
+         pack_clear_color_rgba8(job->clear_color, clear_words);
       const uint32_t bpp0 = is_f16 ? V3D_INTERNAL_BPP_64 : V3D_INTERNAL_BPP_32;
       const uint32_t stride0 = v3d_compute_rt_row_row_stride_128_bits(job->tile_w, v3d_internal_bpp_words(bpp0));
       mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1, rt) {
-         rt.clear_color_low_bits = is_f16 ? 0 : clear_word;
+         rt.clear_color_low_bits = clear_words[0];
          rt.internal_bpp = bpp0;
          rt.internal_type_and_clamping = (job->has_color && job->color.format == MF_FORMAT_R32_UINT)
                                             ? V3D_RENDER_TARGET_TYPE_CLAMP_32UI
-                                        : is_f16 ? V3D_RENDER_TARGET_TYPE_CLAMP_16F
+                                        : is_f16 ? rt_type_clamp(job->color.format, V3D_INTERNAL_TYPE_16F)
                                                  : V3D_RENDER_TARGET_TYPE_CLAMP_8;
          rt.stride = stride0;
          rt.base_address = 0;
@@ -2582,7 +2587,7 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
       }
       if (is_f16) {
          mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART2, rt) {
-            rt.clear_color_mid_bits = 0;
+            rt.clear_color_mid_bits = clear_words[1];
             rt.render_target_number = 0;
          }
       }

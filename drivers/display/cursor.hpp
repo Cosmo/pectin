@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hdr.hpp"
 #include "hvs_plane.hpp"
 #include "opaque_plane.hpp"
 #include "scanout.hpp"
@@ -96,10 +97,14 @@ struct Snapshot {
         return changed ? bitmap : moved ? geometry : unchanged;
     }
 
-    void upload(volatile uint32_t *dst) const noexcept {
+    // `white`: nits of the desktop's white on an HDR output, 0 on an SDR one
+    void upload(volatile uint32_t *dst, uint32_t white) const noexcept {
         const unsigned stride = row_bytes(width) / sizeof(uint32_t);
         for (int y = 0; y < height; ++y, dst += stride)
-            for (int x = 0; x < width; ++x) dst[x] = premultiply(pixels[y * source_side + x]);
+            for (int x = 0; x < width; ++x) {
+                const uint32_t pixel = pixels[y * source_side + x];
+                dst[x] = premultiply(white ? hdr::pointer(pixel, white) : pixel);
+            }
     }
 };
 
@@ -144,7 +149,7 @@ struct Plane : hvs::Plane {
         // The two desktop prefetch windows precede the two cursor windows.
         const uint32_t ptr0 = opaque_plane::prefetch(true, port) |
                               uint32_t((address >> 32) & 255);
-        compose(control & ~(3u << 18), uint32_t(top << 16 | left), 0x2000fff0u,
+        compose((control & ~(3u << 18 | opaque_plane::format_mask)) | opaque_plane::bgra8888, uint32_t(top << 16 | left), 0x2000fff0u,
                 across.axis, down.axis, ptr0, uint32_t(address), pitch,
                 port * hvs::port_lines + hvs::desktop_lines, filter_address);
     }
