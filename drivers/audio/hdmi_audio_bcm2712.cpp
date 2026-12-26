@@ -353,6 +353,17 @@ uint32_t mai_thresholds() noexcept {
     return kMai.c0_thresholds;
 }
 
+constexpr uint32_t resolve_dreq(uint32_t port, uint32_t hvs_version, uint32_t fdt_dreq) noexcept {
+    // BCM2712 D0 silicon (HVS version 0x54) remaps HDMI0/HDMI1 MAI DREQs from
+    // C0's 10/17 to 12/13. Guard against bootloaders that hand over the C0 DTB
+    // (bcm2712-rpi-5-b.dtb) on D0 boards.
+    if (hvs_version == 0x54u) {
+        if (port == 0u && fdt_dreq == 10u) return 12u;
+        if (port == 1u && fdt_dreq == 17u) return 13u;
+    }
+    return fdt_dreq;
+}
+
 } // namespace
 
 bool enabled() noexcept {
@@ -504,7 +515,12 @@ bool prepare() noexcept {
     setup_dma10_irq();
     DmaControlBlock block{};
     const uint64_t fifo = kHdAudio + port.mai_offset + kMaiData;
-    const uint32_t dreq = dma_request & 31u;
+    const uint32_t fdt_dreq = dma_request & 31u;
+    const uint32_t dreq = resolve_dreq(g_sink_port, g_hvs_version, fdt_dreq);
+    if (dreq != fdt_dreq) {
+        klog("[pectin:audio] HDMI%u BCM2712 D0 silicon overriding C0 FDT DREQ %u -> %u\n",
+             g_sink_port, fdt_dreq, dreq);
+    }
     if (!dma_block(g_buffer.phys, g_buffer.phys + kDmaBytes, fifo, dreq, block, g_dma_irq_enabled)) {
         g_buffer.release();
         return false;

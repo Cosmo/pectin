@@ -23,6 +23,12 @@ template<class... Args> void log(const char *format, Args... args) { capture(1, 
 
 static_assert(pectin::hdmi_audio::kMai.running == 0x3028);
 static_assert(pectin::hdmi_audio::kStereoMap == 0x10);
+static_assert(pectin::hdmi_audio::resolve_dreq(0, 0x53, 10) == 10);
+static_assert(pectin::hdmi_audio::resolve_dreq(1, 0x53, 17) == 17);
+static_assert(pectin::hdmi_audio::resolve_dreq(0, 0x54, 10) == 12);
+static_assert(pectin::hdmi_audio::resolve_dreq(1, 0x54, 17) == 13);
+static_assert(pectin::hdmi_audio::resolve_dreq(0, 0x54, 12) == 12);
+static_assert(pectin::hdmi_audio::resolve_dreq(1, 0x54, 13) == 13);
 static_assert([] {
     using namespace pectin::hdmi_audio;
     constexpr struct { uint32_t hz, divider; } expected[] = {
