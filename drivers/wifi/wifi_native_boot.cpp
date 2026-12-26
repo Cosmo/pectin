@@ -678,7 +678,7 @@ TxRingState service_tx_ring(NativeStation &station) noexcept {
     auto &endpoint = station.endpoint;
     if (!endpoint.tx) return TxRingState::Idle;
     bool more = false;
-    for (unsigned n = 0; n < 16; ++n) {
+    for (unsigned n = 0; n < 64; ++n) {
         IOSkywalkPacket *packet = nullptr;
         kpi_IOLockLock(endpoint.lock);
         if (endpoint.tx_head != endpoint.tx_tail) packet = endpoint.tx_ring[endpoint.tx_head];
@@ -746,6 +746,8 @@ void worker(void *context) noexcept {
         service_mac_address(*station);
         service_cipher_keys(*station);
         service_join(*station, prev_state);
+        const uint64_t rx_before = station->rx_ok;
+        const uint64_t tx_before = station->tx_ok;
         if (!station->radio.service()) {
             stop_mac80211_requests(station->endpoint);
             (void)publish_mac80211_availability(false);
@@ -757,6 +759,9 @@ void worker(void *context) noexcept {
         service_station_state(*station, prev_state);
         const auto tx_state = service_tx_ring(*station);
         const bool tx_busy = (tx_state != TxRingState::Idle);
+        const bool rx_more = station->radio.has_rx_pending();
+        if (irq_ok && (station->rx_ok != rx_before || station->tx_ok != tx_before))
+            station->irq.note_progress();
         const auto cur_st = station->radio.station();
         if (cur_st != ControlLink::Station::Joining && cur_st != ControlLink::Station::Associated &&
             !station->pending_eapol.active) {
@@ -767,7 +772,9 @@ void worker(void *context) noexcept {
         const auto st = station->radio.station();
         if (st == ControlLink::Station::Connected) {
             const uint64_t now = now_usec();
-            if (now - last_telemetry_us >= 1000000u) {
+            const uint64_t elapsed = now - last_telemetry_us;
+            const bool active_data = tx_busy || rx_more;
+            if (elapsed >= (active_data ? 15000000u : 5000000u)) {
                 last_telemetry_us = now;
                 int16_t rssi = 0, noise = 0;
                 uint32_t rate = 0, nrate = 0;
@@ -791,7 +798,7 @@ void worker(void *context) noexcept {
             station->reported_rx = station->rx_ok;
         }
         if (irq_ok) {
-            if (tx_state == TxRingState::More) continue;
+            if (tx_state == TxRingState::More || rx_more) continue;
             if (station->irq.rearm_after_drain()) {
                 const uint64_t wait_ms = (tx_state == TxRingState::Retry) ? 1u
                     : ((st == ControlLink::Station::Joining || st == ControlLink::Station::Associated) ? 50u

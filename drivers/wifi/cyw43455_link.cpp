@@ -399,6 +399,9 @@ bool ControlLink::prepare_station(ReceiveData receive_data, ExternalAuth auth, R
     if (!iovar(kSetIovar, "event_msgs", events, sizeof(events)) ||
         !exchange(infra, true, nullptr, value, sizeof(value), false) ||
         !station_iovar("mpc", 0) || !station_iovar("roam_off", 1)) return false;
+    constexpr uint32_t set_pm = 86;
+    uint8_t pm_off[4]{};
+    (void)exchange(set_pm, true, nullptr, pm_off, sizeof(pm_off), false);
     (void)station_iovar("allmulti", 1);
     // Without beacons for this long, the firmware ends the association. confirms_peer() relies on it.
     constexpr uint32_t beacon_timeout_seconds = 8;
@@ -851,7 +854,7 @@ void ControlLink::station_event(const FirmwareEvent &event) noexcept {
 bool ControlLink::service() noexcept {
     uint32_t signals = 0, mailbox = 0;
     if (!poll(signals, mailbox)) return false;
-    for (unsigned n = 0; n < 16 && drain_; ++n) {
+    for (unsigned n = 0; n < 64 && drain_; ++n) {
         SdpcmHeader header{};
         if (!receive(header)) return false;
         drain_ = header.size != 0;
@@ -867,9 +870,9 @@ ControlLink::Tx ControlLink::send_data(ByteView packet) noexcept {
     const auto credit = static_cast<uint8_t>(credit_ - sequence_);
     if (!credit || credit >= 0x80u || global_flow_ || (priority_flow_ & (1u << 2)))
         return Tx::Blocked; // Priority zero maps to best-effort precedence two.
-    uint8_t frame[(kStationFrameHead + kStationFrameMax + 3u) & ~3u];
+    uint8_t frame[sdpcm_round_block(kStationFrameHead + kStationFrameMax)];
     const unsigned size = static_cast<unsigned>(kStationFrameHead + packet.count);
-    const unsigned padded = (size + 3u) & ~3u;
+    const unsigned padded = size > kSdioF2Block ? sdpcm_round_block(size) : (size + 3u) & ~3u;
     pack_station_data(frame, static_cast<uint16_t>(size), sequence_);
     mem_copy(frame + kStationFrameHead, packet.bytes, packet.count);
     mem_zero(frame + size, padded - size);

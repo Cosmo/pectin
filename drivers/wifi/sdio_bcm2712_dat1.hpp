@@ -14,6 +14,7 @@ public:
 
     bool start() noexcept;
     bool rearm_after_drain() noexcept;
+    void note_progress() noexcept { consecutive_busy_ = 0; }
     bool wait(uint64_t deadline_abs) noexcept;
     void wake() noexcept;
     unsigned count() const noexcept { return __atomic_load_n(&count_, __ATOMIC_RELAXED); }
@@ -26,6 +27,7 @@ private:
     IOSimpleLock *lock_ = nullptr;
     unsigned count_ = 0;
     uint8_t original_ien_ = 0;
+    uint8_t consecutive_busy_ = 0;
     bool registered_ = false;
     bool relay_armed_ = false;
     bool ien_changed_ = false;

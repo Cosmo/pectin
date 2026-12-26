@@ -66,6 +66,7 @@ public:
     void log_current_peer() noexcept;
     bool disconnect() noexcept;
     bool service() noexcept;
+    bool has_rx_pending() const noexcept { return drain_; }
     Tx send_data(ByteView packet) noexcept;
     Station station() const noexcept { return station_; }
     bool iovar(uint32_t command, const char *name, uint8_t *data, uint32_t bytes, bool allow_short = false) noexcept {
