@@ -716,9 +716,18 @@ IOReturn bt_acquire_port(void *self, bool sleep) {
     s->acquired = true;
     s->is_bluetool = str_eq(pname, "BlueTool");
     s->bt_cmd_len = 0u;
+    s->rx_head = s->rx_tail = s->rx_count = 0u;
+    s->tx_head = s->tx_tail = s->tx_count = 0u;
     s->receiver = {};
     s->sent = {};
-    s->port_state |= kPdSAcquired;
+    s->port_state |= (kPdSAcquired | kPdSRxqEmpty | kPdSTxqEmpty | kPdSTxqLowWater);
+    s->port_state &= ~(kPdSRxqFull | kPdSRxqHighWater | kPdSTxqFull | kPdSTxqHighWater | kPdSTxBusy);
+    if (!s->is_bluetool) {
+        for (uint32_t i = 0; i < 64u; ++i) {
+            if ((s->uarta.rd32(kUartLsr) & kLsrDr) == 0u) break;
+            (void)s->uarta.rd32(kUartRbrThrDll);
+        }
+    }
     kpi_IOLockWakeup(s->lock, &s->state_chan, false);
     bt_wake_worker_locked(s);
     kpi_IOLockUnlock(s->lock);
@@ -739,10 +748,13 @@ IOReturn bt_release_port(void *self) {
     s->acquired = false;
     s->is_bluetool = false;
     s->bt_cmd_len = 0u;
+    s->rx_head = s->rx_tail = s->rx_count = 0u;
+    s->tx_head = s->tx_tail = s->tx_count = 0u;
     s->receiver = {};
     s->sent = {};
-    s->port_state &= ~(kPdSAcquired | kPdSActive | kPdSTxBusy);
-    s->port_state |= (kPdSTxqEmpty | kPdSTxqLowWater);
+    s->port_state &= ~(kPdSAcquired | kPdSActive | kPdSTxBusy |
+                       kPdSRxqFull | kPdSRxqHighWater | kPdSTxqFull | kPdSTxqHighWater);
+    s->port_state |= (kPdSRxqEmpty | kPdSTxqEmpty | kPdSTxqLowWater);
     kpi_IOLockWakeup(s->lock, &s->state_chan, false);
     kpi_IOLockWakeup(s->lock, &s->rx_chan, false);
     kpi_IOLockWakeup(s->lock, &s->tx_chan, false);
@@ -1013,11 +1025,13 @@ IOReturn bt_dequeue_event(void *self, uint32_t *event, uint32_t *data, bool slee
             return kIOReturnAborted;
         }
     }
+    const bool was_rx_throttled = (kRxRingSize - s->rx_count) < 260u;
     *event = kPdEValidDataByte;
     *data = s->rx_buf[s->rx_head];
     s->rx_head = (s->rx_head + 1u) % kRxRingSize;
     --s->rx_count;
     if (s->rx_count == 0u) s->port_state |= kPdSRxqEmpty;
+    if (was_rx_throttled && (kRxRingSize - s->rx_count) >= 260u) bt_wake_worker_locked(s);
     kpi_IOLockUnlock(s->lock);
     return kIOReturnSuccess;
 }
@@ -1096,6 +1110,7 @@ IOReturn bt_dequeue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
         }
     }
 
+    const bool was_rx_throttled = (kRxRingSize - s->rx_count) < 260u;
     uint32_t got = 0u;
     while (got < size && s->rx_count > 0u) {
         buffer[got++] = s->rx_buf[s->rx_head];
@@ -1108,6 +1123,7 @@ IOReturn bt_dequeue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
     } else if (s->rx_count < kRxRingSize) {
         s->port_state &= ~kPdSRxqFull;
     }
+    if (was_rx_throttled && (kRxRingSize - s->rx_count) >= 260u) bt_wake_worker_locked(s);
 
     *count = got;
     kpi_IOLockUnlock(s->lock);
@@ -1132,10 +1148,13 @@ void bt_bringup_thread(void *arg) {
          is_d0 ? "D0" : "C0", tel.board_rev);
 
     configure_pinctrl(s->pinctrl, is_d0);
-    power_cycle_cyw43455(s->gio);
-    uarta_set_baud(s->uarta, kBaudInit);
-
-    if (!upload_cyw43455_firmware(s->uarta, hcd)) {
+    bool fw_ok = false;
+    for (unsigned attempt = 0; attempt < 2u && !fw_ok; ++attempt) {
+        power_cycle_cyw43455(s->gio);
+        uarta_set_baud(s->uarta, kBaudInit);
+        fw_ok = upload_cyw43455_firmware(s->uarta, hcd);
+    }
+    if (!fw_ok) {
         klog("[pectin:bluetooth] CYW43455 bringup failed; BLTH serial port not registered\n");
         return;
     }
