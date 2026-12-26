@@ -13,7 +13,7 @@ SRC = Path(__file__).resolve().parent
 
 VIRT_BASE = 0xFFFFFE0007004000
 SHIM_VA = 0xFFFFFE0008D80000
-SHIM_REGION = 0x8000  # 32 KiB inside FairPlayIOKit dead cipher body; pi5 kext RX starts right after
+SHIM_REGION = 0x4000  # 16 KiB inside FairPlayIOKit dead cipher body; pi5 kext RX starts right after
 HOOK_VA = 0xFFFFFE000A0A450C  # sleh_synchronous, ESR_EC == 0 callout (10 instruction slots)
 RET_OK_VA = 0xFFFFFE000A0A4C7C
 FALL_VA = 0xFFFFFE000A0A4534

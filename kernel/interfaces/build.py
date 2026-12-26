@@ -5,8 +5,8 @@ suite (`pi5_kext`) into macOS 27.2.1 `vma2_arm64_e.img`.
 Memory placement inside dead FairPlayIOKit cipher regions (zero live symbol overlap):
   - RO (.rodata)        : 0xfffffe0008d00000 .. 0xfffffe0008d6f000 (444 KiB max)
   - Add-on slot         : 0xfffffe0008d6f000 .. 0xfffffe0008d7f000 ( 64 KiB, addon_slot.h)
-  - RX (.text)          : 0xfffffe0008d88000 .. 0xfffffe0008df7000 (444 KiB max)
-  - RW (.data + .bss)   : 0xfffffe000ad1e000 .. 0xfffffe000ad24000 ( 24 KiB max)
+  - RX (.text)          : 0xfffffe0008d84000 .. 0xfffffe0008df6f00 (459 KiB max)
+  - RW (.data + .bss)   : 0xfffffe000ad1e000 .. 0xfffffe000ad242f0 ( 24 KiB max)
 
 Single-instruction hook in bsd_init:
   - 0xfffffe000a474e8c: `bl _IOFindBSDRoot` -> `bl pectin_find_bsd_root`
@@ -28,10 +28,10 @@ from kernel.translation.el1 import VIRT_BASE, branch
 
 KEXT_RO_VA = 0xfffffe0008d00000
 KEXT_RO_MAX = 0x6f000
-KEXT_RX_VA = 0xfffffe0008d88000
-KEXT_RX_MAX = 0x6f000
+KEXT_RX_VA = 0xfffffe0008d84000
+KEXT_RX_MAX = 0x72f00  # up to FairPlay's import stubs, which its constructors still call
 KEXT_RW_VA = 0xfffffe000ad1e000
-KEXT_RW_MAX = 0x6000
+KEXT_RW_MAX = 0x62f0  # up to the end of the dead region's __common
 HOOK_BL_VA = 0xfffffe000a474e8c
 HOOK_EXPECTED_INSN = 0x940d1847  # bl 0xfffffe000a7bafa8 (_IOFindBSDRoot)
 VMM_HOOK_VA = 0xfffffe000a58961c
