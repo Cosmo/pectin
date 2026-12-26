@@ -35,7 +35,7 @@ Pectin 还处于实验阶段。以下结果适用于 **macOS 27.2.1 (26B131)**�
   <img src="assets/readme/io.webp" alt="Raspberry Pi 5 的接口包括支持 GPIO、UART、I2C 和 SPI 的 40 针排针、可接 NVMe SSD 的 PCIe 接口、两个 HDMI 接口、四个 USB 接口、以太网接口、摄像头接口、Wi-Fi 和蓝牙，以及 microSD 卡槽">
 </picture>
 
-表格中单独标明机型的行以该机型为准，其余结果都适用于 Pi 5。
+本页的结果适用于 Pi 5，表格中注明其他机型的行除外。
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
@@ -134,7 +134,7 @@ Pectin 还处于实验阶段。以下结果适用于 **macOS 27.2.1 (26B131)**�
 | **音频** | HDMI，双声道，48 kHz |
 | **读卡器** | 内置 SD 读卡器 |
 
-¹ 已在较早的构建版本中验证。实测数据和限制见[硬件测试结果](docs/status.md)。
+¹ 曾在较早的构建版本中实测。测试数据和限制见[硬件测试结果](docs/status.md)。
 
 ## 不支持的功能
 
@@ -166,7 +166,7 @@ Pectin 还处于实验阶段。以下结果适用于 **macOS 27.2.1 (26B131)**�
 
 安装工具会从 Apple 下载 macOS，验证后写入启动盘。把启动盘接到 Pi 上，再通电开机。[首次启动](tools/prepare/README.md#first-startup)可能要等一刻钟。
 
-如果已经装好了，请按[运行时构建指南](docs/runtime.md)操作。
+如果你的 Pi 已经装好 macOS，请按[运行时组件构建指南](docs/runtime.md)操作。
 
 [40 针排针和引脚定义](docs/header.md) · [显示器](docs/displays.md) · [密钥库](docs/keystore.md) · [Rosetta 2](docs/rosetta.md) · [UART 调试](docs/uart.md) · [散热与风扇控制](docs/cooling.md) · [开发工具](tools/README.md)
 
@@ -174,7 +174,7 @@ Pectin 还处于实验阶段。以下结果适用于 **macOS 27.2.1 (26B131)**�
 
 *Malum* 在拉丁语里是“苹果”，Pectin 则是苹果里的果胶。
 
-三个人做着两个项目，目标只有一个，让 macOS 直接跑在树莓派上。
+三个人、两个项目，目标都是让 macOS 直接跑在树莓派上。
 
 [Cam396](https://github.com/Cam396) 发起了 [Project Malum](https://github.com/Cam396/ProjectMalum)，[Cosmo](https://github.com/Cosmo) 发起了 [Pectin](https://github.com/Cosmo/pectin)，[Jeff Geerling](https://github.com/geerlingguy) 则参与两个项目的开发。Jeff 很熟悉树莓派，带来了不少硬件，还做了些大胆的实验，比如[给 Pi 装一块 AMD 显卡](https://github.com/Cosmo/pectin/issues/13)。
 
@@ -190,6 +190,6 @@ Pectin 建立在 **Cam396** 的工作之上。他的 [Project Malum](https://git
 
 ## 许可证
 
-Pectin 的原创代码和文档采用 [MIT 许可证](LICENSE)。第三方组件仍遵循各自的条款。参见[贡献与许可声明](ACKNOWLEDGMENTS.md)及[运行时组件分发说明](docs/runtime.md#runtime-distribution)。
+Pectin 的原创代码和文档采用 [MIT 许可证](LICENSE)。第三方组件仍遵循各自的条款。参见[致谢与许可声明](ACKNOWLEDGMENTS.md)及[运行时组件分发说明](docs/runtime.md#runtime-distribution)。
 
 Pectin 是一个独立项目，与 Apple 或 Raspberry Pi 均无关联。Mac 和 macOS 是 Apple Inc. 的商标。Raspberry Pi 是 Raspberry Pi Ltd. 的商标。

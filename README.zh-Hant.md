@@ -35,7 +35,7 @@ Pectin 仍在實驗階段。下列結果適用於 **macOS 27.2.1 (26B131)**。�
   <img src="assets/readme/io.webp" alt="Raspberry Pi 5 的連接介面包括支援 GPIO、UART、I2C 和 SPI 的 40 針排針、可連接 NVMe SSD 的 PCIe 介面、兩個 HDMI 埠、四個 USB 埠、乙太網路埠、相機接頭、Wi-Fi 和藍牙，以及 microSD 卡槽">
 </picture>
 
-本頁的結果以 Pi 5 為準，表格內另有註明的機型除外。
+本頁的結果適用於 Pi 5，表格中另有註明機型的列除外。
 
 | 功能 | 狀態 | 說明 |
 | --- | --- | --- |
@@ -69,8 +69,8 @@ Pectin 仍在實驗階段。下列結果適用於 **macOS 27.2.1 (26B131)**。�
 
 | 功能 | 狀態 | 說明 |
 | --- | --- | --- |
-| 桌面圖形 | 可用 | 支援 GPU 加速，兩台螢幕都使用硬體游標。拖曳大視窗時仍可能不夠順暢。 |
-| Metal App | 部分可用 | Pi 5 和 CM5 支援繪圖和運算。相容性因 App 而異，編譯新的著色器時可能會停頓一下。 |
+| 桌面圖形 | 可用 | 支援 GPU 加速，兩台螢幕都使用硬體游標。拖曳大視窗時，畫面有時還是會卡一下。 |
+| Metal App | 部分可用 | Pi 5 和 CM5 支援算繪和運算。相容性因 App 而異，編譯新的著色器時可能會停頓一下。 |
 | Safari | 部分可用 | 有些圖示可能不會顯示，[Issue #29](https://github.com/Cosmo/pectin/issues/29) 提供了暫時的解法。 |
 | HEVC 播放 | 可用 | 支援硬體解碼。 |
 
@@ -134,7 +134,7 @@ Pectin 仍在實驗階段。下列結果適用於 **macOS 27.2.1 (26B131)**。�
 | **音訊** | HDMI，2 聲道，48 kHz |
 | **讀卡機** | 內建 SD 讀卡機 |
 
-¹ 已在較早的版本上實測。測試數據和限制請見[硬體測試結果](docs/status.md)。
+¹ 曾在較早的建置版本上實測。測試數據和限制請見[硬體測試結果](docs/status.md)。
 
 ## 不支援的功能
 
@@ -166,7 +166,7 @@ Pectin 仍在實驗階段。下列結果適用於 **macOS 27.2.1 (26B131)**。�
 
 安裝工具會從 Apple 下載 macOS，驗證後寫入開機磁碟。把開機磁碟接到 Pi，再接上電源開機。[第一次開機](tools/prepare/README.md#first-startup)可能要等 15 分鐘。
 
-如果已經裝好 macOS，請照[執行環境建置指南](docs/runtime.md)操作。
+如果你的 Pi 已經裝好 macOS，請依照[執行階段元件建置指南](docs/runtime.md)操作。
 
 [40 針排針與腳位配置](docs/header.md) · [螢幕](docs/displays.md) · [金鑰庫](docs/keystore.md) · [Rosetta 2](docs/rosetta.md) · [UART 除錯](docs/uart.md) · [散熱與風扇控制](docs/cooling.md) · [開發工具](tools/README.md)
 
@@ -174,7 +174,7 @@ Pectin 仍在實驗階段。下列結果適用於 **macOS 27.2.1 (26B131)**。�
 
 *Malum* 是拉丁文的「蘋果」，Pectin 則是蘋果裡的果膠。
 
-三個人做了兩個專案，為的是同一件事，讓 macOS 直接在 Raspberry Pi 上執行。
+三個人、兩個專案，目標都是讓 macOS 直接在 Raspberry Pi 上執行。
 
 [Cam396](https://github.com/Cam396) 發起了 [Project Malum](https://github.com/Cam396/ProjectMalum)，[Cosmo](https://github.com/Cosmo) 發起了 [Pectin](https://github.com/Cosmo/pectin)，[Jeff Geerling](https://github.com/geerlingguy) 則協助開發兩個專案。Jeff 對 Raspberry Pi 很熟，帶來了不少硬體，也動手做了些大膽的實驗，像是[在 Pi 上裝一張 AMD 顯示卡](https://github.com/Cosmo/pectin/issues/13)。
 
@@ -186,10 +186,10 @@ Pectin 仍在實驗階段。下列結果適用於 **macOS 27.2.1 (26B131)**。�
 
 ## 致謝
 
-Pectin 延續了 **Cam396** 的工作。他的 [Project Malum](https://github.com/Cam396/ProjectMalum) 示範了如何調整 Apple 的核心快取（kernelcache），讓它能在 Raspberry Pi 上使用。其他貢獻者請見[致謝名單](ACKNOWLEDGMENTS.md)。
+Pectin 以 **Cam396** 的工作為基礎。他的 [Project Malum](https://github.com/Cam396/ProjectMalum) 示範了如何調整 Apple 的核心快取（kernelcache），讓它能在 Raspberry Pi 上使用。其他貢獻者請見[致謝名單](ACKNOWLEDGMENTS.md)。
 
 ## 授權
 
-Pectin 的原創程式碼與文件採用 [MIT 授權條款](LICENSE)。第三方元件仍依各自的條款授權。請參考[貢獻者與授權聲明](ACKNOWLEDGMENTS.md)和[執行環境的散布說明](docs/runtime.md#runtime-distribution)。
+Pectin 的原創程式碼與文件採用 [MIT 授權條款](LICENSE)。第三方元件仍依各自的條款授權。請參考[致謝與授權聲明](ACKNOWLEDGMENTS.md)和[執行階段元件的散布說明](docs/runtime.md#runtime-distribution)。
 
 Pectin 是獨立專案，與 Apple 或 Raspberry Pi 均無隸屬或關聯。Mac 和 macOS 是 Apple Inc. 的商標。Raspberry Pi 是 Raspberry Pi Ltd. 的商標。
