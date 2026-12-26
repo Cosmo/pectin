@@ -399,6 +399,9 @@ bool ControlLink::prepare_station(ReceiveData receive_data, ExternalAuth auth, R
     if (!iovar(kSetIovar, "event_msgs", events, sizeof(events)) ||
         !exchange(infra, true, nullptr, value, sizeof(value), false) ||
         !station_iovar("mpc", 0) || !station_iovar("roam_off", 1)) return false;
+    constexpr uint32_t set_pm = 86;
+    uint8_t pm_off[4]{};
+    (void)exchange(set_pm, true, nullptr, pm_off, sizeof(pm_off), false);
     (void)station_iovar("allmulti", 1);
     // Without beacons for this long, the firmware ends the association. confirms_peer() relies on it.
     constexpr uint32_t beacon_timeout_seconds = 8;
@@ -489,7 +492,8 @@ bool ControlLink::join_personal(ByteView ssid, ByteView rsn, const uint8_t *want
 bool ControlLink::join_native(ByteView ssid, ByteView rsn, const uint8_t *wanted_bssid,
                               StationBss &bss, bool sae, bool open, const uint8_t *pmk, unsigned pmk_len,
                               bool /*pmk_passphrase*/, CandidateRank rank, void *rank_context,
-                              ScanReport on_selected, void *selected_context) noexcept {
+                              ScanReport on_selected, void *selected_context,
+                              const uint16_t *scan_channels, unsigned scan_channel_count) noexcept {
     last_join_fail_step_ = 0;
     if (!ssid.count || ssid.count > 32 || !ssid.bytes) { last_join_fail_step_ = 1; return false; }
     constexpr uint8_t kDefaultWpa2Rsn[]{
@@ -505,10 +509,16 @@ bool ControlLink::join_native(ByteView ssid, ByteView rsn, const uint8_t *wanted
     sae_event_logs_ = 0;
     last_disconnect_reason_ = 0;
     last_disconnect_deauth_ = true;
-    PersonalScan scan{ssid, wanted_bssid, bss, sae_, open_, rank, rank_context, on_selected, selected_context};
-    if (!passive_scan(nullptr, select_personal_bss, &scan) || !scan.found ||
-        !station_join_chanspec(bss)) {
-        last_join_fail_step_ = scan.found ? 4 : 3;
+    PersonalScan scan_state{ssid, wanted_bssid, bss, sae_, open_, rank, rank_context, on_selected, selected_context};
+    if (scan_channels && scan_channel_count > 0) {
+        const EscanTarget targeted{false, scan_channels, scan_channel_count, nullptr, 0};
+        for (unsigned attempt = 0; attempt < 2 && !scan_state.found; ++attempt)
+            (void)scan(nullptr, select_personal_bss, &scan_state, nullptr, &targeted);
+    }
+    for (unsigned attempt = 0; attempt < 2 && !scan_state.found; ++attempt)
+        (void)passive_scan(nullptr, select_personal_bss, &scan_state);
+    if (!scan_state.found || !station_join_chanspec(bss)) {
+        last_join_fail_step_ = scan_state.found ? 4 : 3;
         klog("[pectin:wifi] no matching BSS for %s (requested=%012llx)\n",
              open_ ? "Open" : (sae_ ? "WPA3-SAE" : "WPA2-PSK"),
              static_cast<unsigned long long>(mac_number(wanted_bssid)));
@@ -851,7 +861,7 @@ void ControlLink::station_event(const FirmwareEvent &event) noexcept {
 bool ControlLink::service() noexcept {
     uint32_t signals = 0, mailbox = 0;
     if (!poll(signals, mailbox)) return false;
-    for (unsigned n = 0; n < 16 && drain_; ++n) {
+    for (unsigned n = 0; n < 64 && drain_; ++n) {
         SdpcmHeader header{};
         if (!receive(header)) return false;
         drain_ = header.size != 0;
@@ -867,9 +877,9 @@ ControlLink::Tx ControlLink::send_data(ByteView packet) noexcept {
     const auto credit = static_cast<uint8_t>(credit_ - sequence_);
     if (!credit || credit >= 0x80u || global_flow_ || (priority_flow_ & (1u << 2)))
         return Tx::Blocked; // Priority zero maps to best-effort precedence two.
-    uint8_t frame[(kStationFrameHead + kStationFrameMax + 3u) & ~3u];
+    uint8_t frame[sdpcm_round_block(kStationFrameHead + kStationFrameMax)];
     const unsigned size = static_cast<unsigned>(kStationFrameHead + packet.count);
-    const unsigned padded = (size + 3u) & ~3u;
+    const unsigned padded = size > kSdioF2Block ? sdpcm_round_block(size) : (size + 3u) & ~3u;
     pack_station_data(frame, static_cast<uint16_t>(size), sequence_);
     mem_copy(frame + kStationFrameHead, packet.bytes, packet.count);
     mem_zero(frame + size, padded - size);

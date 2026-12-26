@@ -36,7 +36,8 @@ public:
     bool join_native(ByteView ssid, ByteView rsn, const uint8_t *wanted_bssid, StationBss &bss, bool sae,
                      bool open, const uint8_t *pmk, unsigned pmk_len, bool pmk_passphrase,
                      CandidateRank rank = nullptr, void *rank_context = nullptr,
-                     ScanReport on_selected = nullptr, void *selected_context = nullptr) noexcept;
+                     ScanReport on_selected = nullptr, void *selected_context = nullptr,
+                     const uint16_t *scan_channels = nullptr, unsigned scan_channel_count = 0) noexcept;
     bool set_cur_etheraddr(const uint8_t mac[6]) noexcept;
     bool set_pmk(const uint8_t *pmk, unsigned len, bool passphrase) noexcept;
     bool send_sae(ByteView frame, const StationBss &bss) noexcept;
@@ -66,6 +67,7 @@ public:
     void log_current_peer() noexcept;
     bool disconnect() noexcept;
     bool service() noexcept;
+    bool has_rx_pending() const noexcept { return drain_; }
     Tx send_data(ByteView packet) noexcept;
     Station station() const noexcept { return station_; }
     bool iovar(uint32_t command, const char *name, uint8_t *data, uint32_t bytes, bool allow_short = false) noexcept {

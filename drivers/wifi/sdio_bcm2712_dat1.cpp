@@ -73,9 +73,15 @@ bool Dat1Interrupt::rearm_after_drain() noexcept {
     uint8_t card_pending = 0;
     if (!host_.read(0, kCccrIntPending, card_pending)) return false;
     const bool card_has_work = card_pending & kFunctionInterrupts;
-    // The mailbox ACK can take effect after the last F2 read. Keep DAT1
-    // masked and let the owner check again without generating a level storm.
-    if (card_has_work) kpi_IOSleep(1);
+    // The mailbox ACK can take effect after the last F2 read. Avoid sleeping on the
+    // first busy rearm (usually a newly arrived frame), and back off only if consecutive
+    // rearms occur with no RX/TX progress.
+    if (card_has_work) {
+        if (consecutive_busy_ < 255u) ++consecutive_busy_;
+        if (consecutive_busy_ >= 2u) kpi_IOSleep(1);
+    } else {
+        consecutive_busy_ = 0;
+    }
     const bool interrupts = kpi_ml_set_interrupts_enabled(false);
     kpi_IOSimpleLockLock(lock_);
     if (card_has_work) {

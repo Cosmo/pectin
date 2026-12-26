@@ -625,7 +625,8 @@ IOReturn queue_associate(void *, const void *data) noexcept {
          static_cast<unsigned>(parsed), auth_val, load_le32(bytes + 0x1c),
          load_le32(bytes + 0x214), load_le16(bytes + 0xd4), emb_len, emb_cipher);
     if (parsed == JoinRequestResult::Invalid) return kIOReturnBadArgument;
-    if (parsed == JoinRequestResult::UnsupportedAuthentication) return kIOReturnUnsupported;
+    if (parsed == JoinRequestResult::UnsupportedAuthentication ||
+        request.authentication == PersonalAuthentication::Wpa3Sae) return kIOReturnUnsupported;
     auto &station = *registry.endpoint;
     kpi_IOLockLock(station.lock);
     IOReturn result = kIOReturnNotReady;
