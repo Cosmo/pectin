@@ -160,6 +160,8 @@ You need a supported board, an Apple silicon Mac and a spare USB drive, NVMe SSD
 
 The installer downloads macOS from Apple, checks it and writes the drive. Connect the drive to the Pi and power it on. The [first startup](tools/prepare/README.md#first-startup) can take a quarter of an hour.
 
+**Automatic macOS updates are disabled until there is a better concept in place.** Each Pectin kernel fits one macOS release, so the Pi may not start after an update. Don’t update macOS in System Settings either. Already using Pectin? [Turn off automatic updates](docs/runtime.md#macos-updates).
+
 For an existing installation, follow the [runtime build guide](docs/runtime.md).
 
 [40-pin header and pinout](docs/header.md) · [Displays](docs/displays.md) · [Keystore](docs/keystore.md) · [Rosetta 2](docs/rosetta.md) · [UART debugging](docs/uart.md) · [Cooling and fan control](docs/cooling.md) · [Developer tools](tools/README.md)

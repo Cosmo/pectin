@@ -490,6 +490,10 @@ class Tests(unittest.TestCase):
                 compositor = login.with_name("com.apple.WindowServer.plist")
                 self.assertEqual(plistlib.loads(compositor.read_bytes()), {"CAEnableIOSurfaceCompression": False})
                 self.assertEqual(compositor.stat().st_mode & 0o777, 0o644)
+                updates = login.with_name("com.apple.SoftwareUpdate.plist")
+                self.assertEqual(plistlib.loads(updates.read_bytes()),
+                                 {"AutomaticDownload": False, "AutomaticallyInstallMacOSUpdates": False})
+                self.assertEqual(updates.stat().st_mode & 0o777, 0o644)
                 expected = {"com.apple.fairplayd": True}
                 if ssh:
                     expected["com.openssh.sshd"] = False

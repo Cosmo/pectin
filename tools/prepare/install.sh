@@ -177,6 +177,17 @@ chown 0:0 "$compositor"
 chmod 644 "$compositor"
 [ "$(plutil -extract CAEnableIOSurfaceCompression raw "$compositor")" = false ]
 
+# Pectin's kernel on BOOT only fits one macOS release, and Apple's updater does not replace it.
+notice "Turning off automatic macOS updates"
+updates=$data/Library/Preferences/com.apple.SoftwareUpdate.plist
+[ -f "$updates" ] || plutil -create binary1 "$updates"
+for key in AutomaticDownload AutomaticallyInstallMacOSUpdates; do
+    plutil -replace "$key" -bool false "$updates"
+    [ "$(plutil -extract "$key" raw "$updates")" = false ]
+done
+chown 0:0 "$updates"
+chmod 644 "$updates"
+
 # launchd keys are literal service labels. True means the job is disabled.
 overrides=$data/private/var/db/com.apple.xpc.launchd/disabled.plist
 [ -f "$overrides" ] || plutil -create binary1 "$overrides"

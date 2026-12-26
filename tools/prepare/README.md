@@ -36,6 +36,8 @@ One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh 
 | 11 min | Name and password screen |
 | 13 min | Desktop |
 
+The installer turns off automatic macOS updates. If Setup Assistant offers to turn them on, decline. See [macOS updates](../../docs/runtime.md#macos-updates).
+
 This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault. It did not test Apple Account sign-in or disk encryption.
 
 ## Faster memory

@@ -112,6 +112,15 @@ Before updating, confirm that `BOOT/cmdline.txt` contains `root=PARTUUID=<UUID>`
 
 Preserve the working kernel, matching plug-in, configuration and manifest until the replacement reaches the desktop. Keep the disk’s persistent storage. Saved credentials are tied to the board and may be unavailable if you move a system disk to another Pi.
 
+### macOS updates
+
+Each kernel fits one macOS release, so the installer turns off automatic macOS updates. On an existing installation, run this on the Pi:
+
+```sh
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+```
+
 ### Maintaining the boot volume
 
 macOS normally leaves the Pi’s FAT32 `BOOT` partition unmounted. It may be hidden in Finder.
