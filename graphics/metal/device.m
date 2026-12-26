@@ -667,11 +667,11 @@ static void rv_ycc_describe(id texObj) {
     t->_rvYccKr = 0.299f; t->_rvYccKb = 0.114f;
     if (pf == 240u || pf == 501u) t->_rvYccOrder = 2;
     else if (pf == 241u || pf == 562u) t->_rvYccOrder = 1;
-    else if (pf == 505u && t->_iosurface && IOSurfaceGetPixelFormat(t->_iosurface) == 0x78343230u) /* x420 */
+    else if ((pf == 505u || pf == 543u) && t->_iosurface && IOSurfaceGetPixelFormat(t->_iosurface) == 0x78343230u) /* x420 */
         t->_rvYccOrder = 3;
     else if (pf == 500u || pf == 502u || pf == 503u) t->_rvYccOrder = 3;
     else return;
-    if (pf == 240u || pf == 241u) { t->_rvYccRaw = 1; return; }
+    if (pf == 240u || pf == 241u || pf == 543u) { t->_rvYccRaw = 1; return; }
     if (!t->_iosurface) return;  /* no surface: BT.601 video range */
     const uint32_t fcc = IOSurfaceGetPixelFormat(t->_iosurface);
     /* full range: 'yuvf' and the 2-plane '420f' / '422f' / '444f' (QuartzCore makes 500 from both
@@ -6331,6 +6331,15 @@ PECTIN_APP_FALLBACK("compute command encoder")
                 mt->level_offset[l] = mt->offset + (uint32_t)t->_rvLvlOff[l];
                 mt->level_pitch[l] = (uint32_t)t->_rvLvlPitch[l];
             }
+        }
+        if (t->_pixelFormat == 543u) {
+            if (!t->_alphaContents) {
+                snprintf(emsg, sizeof(emsg), "texture %d (pf 543) is not over an x420 surface", i);
+                goto fail;
+            }
+            mt->levels = 2;
+            mt->level_offset[1] = mt->offset + (uint32_t)((const uint8_t *)t->_alphaContents - (const uint8_t *)t->_contents);
+            mt->level_pitch[1] = (uint32_t)t->_alphaPitch;
         }
         rv_bind_zs_plane(mt, t);
     }
@@ -12814,6 +12823,7 @@ static BOOL rv_pf_known(NSUInteger pf, BOOL iosurface) {
     /* 2-plane formats: only over an IOSurface, whose planes they read */
     if (pectin_compressed(pf)) return !iosurface;
     if (pf == 505u) return iosurface && gIsWindowServer;
+    if (pf == 543u) return iosurface;   /* 'x420', the raw values: for compute (HDRProcessing) */
     if (pf == 500u || pf == 502u || pf == 503u || pf == 550u || pf == 551u) return iosurface;
     switch (pf) {
         case 1: case 10: case 11: case 12: case 13: case 14:                         /* 8-bit */
@@ -13130,7 +13140,7 @@ static BOOL rv_x420_layout(uintptr_t root, uintptr_t base, size_t alloc, size_t 
         size_t cW = IOSurfaceGetWidthOfPlane(iosurface, 1);
         size_t cH = IOSurfaceGetHeightOfPlane(iosurface, 1);
         size_t cP = IOSurfaceGetBytesPerRowOfPlane(iosurface, 1);
-        if (cBase && cW && cH && cW <= sw && cH <= sh && cP >= cW * (tex->_pixelFormat == 505u ? 4u : 2u)) {
+        if (cBase && cW && cH && cW <= sw && cH <= sh && cP >= cW * (tex->_pixelFormat == 505u || tex->_pixelFormat == 543u ? 4u : 2u)) {
             tex->_alphaContents = cBase;
             tex->_alphaPitch = cP;
             tex->_alphaLen = cP * cH;
@@ -14242,11 +14252,13 @@ typedef void (*rv_libasync2_fn)(id, SEL, id, id, id);
  * (CA::OGL::MetalContext::create_cicontext / render_ciimage, on this device). CoreImage's
  * metallibs (and MetalPerformanceShaders', which it uses for blurs) and the kernels it stitches
  * from them are not the compositor's: they come from Apple's front end as in an application and
- * run from their AIR (mfcs). The compositor's own libraries stay the built-in one. */
+ * run from their AIR (mfcs). So do HDRProcessing's, which adapt HDR videos to an SDR display.
+ * The compositor's own libraries stay the built-in one. */
 static int rv_ws_foreign_path(const char *p) {
     static const char *const kDirs[] = {
         "/System/Library/Frameworks/CoreImage.framework/",
         "/System/Library/Frameworks/MetalPerformanceShaders.framework/",
+        "/System/Library/PrivateFrameworks/HDRProcessing.framework/",
     };
     if (!p) return 0;
     for (unsigned i = 0; i < sizeof(kDirs) / sizeof(kDirs[0]); ++i)

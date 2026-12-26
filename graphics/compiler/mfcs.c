@@ -161,6 +161,8 @@ enum fmt_id {
    F_RG32F, F_R32F, F_RGBA16UN, F_RG16UN, F_R16UN, F_RGB10A2,
    F_GBGR422,   /* MTLPixelFormatGBGR422 (240): bytes Y'0 Cb Y'1 Cr ('yuvs'); read-only */
    F_BGRG422,   /* MTLPixelFormatBGRG422 (241): bytes Cb Y'0 Cr Y'1 ('2vuy'); read-only */
+   F_X420,      /* MTLPixelFormatRGB10_420_2P (543): the raw values of an 'x420' picture, whose Cb Cr plane is bound
+                 * as level 1; read-only */
    F_R32UI,     /* MTLPixelFormatR32Uint (53): written (VideoToolbox packs 4 Y' or 2 CbCr per texel) */
    F_D32F,      /* MTLPixelFormatDepth32Float (252): read and sampled as (d, d, d, 1) */
    F_D16,       /* MTLPixelFormatDepth16Unorm (250) */
@@ -224,12 +226,13 @@ static const struct fmt_desc k_formats[] = {
    { 170, F_ETC, 8, 0, 0, 6 },  { 172, F_ETC, 8, 0, 0, 7 },  { 174, F_ETC, 16, 0, 0, 8 }, { 176, F_ETC, 16, 0, 0, 9 },
    { 178, F_ETC, 16, 0, 1, 4 }, { 179, F_ETC, 16, 1, 1, 5 }, { 180, F_ETC, 8, 0, 0, 0 },  { 181, F_ETC, 8, 1, 0, 1 },
    { 182, F_ETC, 8, 0, 1, 2 },  { 183, F_ETC, 8, 1, 1, 3 },
+   { 543, F_X420, 2, 0, 0 },
 };
 
 static bool
-fmt_is_422(const struct fmt_desc *f)
+fmt_is_subsampled(const struct fmt_desc *f)
 {
-   return f && (f->id == F_GBGR422 || f->id == F_BGRG422);
+   return f && (f->id == F_GBGR422 || f->id == F_BGRG422 || f->id == F_X420);
 }
 
 static bool
@@ -873,6 +876,37 @@ fetch_422(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, 
    return nir_vec4(b, cr, yv, cb, nir_imm_float(b, 1.0f));
 }
 
+/* RGB10_420_2P texel (x, y) as Metal returns it (measured on an Apple GPU): (Cr, Y', Cb, 1), the upper 10 bits of
+ * each 16, chroma linear at ((x, y) + 0.5) / 2 - 0.5 clamped to the edge. */
+static nir_def *
+fetch_x420(nir_builder *b, const struct lower_ctx *lc, unsigned t, nir_def *x, nir_def *y, nir_def *pitch)
+{
+   nir_def *addr = nir_iadd(b, nir_imul(b, y, pitch), nir_ishl_imm(b, x, 1));
+   nir_def *luma = nir_ushr(b, tex_mem_load(b, lc, 1, t, nir_iand_imm(b, addr, ~3), 4),
+                            nir_ishl_imm(b, nir_iand_imm(b, addr, 2), 3));
+   nir_def *plane = mip_param(b, lc, t, nir_imm_int(b, 1));
+   nir_def *at[2][2];   /* column, row: the sample over the pixel, its neighbour on the pixel's side */
+   for (int i = 0; i < 2; i++) {
+      nir_def *p = i ? y : x, *c = nir_ushr_imm(b, p, 1);
+      nir_def *next = nir_iadd(b, c, nir_iadd_imm(b, nir_ishl_imm(b, nir_iand_imm(b, p, 1), 1), -1));
+      nir_def *last = nir_iadd_imm(b, nir_channel(b, plane, i), -1);
+      at[i][0] = nir_imin(b, c, last);
+      at[i][1] = nir_imax(b, nir_imin(b, next, last), nir_imm_int(b, 0));
+   }
+   nir_def *sum[2] = { nir_imm_int(b, 0), nir_imm_int(b, 0) };
+   for (int j = 0; j < 2; j++) {
+      nir_def *row = nir_iadd(b, nir_channel(b, plane, 3), nir_imul(b, at[1][j], nir_channel(b, plane, 2)));
+      for (int i = 0; i < 2; i++) {
+         nir_def *w = tex_mem_load(b, lc, 1, t, nir_iadd(b, row, nir_ishl_imm(b, at[0][i], 2)), 4);
+         for (int k = 0; k < 2; k++)
+            sum[k] = nir_iadd(b, sum[k], nir_imul_imm(b, nir_ubitfield_extract_imm(b, w, 16 * k + 6, 10), (i ? 1 : 3) * (j ? 1 : 3)));
+      }
+   }
+   return nir_vec4(b, nir_fmul_imm(b, nir_u2f32(b, sum[1]), 1.0 / (16 * 1023)),
+                   nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, luma, 6, 10)), 1.0 / 1023),
+                   nir_fmul_imm(b, nir_u2f32(b, sum[0]), 1.0 / (16 * 1023)), nir_imm_float(b, 1.0f));
+}
+
 /* Byte offset of pixel (x, y) in a UIF image with one byte per pixel (v3d_get_uif_pixel_offset in Mesa's v3d_tiling.c) */
 static nir_def *
 uif_s8_offset(nir_builder *b, nir_def *x, nir_def *y, nir_def *layout)
@@ -902,7 +936,9 @@ static nir_def *
 fetch_at(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, unsigned t, nir_def *x, nir_def *y,
          nir_def *w_tex, nir_def *pitch, nir_def *base_off)
 {
-   if (fmt_is_422(f))
+   if (f->id == F_X420)
+      return fetch_x420(b, lc, t, x, y, pitch);
+   if (fmt_is_subsampled(f))
       return fetch_422(b, lc, f, t, x, y, w_tex, pitch, base_off);
    const bool bc = f->id == F_BC;
    nir_def *tx = nir_iand_imm(b, x, 3), *ty = nir_iand_imm(b, y, 3);
@@ -1179,9 +1215,9 @@ texel_at(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f, u
    nir_def *in_x, *in_y;
    /* Apple GPUs clamp the 4:2:2 formats to the edge under clamp_to_zero / clamp_to_border
     * (measured: r2/host/g422_oracle) */
-   const unsigned as = fmt_is_422(f) && (s->addr_s == MFCS_ADDR_CLAMP_ZERO || s->addr_s == MFCS_ADDR_CLAMP_BORDER)
+   const unsigned as = fmt_is_subsampled(f) && (s->addr_s == MFCS_ADDR_CLAMP_ZERO || s->addr_s == MFCS_ADDR_CLAMP_BORDER)
                           ? MFCS_ADDR_CLAMP_EDGE : s->addr_s;
-   const unsigned at = fmt_is_422(f) && (s->addr_t == MFCS_ADDR_CLAMP_ZERO || s->addr_t == MFCS_ADDR_CLAMP_BORDER)
+   const unsigned at = fmt_is_subsampled(f) && (s->addr_t == MFCS_ADDR_CLAMP_ZERO || s->addr_t == MFCS_ADDR_CLAMP_BORDER)
                           ? MFCS_ADDR_CLAMP_EDGE : s->addr_t;
    nir_def *x = address(b, ix, w, as, &in_x);
    nir_def *y = address(b, iy, h, at, &in_y);
@@ -4788,13 +4824,13 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          snprintf(err, err_size, "%s: texture %u (compressed) cannot be written", p->name, t);
          return 0;
       }
-      if (fmt_is_422(f) && (p->tex_write_mask & (1u << t))) {
-         /* as on Metal: the 4:2:2 formats can only be read and sampled */
-         snprintf(err, err_size, "%s: texture %u pixel format %u (4:2:2) cannot be written", p->name, t,
+      if (fmt_is_subsampled(f) && (p->tex_write_mask & (1u << t))) {
+         /* as on Metal: these formats can only be read and sampled */
+         snprintf(err, err_size, "%s: texture %u pixel format %u (4:2:x) cannot be written", p->name, t,
                   bt->pixel_format);
          return 0;
       }
-      const uint32_t align = f ? (f->bpp > 4 ? 8 : fmt_is_422(f) ? 4 : f->bpp) : 1;
+      const uint32_t align = f ? (f->bpp > 4 ? 8 : fmt_is_subsampled(f) ? 4 : f->bpp) : 1;
       if (f && (bt->offset % align || bt->pitch % align)) {
          snprintf(err, err_size, "%s: texture %u is misaligned (offset %u, pitch %u)", p->name, t, bt->offset,
                   bt->pitch);
@@ -4897,7 +4933,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       pw[(PARAM_TEX + 16 * t) / 4 + 0] = bt->width;
       pw[(PARAM_TEX + 16 * t) / 4 + 1] = bt->height;
       pw[(PARAM_TEX + 16 * t) / 4 + 2] = uif_param(bt);
-      pw[(PARAM_TEX + 16 * t) / 4 + 3] = lvls - 1u;
+      pw[(PARAM_TEX + 16 * t) / 4 + 3] = bt->pixel_format == 543 ? 0 : lvls - 1u;
       pw[(CS_PARAM_TEX_LAYERS + 16 * t) / 4] = bt->layers > 1 ? bt->layers : 1;
       for (uint32_t l = 0; l < MFCS_MAX_LEVELS; l++) {
          const uint32_t cl = l < lvls ? l : lvls - 1u;
@@ -9172,7 +9208,7 @@ rp_stage_key(const struct mfrp_pipeline *p, const struct rp_stage *st, const str
                   bt->pixel_format);
          return 0;
       }
-      const uint32_t align = f->bpp > 4 ? 8 : fmt_is_422(f) ? 4 : f->bpp;
+      const uint32_t align = f->bpp > 4 ? 8 : fmt_is_subsampled(f) ? 4 : f->bpp;
       if (bt->offset % align || bt->pitch % align) {
          snprintf(err, err_size, "%s: %s texture %u is misaligned", p->name, what, t);
          return 0;

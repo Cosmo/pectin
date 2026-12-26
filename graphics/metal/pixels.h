@@ -65,7 +65,7 @@ static inline size_t pectin_bpp(size_t format) {
         format == 500 || format == 502 || format == 503) return 1;
     if (format == 20 || (format >= 22 && format <= 25) ||
         (format >= 30 && format <= 34) || (format >= 40 && format <= 43) ||
-        format == 240 || format == 241 || format == 250 || format == 501 || format == 505 || format == 562) return 2;
+        format == 240 || format == 241 || format == 250 || format == 501 || format == 505 || format == 543 || format == 562) return 2;
     if ((format >= 103 && format <= 105) || format == 110 || (format >= 112 && format <= 115) ||
         format == 260 || format == 552 || format == 553) return 8;
     if (format == 130 || format == 131 || format == 140 || format == 141) return 8; // BC1 and BC4 blocks
