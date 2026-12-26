@@ -6,6 +6,12 @@
 <p align="center"><b>macOS on a Raspberry Pi.</b><br>The Mac desktop you know, on a computer that fits in your hand.</p>
 
 <p align="center">
+  English ·
+  <a href="README.zh-Hans.md">简体中文</a> ·
+  <a href="README.zh-Hant.md">繁體中文</a>
+</p>
+
+<p align="center">
   <a href="#getting-started">Get started</a> ·
   <a href="#tested-boards">Tested boards</a> ·
   <a href="#what-doesnt-work">What doesn’t work</a> ·
