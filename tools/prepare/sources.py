@@ -61,7 +61,8 @@ def runtime(inputs, *, intel):
         "bcm2712d0-rpi-5-b.dtb": "5a44e1041339a04a037f4ee60213a586c6105cf23153b20398f880ec7e535d11",
         "bcm2712-rpi-cm5-cm5io.dtb": "a60798b1cbf0ba8ef206d499f10eacb004b63e9f5f181a64681349dd1e36ce83",
         "bcm2712-rpi-cm5l-cm5io.dtb": "ff79a7889a5ede71d177e09caa0b5a0665dfc552eed83a3e93fec179f398874c",
-        "overlays/bcm2712d0.dtbo": "b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec"
+        "overlays/bcm2712d0.dtbo": "b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec",
+        "overlays/vc4-kms-dsi-7inch.dtbo": "9367c8e06e0e6c486491761547b254c617a11bf7e1c4212355297342c01e63a8",
     }.items():
         fetch(fw / name, TREES + name, sha)
     fetch(fw / "brcmfmac43455-sdio.bin", RADIO + "cypress/cyfmac43455-sdio-standard.bin",

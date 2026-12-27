@@ -12,6 +12,8 @@
 
 #include "cam_rp1_csi.hpp"
 #include "cam_uvc_bridge.hpp"
+#include "boot_device.hpp"
+#include "dsi_tree.hpp"
 #include "rp1_msi.hpp"
 
 #include "rp1.hpp"
@@ -605,6 +607,7 @@ void camera_probe_thread(void *arg) noexcept {
         platform::ScopedIoLock guard(s->lock);
         if (!map_shared_rp1(*s)) return;
         for (uint32_t p = 0; p < kNumCamPorts; ++p) {
+            if (!p && bootdev::display_port().reserved) continue;
             probe_single_port_locked(*s, p);
             if (s->ports[p].probe.id != SensorId::None) setup_port_irq_locked(*s, p);
         }

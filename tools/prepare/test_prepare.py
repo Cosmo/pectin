@@ -31,7 +31,7 @@ class Tests(unittest.TestCase):
         (boot / "config.txt").write_bytes((prepare.ROOT / "config/config.txt").read_bytes())
         for name in ("armstub8-2712.bin", "bcm2712-rpi-500.dtb", "bcm2712-rpi-5-b.dtb",
                      "bcm2712d0-rpi-5-b.dtb", "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb",
-                     "overlays/bcm2712d0.dtbo"):
+                     "overlays/bcm2712d0.dtbo", "overlays/vc4-kms-dsi-7inch.dtbo"):
             (boot / name).write_bytes(b"fixture")
         return boot
 
