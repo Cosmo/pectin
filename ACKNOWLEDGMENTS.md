@@ -15,6 +15,10 @@ Thank you to the ravynOS community and the developers of the open-source project
 
 The twelve settings in [`imx219_tune`](drivers/camera/cam_rp1_regs.hpp) are adapted from [Zephyr’s IMX219 driver](https://github.com/zephyrproject-rtos/zephyr/blob/b1f715b45efc9d36f757394d7128609842fdc76c/drivers/video/imx219.c#L118-L140), copyright 2022–2023 Circuit Valley and 2024–2025 tinyVision.ai Inc., under the [Apache License 2.0](third_party/licenses/zephyr.txt).
 
+## DSI displays
+
+The [RP1 display driver](drivers/display/dsi_rp1.cpp) uses hardware interfaces documented in [Raspberry Pi’s Linux tree](https://github.com/raspberrypi/linux/tree/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/rp1/rp1-dsi). The [display notes](docs/displays.md#camdisp0) list the references for the independent implementation and the limits of the Elecrow documentation.
+
 ## HEVC
 
 - The decoder uses the [HM-16.22 reference tables](https://vcgit.hhi.fraunhofer.de/jct-vc/HM/-/blob/HM-16.22/source/Lib/TLibCommon/ContextTables.h). Those tables supply the [CABAC initialization values](media/hevc/lib/cabac.h), copyright 2010–2020 ITU/ISO/IEC, under the [HM BSD license](third_party/licenses/hm.txt). The [table generator](tools/hevc/contexts.py) checks the source header’s SHA-256 digest before generating the table.
@@ -28,7 +32,7 @@ The picture of the Raspberry Pi 5 in [PectinTypes.bundle](platform/PectinTypes.b
 
 The installer builds [Cam396’s APFS volume helper](https://github.com/Cam396/ProjectMalum/blob/2ef08c9931a2e3b185496e7c0b7191d1db89caf1/malum-xlate/apfs_grow.c) under the [MIT license](third_party/licenses/cam396.txt).
 
-The installer uses [blacktop/ipsw](https://github.com/blacktop/ipsw) to open Apple’s encrypted images. [Raspberry Pi](https://github.com/raspberrypi/firmware) supplies the device trees and the BCM2712 D0 overlay. RPi-Distro maintains the [wireless](https://github.com/RPi-Distro/firmware-nonfree) and [Bluetooth](https://github.com/RPi-Distro/bluez-firmware) firmware packages.
+The installer uses [blacktop/ipsw](https://github.com/blacktop/ipsw) to open Apple’s encrypted images. [Raspberry Pi](https://github.com/raspberrypi/firmware) supplies the device trees and the BCM2712 D0 and DSI display overlays. RPi-Distro maintains the [wireless](https://github.com/RPi-Distro/firmware-nonfree) and [Bluetooth](https://github.com/RPi-Distro/bluez-firmware) firmware packages.
 
 ## Licensing
 

@@ -5,6 +5,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 firmware=${2:-inputs/firmware/bcm2712-rpi-5-b.dtb}
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -Idrivers/display tests/drivers/dsi_link_test.cpp -o "$work/link"
+"$work/link"
+echo "PASS DSI host, bridge packets, DMA timing and address latch"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all -Idrivers/wifi -Iplatform/bcm2712 \
     tests/drivers/dsi_tree_test.cpp -o "$work/tree"
 

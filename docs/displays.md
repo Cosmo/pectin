@@ -1,5 +1,36 @@
 # Displays
 
+## CAM/DISP0
+
+**Experimental on Raspberry Pi 5.** The target is the Elecrow DSI05379I. The [Elecrow manual, version 1.4](https://www.elecrow.com/download/product/DSI05379I/5inch-dsi-display_user_manual-v1.4.pdf) specifies a 15-pin connector, RGB888, 800 × 480 and a nominal 60 Hz. It gives no bridge identifier, DSI timing or touch register map. Compatibility with the original Raspberry Pi Touch Display protocol still needs a test on this panel. A successful build or even a running DMA engine cannot establish that the LCD shows a picture.
+
+1. With the Pi powered off, connect the **display** cable (22-pin Mini to 15-pin Standard) to **CAM/DISP0**. Leave both HDMI ports unplugged for this test. Leave the backlight jumper and header GPIOs alone.
+2. Use a [matching runtime and Metal bundle](runtime.md). Check that `BOOT/overlays/vc4-kms-dsi-7inch.dtbo` is present. Under `[board-type=0x17]` in `BOOT/config.txt`, select the port and panel protocol as follows.
+
+   ```ini
+   display_auto_detect=0
+   dtoverlay=vc4-kms-dsi-7inch,dsi0
+   ```
+
+   The overlay name describes the protocol. It cannot tell a five-inch panel from a seven-inch one. Explicit selection avoids loading the overlay twice. Do not configure a camera on the same port. No Linux graphics driver runs in Pectin.
+3. Keep a working boot image and [capture UART output](uart.md). Expect the display to start when the kernel attaches the driver. Check for `DSI0 framebuffer 800x480`, then verify the login screen, desktop, red and blue channels, pointer, frame updates and display sleep and wake. A controller probe failure, unknown revision or timeout appears under `[pectin:dsi]`. Remove the two lines and restart to undo the selection.
+
+### How it works
+
+When HDMI provides an EDID at startup, Pectin retains the existing HDMI desktop. Otherwise a matching [firmware tree](../platform/bcm2712/dsi_tree.hpp) reserves CAM/DISP0 and permits an I²C6 probe at `0x45`. Only the documented controller revisions `0xde` and `0xc3` allow panel writes. The camera probe skips a reserved port even if the panel fails. Keep HDMI disconnected while using DSI. This driver handles one fixed panel and does not switch outputs or extend the desktop after startup.
+
+The [link](../drivers/display/dsi_link.hpp) uses the overlay's single-lane bridge profile. A 50 MHz reference multiplied by 72/5 gives 720 Mbit/s. The pixel clock is one third of the byte clock. At 978 × 511 total pixels, 30 MHz gives 60.029 Hz. The bridge and RP1 DMA use different back porch conventions. RP1 counts sync in its back porch. The bridge counts the two separately.
+
+RP1 reads the existing pair of 32-bit scanout buffers directly over PCIe. Its DMA ready interrupt advances the frame count and wakes waiting clients. A pending interrupt at submission cannot retire the old buffer. RP1 exposes one plane, so Pectin leaves the pointer to QuartzCore and advertises only the native timing. There is no HVS scaling, HDMI audio, HDR or invented EDID. Display sleep controls the panel backlight over I²C. The driver does not change the external PWM wiring.
+
+### Hardware references
+
+The implementation uses the [pinned firmware overlay](runtime.md#device-trees) and the following Raspberry Pi interface references.
+
+- [Pi 5 wiring](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts), [RP1 regions](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm64/boot/dts/broadcom/rp1.dtsi) and [clock selectors](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/clk/clk-rp1.c)
+- [DSI host and D-PHY](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/rp1/rp1-dsi/rp1_dsi_dsi.c), [DMA register fields](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/rp1/rp1-dsi/rp1_dsi_dma.c) and [panel timing](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/panel/panel-simple.c)
+- [Controller revisions](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c), [power and reset](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/regulator/rpi-panel-attiny-regulator.c) and [TC358762 bridge](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/bridge/tc358762.c)
+
 ## Underscan
 
 Some TVs cut off the edges of an HDMI picture. If macOS expects this from your TV, **System Settings → Displays** shows an **Underscan** slider that shrinks the desktop until the menu bar and the Dock are visible. macOS remembers the setting for each display. The HDMI signal stays the same and the display hardware does the scaling.

@@ -1,13 +1,16 @@
 /* Raspberry Pi 5 (BCM2712) Display bring-up for macOS 27.2.1 (vma2).
  *
  * Provides:
- *   1. Live VideoCore HDMI (or reserved 1920x1080x32 fallback) framebuffer + IOBootFramebuffer.
+ *   1. VideoCore HDMI, RP1 DSI or the reserved headless framebuffer and IOBootFramebuffer.
  *   2. `PectinMobileFramebuffer` (IOMobileFramebuffer subclass) +
  *      `IOMobileFramebufferPectinUserClient` (IOSurface scanout to the selected display)
  *      so macOS 27 WindowServer / SkyLight / QuartzCore composites frames natively.
  */
 
 #include "display_bcm2712.hpp"
+#include "boot_device.hpp"
+#include "dsi_tree.hpp"
+#include "dsi_rp1.hpp"
 #include "addon_slot.h"
 #include "software_frame.hpp"
 #include "swap.hpp"
@@ -126,8 +129,8 @@ struct DisplayState {
     ScanoutStorage scan1{};
     uint32_t scan_front = 0u;      /* buffer the newest armed display list scans out */
     uint64_t scan_address = 0;    // expected primary plane address
-    uint32_t scan_arm_frcnt = 0u;  /* SCALER6_DISPX_STATUS.FRCNT when it was armed */
-    bool scan_pending = false;     /* armed, not yet known to be taken over by HVS6 */
+    uint32_t scan_arm_frcnt = 0u;  /* HVS frame at submission, or target RP1 DMA interrupt */
+    bool scan_pending = false;     /* armed, waiting for the display controller */
     bool scan_broken = false;      /* setup failed or a flip was never taken over: single buffer */
     uintptr_t scan_owner = 0u;     /* the one client that flips (WindowServer's) */
     ScanoutStats scan_stats{};
@@ -136,6 +139,7 @@ struct DisplayState {
     uint32_t firmware_index = 0u;
     bool secondary = false;
     bool fixed_timing = false;
+    bool dsi_panel = false;
     bool present_failed = false;
     uint32_t rejected_presents = 0u;
     /* a surface whose picture WindowServer draws straight into the back buffer (present_lock) */
@@ -655,8 +659,13 @@ void vsync_notify_thread(void *) {
 
 void sync_vsync_irq_mask_locked() noexcept {
     uint32_t mask = 0u;
+    bool panel = false;
     (void)g_notify.for_each_vsync([&](hotplug::NotifyClient<void> &e) {
         if (auto *disp = uc_state(const_cast<void *>(e.uc))->display) {
+            if (disp->dsi_panel) {
+                panel = true;
+                return;
+            }
             if (disp->secondary && disp->hvs_ch == g_primary.hvs_ch) return;
             mask |= hvs_eof_bit(disp->hvs_ch);
         }
@@ -671,7 +680,7 @@ void sync_vsync_irq_mask_locked() noexcept {
             g_hvs_intc.wr32(kL2CpuMaskClear, added);
         }
     }
-    if (mask && !g_vsync_thread_started) {
+    if ((mask || panel) && !g_vsync_thread_started) {
         g_vsync_thread_started = true;
         kpi_IOCreateThread(vsync_notify_thread, nullptr);
     }
@@ -1454,7 +1463,13 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
 
     /* 1. DisplayAttributes dictionary (matching AppleParavirtDisplay::createDisplayAttributes) */
     if (OSDictionary *disp_attr = kpi_OSDictionary_withCapacity(12u)) {
-        if (OSDictionary *prod = kpi_OSDictionary_withCapacity(6u)) {
+        // The overlay identifies a link protocol shared by panels of several sizes.
+        if (d.dsi_panel) {
+            if (auto *prod = kpi_OSDictionary_withCapacity(1u)) {
+                dict_set_str(prod, "ProductName", "DSI Display");
+                dict_set_subdict(disp_attr, "ProductAttributes", prod);
+            }
+        } else if (OSDictionary *prod = kpi_OSDictionary_withCapacity(6u)) {
             dict_set_str(prod, "ManufacturerID",
                          (d.has_edid && d.edid_mode.manufacturer[0]) ? d.edid_mode.manufacturer : "RPI");
             /* The only one that QuartzCore reads, for CGDisplayVendorNumber and the override files. */
@@ -1503,8 +1518,10 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
             dict_set_subdict(disp_attr, "Luminance", light);
         }
         dict_set_u32(disp_attr, "ContinuousFrequencySupport", 0u);
-        dict_set_u32(disp_attr, "MaxHorizontalImageSize", w_cm);
-        dict_set_u32(disp_attr, "MaxVerticalImageSize", h_cm);
+        if (!d.dsi_panel) {
+            dict_set_u32(disp_attr, "MaxHorizontalImageSize", w_cm);
+            dict_set_u32(disp_attr, "MaxVerticalImageSize", h_cm);
+        }
         dict_set_u32(disp_attr, "NativeFormatHorizontalPixels", nat_w);
         dict_set_u32(disp_attr, "NativeFormatVerticalPixels", nat_h);
         dict_set_u32(disp_attr, "PreciseAspectRatio",
@@ -1516,8 +1533,8 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
 
     /* 2. Transport dictionary */
     if (OSDictionary *transport = kpi_OSDictionary_withCapacity(2u)) {
-        dict_set_str(transport, "Upstream", "HDMI");
-        dict_set_str(transport, "Downstream", "HDMI");
+        dict_set_str(transport, "Upstream", d.dsi_panel ? "DSI" : "HDMI");
+        dict_set_str(transport, "Downstream", d.dsi_panel ? "DSI" : "HDMI");
         kpi_IORegistryEntry_setPropObj(mfb, "Transport", reinterpret_cast<OSObject *>(transport));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(transport));
     }
@@ -1665,6 +1682,11 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
     kpi_IORegistryEntry_setPropU64(mfb, "DPColorModeId", d.active_color_id, 32u);
     kpi_IORegistryEntry_setPropU64(mfb, "DisplayCount", g_display_count, 32u);
     kpi_IORegistryEntry_setPropBool(mfb, "PectinDoubleBuffered", d.fb_double_buffered);
+    if (d.dsi_panel) {
+        kpi_IORegistryEntry_setPropU64(mfb, "DisplayNativeWidth", d.fb.width, 32u);
+        kpi_IORegistryEntry_setPropU64(mfb, "DisplayNativeHeight", d.fb.height, 32u);
+        kpi_IORegistryEntry_setPropU64(mfb, "DisplayRefreshMHz", d.active_refresh_mhz, 32u);
+    }
     if (d.has_edid) {
         kpi_IORegistryEntry_setPropU64(mfb, "DisplayNativeWidth", d.edid_mode.width, 32u);
         kpi_IORegistryEntry_setPropU64(mfb, "DisplayNativeHeight", d.edid_mode.height, 32u);
@@ -1716,6 +1738,7 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
         tints_changed_locked();
         kpi_IOLockUnlock(g_swaps_lock);
     }
+    if (d.dsi_panel) return dsi::blank(blank);
     const bool mbox_ok = dual_displays_published()
         ? mbox::blank_screen_on_display(d.firmware_index, blank)
         : mbox::blank_screen(blank);
@@ -2407,7 +2430,8 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     kpi_IORegistryEntry_setPropStr(mfb, "IOName", d.secondary ? "display1" : "display0");
     kpi_IORegistryEntry_setPropStr(mfb, "IOClass", "PectinMobileFramebuffer");
     kpi_IORegistryEntry_setPropStr(mfb, "IOUserClientClass", kFramebufferClientName);
-    const char *uuid = d.secondary ? "52415659-4E50-4935-4449-53504C415931"
+    const char *uuid = d.dsi_panel ? "52415659-4E50-4935-4449-535044534930"
+                     : d.secondary ? "52415659-4E50-4935-4449-53504C415931"
                                    : "52415659-4E50-4935-4449-53504C415930";
     kpi_IORegistryEntry_setPropStr(mfb, "IOMFBUUID", uuid);
     kpi_IORegistryEntry_setPropStr(mfb, "DisplayContainerID", uuid);
@@ -2422,7 +2446,8 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     kpi_IORegistryEntry_setPropBool(mfb, "IOMFBRGBMultiPlaneSupportKey", false);
     // The HVS cursor plane is separate from the composited layers. With one
     // composited layer 26B131 QuartzCore never moves desktop content to a plane.
-    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsGPLite", true);
+    // RP1's DMA has no extra plane. Leave the pointer in the composited image.
+    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsGPLite", !d.dsi_panel);
     // The HVS path applies no ICC profiles. If this is absent, 26B131 QuartzCore
     // assumes support and composites in 64-bit w40a, which the scanout rejects.
     kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsICC", false);
@@ -2448,8 +2473,8 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     d.mfb_display_id = static_cast<uint32_t>(kpi_IORegistryEntry_getRegistryEntryID(mfb));
     if (d.mfb_display_id == 0u) d.mfb_display_id = 1u;
     kpi_IORegistryEntry_setPropU64(mfb, "DisplayID", d.mfb_display_id, 32u);
-    klog("[pectin:display] HDMI%u framebuffer %ux%u modes=%u stride=%u display-id=%u pa=0x%llx\n",
-         d.port, d.fb.width, d.fb.height, d.mode_count, d.fb.stride, d.mfb_display_id,
+    klog("[pectin:display] %s%u framebuffer %ux%u modes=%u stride=%u display-id=%u pa=0x%llx\n",
+         d.dsi_panel ? "DSI" : "HDMI", d.port, d.fb.width, d.fb.height, d.mode_count, d.fb.stride, d.mfb_display_id,
          static_cast<unsigned long long>(d.fb.phys_addr));
     return true;
 }
@@ -2464,7 +2489,7 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     if (!has_mfb) return;
 
     if (!g_primary.fb_lock) g_primary.fb_lock = kpi_IOLockAlloc();
-    g_primary.fb_map = kpi_IOMemoryDescriptor_map(g_primary.fb_md, 0u);
+    if (!g_primary.dsi_panel) g_primary.fb_map = kpi_IOMemoryDescriptor_map(g_primary.fb_md, 0u);
     if (g_primary.fb_map) {
         g_primary.fb_pixels = reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(g_primary.fb_map));
     }
@@ -2673,12 +2698,109 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     return true;
 }
 
+static void attach_boot_framebuffer(IOService *prov) noexcept {
+    /* Also attach Apple's built-in IOBootFramebuffer */
+    IOService *fb = kpi_IOBootFramebuffer_alloc(&kpi_gMetaClass_IOBootFramebuffer);
+    if (fb && kpi_IOService_init(fb, nullptr) && kpi_IOService_attach(fb, prov)) {
+        int32_t score = 0;
+        if (kpi_IOBootFramebuffer_probe(fb, prov, &score) && vcall<bool>(fb, kpi::kSlotStart, prov)) {
+            kpi_IOService_registerService(fb, 0u);
+            g_boot_fb = fb;
+            klog("[pectin:display] IOBootFramebuffer attached\n");
+        } else {
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(fb));
+        }
+    }
+}
+
+// Only take over the primary framebuffer after the panel has produced
+// a frame interrupt. Keep its storage separate from the HDMI boot pool.
+static bool start_panel(IOService *platform, PE_Video &vid) noexcept {
+    static ScanoutStorage front{};
+    auto &d = g_primary;
+    if (!front.alloc(dsi::bytes, 65536u)) return false;
+    if (!d.scan1.alloc(dsi::bytes, 65536u)) {
+        front.release();
+        return false;
+    }
+    const auto vblank = [](uint64_t ticks) {
+        __atomic_store_n(&g_primary.vbl_ts_ticks, ticks, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_primary.vbl_seq, 1ULL, __ATOMIC_ACQ_REL);
+        kpi_thread_wakeup_prim(&g_vsync_wake, false, kThreadAwakened);
+    };
+    if (!dsi::start(front.phys, vblank)) {
+        d.scan1.release();
+        // The first address may have reached DMA. Never hand it back to XNU
+        // unless the controller confirms that it has stopped.
+        if (dsi::idle()) front.release();
+        return false;
+    }
+    d.dsi_panel = d.fixed_timing = d.kms_active = d.fb_dram = true;
+    d.fb_md = reinterpret_cast<IOMemoryDescriptor *>(front.desc);
+    d.fb_pixels = reinterpret_cast<uint8_t *>(front.pixels);
+    d.fb = {front.phys, dsi::x.active, dsi::y.active, dsi::pitch, dsi::bytes};
+    d.fb_frame_bytes = dsi::bytes;
+    d.active_refresh_mhz = dsi::refresh_mhz;
+    constexpr auto x = dsi::x, y = dsi::y;
+    d.active_kms_timing = {x.active, y.active, dsi::refresh_mhz,
+                           x.total() - x.active, x.front, x.sync, y.total() - y.active, y.front, y.sync,
+                           dsi::pixel_hz, mbox::kEdidFlagHasDtd, 0, true, 0};
+    g_display_count = 1;
+    vid = {};
+    vid.v_baseAddr = front.pixels;
+    vid.v_width = d.fb.width;
+    vid.v_height = d.fb.height;
+    vid.v_depth = 32;
+    vid.v_rowBytes = d.fb.stride;
+    vid.v_length = d.fb.size;
+    vid.v_display = g_text_boot ? 0 : 1;
+    set_boot_console(platform, vid);
+    return true;
+}
+
+static IOService *publish_provider(IOService *resources, const PE_Video &vid) noexcept {
+    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    if (!g_prov_meta.init("PectinPi5Display", &kpi_gMetaClass_IOService, kProvInstanceSize, alloc_null)) {
+        if (mod) kpi_OSMetaClass_postModLoad(mod);
+        klog("[pectin:display] failed to init PectinPi5Display OSMetaClass\n");
+        return nullptr;
+    }
+    if (mod) kpi_OSMetaClass_postModLoad(mod);
+
+    g_prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
+    g_prov_instance = kpi_IOMallocData(kProvInstanceSize);
+    if (!g_prov_vptr || !g_prov_instance) return nullptr;
+
+    mem_zero(g_prov_instance, kProvInstanceSize);
+    set_vslot(g_prov_vptr, kpi::kSlotDtorD1, dtor_noop);
+    set_vslot(g_prov_vptr, kpi::kSlotDtorD0, dtor_noop);
+    set_vslot(g_prov_vptr, kpi::kSlotGetMetaClass, prov_getMetaClass);
+
+    auto *prov = static_cast<IOService *>(g_prov_instance);
+    kpi_IOService_ctor(prov, g_prov_meta.as_meta());
+    install_vptr(prov, g_prov_vptr);
+    kpi_OSMetaClass_instanceConstructed(g_prov_meta.as_meta());
+
+    if (!kpi_IOService_init(prov, nullptr)) return nullptr;
+    kpi_IORegistryEntry_setName(prov, "PectinPi5Display", nullptr);
+    kpi_IORegistryEntry_setPropStr(prov, "IOClass", "PectinPi5Display");
+    kpi_IORegistryEntry_setPropStr(prov, "device_type", "display");
+    kpi_IORegistryEntry_setPropU64(prov, "AAPL,boot-display", 1ULL, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "width", vid.v_width, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "height", vid.v_height, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "stride", vid.v_rowBytes, 32u);
+
+    if (!resources || !kpi_IOService_attach(prov, resources)) return nullptr;
+    kpi_IOService_start(prov, resources);
+    kpi_IOService_registerService(prov, 0u);
+    return prov;
+}
+
 [[gnu::cold, clang::minsize]] bool register_display() noexcept {
     if (g_boot_fb) return true;
 
     IOService *resources = kpi_IOService_getResourceService();
     g_display_count = mbox::get_num_displays();
-    if (g_hvs.valid() || g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) setup_hvs_eof_irq();
     uint32_t firmware_id = 0u;
     const int firmware_port = mbox::get_display_id(0u, firmware_id)
         ? hotplug::hdmi_port_for_display_id(firmware_id) : -1;
@@ -2701,6 +2823,15 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
         g_primary.edid_len = 128u;
         g_primary.has_edid = true;
         edid_src = "mbox";
+    }
+    // Preserve the firmware's preferred HDMI port. Check the other
+    // connector before committing to a fixed panel for this boot.
+    if (!g_primary.has_edid && firmware_port_known && bootdev::display_port().panel &&
+        mbox::read_ddc_edid_on_port(ddc_port ^ 1u, g_primary.edid_raw, &g_primary.edid_len, &ddc_attempts) &&
+        mbox::parse_edid_full(g_primary.edid_raw, g_primary.edid_len, g_primary.edid_mode, ddc_port ^ 1u)) {
+        ddc_port ^= 1u;
+        g_primary.has_edid = true;
+        edid_src = ddc_port ? "ddc1" : "ddc0";
     }
     if (g_primary.has_edid) {
         klog("[pectin:disp] EDID (%s, %uB, attempts=%u): mfg=%s pid=0x%04x name='%s' native=%ux%u@%u.%03uHz (%ux%u cm) timings=%u displays=%u\n",
@@ -2725,6 +2856,15 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     // Preserve the booter's selection across both framebuffer replacements.
     // PE_Video uses a boolean, while setConsoleInfo takes an operation code.
     g_text_boot = kr == kIOReturnSuccess && vid.v_display == 0;
+
+    if (!g_primary.has_edid && bootdev::display_port().panel && start_panel(platform, vid)) {
+        auto *prov = publish_provider(resources, vid);
+        if (!prov) return false;
+        register_mobile_framebuffer(prov);
+        attach_boot_framebuffer(prov);
+        return g_primary.mfb_instance || g_boot_fb;
+    }
+    if (g_hvs.valid() || g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) setup_hvs_eof_irq();
 
     /* Choose boot resolution: pi5_res=WxH > EDID preferred > VC 0x00040003 > Stage-1 PE_Video > 1920x1080 */
     uint32_t req_w = 1920u, req_h = 1080u;
@@ -2805,40 +2945,8 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
         return false;
     }
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
-    if (!g_prov_meta.init("PectinPi5Display", &kpi_gMetaClass_IOService, kProvInstanceSize, alloc_null)) {
-        if (mod) kpi_OSMetaClass_postModLoad(mod);
-        klog("[pectin:display] failed to init PectinPi5Display OSMetaClass\n");
-        return false;
-    }
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
-
-    g_prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
-    g_prov_instance = kpi_IOMallocData(kProvInstanceSize);
-    if (!g_prov_vptr || !g_prov_instance) return false;
-
-    mem_zero(g_prov_instance, kProvInstanceSize);
-    set_vslot(g_prov_vptr, kpi::kSlotDtorD1, dtor_noop);
-    set_vslot(g_prov_vptr, kpi::kSlotDtorD0, dtor_noop);
-    set_vslot(g_prov_vptr, kpi::kSlotGetMetaClass, prov_getMetaClass);
-
-    auto *prov = static_cast<IOService *>(g_prov_instance);
-    kpi_IOService_ctor(prov, g_prov_meta.as_meta());
-    install_vptr(prov, g_prov_vptr);
-    kpi_OSMetaClass_instanceConstructed(g_prov_meta.as_meta());
-
-    if (!kpi_IOService_init(prov, nullptr)) return false;
-    kpi_IORegistryEntry_setName(prov, "PectinPi5Display", nullptr);
-    kpi_IORegistryEntry_setPropStr(prov, "IOClass", "PectinPi5Display");
-    kpi_IORegistryEntry_setPropStr(prov, "device_type", "display");
-    kpi_IORegistryEntry_setPropU64(prov, "AAPL,boot-display", 1ULL, 32u);
-    kpi_IORegistryEntry_setPropU64(prov, "width", vid.v_width, 32u);
-    kpi_IORegistryEntry_setPropU64(prov, "height", vid.v_height, 32u);
-    kpi_IORegistryEntry_setPropU64(prov, "stride", vid.v_rowBytes, 32u);
-
-    if (!resources || !kpi_IOService_attach(prov, resources)) return false;
-    kpi_IOService_start(prov, resources);
-    kpi_IOService_registerService(prov, 0u);
+    auto *prov = publish_provider(resources, vid);
+    if (!prov) return false;
 
     g_primary.fb.phys_addr = static_cast<uint64_t>(vid.v_baseAddr);
     g_primary.fb.width     = static_cast<uint32_t>(vid.v_width);
@@ -3055,18 +3163,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
 
     register_dual_boot_display();
 
-    /* Also attach Apple's built-in IOBootFramebuffer */
-    IOService *fb = kpi_IOBootFramebuffer_alloc(&kpi_gMetaClass_IOBootFramebuffer);
-    if (fb && kpi_IOService_init(fb, nullptr) && kpi_IOService_attach(fb, prov)) {
-        int32_t score = 0;
-        if (kpi_IOBootFramebuffer_probe(fb, prov, &score) && vcall<bool>(fb, kpi::kSlotStart, prov)) {
-            kpi_IOService_registerService(fb, 0u);
-            g_boot_fb = fb;
-            klog("[pectin:display] IOBootFramebuffer attached\n");
-        } else {
-            kpi_OSObject_release(reinterpret_cast<const OSObject *>(fb));
-        }
-    }
+    attach_boot_framebuffer(prov);
     /* Share the boot EDID before the hot-plug thread starts owning the DDC bus. */
     if (!g_primary.blocked() && g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd' &&
         g_hvs.valid() && hdmi_audio::enabled()) {
@@ -3136,6 +3233,7 @@ bool scanout_latched_locked(DisplayState &d) noexcept {
         d.scan_pending = false;
         return true;
     };
+    if (d.dsi_panel) return dsi::reached(dsi::frame(), d.scan_arm_frcnt) && retire(true);
     /* a disabled display channel (DPMS off, mode change) scans nothing out: the armed list is
      * taken when it starts again, and no buffer can tear until then. (INIT/RUN/EOF are phases of a
      * running channel and do not count.) */
@@ -3164,14 +3262,18 @@ void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexc
     if (d.blocked()) return;
     d.scan_layout = layout;
     const uint64_t pa = scan_phys(d, idx);
-    d.hvs_primary[5] = (d.hvs_primary[5] & ~0xffu) | static_cast<uint32_t>((pa >> 32) & 0xffu); /* PTR0 upper addr */
-    d.hvs_primary[6] = static_cast<uint32_t>(pa & 0xffffffffu);                                 /* PTR1 */
-    asm volatile("dsb sy" ::: "memory");
-    commit_planes_locked(d); /* new list: primary plane (this buffer) + cursor plane, armed in LPTRS */
+    if (d.dsi_panel) {
+        d.scan_arm_frcnt = dsi::flip(pa);
+    } else {
+        d.hvs_primary[5] = (d.hvs_primary[5] & ~0xffu) | static_cast<uint32_t>((pa >> 32) & 0xffu);
+        d.hvs_primary[6] = static_cast<uint32_t>(pa);
+        asm volatile("dsb sy" ::: "memory");
+        commit_planes_locked(d);
+        d.scan_arm_frcnt = hvs_frame_count(d);
+    }
     d.scan_front = idx;
     d.scan_address = pa;
     d.scan_stats.settle();
-    d.scan_arm_frcnt = hvs_frame_count(d);
     d.scan_pending = true;
 }
 
@@ -3245,7 +3347,7 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
     FlipWait wait;
     while (!scanout_latched_locked(d)) {
         if (now_usec() - start >= timeout_us) {
-            if (dual_displays_published()) {
+            if (d.dsi_panel || dual_displays_published()) {
                 // Both buffers may still be in use. Leave the armed flip in
                 // place so a later swap can acquire the back buffer safely.
                 kpi_IOLockUnlock(d.fb_lock);
@@ -3269,7 +3371,13 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             return ScanoutResult::kUnavailable;
         }
         waited = true;
-        if (g_hvs_irq_enabled) {
+        if (d.dsi_panel) {
+            const auto previous = dsi::frame();
+            if (scanout_latched_locked(d)) break;
+            const auto elapsed = now_usec() - start;
+            kpi_IOLockUnlock(d.fb_lock);
+            if (elapsed < timeout_us) dsi::wait_frame(previous, timeout_us - elapsed);
+        } else if (g_hvs_irq_enabled) {
             const uint64_t elapsed = now_usec() - start;
             const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;
             const uint32_t eof_bit = hvs_eof_bit(d.hvs_ch);
@@ -3307,6 +3415,7 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
 static ScanoutResult scanout_flip_for_display(DisplayState &d, uintptr_t owner, uint32_t index,
                                               uint32_t *out_frame, Raster layout = {}) noexcept {
     if (index > 1u || !d.scan1.valid() || !d.fb_lock) return ScanoutResult::kUnavailable;
+    if (d.dsi_panel && layout.width) return ScanoutResult::kBadState; // no HVS scaler
     kpi_IOLockLock(d.fb_lock);
     if (d.scan_broken || d.blocked() || !d.scan1.valid()) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kUnavailable; }
     if (d.scan_owner != owner) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kBusy; }
