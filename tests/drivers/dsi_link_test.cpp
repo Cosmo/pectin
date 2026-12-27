@@ -1,4 +1,6 @@
 #include "dsi_rp1.hpp"
+#include "dsi_splash.hpp"
+#include <cstdio>
 #include <cassert>
 #include <utility>
 #include <vector>
@@ -19,7 +21,42 @@ struct Registers {
     }
 };
 
+static void boot_logo() {
+    std::vector<uint32_t> front(bytes / 4), back(bytes / 4);
+    auto *file = fopen("platform/bcm2712/pectin.rle", "rb");
+    assert(file);
+    std::vector<uint8_t> data(65536);
+    const auto size = fread(data.data(), 1, data.size(), file);
+    assert(feof(file));
+    fclose(file);
+    assert(!splash(data.data(), size - 1, front.data(), back.data()));
+    assert(splash(data.data(), size, front.data(), back.data()));
+    assert(front == back);
+    unsigned lit = 0;
+    for (unsigned i = 0; i < front.size(); ++i) {
+        const unsigned col = i % x.active, row = i / x.active;
+        if (col < 232 || col >= 568 || row < 128 || row >= 352) assert(!front[i]);
+        if (front[i] & 0xffffff) ++lit;
+    }
+    assert(lit);
+    uint8_t small[] = {2,0, 2,0, 1,0, 0,0, 1,2,3,4, 4,0, 0};
+    const auto draw = [&] { return splash(small, sizeof(small), front.data(), back.data()); };
+    assert(draw());
+    for (unsigned i : {239u, 240u})
+        assert(back[i * 800 + 399] == 0x04030201 && front[i * 800 + 400] == 0x04030201);
+    small[13] = 1;
+    assert(!draw());
+    small[13] = 0;
+    small[12] = 5;
+    assert(!draw());
+    small[12] = 3;
+    assert(!draw());
+    small[1] = 4;
+    assert(!draw());
+}
+
 int main() {
+    boot_logo();
     static_assert(known_controller(0xde) && known_controller(0xc3));
     static_assert(!known_controller(0) && !known_controller(0xff) && !known_controller(0x45));
     static_assert(pitch == 3200 && bytes == 1536000);

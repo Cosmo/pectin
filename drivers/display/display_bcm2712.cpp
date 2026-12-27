@@ -11,6 +11,7 @@
 #include "boot_device.hpp"
 #include "dsi_tree.hpp"
 #include "dsi_rp1.hpp"
+#include "dsi_splash.hpp"
 #include "addon_slot.h"
 #include "software_frame.hpp"
 #include "swap.hpp"
@@ -2720,6 +2721,20 @@ static void attach_boot_framebuffer(IOService *prov) noexcept {
     }
 }
 
+static void draw_panel_logo(const ScanoutStorage &front, const ScanoutStorage &back) noexcept {
+    auto *chosen = kpi_IOBSDRegistryEntryForDeviceTree("/chosen");
+    if (!chosen) return;
+    auto *prop = kpi_IORegistryEntry_copyProperty(chosen, "pectin-boot-logo");
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(chosen));
+    if (!prop) return;
+    if (auto *data = static_cast<OSData *>(kpi_OSMetaClassBase_metaCast(prop, "OSData"))) {
+        dsi::splash(static_cast<const uint8_t *>(kpi_OSData_getBytesNoCopy(data)), kpi_OSData_getLength(data),
+                    reinterpret_cast<uint32_t *>(front.pixels), reinterpret_cast<uint32_t *>(back.pixels));
+        platform::dsb_sy();
+    }
+    kpi_OSObject_release(prop);
+}
+
 // Only take over the primary framebuffer after the panel has produced
 // a frame interrupt. Keep its storage separate from the HDMI boot pool.
 static bool start_panel(IOService *platform, PE_Video &vid) noexcept {
@@ -2735,6 +2750,7 @@ static bool start_panel(IOService *platform, PE_Video &vid) noexcept {
         __atomic_add_fetch(&g_primary.vbl_seq, 1ULL, __ATOMIC_ACQ_REL);
         kpi_thread_wakeup_prim(&g_vsync_wake, false, kThreadAwakened);
     };
+    if (!g_text_boot) draw_panel_logo(front, d.scan1);
     if (!dsi::start(front.phys, vblank)) {
         d.scan1.release();
         // The first address may have reached DMA. Never hand it back to XNU

@@ -595,6 +595,11 @@ def main():
     # (cmdline.txt of the boot partition) and /chosen/bootloader boot-mode from it to find the
     # startup drive.
     dt.put("/device-tree/chosen", "firmware-fdt", bytes(16))
+    # RP1 starts after Stage-1 and cannot display its VideoCore buffer.
+    # Pass the same compressed artwork without mapping the loader in XNU.
+    splash_blob = Path(args.splash).read_bytes() if args.splash else b""
+    if splash_blob:
+        dt.put("/device-tree/chosen", "pectin-boot-logo", splash_blob)
     dt.put("/device-tree/chosen", "pi5-bluetooth-hcd", hcd_descriptor)
     if wifi_descriptor:
         dt.put("/device-tree/chosen", "pi5-wifi-firmware", wifi_descriptor)
@@ -1060,7 +1065,6 @@ msg_trng_ok: .ascii "[pectin:boot] iproc-rng200 seeded /chosen/random-seed (256B
     )
 
     # 4. Pack Stage-1 ARM64 Linux Image header + payloads into kernel_2712.img
-    splash_blob = Path(args.splash).read_bytes() if args.splash else b""
     layout = ImageLayout(
         0x6000, MBOX_BUF_PA - STAGE_ADDR,
         el2=el2_blob, records=tc_blob, tree=dt_blob, arguments=arguments.encode(),

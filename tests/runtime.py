@@ -42,6 +42,8 @@ tree_bytes = (root / "work/vma2_pi5.dt").read_bytes()
 if not tree_bytes or image.count(tree_bytes) != 1:
     raise SystemExit("Cannot identify the assembled device tree")
 packed = DeviceTree(tree_bytes)
+if packed.get("/device-tree/chosen", "pectin-boot-logo") != wordmark:
+    raise SystemExit("The DSI and Stage-1 boot logos differ")
 for node, keys in (
     ("/device-tree", ("model", "compatible", "target-type", "target-sub-type")),
     ("/device-tree/product", ("sub-product-type", "fdr-product-type")),
