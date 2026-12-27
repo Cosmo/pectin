@@ -15,6 +15,17 @@
    The overlay name describes the protocol. It cannot tell a five-inch panel from a seven-inch one. Explicit selection avoids loading the overlay twice. Do not configure a camera on the same port. No Linux graphics driver runs in Pectin.
 3. Keep a working boot image and [capture UART output](uart.md). Expect the display to start when the kernel attaches the driver. Check for `DSI0 framebuffer 800x480`, then verify the login screen, desktop, red and blue channels, pointer, frame updates and display sleep and wake. A controller probe failure, unknown revision or timeout appears under `[pectin:dsi]`. Remove the two lines and restart to undo the selection.
 
+### Reading the startup log
+
+| UART output | What to check |
+| --- | --- |
+| No DSI messages | Check that the overlay is on the boot partition and selected for this board and port. A valid HDMI EDID at boot takes priority. |
+| `CAM/DISP0 reserved` | Check for a camera overlay on the same connector, a different panel or a mismatched firmware tree. |
+| `cannot read panel controller ID` or `unknown panel controller revision` | Check cable type and orientation with power off. Record the board revision and any reported ID. The driver has not sent a power sequence. |
+| `panel power`, `PHY lock`, `bridge setup`, `first DMA interrupt` or `backlight` failed | Keep the full line including the three register values. The stage identifies the last operation attempted. |
+| `DSI0 framebuffer 800x480` with no picture | Record whether the backlight works and whether the same cable and panel give a picture on Raspberry Pi OS. A framebuffer only confirms the host path. |
+| `no touch response` | Check the touch node and I²C address on Raspberry Pi OS. Video can still work independently. |
+
 ### Touch
 
 Check for `PectinDSITouch started` on UART and for `PectinDSITouch` in `ioreg -r -c PectinDSITouch`. Start with the glass clear. Tap the four corners and drag a window. During a drag, add a second finger, lift the first and verify that dragging stops. A new press requires lifting both fingers. The driver sends one absolute pointer with a primary button through IOHIDEventService. This gives apps ordinary click and drag events. Trackpad gestures and multiple simultaneous pointers are unsupported. The kernelcache must expose `IOHIDEvent::absolutePointerEvent`. If it is missing, the build reports that touch is disabled. Check the symbol and event delivery on 26B131 before relying on input.

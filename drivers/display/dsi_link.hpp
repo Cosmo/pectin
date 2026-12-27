@@ -44,6 +44,19 @@ template<class IO> void configure_dma(IO &io) {
     io.wr32(0x00, (63u << 17) | (448u << 3) | 3u); // porches, sync, watermark, repeat and arm
 }
 
+template<class IO> bool dma_idle(IO &io) {
+    return !(io.rd32(0x3c) & 0xf8f);
+}
+
+// Check the status before removing the pixel clock. If the engine is
+// still busy, the caller must retain the submitted memory.
+template<class IO, class Sleep> bool stop_dma(IO &io, Sleep sleep) {
+    io.wr32(4, 0);
+    io.wr32(0, io.rd32(0) & ~3u);
+    for (unsigned i = 0; i < 100 && !dma_idle(io); ++i) sleep(1);
+    return dma_idle(io);
+}
+
 template<class IO> void queue(IO &io, uint64_t bus) {
     io.wr32(0x14, pitch);
     io.wr32(0x40, uint32_t(bus >> 32));

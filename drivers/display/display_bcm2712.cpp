@@ -2824,9 +2824,10 @@ static IOService *publish_provider(IOService *resources, const PE_Video &vid) no
         g_primary.has_edid = true;
         edid_src = "mbox";
     }
+    const auto &dsi_port = bootdev::display_port();
     // Preserve the firmware's preferred HDMI port. Check the other
     // connector before committing to a fixed panel for this boot.
-    if (!g_primary.has_edid && firmware_port_known && bootdev::display_port().panel &&
+    if (!g_primary.has_edid && firmware_port_known && dsi_port.panel &&
         mbox::read_ddc_edid_on_port(ddc_port ^ 1u, g_primary.edid_raw, &g_primary.edid_len, &ddc_attempts) &&
         mbox::parse_edid_full(g_primary.edid_raw, g_primary.edid_len, g_primary.edid_mode, ddc_port ^ 1u)) {
         ddc_port ^= 1u;
@@ -2857,7 +2858,9 @@ static IOService *publish_provider(IOService *resources, const PE_Video &vid) no
     // PE_Video uses a boolean, while setConsoleInfo takes an operation code.
     g_text_boot = kr == kIOReturnSuccess && vid.v_display == 0;
 
-    if (!g_primary.has_edid && bootdev::display_port().panel && start_panel(platform, vid)) {
+    if (dsi_port.reserved && !dsi_port.panel)
+        klog("[pectin:dsi] CAM/DISP0 reserved, unsupported wiring or conflicting camera in firmware tree\n");
+    if (!g_primary.has_edid && dsi_port.panel && start_panel(platform, vid)) {
         auto *prov = publish_provider(resources, vid);
         if (!prov) return false;
         register_mobile_framebuffer(prov);

@@ -37,7 +37,7 @@ void on_frame(OSObject *, void *, IOService *, int) {
     const auto flags = s.dma.rd32(8);
     s.dma.wr32(8, flags);
     rp1::msi::acknowledge(mipi);
-    if (flags & dma_ready) {
+    if (flags != 0xffffffffu && (flags & dma_ready)) {
         __atomic_add_fetch(&s.frames, 1u, __ATOMIC_RELEASE);
         s.vblank(kpi_mach_absolute_time());
         kpi_thread_wakeup_prim(&s.frames, false, kThreadAwakened);
@@ -87,11 +87,15 @@ bool identify() {
     // The controller requires a STOP between the index and the byte.
     const uint8_t index = id;
     uint8_t version = 0;
-    if (!transfer(controller, &index, 1)) return false;
-    udelay(200);
-    if (!transfer(controller, nullptr, 0, &version, 1)) return false;
-    if (known_controller(version)) return true;
-    klog("[pectin:dsi] unknown panel controller revision %#x\n", version);
+    if (transfer(controller, &index, 1)) {
+        udelay(200);
+        if (transfer(controller, nullptr, 0, &version, 1)) {
+            if (known_controller(version)) return true;
+            klog("[pectin:dsi] unknown panel controller revision %#x\n", version);
+            return false;
+        }
+    }
+    klog("[pectin:dsi] cannot read panel controller ID on I2C6 at 0x45\n");
     return false;
 }
 
@@ -141,12 +145,17 @@ bool connect(uint64_t base) {
         s.pads.wr32(pad, (s.pads.rd32(pad) & ~0xfcu) | 0x7au); // input, 12 mA, pull-up, Schmitt
         s.gpio.wr32(ctrl, (s.gpio.rd32(ctrl) & ~31u) | 3u);
     }
+    platform::dsb_sy();
     if (!identify()) return false;
     set_clock(cfg_clock, 0, 2);
+    if (!dma_idle(s.dma)) {
+        klog("[pectin:dsi] DMA busy or inaccessible before startup\n");
+        return false;
+    }
     s.cfg.wr32(0x2c, 0);
     s.cfg.wr32(4, 0); // select DSI
     s.dma.wr32(4, 0);
-    return !(s.dma.rd32(0x3c) & 0xf8f) && route(nub, mipi, mipi_vector, on_frame);
+    return route(nub, mipi, mipi_vector, on_frame);
 }
 
 } // namespace
@@ -180,7 +189,7 @@ bool blank(bool off) noexcept {
 }
 
 bool idle() noexcept {
-    return !s.submitted || !(s.dma.rd32(0x3c) & 0xf8f);
+    return !s.submitted;
 }
 
 bool read_touch(uint8_t *report, unsigned size) noexcept {
@@ -196,12 +205,19 @@ bool start(uint64_t physical, void (*vblank)(uint64_t)) noexcept {
         klog("[pectin:dsi] CAM/DISP0 link or panel controller unavailable\n");
         return false;
     }
-    bool ok = power_on() && start_host(s.host, udelay);
+    const char *stage = "panel power";
+    bool ok = power_on();
     if (ok) {
+        stage = "PHY lock";
+        ok = start_host(s.host, udelay);
+    }
+    if (ok) {
+        stage = "bridge setup";
         set_clock(dpi_clock, 3, 3); // DSI byte clock divided by three
         ok = configure_bridge(s.host, udelay, kpi_IOSleep);
     }
     if (ok) {
+        stage = "first DMA interrupt";
         s.host.wr32(0x34, 0);
         configure_dma(s.dma);
         s.cfg.wr32(0x2c, 2);
@@ -209,14 +225,15 @@ bool start(uint64_t physical, void (*vblank)(uint64_t)) noexcept {
         s.submitted = true;
         queue(s.dma, platform::phys_to_rp1_dma(physical));
         wait_frame(before, 100000);
-        if (frame() != before && blank(false)) return true;
+        if (frame() != before) {
+            stage = "backlight";
+            if (blank(false)) return true;
+        }
         s.cfg.wr32(0x2c, 0);
-        s.dma.wr32(4, 0);
-        s.dma.wr32(0, s.dma.rd32(0) & ~3u);
-        for (unsigned i = 0; i < 100 && (s.dma.rd32(0x3c) & 0xf8f); ++i) kpi_IOSleep(1);
+        if (stop_dma(s.dma, kpi_IOSleep)) s.submitted = false;
     }
-    klog("[pectin:dsi] no video, PHY=%#x FIFO=%#x DMA=%#x\n",
-         s.host.rd32(0xb0), s.host.rd32(0x74), s.dma.rd32(0x3c));
+    klog("[pectin:dsi] %s failed, PHY=%#x FIFO=%#x DMA=%#x\n",
+         stage, s.host.rd32(0xb0), s.host.rd32(0x74), s.dma.rd32(0x3c));
     s.host.wr32(4, 0);
     s.host.wr32(0xa0, 0);
     s.clocks.wr32(dpi_clock, s.clocks.rd32(dpi_clock) & ~enable);

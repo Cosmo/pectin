@@ -63,4 +63,16 @@ int main() {
     queue(dma, 0x1234560000ull);
     assert(dma.rd32(0x14) == 3200 && dma.rd32(0x40) == 0x12);
     assert(dma.writes.back() == std::make_pair(0x10u, 0x34560000u));
+
+    dma.wr32(0x3c, 0xffffffffu); // no PCIe response
+    ms = 0;
+    assert(!stop_dma(dma, sleep));
+    assert(ms == 100 && !dma.rd32(4) && !(dma.rd32(0) & 3));
+    dma.wr32(0x3c, 1);
+    ms = 0;
+    assert(stop_dma(dma, [&](unsigned n) {
+        ms += n;
+        if (ms == 3) dma.wr32(0x3c, 0);
+    }));
+    assert(ms == 3);
 }
