@@ -16,6 +16,14 @@ struct Axis {
 };
 inline constexpr Axis x{800, 131, 2, 45}, y{480, 7, 2, 22};
 inline constexpr uint32_t pitch = x.active * 4, bytes = pitch * y.active;
+// Give Setup Assistant a desktop tall enough for its navigation controls.
+// V3D scales the complete desktop by 5/8. Neither DMA nor touch changes size.
+inline constexpr uint32_t desktop_w = 1280, desktop_h = 768;
+static_assert(desktop_w * y.active == desktop_h * x.active);
+constexpr bool desktop(uint32_t width, uint32_t height) {
+    return width == desktop_w && height == desktop_h;
+}
+
 inline constexpr uint32_t pixel_hz = 30000000;
 inline constexpr uint32_t refresh_mhz = (1000ull * pixel_hz + x.total() * y.total() / 2) /
                                         (x.total() * y.total());

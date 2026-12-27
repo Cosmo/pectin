@@ -38,9 +38,11 @@ The cable provides no separate interrupt for touch. A kernel thread waits for ea
 
 When HDMI provides an EDID at startup, Pectin retains the existing HDMI desktop. Otherwise a matching [firmware tree](../platform/bcm2712/dsi_tree.hpp) reserves CAM/DISP0 and permits an I²C6 probe at `0x45`. Only the documented controller revisions `0xde` and `0xc3` allow panel writes. The camera probe skips a reserved port even if the panel fails. Keep HDMI disconnected while using DSI. This driver handles one fixed panel and does not switch outputs or extend the desktop after startup.
 
+At 800 by 480, Setup Assistant clips the navigation controls on the language sheet. The preferred desktop is 1280 by 768. The existing V3D presentation pass scales both axes by 5/8 into the panel buffer. This costs more GPU work and makes text smaller. The panel timing, boot console and touch range stay at 800 by 480. The absolute pointer covers the full desktop at either size. After setup, choose 800 by 480 in Displays for one-to-one pixels.
+
 The [link](../drivers/display/dsi_link.hpp) uses the overlay's single-lane bridge profile. A 50 MHz reference multiplied by 72/5 gives 720 Mbit/s. The pixel clock is one third of the byte clock. At 978 × 511 total pixels, 30 MHz gives 60.029 Hz. The bridge and RP1 DMA use different back porch conventions. RP1 counts sync in its back porch. The bridge counts the two separately.
 
-RP1 reads the existing pair of 32-bit scanout buffers directly over PCIe. Its DMA ready interrupt advances the frame count and wakes waiting clients. A pending interrupt at submission cannot retire the old buffer. RP1 exposes one plane, so Pectin leaves the pointer to QuartzCore and advertises only the native timing. There is no HVS scaling, HDMI audio, HDR or invented EDID. Display sleep controls the panel backlight over I²C. The driver does not change the external PWM wiring.
+RP1 reads the existing pair of 32-bit scanout buffers directly over PCIe. Its DMA ready interrupt advances the frame count and wakes waiting clients. A pending interrupt at submission cannot retire the old buffer. RP1 exposes one plane, so QuartzCore composites the pointer into the desktop. There is no HVS scaling, HDMI audio, HDR or invented EDID. Display sleep controls the panel backlight over I²C. The driver does not change the external PWM wiring.
 
 ### Hardware references
 

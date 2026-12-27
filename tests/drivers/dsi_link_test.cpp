@@ -24,6 +24,8 @@ int main() {
     static_assert(!known_controller(0) && !known_controller(0xff) && !known_controller(0x45));
     static_assert(pitch == 3200 && bytes == 1536000);
     static_assert(refresh_mhz == 60029);
+    static_assert(desktop(1280, 768) && !desktop(1280, 720) && !desktop(800, 480));
+    static_assert(desktop_w * 5 == x.active * 8 && desktop_h * 5 == y.active * 8);
     static_assert(!reached(0xffffffffu, 0) && reached(0, 0xffffffffu) && reached(3, 3));
     Registers host;
     unsigned elapsed = 0;

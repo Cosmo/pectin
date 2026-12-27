@@ -923,13 +923,19 @@ void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_
             }
         }
     }
-    /* Index 0 (ID timing_id_base) is always the active native/boot resolution. */
-    add_display_mode(d, d.fb.width, d.fb.height, pref_hz, true, pref_dtd);
+    // Index zero is the boot desktop. The scaled mode has no hardware DTD.
+    // Keep the panel's physical timing available at 1:1 in Displays.
+    if (d.dsi_panel) add_display_mode(d, dsi::desktop_w, dsi::desktop_h, pref_hz, true);
+    add_display_mode(d, d.fb.width, d.fb.height, pref_hz, !d.dsi_panel, pref_dtd);
     if (d.fixed_timing) {
         d.active_timing_id = d.timing_id_base;
         d.active_color_id = kColorIdBase;
-        d.logical_w = d.fb.width;
-        d.logical_h = d.fb.height;
+        d.logical_w = d.dsi_panel ? dsi::desktop_w : d.fb.width;
+        d.logical_h = d.dsi_panel ? dsi::desktop_h : d.fb.height;
+        if (d.dsi_panel) {
+            d.canvas_w = d.logical_w;
+            d.canvas_h = d.logical_h;
+        }
         return;
     }
     /* Add all real EDID timings (resolutions + refresh rates) reported by the monitor. */
@@ -1375,7 +1381,8 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
         return kIOReturnBadArgument;
     }
 
-    if (d.fixed_timing && (chosen->width != d.fb.width || chosen->height != d.fb.height)) {
+    if (d.fixed_timing && (chosen->width != d.fb.width || chosen->height != d.fb.height) &&
+        !(d.dsi_panel && dsi::desktop(chosen->width, chosen->height))) {
         return kIOReturnUnsupported;
     }
 
