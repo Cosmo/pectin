@@ -44,6 +44,8 @@ Newer boards have the D0 revision of the BCM2712. Their firmware can load the sa
 
 The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Add `dtparam=pciex1_gen=3` to `config.txt` to allow Gen 3. Raspberry Pi does not certify Gen 3, and some adapters and cables fail to train at that speed. When pectin brings up the link itself, it uses the `max-link-speed` that this setting writes into the firmware device tree. When the firmware leaves the link up at startup, pectin keeps the speed the firmware trained.
 
+An SSD can sit behind a PCIe switch, as on boards with two M.2 slots. macOS then gets one SSD: the one it starts from, or the first one if it starts from another kind of drive.
+
 To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.
 
 macOS reads the time as a clock that never goes back plus an offset. A Mac keeps the offset next to that clock, where both survive a restart. The clock chip of the Raspberry Pi has no place for it, so Pectin keeps it in the register for the alarm time and leaves the alarm off. The register lasts as long as the time does: both are lost without power, unless a clock battery is connected. Without the offset, a start after a power loss would be followed by one that is years ahead. NVRAM and the startup drive are not options, because neither can be read yet when the clock starts.
