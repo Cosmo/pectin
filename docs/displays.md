@@ -15,6 +15,14 @@
    The overlay name describes the protocol. It cannot tell a five-inch panel from a seven-inch one. Explicit selection avoids loading the overlay twice. Do not configure a camera on the same port. No Linux graphics driver runs in Pectin.
 3. Keep a working boot image and [capture UART output](uart.md). Expect the display to start when the kernel attaches the driver. Check for `DSI0 framebuffer 800x480`, then verify the login screen, desktop, red and blue channels, pointer, frame updates and display sleep and wake. A controller probe failure, unknown revision or timeout appears under `[pectin:dsi]`. Remove the two lines and restart to undo the selection.
 
+### Touch
+
+Check for `PectinDSITouch started` on UART and for `PectinDSITouch` in `ioreg -r -c PectinDSITouch`. Start with the glass clear. Tap the four corners and drag a window. During a drag, add a second finger, lift the first and verify that dragging stops. A new press requires lifting both fingers. The driver sends one absolute pointer with a primary button through IOHIDEventService. This gives apps ordinary click and drag events. Trackpad gestures and multiple simultaneous pointers are unsupported. The kernelcache must expose `IOHIDEvent::absolutePointerEvent`. If it is missing, the build reports that touch is disabled. Check the symbol and event delivery on 26B131 before relying on input.
+
+The standard overlay inverts both axes. If both axes move backwards, change the existing line to `dtoverlay=vc4-kms-dsi-7inch,dsi0,invx,invy` to remove both inversions. Use just the affected axis for a single reversal. The driver applies `swapxy` after inversion. To isolate display problems, append `,disable_touch` and reboot.
+
+The cable provides no separate interrupt for touch. A kernel thread waits for each DMA ready interrupt, reads the FT5x06 status and first two records at `0x38` in one I²C transaction and sleeps during transfers. The [decoder](../drivers/display/dsi_touch.hpp) ignores stale contacts at startup, follows the initial tracking ID and releases the button after three consecutive missed or invalid reports. A failed touch probe leaves video running.
+
 ### How it works
 
 When HDMI provides an EDID at startup, Pectin retains the existing HDMI desktop. Otherwise a matching [firmware tree](../platform/bcm2712/dsi_tree.hpp) reserves CAM/DISP0 and permits an I²C6 probe at `0x45`. Only the documented controller revisions `0xde` and `0xc3` allow panel writes. The camera probe skips a reserved port even if the panel fails. Keep HDMI disconnected while using DSI. This driver handles one fixed panel and does not switch outputs or extend the desktop after startup.
@@ -25,11 +33,14 @@ RP1 reads the existing pair of 32-bit scanout buffers directly over PCIe. Its DM
 
 ### Hardware references
 
-The implementation uses the [pinned firmware overlay](runtime.md#device-trees) and the following Raspberry Pi interface references.
+The implementation uses the [pinned firmware overlay](runtime.md#device-trees) and the following interface references.
 
 - [Pi 5 wiring](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts), [RP1 regions](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm64/boot/dts/broadcom/rp1.dtsi) and [clock selectors](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/clk/clk-rp1.c)
 - [DSI host and D-PHY](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/rp1/rp1-dsi/rp1_dsi_dsi.c), [DMA register fields](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/rp1/rp1-dsi/rp1_dsi_dma.c) and [panel timing](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/panel/panel-simple.c)
 - [Controller revisions](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c), [power and reset](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/regulator/rpi-panel-attiny-regulator.c) and [TC358762 bridge](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/bridge/tc358762.c)
+- [Touch wiring and orientation](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm/boot/dts/overlays/edt-ft5406.dtsi), [FT5x06 reports](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/input/touchscreen/edt-ft5x06.c) and [Apple absolute pointer events](https://github.com/apple-oss-distributions/IOHIDFamily/blob/777ccd9698845aadf711e32d843c8c9b777431d9/IOHIDFamily/IOHIDEvent.h)
+
+Run `sh tests/drivers/run_dsi_tests.sh` on the build Mac with the Pi 5 firmware inputs and the device tree compiler tools installed. The host tests check firmware selection, command packets, timeouts, DMA layout and touch reports. They cannot verify the physical link or WindowServer.
 
 ## Underscan
 

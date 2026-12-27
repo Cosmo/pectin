@@ -1,9 +1,12 @@
 #pragma once
 #include "dsi_link.hpp"
 
+namespace pectin { struct IOService; }
+
 namespace pectin::dsi {
 
 bool start(uint64_t physical, void (*vblank)(uint64_t)) noexcept;
+void start_touch(IOService *provider) noexcept;
 bool idle() noexcept;
 bool blank(bool off) noexcept;
 bool read_touch(uint8_t *report, unsigned size) noexcept;

@@ -3,8 +3,10 @@ from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from kernel.interfaces import bindings as abi
+from kernel.interfaces import gen_pwrbtn_kpi as hid
 
 
 BASE = abi.VIRT_BASE + 0x8000
@@ -63,6 +65,23 @@ class BindingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "26B131"):
                 abi.emit(out, source)
             self.assertFalse(out.exists())
+
+    def test_absolute_pointer_binding(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            addrs, slots = hid.resolve(out, out, True)
+            name, _ = hid.POINTER
+            self.assertIn(name, addrs)
+            for available in (True, False):
+                if not available:
+                    del addrs[name]
+                with patch.object(hid, "resolve", return_value=(addrs, slots)):
+                    hid.generate(out, out, out, False)
+                linker = (out / "pwrbtn_kpi_addrs.ld").read_text()
+                header = (out / "pwrbtn_kpi_slots.hpp").read_text()
+                self.assertEqual(name in linker, available)
+                self.assertIn("kpi_pwrbtn_IOHIDEvent_keyboardEvent", linker)
+                self.assertIn(f"kHasAbsolutePointerEvent = {str(available).lower()};", header)
 
     def test_compile_only_uses_release_dimensions(self):
         values = abi.constants(abi.PROFILE["tables"])

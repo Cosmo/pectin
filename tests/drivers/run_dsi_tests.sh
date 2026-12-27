@@ -9,6 +9,10 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined 
 "$work/link"
 echo "PASS DSI host, bridge packets, DMA timing and address latch"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -Idrivers/display tests/drivers/dsi_touch_test.cpp -o "$work/touch"
+"$work/touch"
+echo "PASS DSI touch coordinates, contact tracking and release"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all -Idrivers/wifi -Iplatform/bcm2712 \
     tests/drivers/dsi_tree_test.cpp -o "$work/tree"
 

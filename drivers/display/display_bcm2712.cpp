@@ -2862,6 +2862,7 @@ static IOService *publish_provider(IOService *resources, const PE_Video &vid) no
         if (!prov) return false;
         register_mobile_framebuffer(prov);
         attach_boot_framebuffer(prov);
+        if (g_primary.mfb_instance) dsi::start_touch(prov);
         return g_primary.mfb_instance || g_boot_fb;
     }
     if (g_hvs.valid() || g_hvs.map(kHvs6PhysBase, kHvs6MmioSize)) setup_hvs_eof_irq();

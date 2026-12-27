@@ -18,6 +18,8 @@ System Information shows the Raspberry Pi product name, board-derived serial num
 
 ## Displays and desktop
 
+The experimental [CAM/DISP0 display and single-finger touch driver](displays.md#camdisp0) still needs a hardware test with the Elecrow DSI05379I. The HDMI and headless results below predate this driver.
+
 On the Pi 5, System Settings extended the desktop across both HDMI outputs. Both monitors ran simultaneously at the following settings.
 
 | HDMI signal | Refresh rate | Desktop |
