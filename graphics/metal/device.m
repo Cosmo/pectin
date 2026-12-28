@@ -1578,6 +1578,12 @@ static BOOL rv_tex_s8_uif(PectinV3DTexture *t) {
     PectinV3DTexture *root = rv_tex_root(t);
     return root && root->_pixelFormat == 253 && !root->_parentBuf && !root->_iosurface;
 }
+/* A Depth32Float_Stencil8 texture the driver allocated holds a D32F raster plane (pitch / 2)
+ * followed by a UIF S8 plane in each image (mfrp_zs_pitch). */
+static BOOL rv_tex_zs_native(PectinV3DTexture *t) {
+    PectinV3DTexture *root = rv_tex_root(t);
+    return root && root->_pixelFormat == 260 && !root->_parentBuf && !root->_iosurface;
+}
 /* What a shader reads of a depth and stencil texture: the depth, or the stencil through a view as X32_Stencil8 (261) */
 static void rv_bind_zs_plane(struct mfcs_texture *mt, PectinV3DTexture *t) {
     const BOOL combined = rv_tex_root(t)->_pixelFormat == 260;
@@ -1586,15 +1592,19 @@ static void rv_bind_zs_plane(struct mfcs_texture *mt, PectinV3DTexture *t) {
     else if (rv_tex_s8_uif(t)) mfcs_bind_stencil_plane(mt, 0);
     else if (mt->pixel_format == 253) mt->pixel_format = 13;   /* stencil in rows */
 }
-/* Copy samples of such a texture to (load) or from linear rows. 'y' counts through the level's
- * images, as in rv_tex_mem. */
+/* Copy samples of a UIF Stencil8 texture (or the stencil plane of a native Depth32Float_Stencil8
+ * texture) to (load) or from linear rows. 'y' counts through the level's images, as in rv_tex_mem. */
 static void rv_tex_s8_move(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger w, NSUInteger h,
                            void *rows, NSUInteger pitch, BOOL load) {
     uint8_t *p = NULL;
     NSUInteger lp = 0, lw = 0, lh = 0;
     if (!pectin_tex_level(t, level, &p, &lp, &lw, &lh)) return;
-    if (t->_rvKind == RV_TEX_2D_MS) { lw *= 2; lh *= 2; }
-    mfrp_s8_move(p + y / lh * lh * lp, (uint32_t)lw, (uint32_t)lh, (uint32_t)x, (uint32_t)(y % lh), (uint32_t)w, (uint32_t)h,
+    const NSUInteger msf = t->_rvKind == RV_TEX_2D_MS ? 2u : 1u;
+    const NSUInteger imgH = lh * msf;
+    const NSUInteger imgBytes = imgH * lp;
+    uint8_t *img = p + (y / imgH) * imgBytes;
+    if (rv_tex_zs_native(t)) img += imgBytes / 2;
+    mfrp_s8_move(img, (uint32_t)(lw * msf), (uint32_t)imgH, (uint32_t)x, (uint32_t)(y % imgH), (uint32_t)w, (uint32_t)h,
                  rows, (uint32_t)pitch, load);
 }
 /* whether PVRTC, ETC, EAC and ASTC textures can be of this kind */
@@ -4645,6 +4655,24 @@ static void rv_tex_decode(PectinV3DTexture *t, MTLRegion region, NSUInteger leve
     }
     free(rows);
 }
+/* the D32F depth plane of 'box' in a native Depth32Float_Stencil8 texture, one 'host' plane each */
+static void rv_tex_zs_depth_transfer(PectinV3DTexture *t, NSUInteger level, PectinBox box, PectinStrides host,
+                                     void *rows, BOOL load) {
+    uint8_t *p = NULL;
+    NSUInteger lp = 0, lw = 0, lh = 0;
+    if (!pectin_tex_level(t, level, &p, &lp, &lw, &lh)) return;
+    const NSUInteger dp = lp / 2, imgBytes = lh * lp, bytes = box.width * 4u;
+    for (NSUInteger z = 0; z < box.depth; ++z) {
+        uint8_t *plane = p + (box.z + z) * imgBytes;
+        uint8_t *hplane = (uint8_t *)rows + z * host.plane;
+        for (NSUInteger y = 0; y < box.height; ++y) {
+            uint8_t *tp = plane + (box.y + y) * dp + box.x * 4u;
+            uint8_t *hp = hplane + y * host.row;
+            if (load) memcpy(hp, tp, bytes);
+            else memcpy(tp, hp, bytes);
+        }
+    }
+}
 static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger level,
                              NSUInteger slice, PectinStrides stride, const void *input, void *output) {
     const char *operation = input ? "replaceRegion" : "getBytes";
@@ -4661,10 +4689,13 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
         return;
     }
 
+    const BOOL zs = rv_tex_zs_native(t);
+    const BOOL zsDepth = zs && t->_pixelFormat == 260;
+    const BOOL zsStencil = zs && t->_pixelFormat == 261;
     PectinLevel layout = {
         .capacity = root->_allocationBytes ? root->_allocationBytes : root->_bytesLen,
         .pitch = level ? t->_rvLvlPitch[level] : t->_pitch,
-        .pixelBytes = pectin_bpp(t->_pixelFormat),
+        .pixelBytes = zsDepth ? 4 : zsStencil ? 1 : pectin_bpp(t->_pixelFormat),
         .width = (t->_width >> level) ?: 1,
         .height = (t->_height >> level) ?: 1,
         .planes = rv_tex_imgs(t, level),
@@ -4686,10 +4717,11 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
     }
     mfws_flush();
     uint8_t *pixels = (uint8_t *)root->_contents + plan.offset;
-    const BOOL uif = rv_tex_s8_uif(t);
+    const BOOL uif = rv_tex_s8_uif(t) || zsStencil;
     if (input) {
         rv_tex_sync_for_cpu(t);
         if (uif) rv_tex_s8_transfer(t, level, box, plan.host, (void *)input, NO);
+        else if (zsDepth) rv_tex_zs_depth_transfer(t, level, box, plan.host, (void *)input, NO);
         else pectin_copy_rows(plan, pixels, plan.texture, input, plan.host);
         if (!level && !box.z && box.depth == 1) t->_srcKind |= 1;
         rv_tex_mark_cpu_wrote(t);
@@ -4704,6 +4736,7 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
     if (input && t->_rvDecoded) rv_tex_decode(t, region, level, slice, stride, input);
     if (input) rv_tex_blocks_wrote(t, level, slice);
     if (output && uif) rv_tex_s8_transfer(t, level, box, plan.host, output, YES);
+    else if (output && zsDepth) rv_tex_zs_depth_transfer(t, level, box, plan.host, output, YES);
     else if (output) pectin_copy_rows(plan, output, plan.host, pixels, plan.texture);
 }
 
@@ -5583,6 +5616,11 @@ static void rv_app_sampler(struct mfcs_sampler *ms, id so);
 static void rv_app_sampler_lod(struct mfcs_sampler *ms, id so, float lo, float hi);
 static int rv_tex_region_why(PectinV3DTexture *t, NSUInteger slice, NSUInteger level, MTLOrigin o, MTLSize sz,
                              const char *side, char *why, size_t whyLen);
+enum { RV_TEX_PLANE_ALL = 0, RV_TEX_PLANE_DEPTH = 1, RV_TEX_PLANE_STENCIL = 2 };
+enum { RV_BLIT_OPT_DEPTH = 1u << 0, RV_BLIT_OPT_STENCIL = 1u << 1 };
+static PectinV3DBuffer *rv_tex_mem_plane(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y,
+                                         NSUInteger rowBytes, NSUInteger rows, int plane, BOOL writes, NSUInteger *off,
+                                         NSUInteger *pitch, int *host, char *why, size_t whyLen);
 static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
                                      NSUInteger rows, BOOL writes, NSUInteger *off, NSUInteger *pitch, int *host,
                                      char *why, size_t whyLen);
@@ -5730,21 +5768,34 @@ PECTIN_APP_FALLBACK("blit command encoder")
     } else if (src->_rvKind == RV_TEX_2D_MS) {
         /* 4x to 4x: a pixel's samples are a 2x2 block of the stored rows (_rvKind), so the
          * region's samples are the rows of the region scaled by 2 */
-        const NSUInteger bpp = pectin_bpp(dst->_pixelFormat), w2 = 2 * sz.width, h2 = 2 * sz.height;
+        const NSUInteger w2 = 2 * sz.width, h2 = 2 * sz.height;
         mfws_flush();
-        NSUInteger sOff = 0, sPitch = 0, dOff = 0, dPitch = 0;
-        int sHost = 0, dHost = 0;
-        PectinV3DBuffer *sm = rv_tex_mem(src, 0, 2 * so.x, 2 * so.y, w2 * bpp, h2, NO, &sOff, &sPitch, &sHost, why,
-                                           sizeof(why));
-        PectinV3DBuffer *dm = sm ? rv_tex_mem(dst, 0, 2 * do_.x, 2 * do_.y, w2 * bpp, h2, YES, &dOff, &dPitch, &dHost,
-                                                why, sizeof(why)) : nil;
-        if (dm) {
-            const BOOL done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w2 * bpp, h2, why, sizeof(why));
-            if (done) rv_tex_s8_store(dst, 0, 2 * do_.x, 2 * do_.y, w2 * bpp, h2, dm, dPitch);
-            rv_blit_tex_wrote(dst, dHost, done);
+        const BOOL zsBoth = rv_tex_zs_native(src) && rv_tex_zs_native(dst) &&
+                            src->_pixelFormat == 260 && dst->_pixelFormat == 260;
+        const BOOL zsView = rv_tex_zs_native(src) && rv_tex_zs_native(dst) &&
+                            src->_pixelFormat == 261 && dst->_pixelFormat == 261;
+        const int planes[2] = { zsBoth ? RV_TEX_PLANE_DEPTH : zsView ? RV_TEX_PLANE_STENCIL : RV_TEX_PLANE_ALL,
+                                RV_TEX_PLANE_STENCIL };
+        const NSUInteger bpps[2] = { zsBoth ? 4u : zsView ? 1u : pectin_bpp(dst->_pixelFormat), 1u };
+        const int count = zsBoth ? 2 : 1;
+        BOOL done = YES;
+        for (int pi = 0; pi < count && done; ++pi) {
+            NSUInteger sOff = 0, sPitch = 0, dOff = 0, dPitch = 0;
+            int sHost = 0, dHost = 0;
+            PectinV3DBuffer *sm = rv_tex_mem_plane(src, 0, 2 * so.x, 2 * so.y, w2 * bpps[pi], h2, planes[pi], NO,
+                                                   &sOff, &sPitch, &sHost, why, sizeof(why));
+            PectinV3DBuffer *dm = sm ? rv_tex_mem_plane(dst, 0, 2 * do_.x, 2 * do_.y, w2 * bpps[pi], h2, planes[pi], YES,
+                                                        &dOff, &dPitch, &dHost, why, sizeof(why)) : nil;
+            done = NO;
+            if (dm) {
+                done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w2 * bpps[pi], h2, why, sizeof(why));
+                if (done && (planes[pi] == RV_TEX_PLANE_STENCIL || rv_tex_s8_uif(dst)))
+                    rv_tex_s8_store(dst, 0, 2 * do_.x, 2 * do_.y, w2 * bpps[pi], h2, dm, dPitch);
+                rv_blit_tex_wrote(dst, dHost, done);
+            }
+            [sm release];
+            [dm release];
         }
-        [sm release];
-        [dm release];
     } else if (sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) && gIsWindowServer &&
                rv_gpu_blit_tex(src, so.x, so.y, sz.width, sz.height, dst, do_.x, do_.y)) {
         dst->_srcKind |= 4;
@@ -5769,6 +5820,7 @@ PECTIN_APP_FALLBACK("blit command encoder")
         const uint64_t dVa = (uint64_t)dst->_gpuVa + rv_tex_gpu_offset(dst);
         if (sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) && src->_boHandle && dst->_boHandle &&
             src->_gpuVa && dst->_gpuVa && so.x == 0 && so.y == 0 && do_.x == 0 && do_.y == 0 && bpp == 4 &&
+            !rv_tex_zs_native(src) && !rv_tex_zs_native(dst) &&
             !((sVa | dVa) & 63u) && sVa <= UINT32_MAX && dVa <= UINT32_MAX) {
             PectinTfuJob tfu;
             memset(&tfu, 0, sizeof(tfu));
@@ -5785,29 +5837,43 @@ PECTIN_APP_FALLBACK("blit command encoder")
         }
         /* image by image (array slice / cube face, or depth planes of 3D textures): the rows of
          * image k of a level are rows k * height.. of that level */
+        const BOOL zsBoth = rv_tex_zs_native(src) && rv_tex_zs_native(dst) &&
+                            src->_pixelFormat == 260 && dst->_pixelFormat == 260;
+        const BOOL zsView = rv_tex_zs_native(src) && rv_tex_zs_native(dst) &&
+                            src->_pixelFormat == 261 && dst->_pixelFormat == 261;
+        const int planes[2] = { zsBoth ? RV_TEX_PLANE_DEPTH : zsView ? RV_TEX_PLANE_STENCIL : RV_TEX_PLANE_ALL,
+                                RV_TEX_PLANE_STENCIL };
+        const NSUInteger bpps[2] = { zsBoth ? 4u : zsView ? 1u : bpp, 1u };
+        const int planeCount = zsBoth ? 2 : 1;
         done = YES;
         for (NSUInteger k = 0; k < sz.depth && done; ++k) {
             const NSUInteger si = rv_img_of(src, ss, so, k), di = rv_img_of(dst, ds, do_, k);
-            NSUInteger sOff = 0, sPitch = 0, dOff = 0, dPitch = 0;
-            int sHost = 0, dHost = 0;
-            PectinV3DBuffer *sm = rv_tex_mem(src, sl, so.x, si * rv_lvl_h(src, sl) + so.y, w * bpp, h, NO, &sOff, &sPitch,
-                                               &sHost, why, sizeof(why));
-            PectinV3DBuffer *dm = sm ? rv_tex_mem(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, w * bpp, h, YES, &dOff,
-                                                    &dPitch, &dHost, why, sizeof(why)) : nil;
-            done = NO;
-            if (dm) {
-                done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w * bpp, h, why, sizeof(why));
-                if (done) rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, w * bpp, h, dm, dPitch);
-                rv_blit_tex_wrote(dst, dHost, done);
+            for (int pi = 0; pi < planeCount && done; ++pi) {
+                NSUInteger sOff = 0, sPitch = 0, dOff = 0, dPitch = 0;
+                int sHost = 0, dHost = 0;
+                PectinV3DBuffer *sm = rv_tex_mem_plane(src, sl, so.x, si * rv_lvl_h(src, sl) + so.y, w * bpps[pi], h,
+                                                       planes[pi], NO, &sOff, &sPitch, &sHost, why, sizeof(why));
+                PectinV3DBuffer *dm = sm ? rv_tex_mem_plane(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y,
+                                                            w * bpps[pi], h, planes[pi], YES, &dOff, &dPitch, &dHost,
+                                                            why, sizeof(why)) : nil;
+                done = NO;
+                if (dm) {
+                    done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, sm, sOff, sPitch, w * bpps[pi], h, why, sizeof(why));
+                    if (done && (planes[pi] == RV_TEX_PLANE_STENCIL || rv_tex_s8_uif(dst)))
+                        rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, w * bpps[pi], h, dm, dPitch);
+                    rv_blit_tex_wrote(dst, dHost, done);
+                }
+                [sm release];
+                [dm release];
+            }
+            if (done) {
                 rv_tex_blocks_wrote(dst, dl, di);
-                if (done && dst->_rvDecoded) {
+                if (dst->_rvDecoded) {
                     const NSUInteger right = rv_lvl_w(dst, dl) - do_.x, below = rv_lvl_h(dst, dl) - do_.y;
                     done = rv_blit_decode(_cb, dst, dl, di, do_, w * 4u < right ? w * 4u : right,
                                           h * 4u < below ? h * 4u : below, why, sizeof(why));
                 }
             }
-            [sm release];
-            [dm release];
         }
         if (done && dl == 0) {
             dst->_srcKind |= 4;
@@ -5830,14 +5896,47 @@ PECTIN_APP_FALLBACK("blit command encoder")
     }
     if (why[0]) rv_blit_fail(_cb, "copyFromTexture:...toTexture:", why);
 }
+static BOOL rv_blit_zs_plane(PectinV3DTexture *t, NSUInteger opts, int *plane, NSUInteger *bpp,
+                             char *why, size_t whyLen) {
+    if (rv_tex_zs_native(t) && t->_pixelFormat == 260) {
+        const NSUInteger zsOpts = opts & (RV_BLIT_OPT_DEPTH | RV_BLIT_OPT_STENCIL);
+        if (zsOpts == (RV_BLIT_OPT_DEPTH | RV_BLIT_OPT_STENCIL)) {
+            snprintf(why, whyLen, "buffer blit on Depth32Float_Stencil8 takes either depth or stencil option, not both");
+            return NO;
+        }
+        if (zsOpts == RV_BLIT_OPT_DEPTH) { *plane = RV_TEX_PLANE_DEPTH; *bpp = 4u; return YES; }
+        if (zsOpts == RV_BLIT_OPT_STENCIL) { *plane = RV_TEX_PLANE_STENCIL; *bpp = 1u; return YES; }
+        snprintf(why, whyLen, "buffer blit on Depth32Float_Stencil8 requires MTLBlitOptionDepthFromDepthStencil or "
+                              "MTLBlitOptionStencilFromDepthStencil");
+        return NO;
+    }
+    if (rv_tex_zs_native(t) && t->_pixelFormat == 261) {
+        *plane = RV_TEX_PLANE_STENCIL;
+        *bpp = 1u;
+        return YES;
+    }
+    *plane = rv_tex_s8_uif(t) ? RV_TEX_PLANE_STENCIL : RV_TEX_PLANE_ALL;
+    *bpp = pectin_bpp(t->_pixelFormat);
+    return YES;
+}
 - (void)copyFromBuffer:(PectinV3DBuffer *)src sourceOffset:(NSUInteger)srcOff
      sourceBytesPerRow:(NSUInteger)sbpr sourceBytesPerImage:(NSUInteger)sbpi
             sourceSize:(MTLSize)sz toTexture:(PectinV3DTexture *)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
      destinationOrigin:(MTLOrigin)do_ {
+    [self copyFromBuffer:src sourceOffset:srcOff sourceBytesPerRow:sbpr sourceBytesPerImage:sbpi
+              sourceSize:sz toTexture:dst destinationSlice:ds destinationLevel:dl destinationOrigin:do_ options:0];
+}
+- (void)copyFromBuffer:(PectinV3DBuffer *)src sourceOffset:(NSUInteger)srcOff
+     sourceBytesPerRow:(NSUInteger)sbpr sourceBytesPerImage:(NSUInteger)sbpi
+            sourceSize:(MTLSize)sz toTexture:(PectinV3DTexture *)dst
+      destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+     destinationOrigin:(MTLOrigin)do_ options:(NSUInteger)opts {
     if (!_cb) return;
     char why[300];
     why[0] = 0;
+    int plane = RV_TEX_PLANE_ALL;
+    NSUInteger bpp = 0;
     if (!pectin_is_cls(src, "PectinV3DBuffer") || !pectin_is_cls(dst, "PectinV3DTexture")) {
         snprintf(why, sizeof(why), "the %s is not a V3D %s", pectin_is_cls(src, "PectinV3DBuffer") ? "destination" : "source",
                  pectin_is_cls(src, "PectinV3DBuffer") ? "texture" : "buffer");
@@ -5845,9 +5944,10 @@ PECTIN_APP_FALLBACK("blit command encoder")
         return;
     } else if (dst->_rvKind == RV_TEX_2D_MS) {
         snprintf(why, sizeof(why), "a copy from a buffer to a 4x texture (Metal has none)");
-    } else if (!rv_tex_region_why(dst, ds, dl, do_, sz, "destination", why, sizeof(why))) {
+    } else if (!rv_tex_region_why(dst, ds, dl, do_, sz, "destination", why, sizeof(why)) &&
+               rv_blit_zs_plane(dst, opts, &plane, &bpp, why, sizeof(why))) {
         const PectinBlock block = pectin_block(dst->_pixelFormat);
-        const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * pectin_bpp(dst->_pixelFormat);
+        const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * bpp;
         const NSUInteger rows = pectin_blocks(sz.height, block.height);
         const NSUInteger pitch = sbpr ? sbpr : rowBytes;
         if (pitch < rowBytes) {
@@ -5866,12 +5966,13 @@ PECTIN_APP_FALLBACK("blit command encoder")
                 const NSUInteger di = rv_img_of(dst, ds, do_, k);
                 NSUInteger dOff = 0, dPitch = 0;
                 int dHost = 0;
-                PectinV3DBuffer *dm = rv_tex_mem(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, rowBytes, rows, YES,
-                                                   &dOff, &dPitch, &dHost, why, sizeof(why));
+                PectinV3DBuffer *dm = rv_tex_mem_plane(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, rowBytes, rows,
+                                                       plane, YES, &dOff, &dPitch, &dHost, why, sizeof(why));
                 if (dm) {
                     const BOOL done = rv_blit_copy_rows(_cb, dm, dOff, dPitch, src, srcOff + k * sbpi, pitch, rowBytes,
                                                         rows, why, sizeof(why));
-                    if (done) rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, rowBytes, rows, dm, dPitch);
+                    if (done && plane == RV_TEX_PLANE_STENCIL)
+                        rv_tex_s8_store(dst, dl, do_.x, di * rv_lvl_h(dst, dl) + do_.y, rowBytes, rows, dm, dPitch);
                     rv_blit_tex_wrote(dst, dHost, done);
                     rv_tex_blocks_wrote(dst, dl, di);
                     if (done) (void)rv_blit_decode(_cb, dst, dl, di, do_, sz.width, sz.height, why, sizeof(why));
@@ -5883,22 +5984,22 @@ PECTIN_APP_FALLBACK("blit command encoder")
     }
     if (why[0]) rv_blit_fail(_cb, "copyFromBuffer:...toTexture:", why);
 }
-- (void)copyFromBuffer:(PectinV3DBuffer *)src sourceOffset:(NSUInteger)srcOff
-     sourceBytesPerRow:(NSUInteger)sbpr sourceBytesPerImage:(NSUInteger)sbpi
-            sourceSize:(MTLSize)sz toTexture:(PectinV3DTexture *)dst
-      destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)do_ options:(NSUInteger)opts {
-    (void)opts;
-    [self copyFromBuffer:src sourceOffset:srcOff sourceBytesPerRow:sbpr sourceBytesPerImage:sbpi
-              sourceSize:sz toTexture:dst destinationSlice:ds destinationLevel:dl destinationOrigin:do_];
-}
 - (void)copyFromTexture:(PectinV3DTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
                toBuffer:(PectinV3DBuffer *)dst destinationOffset:(NSUInteger)dstOff
  destinationBytesPerRow:(NSUInteger)dbpr destinationBytesPerImage:(NSUInteger)dbpi {
+    [self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:sz
+                 toBuffer:dst destinationOffset:dstOff destinationBytesPerRow:dbpr destinationBytesPerImage:dbpi options:0];
+}
+- (void)copyFromTexture:(PectinV3DTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+           sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
+               toBuffer:(PectinV3DBuffer *)dst destinationOffset:(NSUInteger)dstOff
+ destinationBytesPerRow:(NSUInteger)dbpr destinationBytesPerImage:(NSUInteger)dbpi options:(NSUInteger)opts {
     if (!_cb) return;
     char why[300];
     why[0] = 0;
+    int plane = RV_TEX_PLANE_ALL;
+    NSUInteger bpp = 0;
     if (!pectin_is_cls(src, "PectinV3DTexture") || !pectin_is_cls(dst, "PectinV3DBuffer")) {
         snprintf(why, sizeof(why), "the %s is not a V3D %s", pectin_is_cls(src, "PectinV3DTexture") ? "destination" : "source",
                  pectin_is_cls(src, "PectinV3DTexture") ? "buffer" : "texture");
@@ -5906,9 +6007,10 @@ PECTIN_APP_FALLBACK("blit command encoder")
         return;
     } else if (src->_rvKind == RV_TEX_2D_MS) {
         snprintf(why, sizeof(why), "a copy from a 4x texture to a buffer (Metal has none)");
-    } else if (!rv_tex_region_why(src, ss, sl, so, sz, "source", why, sizeof(why))) {
+    } else if (!rv_tex_region_why(src, ss, sl, so, sz, "source", why, sizeof(why)) &&
+               rv_blit_zs_plane(src, opts, &plane, &bpp, why, sizeof(why))) {
         const PectinBlock block = pectin_block(src->_pixelFormat);
-        const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * pectin_bpp(src->_pixelFormat);
+        const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * bpp;
         const NSUInteger rows = pectin_blocks(sz.height, block.height);
         const NSUInteger pitch = dbpr ? dbpr : rowBytes;
         if (pitch < rowBytes) {
@@ -5927,8 +6029,8 @@ PECTIN_APP_FALLBACK("blit command encoder")
                 const NSUInteger si = rv_img_of(src, ss, so, k);
                 NSUInteger sOff = 0, sPitch = 0;
                 int sHost = 0;
-                PectinV3DBuffer *sm = rv_tex_mem(src, sl, so.x, si * rv_lvl_h(src, sl) + so.y, rowBytes, rows, NO,
-                                                   &sOff, &sPitch, &sHost, why, sizeof(why));
+                PectinV3DBuffer *sm = rv_tex_mem_plane(src, sl, so.x, si * rv_lvl_h(src, sl) + so.y, rowBytes, rows,
+                                                       plane, NO, &sOff, &sPitch, &sHost, why, sizeof(why));
                 if (sm) {
                     (void)rv_blit_copy_rows(_cb, dst, dstOff + k * dbpi, pitch, sm, sOff, sPitch, rowBytes, rows, why,
                                             sizeof(why));
@@ -5938,14 +6040,6 @@ PECTIN_APP_FALLBACK("blit command encoder")
         }
     }
     if (why[0]) rv_blit_fail(_cb, "copyFromTexture:...toBuffer:", why);
-}
-- (void)copyFromTexture:(PectinV3DTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
-           sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
-               toBuffer:(PectinV3DBuffer *)dst destinationOffset:(NSUInteger)dstOff
- destinationBytesPerRow:(NSUInteger)dbpr destinationBytesPerImage:(NSUInteger)dbpi options:(NSUInteger)opts {
-    (void)opts;
-    [self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:sz
-                 toBuffer:dst destinationOffset:dstOff destinationBytesPerRow:dbpr destinationBytesPerImage:dbpi];
 }
 /* Copy all images of each level, including every depth plane for 3D textures.
  * Match levels by dimensions when the source and destination sizes differ. */
@@ -6768,9 +6862,9 @@ static int rv_tex_region_why(PectinV3DTexture *t, NSUInteger slice, NSUInteger l
  * memory a buffer over its rows, which the dispatch runs from a GPU mirror like any host-memory
  * binding (*host = 1: what the GPU wrote is copied back into the texture's memory). A UIF
  * Stencil8 texture gives a linear copy of the region, which rv_tex_s8_store puts back. */
-static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
-                                     NSUInteger rows, BOOL writes, NSUInteger *off, NSUInteger *pitch, int *host,
-                                     char *why, size_t whyLen) {
+static PectinV3DBuffer *rv_tex_mem_plane(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y,
+                                         NSUInteger rowBytes, NSUInteger rows, int plane, BOOL writes, NSUInteger *off,
+                                         NSUInteger *pitch, int *host, char *why, size_t whyLen) {
     uint8_t *p = NULL;
     NSUInteger lp = 0, lw = 0, lh = 0;
     *host = 0;
@@ -6779,11 +6873,9 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
                  (unsigned long)t->_height, (unsigned long)level);
         return nil;
     }
-    const PectinBlock block = pectin_block(t->_pixelFormat);
-    const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) +
-                          (y / lh * pectin_blocks(lh, block.height) + y % lh / block.height) * lp + (x / block.width) * pectin_bpp(t->_pixelFormat);
-    const NSUInteger extent = (rows - 1) * lp + rowBytes;
-    if (rv_tex_s8_uif(t)) {
+    const BOOL s8 = plane == RV_TEX_PLANE_STENCIL ||
+                    (plane == RV_TEX_PLANE_ALL && (rv_tex_s8_uif(t) || (rv_tex_zs_native(t) && t->_pixelFormat == 261)));
+    if (s8) {
         *host = 1;
         *off = 0;
         *pitch = (rowBytes + 63) & ~63UL;
@@ -6799,6 +6891,20 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
             [b didModifyRange:(NSRange){ 0, b->_length }];
         }
         return b;
+    }
+    NSUInteger at = 0, extent = 0;
+    if (plane == RV_TEX_PLANE_DEPTH && rv_tex_zs_native(t)) {
+        const NSUInteger msf = t->_rvKind == RV_TEX_2D_MS ? 2u : 1u;
+        const NSUInteger imgH = lh * msf;
+        const NSUInteger dp = lp / 2;
+        at = (NSUInteger)(p - (uint8_t *)t->_contents) + (y / imgH) * (imgH * lp) + (y % imgH) * dp + x * 4u;
+        extent = (rows - 1) * dp + rowBytes;
+        lp = dp;
+    } else {
+        const PectinBlock block = pectin_block(t->_pixelFormat);
+        at = (NSUInteger)(p - (uint8_t *)t->_contents) +
+             (y / lh * pectin_blocks(lh, block.height) + y % lh / block.height) * lp + (x / block.width) * pectin_bpp(t->_pixelFormat);
+        extent = (rows - 1) * lp + rowBytes;
     }
     *pitch = lp;
     if (t->_parentBuf) {
@@ -6826,10 +6932,15 @@ static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInt
     return [[PectinV3DBuffer alloc] initNoCopyWithDevice:t->_device bytes:(uint8_t *)t->_contents + at
                                                     length:extent deallocator:nil];
 }
+static PectinV3DBuffer *rv_tex_mem(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
+                                     NSUInteger rows, BOOL writes, NSUInteger *off, NSUInteger *pitch, int *host,
+                                     char *why, size_t whyLen) {
+    return rv_tex_mem_plane(t, level, x, y, rowBytes, rows, RV_TEX_PLANE_ALL, writes, off, pitch, host, why, whyLen);
+}
 /* pectin_copy_bytes wrote the linear copy 'b' of a UIF Stencil8 region (rv_tex_mem): put it back */
 static void rv_tex_s8_store(PectinV3DTexture *t, NSUInteger level, NSUInteger x, NSUInteger y, NSUInteger rowBytes,
                             NSUInteger rows, PectinV3DBuffer *b, NSUInteger pitch) {
-    if (!rv_tex_s8_uif(t)) return;
+    if (!rv_tex_s8_uif(t) && !rv_tex_zs_native(t)) return;
     void *linear = rv_buf_cpu(b);
     if (!linear) return;
     mfws_flush();
