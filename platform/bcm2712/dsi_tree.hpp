@@ -7,7 +7,7 @@ namespace pectin::dsi {
 // unsupported display owns the connector when firmware enables DSI.
 struct Config {
     bool reserved, panel, touch, invert_x, invert_y, swap_xy;
-    uint32_t bus_clock;
+    uint32_t bus_clock, vdm_qos;
 };
 
 inline Config discover(firmware::Tree tree, const header::Config &ports) noexcept {
@@ -56,6 +56,21 @@ inline Config discover(firmware::Tree tree, const header::Config &ports) noexcep
 
     c.panel = true;
     c.bus_clock = ports.busClock;
+    // PCIe2 is the RP1 root complex. Do not replace a FIFO policy or
+    // guess a priority for a missing or malformed firmware table.
+    constexpr auto root = "/axi/pcie@1000120000";
+    const auto qos = tree.get(root, "brcm,vdm-qos-map");
+    if (qos.size == 8 && !tree.get(root, "brcm,fifo-qos-map").bytes) {
+        uint32_t map = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            if (qos.bytes[i] > 15) {
+                map = 0;
+                break;
+            }
+            map |= uint32_t(qos.bytes[i]) << (4 * i);
+        }
+        c.vdm_qos = map;
+    }
     c.touch = tree.enabled(touch) && text(tree.get(touch, "compatible"), "edt,edt-ft5506") &&
               cells(tree.get(touch, "reg"), {0x38u}) && cells(tree.get(touch, "vcc-supply"), {power}) &&
               cells(tree.get(touch, "touchscreen-size-x"), {800u}) &&

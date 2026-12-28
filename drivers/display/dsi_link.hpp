@@ -34,7 +34,8 @@ constexpr uint32_t counts(uint32_t columns, uint32_t rows) {
     return ((columns - 1) << 16) | (rows - 1);
 }
 
-inline constexpr uint32_t dma_ready = 1u;
+inline constexpr uint32_t dma_ready = 1u, dma_underflow = 1u << 1, dma_error = 1u << 5;
+inline constexpr uint32_t dma_faults = dma_underflow | dma_error;
 template<class IO> void configure_dma(IO &io) {
     constexpr unsigned msbs = 23 | (15 << 5) | (7 << 10);
     constexpr unsigned mask = 0x3fc | (0x3fc << 10) | (0x3fc << 20);
@@ -48,7 +49,7 @@ template<class IO> void configure_dma(IO &io) {
     io.wr32(0x34, 3 << 16); // four bytes per pixel
     io.wr32(0x0c, 0x782b0); // FIFO low/high thresholds and bus priorities
     io.wr32(0x08, 0x7f);
-    io.wr32(0x04, dma_ready);
+    io.wr32(0x04, dma_ready | dma_faults);
     io.wr32(0x00, (63u << 17) | (448u << 3) | 3u); // porches, sync, watermark, repeat and arm
 }
 

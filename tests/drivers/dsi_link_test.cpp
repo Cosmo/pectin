@@ -97,7 +97,7 @@ int main() {
     assert(dma.rd32(0x18) == (799u << 16 | 479u));
     assert(dma.rd32(0x20) == (46u << 16 | 23u));
     assert(dma.rd32(0x24) == (130u << 16 | 6u));
-    assert(dma.rd32(0x34) == 0x30000 && dma.rd32(4) == dma_ready);
+    assert(dma.rd32(0x34) == 0x30000 && dma.rd32(4) == 0x23);
     assert(!dma.rd32(0x10) && !dma.rd32(0x40));
     queue(dma, 0x1234560000ull);
     assert(dma.rd32(0x14) == 3200 && dma.rd32(0x40) == 0x12);

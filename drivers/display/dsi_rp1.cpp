@@ -4,6 +4,8 @@
 #include "dsi_tree.hpp"
 #include "io_sync.hpp"
 #include "rp1.hpp"
+#include "rp1_endpoint.hpp"
+#include "rp1_qos.hpp"
 #include "transaction.hpp"
 
 namespace pectin::dsi {
@@ -21,7 +23,7 @@ struct State {
     IOLock *bus_lock;
     IOSimpleLock *irq_lock;
     void (*vblank)(uint64_t);
-    uint32_t frames;
+    uint32_t frames, faults, reported;
     bool waiting, submitted;
 };
 State s{};
@@ -35,6 +37,11 @@ uint64_t deadline(uint64_t us) {
 void on_frame(OSObject *, void *, IOService *, int) {
     kpi_IOSimpleLockLock(s.irq_lock);
     const auto flags = s.dma.rd32(8);
+    if (flags != UINT32_MAX && (flags & dma_faults)) {
+        // Mask each fault after the first report. DMA ready stays enabled.
+        const auto seen = __atomic_or_fetch(&s.faults, flags & dma_faults, __ATOMIC_RELEASE);
+        s.dma.wr32(4, dma_ready | (dma_faults & ~seen));
+    }
     s.dma.wr32(8, flags);
     rp1::msi::acknowledge(mipi);
     if (flags != 0xffffffffu && (flags & dma_ready)) {
@@ -124,6 +131,14 @@ void set_clock(unsigned offset, unsigned parent, unsigned divider) {
     udelay(10);
 }
 
+bool configure_priorities(uint32_t priorities) {
+    auto *lock = rp1::configuration_lock();
+    if (!lock) return false;
+    platform::ScopedIoLock held(lock);
+    MmioRegion host;
+    return host.map(platform::kPcie2RcBase, 0x10000) && rp1::enable_priorities(host, priorities);
+}
+
 bool connect(uint64_t base) {
     if (!base || !rp1::msi::prepare(base) ||
         !s.bus.map(base + 0x88000, 0x1000) || !s.gpio.map(base + 0xd8000, 0x1000) ||
@@ -170,11 +185,16 @@ void wait_frame(uint32_t previous, uint64_t timeout_us) noexcept {
     kpi_IOSimpleLockUnlock(s.irq_lock);
     kpi_ml_set_interrupts_enabled(irq);
     if (sleep) (void)kpi_thread_block(nullptr);
+    // Log from thread context, never in the shared MIPI interrupt.
+    const auto flags = __atomic_load_n(&s.faults, __ATOMIC_ACQUIRE);
+    if (flags && (flags & ~__atomic_fetch_or(&s.reported, flags, __ATOMIC_RELAXED)))
+        klog("[pectin:dsi] DMA fault flags=%#x frame=%u panics=%#x\n", flags, frame(), s.dma.rd32(0x38));
 }
 
 uint32_t flip(uint64_t physical) noexcept {
     const bool irq = kpi_ml_set_interrupts_enabled(false);
     kpi_IOSimpleLockLock(s.irq_lock);
+    platform::dsb_sy();
     queue(s.dma, platform::phys_to_rp1_dma(physical));
     // A ready flag that predates the write cannot retire this buffer.
     const auto target = frame() + 1u + (s.dma.rd32(8) & dma_ready);
@@ -217,6 +237,9 @@ bool start(uint64_t physical, void (*vblank)(uint64_t)) noexcept {
         ok = configure_bridge(s.host, udelay, kpi_IOSleep);
     }
     if (ok) {
+        const auto priorities = bootdev::display_port().vdm_qos;
+        if (priorities && !configure_priorities(priorities))
+            klog("[pectin:dsi] cannot confirm RP1 PCIe priority map\n");
         stage = "first DMA interrupt";
         s.host.wr32(0x34, 0);
         configure_dma(s.dma);

@@ -2,7 +2,7 @@
 
 ## CAM/DISP0
 
-**Experimental on Raspberry Pi 5.** The target is the Elecrow DSI05379I. The [Elecrow manual, version 1.4](https://www.elecrow.com/download/product/DSI05379I/5inch-dsi-display_user_manual-v1.4.pdf) specifies a 15-pin connector, RGB888, 800 × 480 and a nominal 60 Hz. It gives no bridge identifier, DSI timing or touch register map. Compatibility with the original Raspberry Pi Touch Display protocol still needs a test on this panel. A successful build or even a running DMA engine cannot establish that the LCD shows a picture.
+**Experimental on Raspberry Pi 5.** The target is the Elecrow DSI05379I. The [Elecrow manual, version 1.4](https://www.elecrow.com/download/product/DSI05379I/5inch-dsi-display_user_manual-v1.4.pdf) specifies a 15-pin connector, RGB888, 800 × 480 and a nominal 60 Hz. It gives no bridge identifier, DSI timing or touch register map. On one Pi 5 and Elecrow DSI05379I, build 26B131 reached Setup Assistant and accepted single taps. The first test showed flashes during the greeting, a clipped language sheet and a dark panel during boot. The changes below still need a repeat of that test.
 
 1. With the Pi powered off, connect the **display** cable (22-pin Mini to 15-pin Standard) to **CAM/DISP0**. Leave both HDMI ports unplugged for this test. Leave the backlight jumper and header GPIOs alone.
 2. Use a [matching runtime and Metal bundle](runtime.md). Check that `BOOT/overlays/vc4-kms-dsi-7inch.dtbo` is present. Under `[board-type=0x17]` in `BOOT/config.txt`, select the port and panel protocol as follows.
@@ -24,6 +24,8 @@
 | `cannot read panel controller ID` or `unknown panel controller revision` | Check cable type and orientation with power off. Record the board revision and any reported ID. The driver has not sent a power sequence. |
 | `panel power`, `PHY lock`, `bridge setup`, `first DMA interrupt` or `backlight` failed | Keep the full line including the three register values. The stage identifies the last operation attempted. |
 | `DSI0 framebuffer 800x480` with no picture | Record whether the backlight works and whether the same cable and panel give a picture on Raspberry Pi OS. A framebuffer only confirms the host path. |
+| `DMA fault` | Save the first line and frame number. Flag `0x2` indicates FIFO underflow, `0x20` a DMA error. Note whether flashes happen during animation or on a still page. |
+| `cannot confirm RP1 PCIe priority map` | Check the board firmware and the PCIe2 entry in the firmware tree. |
 | `no touch response` | Check the touch node and I²C address on Raspberry Pi OS. Video can still work independently. |
 
 ### Touch
@@ -46,11 +48,16 @@ The [link](../drivers/display/dsi_link.hpp) uses the overlay's single-lane bridg
 
 RP1 reads the existing pair of 32-bit scanout buffers directly over PCIe. Its DMA ready interrupt advances the frame count and wakes waiting clients. A pending interrupt at submission cannot retire the old buffer. RP1 exposes one plane, so QuartzCore composites the pointer into the desktop. There is no HVS scaling, HDMI audio, HDR or invented EDID. Display sleep controls the panel backlight over I²C. The driver does not change the external PWM wiring.
 
+The RP1 display DMA asks for more memory bandwidth as its FIFO drains. On a matching panel Pectin programs the PCIe2 priority table from the firmware's `brcm,vdm-qos-map`. This policy is shared with other RP1 traffic such as USB. The external NVMe link on PCIe1 is separate. Without a valid table the driver leaves the controller policy alone. A missed flip deadline leaves both buffers owned by the display. Metal skips that presentation and retries on the next frame.
+
+For a retest, look for the centered logo, watch two greeting animations and leave the language sheet still for ten seconds. Tap the arrow at its lower right. Check the pointer near all edges in both display modes, then test sleep and wake. Save UART output if the display flashes or stops updating.
+
 ### Hardware references
 
 The implementation uses the [pinned firmware overlay](runtime.md#device-trees) and the following interface references.
 
 - [Pi 5 wiring](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts), [RP1 regions](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm64/boot/dts/broadcom/rp1.dtsi) and [clock selectors](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/clk/clk-rp1.c)
+- [BCM2712 PCIe priority registers and AXI timing controls](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/pci/controller/pcie-brcmstb.c)
 - [DSI host and D-PHY](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/rp1/rp1-dsi/rp1_dsi_dsi.c), [DMA register fields](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/rp1/rp1-dsi/rp1_dsi_dma.c) and [panel timing](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/panel/panel-simple.c)
 - [Controller revisions](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/panel/panel-raspberrypi-touchscreen.c), [power and reset](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/regulator/rpi-panel-attiny-regulator.c) and [TC358762 bridge](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/gpu/drm/bridge/tc358762.c)
 - [Touch wiring and orientation](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/arch/arm/boot/dts/overlays/edt-ft5406.dtsi), [FT5x06 reports](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/input/touchscreen/edt-ft5x06.c) and [Apple absolute pointer events](https://github.com/apple-oss-distributions/IOHIDFamily/blob/777ccd9698845aadf711e32d843c8c9b777431d9/IOHIDFamily/IOHIDEvent.h)

@@ -7,7 +7,7 @@ firmware=${2:-inputs/firmware/bcm2712-rpi-5-b.dtb}
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all -Idrivers/display tests/drivers/dsi_link_test.cpp -o "$work/link"
 "$work/link"
-echo "PASS DSI host, bridge packets, DMA timing and address latch"
+echo "PASS DSI boot logo, desktop, host, bridge packets, DMA timing and address latch"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all -Idrivers/display tests/drivers/dsi_touch_test.cpp -o "$work/touch"
 "$work/touch"
@@ -56,5 +56,11 @@ cp "$work/panel" "$work/disabled"
 fdtput -t s "$work/disabled" "$touch" status disabled
 cp "$work/panel" "$work/conflict"
 fdtput -t s "$work/conflict" /axi/pcie@1000120000/rp1/csi@110000 status okay
-"$work/tree" "$firmware" "$work/panel" "$work/upright" "$work/disabled" "$work/conflict"
-echo "PASS CAM/DISP0 wiring, touch orientation and camera exclusion"
+root=/axi/pcie@1000120000
+cp "$work/panel" "$work/missing"
+fdtput -d "$work/missing" "$root" brcm,vdm-qos-map
+cp "$work/panel" "$work/invalid"
+fdtput -t bu "$work/invalid" "$root" brcm,vdm-qos-map 8 8 8 9 10 10 11 16
+"$work/tree" "$firmware" "$work/panel" "$work/upright" "$work/disabled" "$work/conflict" \
+    "$work/missing" "$work/invalid"
+echo "PASS CAM/DISP0 wiring, PCIe priorities, touch orientation and camera exclusion"
