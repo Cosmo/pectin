@@ -70,6 +70,20 @@ static void change_mode(PectinDisplay *screen) {
 }
 
 int main(void) {
+    // A popup can draw a full-size BGRA intermediate after an RGBA16F desktop.
+    // Only the named framebuffer should win, even at a new logical size.
+    assert(pectin_surface_name("CA Framebuffer") == PectinFramebuffer);
+    assert(pectin_surface_name("CA Transient Framebuffer") == PectinFramebuffer);
+    assert(pectin_surface_name("CA Flipbook Frame") == PectinIntermediate);
+    assert(pectin_surface_name("CA Snapshot") == PectinIntermediate);
+    assert(pectin_surface_name("SL.21:CaptureSurface") == PectinIntermediate);
+    assert(pectin_surface_name("SL.:CaptureSurface") == PectinOtherSurface);
+    assert(pectin_surface_rank(PectinFramebuffer, false) > 4);
+    assert(pectin_surface_rank(PectinIntermediate, false) == 0);
+    assert(pectin_surface_rank(PectinUnnamed, true) == 0);
+    assert(pectin_surface_rank(PectinUnnamed, false) < 0);
+    assert(pectin_surface_rank(PectinOtherSurface, true) < 0);
+
     (void)release;
     PectinDisplay screen = {0};
     words = 5;

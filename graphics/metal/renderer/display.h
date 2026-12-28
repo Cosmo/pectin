@@ -1,6 +1,35 @@
 #pragma once
 #include "context.h"
 
+// QuartzCore's swap chain can have a different format and size from
+// full-screen intermediate surfaces in the very same command buffer.
+enum { PectinFramebuffer = 1, PectinIntermediate, PectinUnnamed, PectinOtherSurface };
+static inline int pectin_surface_name(const char *n) {
+    static const char *const kIntermediates[] = {
+        "CA Snapshot", "CA Flipbook Frame", "CA Flipbook Intermediate Clone Frame", "CA Assembly Buffer", "CA Clone Surface",
+        "CA Cloning Terminator Surface", "CA Backdrops", "CA Estimate Surface", "CA PSE Surface",
+        "CA Virtual Surface", "CA Virtual IOSurface", "CA Image Slot", "CA Layer", "CA Test Framebuffer",
+    };
+    if (strcmp(n, "CA Framebuffer") == 0 || strcmp(n, "CA Transient Framebuffer") == 0) return PectinFramebuffer;
+    for (size_t i = 0; i < sizeof(kIntermediates) / sizeof(kIntermediates[0]); ++i)
+        if (strcmp(n, kIntermediates[i]) == 0) return PectinIntermediate;
+    /* SkyLight names screen-capture targets with the SL.<decimal>:CaptureSurface format.
+     * Their BGRA8 size rank can exceed that of the actual CA framebuffer. */
+    if (n[0] == 'S' && n[1] == 'L' && n[2] == '.') {
+        const char *suffix = n + 3;
+        while (*suffix >= '0' && *suffix <= '9') ++suffix;
+        if (suffix != n + 3 && strcmp(suffix, ":CaptureSurface") == 0) return PectinIntermediate;
+    }
+    return PectinOtherSurface;
+}
+
+// Negative means the owner is unknown and the size still decides (ranks 1 to 4).
+static inline int pectin_surface_rank(int kind, bool seenFramebuffer) {
+    if (kind == PectinFramebuffer) return 5;
+    if (kind == PectinIntermediate || (kind == PectinUnnamed && seenFramebuffer)) return 0;
+    return -1;
+}
+
 typedef struct {
     uint64_t generation;
     uint32_t width, height, pitch, size;
