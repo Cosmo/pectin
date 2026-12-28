@@ -2,7 +2,7 @@
 
 ## CAM/DISP0
 
-**Experimental on Raspberry Pi 5.** The target is the Elecrow DSI05379I. The [Elecrow manual, version 1.4](https://www.elecrow.com/download/product/DSI05379I/5inch-dsi-display_user_manual-v1.4.pdf) specifies a 15-pin connector, RGB888, 800 × 480 and a nominal 60 Hz. It gives no bridge identifier, DSI timing or touch register map. On one Pi 5 and Elecrow DSI05379I, build 26B131 reached Setup Assistant and accepted single taps. The first test showed flashes during the greeting, a clipped language sheet and a dark panel during boot. The changes below still need a repeat of that test.
+**Experimental on Raspberry Pi 5.** The target is the Elecrow DSI05379I. The [Elecrow manual, version 1.4](https://www.elecrow.com/download/product/DSI05379I/5inch-dsi-display_user_manual-v1.4.pdf) specifies a 15-pin connector, RGB888, 800 × 480 and a nominal 60 Hz. It gives no bridge identifier, DSI timing or touch register map. See the [hardware results](status.md#displays-and-desktop) for Setup Assistant, single-finger input, desktop scaling and shutdown on 26B131.
 
 1. With the Pi powered off, connect the **display** cable (22-pin Mini to 15-pin Standard) to **CAM/DISP0**. Leave both HDMI ports unplugged for this test. Leave the backlight jumper and header GPIOs alone.
 2. Use a [matching runtime and Metal bundle](runtime.md). Check that `BOOT/overlays/vc4-kms-dsi-7inch.dtbo` is present. Under `[board-type=0x17]` in `BOOT/config.txt`, select the port and panel protocol as follows.
@@ -65,7 +65,7 @@ Check display sleep and wake first. Restart, confirm the boot logo and touch ret
 
 The RP1 display DMA asks for more memory bandwidth as its FIFO drains. On a matching panel Pectin programs the PCIe2 priority table from the firmware's `brcm,vdm-qos-map`. This policy is shared with other RP1 traffic such as USB. The external NVMe link on PCIe1 is separate. Without a valid table the driver leaves the controller policy alone. A missed flip deadline leaves both buffers owned by the display. Metal skips that presentation and retries on the next frame.
 
-For a retest, look for the centered logo, watch two greeting animations and leave the language sheet still for ten seconds. Tap the arrow at its lower right. Check the pointer near all edges in both display modes, then test sleep and wake. Save UART output if the display flashes or stops updating.
+For a retest, look for the centered logo, watch two greeting animations and leave the language sheet still for ten seconds. Tap the arrow at its lower right. Check the pointer near all edges at each desktop size, then test sleep and wake. Save UART output if the display flashes or stops updating.
 
 ### Hardware references
 

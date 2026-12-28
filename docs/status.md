@@ -18,7 +18,9 @@ System Information shows the Raspberry Pi product name, board-derived serial num
 
 ## Displays and desktop
 
-The experimental [CAM/DISP0 display and single-finger touch driver](displays.md#camdisp0) reached Setup Assistant on an Elecrow DSI05379I and accepted taps. On 26B131 the 1280 × 768 desktop exposed the language sheet’s navigation arrow and reached Safari. The tester still reported small text and occasional flashes when opening dialogs. The other desktop sizes, boot graphics and frame stability need a repeat test. The HDMI and headless results below predate this driver.
+On 28 December 2026, a Pi 5 running 26B131 drove an [Elecrow DSI05379I on CAM/DISP0](displays.md#camdisp0) at 800 × 480. The 1280 × 768 desktop kept the language sheet’s navigation arrow visible in Setup Assistant. Single taps worked. The 1200 × 720 desktop survived a restart with the touch service and V3D accelerator active. After the display joined the IOKit power plane, Shut Down no longer left white stripes on the panel.
+
+The tester reported a faint ripple on dark parts of the desktop. It did not recur on solid black or either of two solid grays shown for ten seconds each. Display sleep and wake, the boot logo, the remaining desktop sizes and other panels still need hardware checks. The HDMI and headless results below predate this driver.
 
 On the Pi 5, System Settings extended the desktop across both HDMI outputs. Both monitors ran simultaneously at the following settings.
 

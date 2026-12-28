@@ -51,6 +51,7 @@ The results on this page apply to the Pi 5 unless a row names another board.
 | Display settings | Works | Resolution, refresh rate and scaling in System Settings, including ultrawide at 120 Hz. |
 | Hot-plugging | Works | Without a display, macOS uses a virtual 1080p desktop. |
 | HDMI audio | Partial | With volume keys and mute. 5.1 and 7.1 are untested. |
+| [DSI touchscreen](docs/displays.md#camdisp0) | Experimental | One Elecrow DSI05379I on CAM/DISP0. 800 × 480 with desktop scaling and single-finger input. Disconnect HDMI before startup. |
 
 ## Graphics
 
