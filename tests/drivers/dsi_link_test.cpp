@@ -62,7 +62,9 @@ int main() {
     static_assert(pitch == 3200 && bytes == 1536000);
     static_assert(refresh_mhz == 60029);
     static_assert(desktop(1280, 768) && !desktop(1280, 720) && !desktop(800, 480));
-    static_assert(desktop_w * 5 == x.active * 8 && desktop_h * 5 == y.active * 8);
+    static_assert(boot.width == 1280 && boot.height == 768);
+    static_assert(desktop(1000, 600) && desktop(1120, 672) && desktop(1200, 720));
+    static_assert(!desktop(1000, 601) && !desktop(1024, 600) && !desktop(0, 0));
     static_assert(!reached(0xffffffffu, 0) && reached(0, 0xffffffffu) && reached(3, 3));
     Registers host;
     unsigned elapsed = 0;

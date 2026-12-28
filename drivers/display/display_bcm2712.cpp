@@ -924,15 +924,17 @@ void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_
             }
         }
     }
-    // Index zero is the boot desktop. The scaled mode has no hardware DTD.
-    // Keep the panel's physical timing available at 1:1 in Displays.
-    if (d.dsi_panel) add_display_mode(d, dsi::desktop_w, dsi::desktop_h, pref_hz, true);
+    // Preserve the boot and native timing IDs. Extra desktops have no hardware DTD.
+    if (d.dsi_panel) add_display_mode(d, dsi::boot.width, dsi::boot.height, pref_hz, true);
     add_display_mode(d, d.fb.width, d.fb.height, pref_hz, !d.dsi_panel, pref_dtd);
+    if (d.dsi_panel) {
+        for (auto size : dsi::scaled) add_display_mode(d, size.width, size.height, pref_hz, false);
+    }
     if (d.fixed_timing) {
         d.active_timing_id = d.timing_id_base;
         d.active_color_id = kColorIdBase;
-        d.logical_w = d.dsi_panel ? dsi::desktop_w : d.fb.width;
-        d.logical_h = d.dsi_panel ? dsi::desktop_h : d.fb.height;
+        d.logical_w = d.dsi_panel ? dsi::boot.width : d.fb.width;
+        d.logical_h = d.dsi_panel ? dsi::boot.height : d.fb.height;
         if (d.dsi_panel) {
             d.canvas_w = d.logical_w;
             d.canvas_h = d.logical_h;

@@ -18,7 +18,7 @@ System Information shows the Raspberry Pi product name, board-derived serial num
 
 ## Displays and desktop
 
-The experimental [CAM/DISP0 display and single-finger touch driver](displays.md#camdisp0) reached Setup Assistant on an Elecrow DSI05379I and accepted taps. Boot graphics, scaled layout and frame stability need testing after the first hardware report. The HDMI and headless results below predate this driver.
+The experimental [CAM/DISP0 display and single-finger touch driver](displays.md#camdisp0) reached Setup Assistant on an Elecrow DSI05379I and accepted taps. On 26B131 the 1280 × 768 desktop exposed the language sheet’s navigation arrow and reached Safari. The tester still reported small text and occasional flashes when opening dialogs. The other desktop sizes, boot graphics and frame stability need a repeat test. The HDMI and headless results below predate this driver.
 
 On the Pi 5, System Settings extended the desktop across both HDMI outputs. Both monitors ran simultaneously at the following settings.
 

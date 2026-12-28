@@ -16,13 +16,28 @@ struct Axis {
 };
 inline constexpr Axis x{800, 131, 2, 45}, y{480, 7, 2, 22};
 inline constexpr uint32_t pitch = x.active * 4, bytes = pitch * y.active;
-// Give Setup Assistant a desktop tall enough for its navigation controls.
-// V3D scales the complete desktop by 5/8. Neither DMA nor touch changes size.
-inline constexpr uint32_t desktop_w = 1280, desktop_h = 768;
-static_assert(desktop_w * y.active == desktop_h * x.active);
+// Keep Setup Assistant's navigation controls visible. The smaller desktops
+// trade window space for larger text, without changing DMA or touch geometry.
+struct Desktop {
+    uint32_t width, height;
+};
+inline constexpr Desktop boot{1280, 768};
+inline constexpr Desktop scaled[] = {{1000, 600}, {1120, 672}, {1200, 720}};
 constexpr bool desktop(uint32_t width, uint32_t height) {
-    return width == desktop_w && height == desktop_h;
+    if (width == boot.width && height == boot.height) return true;
+    for (auto size : scaled)
+        if (width == size.width && height == size.height) return true;
+    return false;
 }
+static_assert(boot.width * y.active == boot.height * x.active);
+static_assert([] {
+    uint32_t last = x.active;
+    for (auto size : scaled) {
+        if (size.width <= last || size.width * y.active != size.height * x.active) return false;
+        last = size.width;
+    }
+    return last < boot.width;
+}());
 
 inline constexpr uint32_t pixel_hz = 30000000;
 inline constexpr uint32_t refresh_mhz = (1000ull * pixel_hz + x.total() * y.total() / 2) /
