@@ -7497,7 +7497,7 @@ struct mfrp_pass {
    struct mfrp_ticket *ticket;
    struct mf_submit_cl submitted;
    uint64_t receipt;               /* 0 while a shared pass waits in the compositor's job */
-   const void *share;              /* the compositor's surface it can join, until the pass ends */
+   const struct mfws_surface *share; /* the compositor's surface it can join, until the pass ends */
    bool shared;                    /* it has joined */
    bool post_sync;
    struct mf_job job;
@@ -8411,11 +8411,11 @@ rp_copies_ok(struct mfrp_pass *ps)
    return ok;
 }
 
-static int (*g_call_job)(const void *surface, struct mf_job *part, uint64_t *receipt);
+static int (*g_call_job)(const struct mfws_surface *surface, struct mf_job *part, uint64_t *receipt);
 static void (*g_submit_jobs)(void);
 
 void
-mfrp_set_shared_jobs(int (*call)(const void *surface, struct mf_job *part, uint64_t *receipt), void (*submit)(void))
+mfrp_set_shared_jobs(int (*call)(const struct mfws_surface *surface, struct mf_job *part, uint64_t *receipt), void (*submit)(void))
 {
    pthread_mutex_lock(&g_lock);
    g_call_job = call;
@@ -8424,7 +8424,7 @@ mfrp_set_shared_jobs(int (*call)(const void *surface, struct mf_job *part, uint6
 }
 
 void
-mfrp_pass_share(struct mfrp_pass *ps, const void *surface)
+mfrp_pass_share(struct mfrp_pass *ps, const struct mfws_surface *surface)
 {
    ps->share = surface;
 }

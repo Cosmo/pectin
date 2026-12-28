@@ -14337,7 +14337,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
             memcpy(e->_airShare, &share, sizeof(share));
             static int sHooks;
             if (!__atomic_exchange_n(&sHooks, 1, __ATOMIC_ACQ_REL))
-                mfrp_set_shared_jobs((int (*)(const void *, struct mf_job *, uint64_t *))mfws_call, mfws_submit);
+                mfrp_set_shared_jobs(mfws_call, mfws_submit);
             mfrp_pass_share((struct mfrp_pass *)e->_airPass, e->_airShare);
         }
         if (gIsWindowServer && dst->_iosurface && !dst->_viewOf) {

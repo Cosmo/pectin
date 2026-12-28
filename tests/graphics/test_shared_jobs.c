@@ -228,7 +228,7 @@ main(void)
       .attr[0] = { .format = 31 }, .attr[1] = { .format = 13, .offset = 16 } };
    pipeline = mfrp_pipeline_create(&d, err, sizeof(err));
    CHECK(pipeline);
-   mfrp_set_shared_jobs((int (*)(const void *, struct mf_job *, uint64_t *))mfws_call, mfws_submit);
+   mfrp_set_shared_jobs(mfws_call, mfws_submit);
    A = target("A");
    B = target("B");
    scan = target("scanout");
