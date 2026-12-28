@@ -7,7 +7,7 @@ firmware=${2:-inputs/firmware/bcm2712-rpi-5-b.dtb}
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all -Idrivers/display tests/drivers/dsi_link_test.cpp -o "$work/link"
 "$work/link"
-echo "PASS DSI boot logo, desktop, host, bridge packets, DMA timing and address latch"
+echo "PASS DSI boot logo, desktop, host, bridge packets, DMA timing, address latch and panel shutdown"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
     -fno-sanitize-recover=all -Idrivers/display tests/drivers/dsi_touch_test.cpp -o "$work/touch"
 "$work/touch"

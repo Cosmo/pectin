@@ -29,6 +29,7 @@
 #include "display_hotplug.hpp"
 #include "vc_mailbox.hpp"
 #include "platform.hpp"
+#include "power_plane.hpp"
 #include "vma2_kpi.hpp"
 #include "v3d71_hw.hpp"
 
@@ -2804,6 +2805,12 @@ static IOService *publish_provider(IOService *resources, const PE_Video &vid) no
     set_vslot(g_prov_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_prov_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_prov_vptr, kpi::kSlotGetMetaClass, prov_getMetaClass);
+    if (g_primary.dsi_panel) {
+        set_vslot(g_prov_vptr, kpi::kSlotSystemWillShutdown, +[](IOService *self, uint32_t specifier) noexcept {
+            if (power::stopping(specifier)) dsi::shutdown();
+            kpi_IOService_systemWillShutdown(self, specifier);
+        });
+    }
 
     auto *prov = static_cast<IOService *>(g_prov_instance);
     kpi_IOService_ctor(prov, g_prov_meta.as_meta());
@@ -2821,6 +2828,8 @@ static IOService *publish_provider(IOService *resources, const PE_Video &vid) no
 
     if (!resources || !kpi_IOService_attach(prov, resources)) return nullptr;
     kpi_IOService_start(prov, resources);
+    if (g_primary.dsi_panel && !power::join(prov))
+        klog("[pectin:dsi] not in the power plane: no panel shutdown notification\n");
     kpi_IOService_registerService(prov, 0u);
     return prov;
 }
@@ -2891,7 +2900,10 @@ static IOService *publish_provider(IOService *resources, const PE_Video &vid) no
         klog("[pectin:dsi] CAM/DISP0 reserved, unsupported wiring or conflicting camera in firmware tree\n");
     if (!g_primary.has_edid && dsi_port.panel && start_panel(platform, vid)) {
         auto *prov = publish_provider(resources, vid);
-        if (!prov) return false;
+        if (!prov) {
+            dsi::shutdown();
+            return false;
+        }
         register_mobile_framebuffer(prov);
         attach_boot_framebuffer(prov);
         if (g_primary.mfb_instance) dsi::start_touch(prov);
@@ -3296,7 +3308,7 @@ void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexc
     d.scan_layout = layout;
     const uint64_t pa = scan_phys(d, idx);
     if (d.dsi_panel) {
-        d.scan_arm_frcnt = dsi::flip(pa);
+        if (!dsi::flip(pa, d.scan_arm_frcnt)) return;
     } else {
         d.hvs_primary[5] = (d.hvs_primary[5] & ~0xffu) | static_cast<uint32_t>((pa >> 32) & 0xffu);
         d.hvs_primary[6] = static_cast<uint32_t>(pa);
@@ -3409,7 +3421,8 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             if (scanout_latched_locked(d)) break;
             const auto elapsed = now_usec() - start;
             kpi_IOLockUnlock(d.fb_lock);
-            if (elapsed < timeout_us) dsi::wait_frame(previous, timeout_us - elapsed);
+            if (elapsed < timeout_us && !dsi::wait_frame(previous, timeout_us - elapsed))
+                return ScanoutResult::kUnavailable;
         } else if (g_hvs_irq_enabled) {
             const uint64_t elapsed = now_usec() - start;
             const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;

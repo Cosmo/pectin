@@ -16,7 +16,7 @@ namespace {
 constexpr unsigned mipi = 47, wire = 13;
 constexpr unsigned mipi_vector = 7, wire_vector = 11;
 constexpr unsigned controller = 0x45, touchscreen = 0x38;
-constexpr unsigned id = 0x80, power = 0x85, pwm = 0x86;
+constexpr unsigned id = 0x80;
 
 struct State {
     MmioRegion dma, host, cfg, clocks, gpio, pads, bus;
@@ -25,6 +25,7 @@ struct State {
     void (*vblank)(uint64_t);
     uint32_t frames, faults, reported;
     bool waiting, submitted;
+    bool stopping; // written under both locks, read under either
 };
 State s{};
 
@@ -37,19 +38,32 @@ uint64_t deadline(uint64_t us) {
 void on_frame(OSObject *, void *, IOService *, int) {
     kpi_IOSimpleLockLock(s.irq_lock);
     const auto flags = s.dma.rd32(8);
-    if (flags != UINT32_MAX && (flags & dma_faults)) {
+    if (!s.stopping && flags != UINT32_MAX && (flags & dma_faults)) {
         // Mask each fault after the first report. DMA ready stays enabled.
         const auto seen = __atomic_or_fetch(&s.faults, flags & dma_faults, __ATOMIC_RELEASE);
         s.dma.wr32(4, dma_ready | (dma_faults & ~seen));
     }
     s.dma.wr32(8, flags);
     rp1::msi::acknowledge(mipi);
-    if (flags != 0xffffffffu && (flags & dma_ready)) {
+    if (s.stopping) {
+        if (flags & dma_empty) kpi_thread_wakeup_prim(&s.submitted, false, kThreadAwakened);
+    } else if (flags != UINT32_MAX && (flags & dma_ready)) {
         __atomic_add_fetch(&s.frames, 1u, __ATOMIC_RELEASE);
         s.vblank(kpi_mach_absolute_time());
         kpi_thread_wakeup_prim(&s.frames, false, kThreadAwakened);
     }
     kpi_IOSimpleLockUnlock(s.irq_lock);
+}
+
+void wait_empty(uint64_t us) {
+    const auto end = deadline(us);
+    const bool irq = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(s.irq_lock);
+    const bool sleep = !dma_idle(s.dma) && kpi_assert_wait_deadline(&s.submitted, 0, end) == kThreadWaiting;
+    if (sleep) s.dma.wr32(4, dma_empty);
+    kpi_IOSimpleLockUnlock(s.irq_lock);
+    kpi_ml_set_interrupts_enabled(irq);
+    if (sleep) (void)kpi_thread_block(nullptr);
 }
 
 void on_wire(OSObject *, void *, IOService *, int) {
@@ -110,14 +124,14 @@ bool power_on() {
     if (!put(power, 0)) return false;
     kpi_IOSleep(100);
     // Panel regulator ports A/B/C: scan direction, main rail, LED enable.
-    if (!put(pwm, 0) || !put(0x83, 0) || !put(0x81, 4) ||
-        !put(0x82, 0x80) || !put(0x83, 1)) return false;
+    if (!put(pwm, 0) || !put(port_c, 0) || !put(port_a, 4) ||
+        !put(port_b, 0x80) || !put(port_c, 1)) return false;
     kpi_IOSleep(80);
     // Release LCD and bridge reset, then write zero to bridge register 0x47c.
-    if (!put(0x83, 0x0d) || !put(0x8d, 4) || !put(0x8c, 0x7c) ||
+    if (!put(port_c, 0x0d) || !put(0x8d, 4) || !put(0x8c, 0x7c) ||
         !put(0x90, 0) || !put(0x91, 0)) return false;
     kpi_IOSleep(100);
-    return !bootdev::display_port().touch || put(0x83, 0x0f);
+    return !bootdev::display_port().touch || put(port_c, 0x0f);
 }
 
 constexpr unsigned cfg_clock = 0xc4, dpi_clock = 0x4020, enable = 1u << 11;
@@ -177,11 +191,12 @@ bool connect(uint64_t base) {
 
 uint32_t frame() noexcept { return __atomic_load_n(&s.frames, __ATOMIC_ACQUIRE); }
 
-void wait_frame(uint32_t previous, uint64_t timeout_us) noexcept {
+bool wait_frame(uint32_t previous, uint64_t timeout_us) noexcept {
     const auto end = deadline(timeout_us);
     const bool irq = kpi_ml_set_interrupts_enabled(false);
     kpi_IOSimpleLockLock(s.irq_lock);
-    const bool sleep = previous == frame() && kpi_assert_wait_deadline(&s.frames, 0, end) == kThreadWaiting;
+    const bool running = !s.stopping;
+    const bool sleep = running && previous == frame() && kpi_assert_wait_deadline(&s.frames, 0, end) == kThreadWaiting;
     kpi_IOSimpleLockUnlock(s.irq_lock);
     kpi_ml_set_interrupts_enabled(irq);
     if (sleep) (void)kpi_thread_block(nullptr);
@@ -189,23 +204,27 @@ void wait_frame(uint32_t previous, uint64_t timeout_us) noexcept {
     const auto flags = __atomic_load_n(&s.faults, __ATOMIC_ACQUIRE);
     if (flags && (flags & ~__atomic_fetch_or(&s.reported, flags, __ATOMIC_RELAXED)))
         klog("[pectin:dsi] DMA fault flags=%#x frame=%u panics=%#x\n", flags, frame(), s.dma.rd32(0x38));
+    return running;
 }
 
-uint32_t flip(uint64_t physical) noexcept {
+bool flip(uint64_t physical, uint32_t &target) noexcept {
     const bool irq = kpi_ml_set_interrupts_enabled(false);
     kpi_IOSimpleLockLock(s.irq_lock);
-    platform::dsb_sy();
-    queue(s.dma, platform::phys_to_rp1_dma(physical));
-    // A ready flag that predates the write cannot retire this buffer.
-    const auto target = frame() + 1u + (s.dma.rd32(8) & dma_ready);
+    const bool running = !s.stopping;
+    if (running) {
+        platform::dsb_sy();
+        queue(s.dma, platform::phys_to_rp1_dma(physical));
+        // A ready flag that predates the write cannot retire this buffer.
+        target = frame() + 1u + (s.dma.rd32(8) & dma_ready);
+    }
     kpi_IOSimpleLockUnlock(s.irq_lock);
     kpi_ml_set_interrupts_enabled(irq);
-    return target;
+    return running;
 }
 
 bool blank(bool off) noexcept {
     platform::ScopedIoLock lock(s.bus_lock);
-    return put(pwm, off ? 0 : 255);
+    return !s.stopping && put(pwm, off ? 0 : 255);
 }
 
 bool idle() noexcept {
@@ -215,7 +234,31 @@ bool idle() noexcept {
 bool read_touch(uint8_t *report, unsigned size) noexcept {
     platform::ScopedIoLock lock(s.bus_lock);
     const uint8_t status = 2;
-    return transfer(touchscreen, &status, 1, report, size);
+    return !s.stopping && transfer(touchscreen, &status, 1, report, size);
+}
+
+void shutdown() noexcept {
+    platform::ScopedIoLock lock(s.bus_lock);
+    if (s.stopping) return;
+    // Exclude late flips and client-close unblanks. Keep the I2C interrupt
+    // live and interrupts enabled throughout the panel's power sequence.
+    const bool irq = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(s.irq_lock);
+    s.stopping = true;
+    s.dma.wr32(4, 0);
+    kpi_thread_wakeup_prim(&s.frames, false, kThreadAwakened);
+    kpi_IOSimpleLockUnlock(s.irq_lock);
+    kpi_ml_set_interrupts_enabled(irq);
+
+    if (!power_down(put, kpi_IOSleep)) klog("[pectin:dsi] panel power-down not acknowledged\n");
+    if (s.submitted && !stop_dma(s.dma, wait_empty)) {
+        klog("[pectin:dsi] DMA still busy at shutdown, retaining clock and buffer\n");
+        return;
+    }
+    s.submitted = false;
+    s.cfg.wr32(0x2c, 0);
+    stop_host(s.host);
+    s.clocks.wr32(dpi_clock, s.clocks.rd32(dpi_clock) & ~enable);
 }
 
 bool start(uint64_t physical, void (*vblank)(uint64_t)) noexcept {
@@ -252,15 +295,10 @@ bool start(uint64_t physical, void (*vblank)(uint64_t)) noexcept {
             stage = "backlight";
             if (blank(false)) return true;
         }
-        s.cfg.wr32(0x2c, 0);
-        if (stop_dma(s.dma, kpi_IOSleep)) s.submitted = false;
     }
     klog("[pectin:dsi] %s failed, PHY=%#x FIFO=%#x DMA=%#x\n",
          stage, s.host.rd32(0xb0), s.host.rd32(0x74), s.dma.rd32(0x3c));
-    s.host.wr32(4, 0);
-    s.host.wr32(0xa0, 0);
-    s.clocks.wr32(dpi_clock, s.clocks.rd32(dpi_clock) & ~enable);
-    (void)put(power, 0);
+    shutdown();
     return false;
 }
 

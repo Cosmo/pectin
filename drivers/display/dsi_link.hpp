@@ -10,6 +10,20 @@ constexpr bool known_controller(uint8_t revision) {
     return revision == 0xde || revision == 0xc3;
 }
 
+inline constexpr uint8_t port_a = 0x81, port_b = 0x82, port_c = 0x83, power = 0x85, pwm = 0x86;
+
+// Keep the video clock running until the glass is dark. Each controller
+// write includes the inter-command delay. A NACK must not skip later rails.
+template<class Write, class Sleep> bool power_down(Write put, Sleep sleep) {
+    bool ok = put(pwm, 0);
+    ok &= put(port_a, 0);
+    ok &= put(port_b, 2); // LCD_VCC_N high, main rail off
+    ok &= put(port_c, 0); // LED off, LCD, bridge and touch held in reset
+    sleep(30);
+    ok &= put(power, 0);
+    return ok;
+}
+
 struct Axis {
     uint32_t active, front, sync, back;
     constexpr uint32_t total() const { return active + front + sync + back; }
@@ -49,7 +63,7 @@ constexpr uint32_t counts(uint32_t columns, uint32_t rows) {
     return ((columns - 1) << 16) | (rows - 1);
 }
 
-inline constexpr uint32_t dma_ready = 1u, dma_underflow = 1u << 1, dma_error = 1u << 5;
+inline constexpr uint32_t dma_ready = 1u, dma_underflow = 1u << 1, dma_empty = 1u << 3, dma_error = 1u << 5;
 inline constexpr uint32_t dma_faults = dma_underflow | dma_error;
 template<class IO> void configure_dma(IO &io) {
     constexpr unsigned msbs = 23 | (15 << 5) | (7 << 10);
@@ -74,11 +88,21 @@ template<class IO> bool dma_idle(IO &io) {
 
 // Check the status before removing the pixel clock. If the engine is
 // still busy, the caller must retain the submitted memory.
-template<class IO, class Sleep> bool stop_dma(IO &io, Sleep sleep) {
+template<class IO, class Wait> bool stop_dma(IO &io, Wait wait) {
     io.wr32(4, 0);
+    io.wr32(8, dma_empty);
     io.wr32(0, io.rd32(0) & ~3u);
-    for (unsigned i = 0; i < 100 && !dma_idle(io); ++i) sleep(1);
+    if (dma_idle(io)) return true;
+    wait(100000);
+    io.wr32(4, 0);
     return dma_idle(io);
+}
+
+template<class IO> void stop_host(IO &io) {
+    io.wr32(0x34, 1); // command mode
+    io.wr32(0x94, 2); // release the continuous high-speed clock
+    io.wr32(0x04, 0);
+    io.wr32(0xa0, 0);
 }
 
 template<class IO> void queue(IO &io, uint64_t bus) {

@@ -85,7 +85,7 @@ void input(void *) {
     // as the sampling clock and sleep on I2C6 for each transfer.
     for (;;) {
         const auto previous = frame();
-        wait_frame(previous, 100000);
+        if (!wait_frame(previous, 100000)) return;
         Report report{};
         const bool ok = previous != frame() && read_touch(report.data, sizeof(report.data));
         touch.sample(ok ? &report : nullptr, dispatch);

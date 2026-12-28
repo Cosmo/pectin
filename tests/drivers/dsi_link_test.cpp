@@ -55,8 +55,47 @@ static void boot_logo() {
     assert(!draw());
 }
 
+static void shutdown_sequence() {
+    using Write = std::pair<unsigned, unsigned>;
+    const std::vector<Write> expected{{0x86, 0}, {0x81, 0}, {0x82, 2}, {0x83, 0}, {0x85, 0}};
+    // Fail each individual command. The remaining rails must still go off.
+    for (unsigned nack = 0; nack <= expected.size(); ++nack) {
+        std::vector<Write> writes;
+        unsigned elapsed = 0;
+        const bool ok = power_down([&](uint8_t reg, uint8_t value) {
+            writes.emplace_back(reg, value);
+            return writes.size() != nack;
+        }, [&](unsigned ms) {
+            assert(writes.size() == 4);
+            elapsed += ms;
+        });
+        assert(ok == (nack == 0) && elapsed == 30 && writes == expected);
+    }
+
+    Registers dma;
+    configure_dma(dma);
+    dma.wr32(0x3c, 1);
+    assert(stop_dma(dma, [&](unsigned us) {
+        assert(us == 100000 && !dma.rd32(4) && dma.rd32(8) == 8 && !(dma.rd32(0) & 3));
+        dma.wr32(4, dma_empty);
+        dma.wr32(0x3c, 0);
+    }));
+    assert(!dma.rd32(4));
+    assert(stop_dma(dma, [](unsigned) { assert(false); })); // already idle
+    dma.wr32(0x3c, 0xffffffffu); // no PCIe response
+    unsigned waited = 0;
+    assert(!stop_dma(dma, [&](unsigned us) { waited += us; }));
+    assert(waited == 100000 && !dma.rd32(4) && !(dma.rd32(0) & 3));
+
+    Registers host;
+    stop_host(host);
+    const std::vector<Write> stop{{0x34, 1}, {0x94, 2}, {4, 0}, {0xa0, 0}};
+    assert(host.writes == stop);
+}
+
 int main() {
     boot_logo();
+    shutdown_sequence();
     static_assert(known_controller(0xde) && known_controller(0xc3));
     static_assert(!known_controller(0) && !known_controller(0xff) && !known_controller(0x45));
     static_assert(pitch == 3200 && bytes == 1536000);
@@ -104,16 +143,4 @@ int main() {
     queue(dma, 0x1234560000ull);
     assert(dma.rd32(0x14) == 3200 && dma.rd32(0x40) == 0x12);
     assert(dma.writes.back() == std::make_pair(0x10u, 0x34560000u));
-
-    dma.wr32(0x3c, 0xffffffffu); // no PCIe response
-    ms = 0;
-    assert(!stop_dma(dma, sleep));
-    assert(ms == 100 && !dma.rd32(4) && !(dma.rd32(0) & 3));
-    dma.wr32(0x3c, 1);
-    ms = 0;
-    assert(stop_dma(dma, [&](unsigned n) {
-        ms += n;
-        if (ms == 3) dma.wr32(0x3c, 0);
-    }));
-    assert(ms == 3);
 }

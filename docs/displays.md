@@ -26,6 +26,7 @@
 | `DSI0 framebuffer 800x480` with no picture | Record whether the backlight works and whether the same cable and panel give a picture on Raspberry Pi OS. A framebuffer only confirms the host path. |
 | `DMA fault` | Save the first line and frame number. Flag `0x2` indicates FIFO underflow, `0x20` a DMA error. Note whether flashes happen during animation or on a still page. |
 | `cannot confirm RP1 PCIe priority map` | Check the board firmware and the PCIe2 entry in the firmware tree. |
+| `not in the power plane` or `panel power-down not acknowledged` | Check `ioreg -p IOPower -n PectinPi5Display -r` on the next DSI boot. Record whether the panel stays lit after Shut Down with the Pi supply still connected. |
 | `no touch response` | Check the touch node and I²C address on Raspberry Pi OS. Video can still work independently. |
 
 ### Touch
@@ -53,6 +54,14 @@ On 26B131 a recording of a Finder drag showed System Settings behind Finder for 
 The second word of the version 2 swap reply lets [PectinMetal](../graphics/metal/device.m) negotiate rendering into the physical raster. An older bundle requests one word and never enables DSI swaps. V3D filters in the final pass because RP1 cannot scale an HDMI-style surface. If a back buffer still holds the same surface, the [damage tracker](../graphics/compositor/stage_damage.inc) limits small updates to the changed area plus the bilinear sampling margin. A new mapping, new mode, color change or unknown write requires a full conversion.
 
 RP1 reads the existing pair of 32-bit scanout buffers directly over PCIe. Its DMA ready interrupt advances the frame count and wakes waiting clients. A pending interrupt at submission cannot retire the old buffer. RP1 exposes one plane, so QuartzCore composites the pointer into the desktop. There is no HVS scaling, HDMI audio, HDR or invented EDID. Display sleep controls the panel backlight over I²C. The driver does not change the external PWM wiring.
+
+### Power off and restart
+
+On one Elecrow DSI05379I the panel stayed bright with vertical stripes after Shut Down until the Pi supply was disconnected. Closing a framebuffer client can restore the backlight. Display sleep must also leave the bridge ready for wake. Only the active DSI provider joins the IOKit power plane for [systemWillShutdown](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/IOKit/IOService.h). On shutdown or restart it rejects further flips, touch reads and backlight changes, disables the panel over I²C while video is still present, then drains RP1 DMA before stopping the host and pixel clock. If DMA still reports busy after 100 ms the driver retains the clock and the submitted storage.
+
+Check display sleep and wake first. Restart, confirm the boot logo and touch return, then select Shut Down and leave the Pi powered for 30 seconds. Check the glass and the backlight separately. A panel wired for fixed brightness may ignore PWM. Record the board revision and UART messages if either remains active. This test does not cover a forced power cut.
+
+### Frame delivery
 
 The RP1 display DMA asks for more memory bandwidth as its FIFO drains. On a matching panel Pectin programs the PCIe2 priority table from the firmware's `brcm,vdm-qos-map`. This policy is shared with other RP1 traffic such as USB. The external NVMe link on PCIe1 is separate. Without a valid table the driver leaves the controller policy alone. A missed flip deadline leaves both buffers owned by the display. Metal skips that presentation and retries on the next frame.
 
