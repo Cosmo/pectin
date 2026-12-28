@@ -28,6 +28,10 @@ enum PectinV3DMethod {
     PECTIN_SUBMIT_CSD2 = 22,
 };
 
+// ENABLE_DISPLAY_SWAPS v2 returns the number of outputs. Clients offering
+// a second word can also render at scanout size on a link without a scaler.
+enum { PECTIN_SWAP_NATIVE_RASTER = 1u };
+
 enum PectinDisplayMemory {
     PECTIN_FB_PRIMARY = 0xFB00,
     PECTIN_FB_BACK = 0xFB01,

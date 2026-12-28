@@ -1968,7 +1968,7 @@ build_fs(uint64_t key)
       break;
    }
    case MFWS_OP_COPY_CLAMP: {
-      const unsigned mode = KEY_EXTRA(key) & 7u; /* 5 = mode 1 with a full-texture rect */
+      const unsigned mode = KEY_EXTRA(key) & 7u; /* 5 and 6 are full-texture modes 1 and 4 */
       nir_def *pi = ubo_load(&b, 4, 1, nir_imm_int(&b, 16));
       nir_def *w = nir_channel(&b, pi, 0), *h = nir_channel(&b, pi, 1), *pitch = nir_channel(&b, pi, 2);
       nir_def *rc = ubo_load(&b, 4, 1, nir_imm_int(&b, POFF(copy_rc)));
@@ -1978,6 +1978,14 @@ build_fs(uint64_t key)
           * A second, identical clamp and an outside test cannot affect it. */
          out = fetch(&b, 0, KEY_FMT(key, 0), nir_f2i32(&b, nir_ffloor(&b, u)),
                      nir_f2i32(&b, nir_ffloor(&b, v)), w, h, pitch);
+         break;
+      }
+      if (mode == 6u) {
+         /* With the whole image as the clamp rect, replicating edge texels
+          * gives the same result as clamping to texel centres first. No
+          * tap can contribute transparent black outside that rectangle. */
+         out = bilinear(&b, 0, KEY_FMT(key, 0), NULL, nir_fadd_imm(&b, u, -0.5),
+                        nir_fadd_imm(&b, v, -0.5), w, h, pitch);
          break;
       }
       if (mode == 4u) {
@@ -3739,6 +3747,9 @@ draw_locked(const struct mfws_draw *d)
           d->copy_rc[0] == 0 && d->copy_rc[1] == 0 && d->copy_rc[2] == (float)(d->tex[0].width - 1) &&
           d->copy_rc[3] == (float)(d->tex[0].height - 1))
          extra = 5;
+      if (extra == 4 && !mfws_off("copytrim") && d->copy_rc[0] == 0.5f && d->copy_rc[1] == 0.5f &&
+          d->copy_rc[2] == d->tex[0].width - 0.5f && d->copy_rc[3] == d->tex[0].height - 0.5f)
+         extra = 6;
    } else if (n.op == MFWS_OP_GLASS_TEX) {
       extra = ((n.in[0] == MFWS_IN_TEX) ? 1u : 0u) | (d->glass_cm_ok ? 2u : 0u) |
               ((d->glass_cm_ok && d->glass_mlc > 0.0f) ? 4u : 0u);
@@ -4136,7 +4147,11 @@ mfws_draw_alone(uint32_t conn, const struct mfws_draw *d, uint64_t *seq)
    if (g_batch.active || g_parked.active) {
       r = MFWS_OPEN;
    } else if (init_locked(conn)) {
-      r = draw_locked(d);
+      /* A scaled tint redraw runs alone. Clear the borders in this same
+       * job, without submitting a separate clear on the drawing thread. */
+      const float black[4] = {0, 0, 0, 1};
+      if (d->op != MFWS_OP_COPY_CLAMP || d->copy_edge != 4 || begin_locked(&d->dst, MF_LOAD_CLEAR, black))
+         r = draw_locked(d);
       if (g_batch.active) {
          submit_batch_locked(false);
          const struct sub_slot *sl = &g_slots[g_last_slot];

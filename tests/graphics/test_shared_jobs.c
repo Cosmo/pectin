@@ -526,6 +526,31 @@ main(void)
    expect(&at, &A, 1);
    settled(at);
 
+   /* A scaled panel redraw from the tint thread and a clipped update from
+    * the drawing thread both sample at the original pixel centres. */
+   struct mfws_draw scaled = alone;
+   scaled.copy_edge = 4;
+   scaled.copy_rc[0] = scaled.copy_rc[1] = 0.5f;
+   scaled.copy_rc[2] = W - 0.5f;
+   scaled.copy_rc[3] = H - 0.5f;
+   scaled.clip_x1 = W / 2;
+   scaled.clip_y1 = H / 2;
+   struct mfws_vertex quad[4];
+   memcpy(quad, whole, sizeof(quad));
+   for (int i = 0; i < 4; ++i) {
+      quad[i].x *= 0.5f;
+      quad[i].y *= 0.5f;
+   }
+   scaled.verts = quad;
+   CHECK(mfws_draw_alone(1, &scaled, &seq) == 1 && seq == last && njobs == at + 1);
+   expect(&at, &scan, 1);
+   CHECK(mfws_wait_job(seq, NULL));
+   scaled.clip_x0 = W / 4;
+   CHECK(mfws_draw(1, &scaled));
+   mfws_flush();
+   expect(&at, &scan, 1);
+   settled(at);
+
    /* a waiting pass samples a texture copy; refilling it comes after that pass */
    struct mf_bo *src = mf_bo_create(&g_dev, 256 * 64, "texture"), *dst = mf_bo_create(&g_dev, 65536, "copy");
    CHECK(src && dst);

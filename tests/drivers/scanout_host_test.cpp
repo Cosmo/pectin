@@ -59,6 +59,10 @@ static void display_scaling() {
     static_assert(own.pitch == 7680 && !own.scaled(hd));
     static_assert(smaller.width == 1280 && smaller.height == 720 && smaller.pitch == 5120 && smaller.scaled(hd));
     static_assert(Raster::for_direct(1344, 756, hd).pitch == 5376);
+    constexpr Raster panel{800, 480, 3200};
+    static_assert(Raster::for_direct(800, 480, panel, false).pitch == 3200);
+    static_assert(!Raster::for_direct(1000, 600, panel, false).width);
+    static_assert(!Raster::for_direct(640, 400, panel, false).width);
     static_assert(!Raster::for_direct(2560, 1440, hd).width && !Raster::for_direct(320, 200, hd).width);
     static_assert(hvs::coefficient_word(5) == (240u | 240u << 9));
     for (unsigned i = 0; i < 5; ++i) assert(hvs::coefficient_word(i) == hvs::coefficient_word(10 - i));

@@ -1269,6 +1269,7 @@ static struct {
     PectinClearState clear;
     int isWindowServer;
     int displayDirectedSwaps;
+    int nativeRaster;   /* the display cannot scale a non-native back buffer */
     int useHwBo;
     uint64_t flips;
     PectinRenderer hwCtx;
@@ -11412,7 +11413,7 @@ static uint32_t gScanoutStagesLock;
 
 /* The conversion goes straight into the back buffer of the surface's display (V3D user-client selector 21)
  * and the swap only flips to it, instead of into a stage that the swap then copies (8 MB, 5.7 ms per frame at
- * 1080p). The display hardware scales a surface of another size. nil: use the stage, for a surface whose display is
+ * 1080p). The HVS can scale on HDMI. For DSI, V3D scales before the swap. On HDMI, use a stage if the display is
  * not known yet or that both displays show, one that is larger than the display's frame, or the word "directdisplay"
  * in /private/tmp/pectin_off. */
 static void pectin_follow(PectinDisplay *display, BOOL sizeMismatch);
@@ -11453,6 +11454,10 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
     const PectinDisplayMode mode = display->mode;
     none.white = mode.white;
     const double now = rv_host_seconds();
+    if (gDev.nativeRaster) {
+        w = mode.width;
+        h = mode.height;
+    }
     const BOOL native = w == mode.width && h == mode.height;
     const uint32_t pitch = native ? mode.pitch : (w * 4u + 63u) & ~63u;   /* Raster::for_copy */
     const uint64_t bytes = (uint64_t)mode.pitch * mode.height;
@@ -11563,6 +11568,44 @@ static void rv_again_release(struct Stage *s) {
     t->_contents = NULL;
     [t release];
 }
+static inline void pectin_present_fit_rect(NSUInteger srcW, NSUInteger srcH, uint32_t fbW, uint32_t fbH,
+                                          uint32_t *outX, uint32_t *outY, uint32_t *outW, uint32_t *outH) {
+    uint32_t dx = 0u, dy = 0u, dw = fbW, dh = fbH;
+    if (srcW && srcH && fbW && fbH) {
+        uint64_t lhs = (uint64_t)srcW * (uint64_t)fbH;
+        uint64_t rhs = (uint64_t)srcH * (uint64_t)fbW;
+        if (lhs < rhs) {
+            /* Narrower than physical FB (e.g. 4:3, 5:4, 16:10 on 16:9): centered pillarbox */
+            dw = (uint32_t)((lhs + (uint64_t)(srcH >> 1)) / (uint64_t)srcH);
+            if (dw < 1u) dw = 1u;
+            if (dw > fbW) dw = fbW;
+            dx = (fbW - dw) >> 1;
+        } else if (lhs > rhs) {
+            /* Wider than physical FB: centered letterbox */
+            dh = (uint32_t)((rhs + (uint64_t)(srcW >> 1)) / (uint64_t)srcW);
+            if (dh < 1u) dh = 1u;
+            if (dh > fbH) dh = fbH;
+            dy = (fbH - dh) >> 1;
+        }
+    }
+    *outX = dx; *outY = dy; *outW = dw; *outH = dh;
+}
+
+// The panel has one plane and no scaler. For a partial update scissor
+// the full-size quad. A fresh buffer also needs black borders.
+static int rv_scale_scanout(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n, uint64_t *seq) {
+    if (!n) return 1;
+    uint32_t x, y, w, h;
+    pectin_present_fit_rect(src->_width, src->_height, dst->_width, dst->_height, &x, &y, &w, &h);
+    const float rc[4] = {0.5f, 0.5f, (float)src->_width - 0.5f, (float)src->_height - 0.5f};
+    int clip[4];
+    const bool partial = w == dst->_width && h == dst->_height &&
+                         rv_sd_scaled_bounds(rects, n, src->_width, src->_height, w, h, clip);
+    if (!partial && !seq && !rv_gpu_clear(dst, 0.0f, 0.0f, 0.0f, 1.0f)) return 0;
+    return rv_gpu_copy_quad_ex(src, dst, x, y, w, h, 0, 0, src->_width, src->_height,
+                               rc, 4, MFWS_BLEND_NONE, partial ? clip : NULL, seq);
+}
+
 static enum rv_again rv_tint_convert_locked(PectinV3DDevice *dev, PectinV3DTexture *source, unsigned which, uint32_t sid) {
     const uint32_t w = (uint32_t)source->_width, h = (uint32_t)source->_height;
     uint64_t seq = 0;
@@ -11571,11 +11614,14 @@ static enum rv_again rv_tint_convert_locked(PectinV3DDevice *dev, PectinV3DTextu
     if (target.busy) return RV_AGAIN_LATER;
     if (target.texture) {
         target.texture->_tint = target.tint.id ? &target.tint.colors : NULL;
-        const int drawn = rv_gpu_copy_alone(source, target.texture, &seq);
+        const int drawn = w == target.texture->_width && h == target.texture->_height
+            ? rv_gpu_copy_alone(source, target.texture, &seq)
+            : rv_scale_scanout(source, target.texture, NULL, -1, &seq);
         target.texture->_tint = NULL;
         /* rv_sd_take is left to the next picture of macOS. */
         return pectin_end_tint(gDev.conn, drawn, sid, (uint32_t)target.buffer, seq, which, &gConversions[which][target.buffer].sid);
     }
+    if (gDev.nativeRaster) return RV_AGAIN_FAILED;
     /* The surface has no direct way to this display: the kernel copies it, or its conversion. */
     const struct rv_tint tint = rv_tint_of(which);
     uint64_t in[6] = {11, sid, 0, 0, tint.id, which};
@@ -11695,7 +11741,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     if (lost || !direct) memset(gConversions, 0, sizeof(gConversions));
     const struct rv_tint tint = direct ? target.tint : rv_tint_of(target.which);
     const BOOL plain = !target.white && !tint.id;
-    if (bgra && !direct && plain) {
+    if (!direct && (gDev.nativeRaster || (bgra && plain))) {
         rv_direct_call(3, sid, 0, 0, 0, NULL);
         os_unfair_lock_unlock(&gScanoutStagesLock);
         return;
@@ -11751,11 +11797,15 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (rv_off_word("stagedamage")) nrects = -1;
         int converted;
         /* onepass: in the job that is still open, or (0) as its own job */
-        const bool fused = !fresh && plain && rv_gpu_onepass(source, stage, rects, nrects);
+        const bool scale = stage->_width != width || stage->_height != height;
+        const bool fused = !scale && !fresh && plain && rv_gpu_onepass(source, stage, rects, nrects);
         mfcs_perf_scanout(acquireTime, direct ? directIndex : -1, fresh, nrects < 0, fused,
                           lastSource == sid, otherSlot, lost, remapped);
         lastSource = sid;
-        if (fused) {
+        if (scale) {
+            mfws_submit();
+            converted = rv_scale_scanout(source, stage, rects, nrects, NULL);
+        } else if (fused) {
             converted = 1;
         } else if (mfws_submit(), nrects >= 0) {
             converted = (plain && rv_gpu_copy_tiles(source, stage, rects, nrects)) ||
@@ -11770,7 +11820,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (converted) {
             const uint64_t seq = direct && mayOverlap && !rv_off_word("overlap") && rv_overlap_queue() ? mfws_submit_nowait() : 0;
             if (!seq) mfws_flush();
-            if (plain) rv_gpu_onepass_pair(source, stage);
+            if (!scale && plain) rv_gpu_onepass_pair(source, stage);
             if (direct) {
                 const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, which, NULL);
                 if (seq && rc != KERN_SUCCESS) mfws_flush();
@@ -11908,28 +11958,6 @@ static int64_t pectin_scanout_flip(int idx) {
     return -1;
 }
 
-static inline void pectin_present_fit_rect(NSUInteger srcW, NSUInteger srcH, uint32_t fbW, uint32_t fbH,
-                                          uint32_t *outX, uint32_t *outY, uint32_t *outW, uint32_t *outH) {
-    uint32_t dx = 0u, dy = 0u, dw = fbW, dh = fbH;
-    if (srcW && srcH && fbW && fbH) {
-        uint64_t lhs = (uint64_t)srcW * (uint64_t)fbH;
-        uint64_t rhs = (uint64_t)srcH * (uint64_t)fbW;
-        if (lhs < rhs) {
-            /* Narrower than physical FB (e.g. 4:3, 5:4, 16:10 on 16:9): centered pillarbox */
-            dw = (uint32_t)((lhs + (uint64_t)(srcH >> 1)) / (uint64_t)srcH);
-            if (dw < 1u) dw = 1u;
-            if (dw > fbW) dw = fbW;
-            dx = (fbW - dw) >> 1;
-        } else if (lhs > rhs) {
-            /* Wider than physical FB: centered letterbox */
-            dh = (uint32_t)((rhs + (uint64_t)(srcW >> 1)) / (uint64_t)srcW);
-            if (dh < 1u) dh = 1u;
-            if (dh > fbH) dh = fbH;
-            dy = (fbH - dh) >> 1;
-        }
-    }
-    *outX = dx; *outY = dy; *outW = dw; *outH = dh;
-}
 /* Sample the opt-in flag between presents, with an independent budget for each capture. */
 static int pectin_present_timing_fd(void) {
     if (!PECTIN_GRAPHICS_DIAGNOSTICS) return -1;
@@ -11977,7 +12005,7 @@ static int pectin_present_timing_fd(void) {
     }
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps)
         pectin_fb_follow(_presentTex && (_presentTex->_width != gDisplay.mode.width || _presentTex->_height != gDisplay.mode.height));
-    // With two outputs, IOMobileFramebuffer SwapSubmit carries the
+    // On DSI and dual HDMI, IOMobileFramebuffer SwapSubmit carries the
     // authoritative IOSurface and display ID and performs the hardware flip.
     BOOL doPresent = (!gDev.displayDirectedSwaps && gDisplay.cpu[0] && _presentTex && _presentTex->_contents &&
                       _presentTex->_width && _presentTex->_height);
@@ -12740,10 +12768,11 @@ PECTIN_RESOLVE_FALLBACK
     }
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps && gDev.conn &&
         !getenv("PECTIN_CPU_ONLY")) {
-        uint64_t version = 2u, outputs = 0u;
-        uint32_t count = 1u;
-        if (IOConnectCallScalarMethod(gDev.conn, PECTIN_ENABLE_DISPLAY_SWAPS, &version, 1u, &outputs, &count) == KERN_SUCCESS &&
-            count == 1u && outputs == 2u) {
+        uint64_t version = 2u, route[2] = {0};
+        uint32_t count = 2u;
+        if (IOConnectCallScalarMethod(gDev.conn, PECTIN_ENABLE_DISPLAY_SWAPS, &version, 1u, route, &count) == KERN_SUCCESS &&
+            pectin_swap_route(route, count)) {
+            gDev.nativeRaster = route[0] == 1u;
             gDev.displayDirectedSwaps = 1;
             PECTIN_TRACE("IOMFB display-directed hardware swaps enabled");
             if (IOServiceOpen(port, mach_task_self(), 0, &gDev.waitConn) != KERN_SUCCESS) gDev.waitConn = 0;   /* tint.h */

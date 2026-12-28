@@ -424,10 +424,12 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 if (name[i] != expected[i]) return kIOReturnUnsupported;
             }
             const auto task = client_task(self);
-            const IOReturn rc = display::enable_dual_presentation(task, uc_owner(self));
+            uint32_t outputs = 0;
+            const IOReturn rc = display::enable_display_swaps(task, uc_owner(self), args->scalarOutputCount >= 2u, outputs);
             if (rc == kIOReturnSuccess) {
-                args->scalarOutput[0] = 2u;
-                args->scalarOutputCount = 1u;
+                args->scalarOutput[0] = outputs;
+                if (outputs == 1u) args->scalarOutput[1] = PECTIN_SWAP_NATIVE_RASTER;
+                args->scalarOutputCount = outputs == 1u ? 2u : 1u;
             }
             return rc;
         }

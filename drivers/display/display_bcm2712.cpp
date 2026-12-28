@@ -2543,6 +2543,10 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     set_vslot(g_mfb_vptr, kpi::kSlotMfbGetFramebufferId, mfb_get_framebuffer_id);
 
     g_dual_lock = kpi_IOLockAlloc();
+    if (g_primary.dsi_panel) {
+        g_primary.present_lock = kpi_IOLockAlloc();
+        g_swaps_lock = kpi_IOLockAlloc();
+    }
     if (create_mobile_framebuffer(g_primary, prov)) {
         kpi_IOService_registerService(static_cast<IOService *>(g_primary.mfb_instance), 0u);
     }
@@ -3547,7 +3551,7 @@ void scanout_release(uintptr_t owner) noexcept {
     if (dual_swaps_active() || !d.hvs_cursor_ready || !scanout_setup(d)) return ScanoutResult::kBusy;
     auto result = ScanoutResult::kBusy;
     kpi_IOLockLock(d.fb_lock);
-    // Check the routing again under the lock: enable_dual_presentation() publishes its owner, then takes the display.
+    // Check the routing again under the lock: enable_display_swaps() publishes its owner, then takes the display.
     if (owner && !dual_swaps_active() && d.hvs_cursor_ready && !d.blocked() && !d.scan_broken && d.scan1.valid() &&
         scanout_capacity(d) && (d.scan_owner == 0u || d.scan_owner == owner)) {
         result = ScanoutResult::kBadState;
@@ -3700,7 +3704,7 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid, bool again 
     // prepared and already shown images. Other surfaces can be rejected
     // before waiting for a buffer if they lack a required conversion.
     // A real copy still resolves its input again under both GPU locks.
-    if (!d.direct_state && d.direct_shown != sid && d.fb_lock) {
+    if (!d.dsi_panel && !d.direct_state && d.direct_shown != sid && d.fb_lock) {
         const auto start = now_usec();
         kpi_IOLockLock(d.fb_lock);
         const bool active = d.scan_owner == owner && !d.scan_broken && d.scan1.valid();
@@ -3742,6 +3746,13 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid, bool again 
         d.direct_state = 0u;
         if (d.direct_shown != 0u && d.direct_shown == sid) {
             // Swapped again without a new picture: it is on the screen already.
+            kpi_IOLockUnlock(d.present_lock);
+            return kIOReturnSuccess;
+        }
+        // RP1 has no scaler. Only a matching, finished V3D conversion may
+        // replace the front buffer. Leave it alone on a missed deadline.
+        if (d.dsi_panel) {
+            ++d.direct_skips;
             kpi_IOLockUnlock(d.present_lock);
             return kIOReturnSuccess;
         }
@@ -3899,8 +3910,16 @@ namespace {
 
 } // namespace
 
-IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
-    if (!task || !owner || !dual_displays_published() || !v3d::is_online()) return kIOReturnUnsupported;
+IOReturn enable_display_swaps(task_t task, uintptr_t owner, bool can_scale, uint32_t &outputs) noexcept {
+    if (!task || !owner || !g_dual_lock || !g_swaps_lock || !g_primary.present_lock || !g_primary.fb_lock ||
+        !v3d::is_online()) return kIOReturnUnsupported;
+    if (g_primary.dsi_panel) {
+        if (!can_scale || !g_primary.scan1.valid()) return kIOReturnUnsupported;
+        outputs = 1u;
+    } else {
+        if (!dual_displays_published()) return kIOReturnUnsupported;
+        outputs = 2u;
+    }
     kpi_IOLockLock(g_dual_lock);
     const uintptr_t current = __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE);
     if (current != 0u && current != owner) {
@@ -3914,8 +3933,12 @@ IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
     const uintptr_t holder = g_primary.scan_owner;
     kpi_IOLockUnlock(g_primary.fb_lock);
     if (holder != owner) scanout_release_for_display(g_primary, holder);
-    klog("[pectin:dual-hdmi] native swap routing active: HDMI%u display-id=%u, HDMI%u display-id=%u\n",
-         g_primary.port, g_primary.mfb_display_id, g_secondary.port, g_secondary.mfb_display_id);
+    if (g_primary.dsi_panel) {
+        klog("[pectin:dsi] native swaps active, display-id=%u\n", g_primary.mfb_display_id);
+    } else {
+        klog("[pectin:dual-hdmi] native swap routing active: HDMI%u display-id=%u, HDMI%u display-id=%u\n",
+             g_primary.port, g_primary.mfb_display_id, g_secondary.port, g_secondary.mfb_display_id);
+    }
     kpi_IOLockUnlock(g_dual_lock);
     return kIOReturnSuccess;
 }
@@ -3998,6 +4021,7 @@ int32_t show_again(task_t task, uintptr_t owner, uint32_t display, uint32_t sid)
 uint32_t direct_display(task_t task, uintptr_t owner, uint32_t sid) noexcept {
     constexpr uint32_t none = 2u;
     if (!sid || !owns_dual_presentation(task, owner) || !g_swaps_lock) return none;
+    if (g_primary.dsi_panel) return connected(g_primary) ? 0u : none;
     const bool first = connected(g_primary), second = connected(g_secondary);
     if (!first || !second) return first ? 0u : second ? 1u : none;
     kpi_IOLockLock(g_swaps_lock);
@@ -4027,7 +4051,7 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t display, uin
     ScanoutResult r = ScanoutResult::kUnavailable;
     const bool held = direct_held_locked(d);
     const Raster output{d.fb.width, d.fb.height, d.fb.stride};
-    const Raster layout = Raster::for_direct(width, height, output);
+    const Raster layout = Raster::for_direct(width, height, output, !d.dsi_panel);
     if ((held && d.direct_sid != sid) || (again && !may_draw_again_locked(d, sid))) {
         r = ScanoutResult::kBusy;   /* a finished picture still waits for its swap */
     } else if (!d.present_failed && layout.width && layout.pitch == pitch) {

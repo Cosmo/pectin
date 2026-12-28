@@ -1,6 +1,11 @@
 #pragma once
 #include "context.h"
 
+static inline bool pectin_swap_route(const uint64_t *route, uint32_t count) {
+    return (count == 1 && route[0] == 2) ||
+           (count == 2 && route[0] == 1 && route[1] == PECTIN_SWAP_NATIVE_RASTER);
+}
+
 // QuartzCore's swap chain can have a different format and size from
 // full-screen intermediate surfaces in the very same command buffer.
 enum { PectinFramebuffer = 1, PectinIntermediate, PectinUnnamed, PectinOtherSurface };
