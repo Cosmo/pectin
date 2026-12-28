@@ -3375,10 +3375,10 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
     while (!scanout_latched_locked(d)) {
         if (now_usec() - start >= timeout_us) {
             if (d.dsi_panel || dual_displays_published()) {
-                // Both buffers may still be in use. Leave the armed flip in
-                // place so a later swap can acquire the back buffer safely.
+                // Both buffers may still be in use. A timeout is transient.
+                // Never let the single-output presenter write through buffer 0.
                 kpi_IOLockUnlock(d.fb_lock);
-                return ScanoutResult::kUnavailable;
+                return d.dsi_panel ? ScanoutResult::kBusy : ScanoutResult::kUnavailable;
             }
             /* HVS6 did not take over an armed list within the timeout (it normally takes one frame):
              * give up on flipping for good and scan out buffer 0 again */

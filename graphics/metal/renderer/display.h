@@ -16,6 +16,21 @@ typedef struct {
     double nextCheck;
 } PectinDisplay;
 
+// A missed deadline leaves the old front and the queued buffer owned by
+// the display. Only a driver that has stopped flipping can offer plane zero.
+enum { PectinScanoutRetry = -2, PectinScanoutSingle = -1 };
+static inline int pectin_scanout_result(PectinDisplay *display, kern_return_t status,
+                                        const uint64_t *out, uint32_t count) {
+    if (status == KERN_SUCCESS && count >= 4 && out[0] <= 1 && out[1] && out[1] <= UINT32_MAX &&
+        out[2] >= (uint64_t)display->mode.pitch * display->mode.height && out[3] == 1 - out[0])
+        return (int)out[0];
+    if (status == (kern_return_t)0xe00002c7) { // kIOReturnUnsupported
+        display->flipState = -1;
+        return PectinScanoutSingle;
+    }
+    return PectinScanoutRetry;
+}
+
 static inline bool pectin_display_mode(mach_port_t connection, unsigned index, PectinDisplayMode *mode) {
     const uint64_t which = index;
     uint64_t info[6] = {0};

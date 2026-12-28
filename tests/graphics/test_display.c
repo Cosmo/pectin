@@ -115,6 +115,20 @@ int main(void) {
 
     // The mode changes again while a buffer is being mapped. The pair in use stays as it is.
     screen.flipState = 1;
+    uint64_t result[] = {1, 0x10000, 4096, 0, 42};
+    assert(pectin_scanout_result(&screen, kIOReturnBusy, result, 5) == PectinScanoutRetry);
+    assert(pectin_scanout_result(&screen, kIOReturnNoMemory, result, 5) == PectinScanoutRetry);
+    assert(pectin_scanout_result(&screen, 0, result, 3) == PectinScanoutRetry);
+    result[3] = 1;
+    assert(pectin_scanout_result(&screen, 0, result, 5) == PectinScanoutRetry);
+    result[3] = 0;
+    assert(screen.flipState == 1 && pectin_scanout_result(&screen, 0, result, 5) == 1);
+    result[0] = 0;
+    result[3] = 1;
+    assert(pectin_scanout_result(&screen, 0, result, 4) == 0);
+    PectinDisplay single = screen;
+    assert(pectin_scanout_result(&single, kIOReturnUnsupported, result, 5) == PectinScanoutSingle);
+    assert(single.flipState == -1);
     ++info[0];
     change_at = reads + 2;
     assert(pectin_refresh_display(&screen, 72) == PectinDisplayRetry);

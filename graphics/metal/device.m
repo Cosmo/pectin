@@ -11874,7 +11874,7 @@ static PectinV3DTexture *pectin_scanout_texture(PectinV3DDevice *dev, int idx,
     return tex;
 }
 /* Tear-free scanout. The kernel display driver keeps two framebuffers and flips between them on
- * the HVS6 display list at the start of a frame (V3D user-client selectors 16 SCANOUT_ACQUIRE and
+ * the display engine at a frame boundary (V3D user-client selectors 16 SCANOUT_ACQUIRE and
  * 17 SCANOUT_FLIP). A present renders the whole frame into the buffer that is not scanned out and
  * then flips to it; SCANOUT_ACQUIRE waits until the previous flip has been taken over by the
  * display, so the buffer being written is never on screen. Without the kernel support (or with
@@ -11886,13 +11886,11 @@ static int pectin_scanout_acquire(uint32_t *outVa, uint8_t **outCpu, uint32_t *o
     uint64_t in = 50000; /* us: a flip is normally taken over within one frame */
     uint64_t out[5] = {0, 0, 0, 0, 0}; uint32_t oc = 5;
     kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_ACQUIRE_SCANOUT, &in, 1, out, &oc);
-    if (kr != KERN_SUCCESS || oc < 4 || out[0] > 1u || !out[1] ||
-        out[2] < (uint64_t)gDisplay.mode.pitch * gDisplay.mode.height) {
-        PECTIN_PRESENT_LOG("two-buffer scanout %s (kr=0x%x idx=%llu va=0x%llx size=%llu): single framebuffer",
-                          gDisplay.flipState == 1 ? "stopped" : "not available", (unsigned)kr,
-                          (unsigned long long)out[0], (unsigned long long)out[1], (unsigned long long)out[2]);
-        gDisplay.flipState = -1;
-        return -1;
+    const int index = pectin_scanout_result(&gDisplay, kr, out, oc);
+    if (index < 0) {
+        PECTIN_PRESENT_LOG("scanout acquire kr=0x%x: %s", (unsigned)kr,
+                           index == PectinScanoutRetry ? "frame dropped" : "single framebuffer");
+        return index;
     }
     pectin_display_back(&gDisplay, gDev.conn);
     const uint32_t handle = (oc >= 5 && out[4]) ? (uint32_t)out[4]
@@ -11905,7 +11903,7 @@ static int pectin_scanout_acquire(uint32_t *outVa, uint8_t **outCpu, uint32_t *o
     *outVa = (uint32_t)out[1];
     *outCpu = out[0] ? gDisplay.cpu[1] : gDisplay.cpu[0];
     if (outHandle) *outHandle = handle;
-    return (int)out[0];
+    return index;
 }
 
 // Only WindowServer tracks live HDMI changes. A size mismatch shortens the polling interval.
@@ -12053,6 +12051,8 @@ static int pectin_present_timing_fd(void) {
     uint32_t scanHandle = gDisplay.handle;
     const double timingAcquire = timingFd >= 0 ? rv_host_seconds() : 0.0;
     const int scanIdx = (doPresent && gIsWindowServer) ? pectin_scanout_acquire(&scanVa, &scanCpu, &scanHandle) : -1;
+    // Still flush the command buffer and complete its handlers on a missed frame.
+    if (scanIdx == PectinScanoutRetry) doPresent = NO;
     const double timingAcquired = timingFd >= 0 ? rv_host_seconds() : 0.0;
     int directPresented = 0;
     PectinV3DTexture *gpuStage = nil;
