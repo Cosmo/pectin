@@ -11447,10 +11447,13 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
     uint64_t out[15] = {0};
     if (rv_off_word("directdisplay")) return none;
     if (again >= 0) out[0] = (uint64_t)again;
-    else if (rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u) return none;
+    // The native-raster route has only display zero. The acquire below
+    // still checks the owner and connection for every frame.
+    else if (!gDev.nativeRaster && (rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u)) return none;
     const unsigned which = none.which = (unsigned)out[0];
     PectinDisplay *display = which ? &gSecondDisplay : &gDisplay;
-    pectin_follow(display, w != display->mode.width || h != display->mode.height);
+    // A larger logical desktop on the fixed panel is not a mode change.
+    pectin_follow(display, !gDev.nativeRaster && (w != display->mode.width || h != display->mode.height));
     const PectinDisplayMode mode = display->mode;
     none.white = mode.white;
     const double now = rv_host_seconds();
@@ -11739,7 +11742,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     struct Conversion *held = direct ? &gConversions[which][directIndex] : NULL;
     const uint64_t acquireTime = rv_uptime_ns() - acquireStart;
     if (lost || !direct) memset(gConversions, 0, sizeof(gConversions));
-    const struct rv_tint tint = direct ? target.tint : rv_tint_of(target.which);
+    const struct rv_tint tint = direct || gDev.nativeRaster ? target.tint : rv_tint_of(target.which);
     const BOOL plain = !target.white && !tint.id;
     if (!direct && (gDev.nativeRaster || (bgra && plain))) {
         rv_direct_call(3, sid, 0, 0, 0, NULL);
