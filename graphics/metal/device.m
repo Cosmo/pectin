@@ -4549,6 +4549,16 @@ PECTIN_RESOLVE_FALLBACK
     v->_pixelFormat = pf;
     v->_rvSwizzle = rv_swz_norm(sw);
     rv_ycc_describe(v);
+    /* The retained IOSurface owns both planes. A view of the same video
+     * image needs the chroma pitch and extent too, even for a 2D array
+     * with a single slice. A view of just the luma bytes stays single-plane. */
+    if (v->_rvYccOrder == 3 && root->_rvYccOrder == 3 && !absBase && !absSlice) {
+        v->_alphaContents = root->_alphaContents;
+        v->_alphaPitch = root->_alphaPitch;
+        v->_alphaLen = root->_alphaLen;
+        v->_rvCw = root->_rvCw;
+        v->_rvCh = root->_rvCh;
+    }
     v->_rvBaseLevel = absBase;
     v->_rvViewBaseOff = baseOff;
     v->_rvLevels = lv.length > 1 ? lv.length : 1;
