@@ -16,21 +16,21 @@ static void directory() {
     assert(!find_key_by_code(fourcc('F','0','m','d'),false,ft));
     assert(!find_key_by_index(count,false,ft));
     ft.active = ft.automatic = true;
-    assert(active_key_count(false,ft) == count+1);
+    assert(active_key_count(false,ft) == count+2);
     assert(attributes(KeyKind::FanMode,ft) == 0x80);
     ft.measured = true;
-    assert(active_key_count(false,ft) == count+2);
+    assert(active_key_count(false,ft) == count+3);
     const auto *ac = find_key_by_code(fourcc('F','0','A','c'),false,ft);
     assert(ac && ac->data_type == kTypeFlt && attributes(ac->kind,ft) == 0x84);
     ft.controllable = true;
-    assert(active_key_count(false,ft) == count+3);
+    assert(active_key_count(false,ft) == count+4);
     const auto *mode = find_key_by_code(fourcc('F','0','m','d'),false,ft);
     assert(mode && mode->data_size == 1 && attributes(mode->kind,ft) == 0xd0);
     const auto *target = find_key_by_code(fourcc('F','0','T','g'),false,ft);
     assert(target && target->data_size == 4 && attributes(target->kind,ft) == 0xd4);
     for (auto k : {fourcc('F','0','M','n'),fourcc('F','0','M','x'),fourcc('F','0','M','d'),
                    fourcc('F','0','I','D')}) assert(!find_key_by_code(k,false,ft));
-    for (unsigned i=0; i<count+3; ++i) {
+    for (unsigned i=0; i<count+4; ++i) {
         const auto *key = find_key_by_index(i,false,ft);
         assert(key && find_key_by_code(key->key,false,ft) == key);
     }
@@ -38,6 +38,27 @@ static void directory() {
     assert(heat && heat->data_type == 0x73693332 /* si32, as on a Mac */ && heat->data_size == 4 && attributes(heat->kind,ft) == 0x85);
     const uint8_t rpm[] = {0,0xd0,0x10,0x45}, nan[] = {0,0,0xc0,0x7f}, neg[] = {0,0,0x80,0xbf};
     assert(target_rpm(rpm) == 2317 && !target_rpm(nan) && !target_rpm(neg));
+}
+
+static void user_curve(const Config &c) {
+    const uint8_t quiet[8] = {60,75,68,95,74,110,78,160}, none[8] = {};
+    const uint8_t falling[8] = {60,110,68,95,74,110,78,160}, stall[8] = {60,40,68,95,74,110,78,160};
+    assert(guard_level(76000) == 0 && guard_level(79000) == 127 && guard_level(82000) == 255);
+    Controller ctrl{};
+    assert(ctrl.set_curve(quiet,true) == Result::Unavailable);
+    ctrl.state.automatic = true;
+    assert(ctrl.set_curve(quiet,false) == Result::Denied);
+    assert(ctrl.set_curve(falling,true) == Result::Invalid && ctrl.set_curve(stall,true) == Result::Invalid);
+    assert(ctrl.set_curve(quiet,true) == Result::Success);
+    ctrl.sample(c,70000,3000);
+    assert(ctrl.state.duty == 95);
+    ctrl.sample(c,81000,3000);
+    assert(ctrl.state.duty == guard_level(81000));
+    assert(ctrl.set_curve(none,true) == Result::Success);
+    ctrl.sample(c,40000,3000);
+    ctrl.sample(c,70000,3000);
+    Trips stock{};
+    assert(ctrl.state.duty == stock.update(c,70000));
 }
 
 static void controller(const Config &c) {
@@ -182,6 +203,7 @@ int main(int argc, char **argv) {
             for (unsigned i=0; i<4; ++i)
                 assert(c.steps[i].enter == temps[i] && c.steps[i].level == levels[i] && c.steps[i].hysteresis == 5000);
             controller(c);
+            user_curve(c);
             directory();
         } else if (test("custom")) {
             Trips t{};

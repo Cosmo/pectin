@@ -221,6 +221,9 @@ void fill_key_value(const KeyDef &def, uint32_t key_count, const fan::Telemetry 
         case KeyKind::HeatLevel:
             put_le32(out.bytes, mbox::heat_level());
             break;
+        case KeyKind::FanCurve:
+            for (unsigned i=0; i<8; ++i) out.bytes[i] = ft.curve[i];
+            break;
     }
 }
 
@@ -336,7 +339,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             const KeyDef *def = find_key_by_code(in.key,has_nvme,ft);
             if (!def) { out.result = kSmcResultKeyNotFound; break; }
             const bool mode = def->kind == KeyKind::FanMode;
-            if (!mode && def->kind != KeyKind::FanTargetRpm) {
+            const bool curve = def->kind == KeyKind::FanCurve;
+            if (!mode && !curve && def->kind != KeyKind::FanTargetRpm) {
                 out.result = kSmcResultNotWritable;
                 break;
             }
@@ -344,7 +348,9 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             if (in.key_info.data_type && in.key_info.data_type != def->data_type)
                 return kIOReturnBadArgument;
             const auto value = mode ? in.bytes[0] : target_rpm(in.bytes);
-            switch (fan::request(self,mode,value)) {
+            uint8_t pairs[8];
+            for (unsigned i=0; i<8; ++i) pairs[i] = in.bytes[i];
+            switch (curve ? fan::set_curve(pairs) : fan::request(self,mode,value)) {
                 case fan::Result::Success: out.key = in.key; break;
                 case fan::Result::Denied: return kIOReturnNotPrivileged;
                 case fan::Result::Busy: return kIOReturnBusy;

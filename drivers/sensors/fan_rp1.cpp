@@ -133,6 +133,25 @@ bool start_pwm(uint64_t rp1, uint32_t period_ns) noexcept {
     return high >= 150 && high <= 850;
 }
 
+// "55:75,65:110,72:160,78:255" for apps that draw the curve.
+void publish_curve(IOService *pe, const Config &cfg) noexcept {
+    char text[48];
+    unsigned n = 0;
+    auto put = [&](uint32_t v) {
+        if (v >= 100) text[n++] = static_cast<char>('0' + v / 100 % 10);
+        if (v >= 10) text[n++] = static_cast<char>('0' + v / 10 % 10);
+        text[n++] = static_cast<char>('0' + v % 10);
+    };
+    for (unsigned i=0; i<4; ++i) {
+        if (i) text[n++] = ',';
+        put(cfg.steps[i].enter / 1000u);
+        text[n++] = ':';
+        put(cfg.steps[i].level);
+    }
+    text[n] = 0;
+    kpi_IORegistryEntry_setPropStr(pe,"Pi5FanFirmwareCurve",text);
+}
+
 void publish(const Controller &c) noexcept {
     auto *pe = kpi_IOService_getPlatform();
     if (!pe) return;
@@ -208,6 +227,7 @@ bool init() noexcept {
         constexpr const char *routes[] = {"unknown","disabled","unmanaged","rp1-pwm1-gpio45"};
         kpi_IORegistryEntry_setPropStr(pe,"Pi5FanRoute",mode ? routes[static_cast<unsigned>(cfg.route)] : "external");
         kpi_IORegistryEntry_setPropBool(pe,"Pi5FanCurveValid",cfg.valid);
+        if (cfg.valid) publish_curve(pe,cfg);
     }
     g_fan.lock = kpi_IOLockAlloc();
     const auto rp1 = rp1::base();
@@ -250,6 +270,12 @@ Result request(void *client, bool mode, uint32_t value) noexcept {
     platform::ScopedIoLock guard(g_fan.lock);
     if (!g_fan.pwm_ok) return Result::Unavailable;
     return g_fan.control.request(client,mode,value,kpi_kauth_getuid() == 0);
+}
+
+Result set_curve(const uint8_t (&pairs)[8]) noexcept {
+    platform::ScopedIoLock guard(g_fan.lock);
+    if (!g_fan.pwm_ok) return Result::Unavailable;
+    return g_fan.control.set_curve(pairs,kpi_kauth_getuid() == 0);
 }
 
 void release(void *client) noexcept {

@@ -41,6 +41,13 @@ struct Range {
     bool ready() const noexcept { return low.duty < high.duty && low.rpm < high.rpm; }
 };
 
+// The least cooling a user curve can ask for: nothing below 76 C, then a
+// steady rise to full speed at 82 C.
+constexpr uint32_t guard_level(uint32_t temp) noexcept {
+    if (temp <= 76000u) return 0;
+    return temp >= 82000u ? 255u : (temp - 76000u) * 255u / 6000u;
+}
+
 struct Controller {
     Telemetry state{};
     Trips policy{};
@@ -83,6 +90,31 @@ struct Controller {
         return Result::Success;
     }
 
+    Config user{};
+    Trips user_policy{};
+
+    // Four C/level pairs with rising temperatures and non-falling levels.
+    // Levels below the spin-up minimum could stall the fan. All zero clears.
+    Result set_curve(const uint8_t (&pairs)[8], bool privileged) noexcept {
+        if (!privileged) return Result::Denied;
+        if (!state.automatic) return Result::Unavailable;
+        uint32_t any = 0;
+        for (auto v : pairs) any |= v;
+        for (unsigned i=0; any && i<4; ++i) {
+            const uint32_t temp = pairs[2*i], level = pairs[2*i+1];
+            if (temp < 30u || temp > 80u || (level && level < 75u)) return Result::Invalid;
+            if (i && (temp <= pairs[2*i-2] || level < pairs[2*i-1])) return Result::Invalid;
+        }
+        for (unsigned i=0; i<8; ++i) state.curve[i] = pairs[i];
+        for (unsigned i=0; i<4; ++i) {
+            user.steps[i].enter = pairs[2*i] * 1000u;
+            user.steps[i].hysteresis = 5000u;
+            user.steps[i].level = pairs[2*i+1];
+        }
+        user_policy = {};
+        return Result::Success;
+    }
+
     void emergency(Condition reason) noexcept {
         release(owner);
         state.controllable = false;
@@ -107,6 +139,10 @@ struct Controller {
         hot = mbox::clock_policy::Policy::throttled(hot,temp);
         if (!c.valid || hot || temp >= c.critical) return emergency(Condition::Emergency);
         floor = policy.update(c,temp);
+        if (state.curve[0]) {
+            const auto wanted = user_policy.update(user,temp), least = guard_level(temp);
+            floor = wanted > least ? wanted : least;
+        }
         if (!old || state.tach_rpm) zero_ticks = 0;
         else if (c.tach && seen && ++zero_ticks >= 3)
             return emergency(Condition::MissingFeedback);

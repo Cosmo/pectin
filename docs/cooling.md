@@ -50,6 +50,7 @@ The [SMC interface](../drivers/sensors/smc_keys.hpp) exposes fan keys as reading
 | `F0Ac` | `flt` | Measured RPM. Present only with a valid tachometer reading. |
 | `F0md` | `ui8` | 0 for automatic, 1 for manual. Read-only until manual control is available. |
 | `F0Tg` | `flt` | Requested RPM, or zero when idle. Present when manual control is available or active. |
+| `F0Cv` | `hex_` | Eight bytes: four pairs of °C and PWM level replacing the firmware curve, or zeros. Root can write it. Full speed is always reached by 82 °C. |
 
 Key names are case-sensitive. RPM values use four-byte little-endian floats. A client must select manual mode and request its target on the same connection.
 

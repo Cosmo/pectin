@@ -16,6 +16,7 @@ inline constexpr uint32_t kTypeSp78 = fourcc('s', 'p', '7', '8');
 inline constexpr uint32_t kTypeUi32 = fourcc('u', 'i', '3', '2');
 inline constexpr uint32_t kTypeSi32 = fourcc('s', 'i', '3', '2');
 inline constexpr uint32_t kTypeUi8  = fourcc('u', 'i', '8', ' ');
+inline constexpr uint32_t kTypeHex  = fourcc('h', 'e', 'x', '_');
 
 enum class KeyKind : uint8_t {
     KeyCount,
@@ -29,6 +30,7 @@ enum class KeyKind : uint8_t {
     FanTargetRpm,
     FanMode,
     HeatLevel,
+    FanCurve,
 };
 
 struct KeyDef {
@@ -55,6 +57,7 @@ inline constexpr KeyDef kAllKeys[] = {
     {fourcc('F', '0', 'T', 'g'), kTypeFlt,  4u,  KeyKind::FanTargetRpm, false, true},
     {fourcc('F', '0', 'm', 'd'), kTypeUi8,  1u,  KeyKind::FanMode,      false, true},
     {fourcc('m', 'T', 'P', 'L'), kTypeSi32, 4u,  KeyKind::HeatLevel,    false, false},
+    {fourcc('F', '0', 'C', 'v'), kTypeHex,  8u,  KeyKind::FanCurve,     false, true},
 };
 
 
@@ -63,7 +66,7 @@ inline bool key_active(const KeyDef &k, bool has_nvme, const fan::Telemetry &ft)
     if (k.require_fan && !ft.active) return false;
     if (k.kind == KeyKind::FanActualRpm) return ft.measured;
     if (k.kind == KeyKind::FanTargetRpm) return ft.controllable || ft.manual;
-    if (k.kind == KeyKind::FanMode) return ft.automatic;
+    if (k.kind == KeyKind::FanMode || k.kind == KeyKind::FanCurve) return ft.automatic;
     return true;
 }
 
@@ -98,6 +101,7 @@ inline uint8_t attributes(KeyKind kind, const fan::Telemetry &ft) noexcept {
     if (kind == KeyKind::FanActualRpm) return 0x84;
     if (kind == KeyKind::HeatLevel) return 0x85;
     if (kind == KeyKind::FanMode && (ft.controllable || ft.manual)) return 0xd0;
+    if (kind == KeyKind::FanCurve) return 0xd0;
     if (kind == KeyKind::FanTargetRpm) return ft.controllable ? 0xd4 : 0x84;
     return kSmcAttrReadable;
 }
