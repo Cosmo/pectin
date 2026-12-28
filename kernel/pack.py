@@ -602,6 +602,11 @@ def main():
     uart_reg, uart_len = dt_offs["/device-tree/arm-io/uart0/reg"]
     if uart_reg % 4 or uart_len != 16:
         raise ValueError("Invalid PL011 register layout")
+    serial_dev, serial_dev_len = dt_offs["/device-tree/defaults/serial-device"]
+    if (serial_dev < 36 or serial_dev % 4 or serial_dev_len != 4 or
+            dt_blob[serial_dev - 36:serial_dev - 22] != b"serial-device\x00"):
+        raise ValueError("Invalid /defaults/serial-device property layout")
+    serial_dev_name = serial_dev - 36
     off_fdt, length = dt_offs["/device-tree/chosen/firmware-fdt"]
     if off_fdt % 4 or dt_blob[off_fdt:off_fdt + length] != bytes(16):
         raise ValueError("Invalid firmware device tree reservation")
@@ -1271,7 +1276,9 @@ mbox_done:
 {layout.transfer("records", TC_PA, KC_PA)}
 {layout.transfer("tree", DT_PA, BA_PA)}
     /* XNU uses the same PL011 as the boot console. The reg address is
-     * relative to arm-io. A silent route has no usable range. */
+     * relative to arm-io. A silent route has no usable range and hides
+     * /defaults/serial-device so XNU's serial_init returns without
+     * calling ml_io_map(arm_io_base, 0) + pl011_init before video init. */
     ldr     x9, ={hex(DT_PA + uart_reg)}
     and     x10, x20, #0xfffffffff
     str     w10, [x9]
@@ -1279,6 +1286,9 @@ mbox_done:
     str     w10, [x9, #4]
     cbnz    x20, console_recorded
     str     wzr, [x9, #8]
+    ldr     x9, ={hex(DT_PA + serial_dev_name)}
+    ldr     w10, =0x6972655f          /* "_eri" -> "_erial-device" */
+    str     w10, [x9]
 console_recorded:
 {id_patch_asm}
 {fdt_patch_asm}
