@@ -1102,6 +1102,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     BOOL _aheadUsed, _aheadLeft;   /* it has such encoders; and work that ran at once */
     uint32_t _aheadSurface;        /* the display surface they draw to */
     BOOL _aheadGoesOn;             /* its picture is not shown: WindowServer draws on before it swaps */
+    PectinV3DTexture *_rvCapture;  /* the picture of a window or screen that it draws */
     void **_rvHeld;                /* IOSurfaces its recorded work uses, in use until it completes */
     int _rvHeldCount, _rvHeldCap;
     struct rv_cb_op *_rvOps;
@@ -1544,6 +1545,11 @@ static int pectin_surface_kind(PectinV3DTexture *t) {
     }
     if (v) CFRelease((void *)v);
     return t->_rvSurfKind;
+}
+
+/* The picture that WindowServer takes of a window or a screen for another process. */
+static BOOL rv_tex_is_capture(PectinV3DTexture *t) {
+    return gIsWindowServer && pectin_surface_kind(t) == 2 && t->_rvSurfName[0] == 'S';
 }
 
 static int pectin_present_rank_size(PectinV3DTexture *t);
@@ -10965,6 +10971,7 @@ static void rv_cb_release_held(PectinV3DCommandBuffer *cb) {
     rv_cb_hold(cb, start->target);
     PectinV3DTexture *t = start->target;
     if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
+    if (!cb->_rvCapture && rv_tex_is_capture(t)) cb->_rvCapture = [t retain];
     *(struct rv_pass_start *)mf_stream_begin(RV_AHEAD_BEGIN, _h, sizeof(*start)) = *start;
     mf_stream_end(YES);
     return self;
@@ -11183,6 +11190,7 @@ PECTIN_APP_FALLBACK("command buffer")
     free(_rvDrawables);
     for (int i = 0; i < _rvNops; ++i) if (_rvOps[i].obj) [_rvOps[i].obj release];
     free(_rvOps);
+    [_rvCapture release];
     rv_cb_undefer_count(self); /* recorded but never committed */
     rv_cb_release_held(self);
     if (_rvCompletedGroup) {
@@ -11293,6 +11301,7 @@ static int gPectinCommitLog = 0;
     e->_cb = self;
     e->_tileW = start->tileW;
     e->_tileH = start->tileH;
+    if (!_aheadUsed && !_rvCapture && rv_tex_is_capture(start->target)) _rvCapture = [start->target retain];
     {
         {
             PectinV3DTexture *tex = e->_colorTex = start->target;
@@ -12142,9 +12151,20 @@ static int pectin_present_timing_fd(void) {
 }
 
 - (void)commit {
-    if (_aheadUsed && !_aheadLeft) { rv_ahead_commit(self); return; }
-    if (gIsWindowServer) mf_stream_drain();
-    [self rvCommit];
+    PectinV3DTexture *capture = _rvCapture;
+    if (capture) [self retain];
+    if (_aheadUsed && !_aheadLeft) {
+        rv_ahead_commit(self);
+    } else {
+        if (gIsWindowServer) mf_stream_drain();
+        [self rvCommit];
+    }
+    if (!capture) return;
+    /* The other process reads the picture as soon as WindowServer answers. Unlike Apple: there IOSurfaceLock waits
+     * for the GPU, which has no fence for the surface here. */
+    [self waitUntilCompleted];
+    rv_tex_sync_for_cpu(capture);
+    [self release];
 }
 - (void)rvCommit {
     /* The job that draws the display's picture is queued behind the passes it depends on. Wait for them
