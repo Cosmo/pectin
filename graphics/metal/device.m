@@ -13087,6 +13087,28 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
     for (const char *c = info.dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return YES;
     return NO;
 }
+/* Finding the name of a function takes tens of microseconds, and Core Animation asks with every surface it draws to.
+ * Only few places ask, so their answers stay: the address of the code with the answer in the lowest bit. */
+typedef struct { _Atomic uintptr_t places[16]; } PectinCallers;
+static BOOL rv_known_caller(PectinCallers *callers, const void *address, BOOL (*check)(const void *)) {
+    const uintptr_t place = (uintptr_t)address & ~(uintptr_t)1;
+    for (size_t i = 0; i < 16; ++i) {
+        _Atomic uintptr_t *slot = &callers->places[(place / 4 + i) % 16];
+        const uintptr_t known = __c11_atomic_load(slot, __ATOMIC_RELAXED);
+        if (known && (known & ~(uintptr_t)1) == place) return known & 1;
+        if (!known) {
+            const BOOL answer = check(address);
+            uintptr_t empty = 0;
+            __c11_atomic_compare_exchange_strong(slot, &empty, place | (answer ? 1 : 0), __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            return answer;
+        }
+    }
+    return check(address);
+}
+static BOOL rv_called_by_opengl(const void *address) { return rv_called_by(address, "AppleMetalOpenGLRenderer", NULL); }
+static BOOL rv_called_for_formats(const void *address) {
+    return rv_called_by(address, "Metal", "MTLPixelFormatGetInfo") || rv_called_by(address, "libANGLE-shared.dylib", NULL);
+}
 - (BOOL)supportsFamily:(NSInteger)family {
     /* Mac1/Mac2, Common2 and Common3 imply more than this device has (indirect
      * command buffers): applications get Common1 only. Indirect draws and
@@ -13100,11 +13122,10 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
     }
     /* AppleMetalOpenGLRenderer takes the limits of one of Apple's GPUs from this.
      * Unlike Apple: only that caller gets the answer, as the device has not all of Apple7's features. */
-    if (family == 1007) return rv_called_by(__builtin_return_address(0), "AppleMetalOpenGLRenderer", NULL);
+    static PectinCallers opengl, formats;
+    if (family == 1007) return rv_known_caller(&opengl, __builtin_return_address(0), rv_called_by_opengl);
     /* Metal's table of pixel formats has the 16-bit and compressed ones only for these families, and so has WebGL. */
-    if (family == 1001 || family == 1002)
-        return rv_called_by(__builtin_return_address(0), "Metal", "MTLPixelFormatGetInfo") ||
-               rv_called_by(__builtin_return_address(0), "libANGLE-shared.dylib", NULL);
+    if (family == 1001 || family == 1002) return rv_known_caller(&formats, __builtin_return_address(0), rv_called_for_formats);
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
