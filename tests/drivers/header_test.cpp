@@ -1,4 +1,5 @@
 #include "requests.hpp"
+#include "edge_log.hpp"
 #include "line.hpp"
 #include "transaction.hpp"
 #include "ssi.hpp"
@@ -99,6 +100,28 @@ int main(){
     assert(claims.claim(pins,17,&owner,1,false,false));
     pins.control.wr32(17*8,3u<<20);
     assert(pins.edges(17)==3 && (pins.pads.rd32(72)&12)==8);
+    {
+        static EdgeLog log{};
+        assert(log.empty());
+        log.add(RP1Rising,true,100);
+        log.add(RP1Rising|RP1Falling,true,200); // fell and rose again
+        RP1Reply out{};
+        log.take(out);
+        assert(out.rising==2 && out.falling==1 && out.edges==3 && out.count==3 && log.empty());
+        assert(out.times[0]==(100|RP1TimeRising) && out.times[1]==200 && out.times[2]==(200|RP1TimeRising));
+        for (unsigned i=0;i<300;++i) log.add(i&1 ? RP1Falling : RP1Rising,!(i&1),1000+i);
+        unsigned next=1000;
+        for (unsigned reply=0;!log.empty();++reply) {
+            out={};
+            log.take(out);
+            assert(out.rising==(reply ? 0 : 150) && out.count==RP1MaxTimes);
+            for (unsigned i=0;i<out.count;++i,++next) assert((out.times[i]&~RP1TimeRising)==next);
+        }
+        assert(next==1000+EdgeLog::size);
+        log.add(RP1Falling,false,5);
+        log.clear();
+        assert(log.empty());
+    }
     RP1Request r{};
     assert(!valid(0,r)); r.version=1;
     assert(valid(0,r) && !valid(99,r));

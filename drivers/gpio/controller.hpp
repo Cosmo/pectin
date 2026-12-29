@@ -2,6 +2,7 @@
 #include "vma2_kpi.hpp"
 #include "header_config.hpp"
 #include "pins.hpp"
+#include "edge_log.hpp"
 #include "pwm.hpp"
 #include "clock.hpp"
 #include "wires.hpp"
@@ -25,7 +26,7 @@ struct Controller {
     Interrupts irq;
     IOSimpleLock *edgeLock;
     uint32_t watched;
-    struct Events { uint32_t rising,falling; } events[pinCount];
+    EdgeLog events[pinCount];
     Bank<MmioRegion> bank;
     Config config;
     IOLock *lock;

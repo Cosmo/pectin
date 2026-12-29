@@ -13,7 +13,8 @@ enum RP1Operation {
 enum RP1Bias { RP1NoPull, RP1PullUp, RP1PullDown };
 enum RP1Direction { RP1Input, RP1Output };
 enum RP1Edge { RP1Falling = 1, RP1Rising = 2 };
-enum { RP1MaxBytes = 256, RP1Version = 1 };
+enum { RP1MaxBytes = 256, RP1MaxTimes = 32, RP1Version = 1 };
+#define RP1TimeRising (1ull << 63)
 
 typedef struct {
     uint32_t version;
@@ -36,5 +37,8 @@ typedef struct {
     union { uint32_t edges, clocking; }; // Inventory lists the pins that run RP1Clock
     uint32_t hz, count;
     uint32_t interrupts, rising, falling;
-    uint8_t bytes[RP1MaxBytes];
+    union {
+        uint8_t bytes[RP1MaxBytes];
+        uint64_t times[RP1MaxTimes]; // RP1Edges: mach_absolute_time of `count` edges, with RP1TimeRising for a rising one
+    };
 } RP1Reply;

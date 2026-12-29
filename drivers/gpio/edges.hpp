@@ -14,6 +14,8 @@ struct EdgeGuard {
 };
 inline void gpioInterrupt(OSObject *,void *,IOService *,int) {
     auto &b=*board;
+    uint64_t now;
+    kpi_clock_get_uptime(&now);
     kpi_IOSimpleLockLock(b.edgeLock);
     auto pending=b.bank.control.rd32(0x124)&b.watched;
     while (pending) {
@@ -22,8 +24,7 @@ inline void gpioInterrupt(OSObject *,void *,IOService *,int) {
         auto &record=b.events[n];
         auto edges=b.bank.edges(n);
         b.bank.clear(n);
-        if ((edges&RP1Rising) && record.rising!=UINT32_MAX) ++record.rising;
-        if ((edges&RP1Falling) && record.falling!=UINT32_MAX) ++record.falling;
+        record.add(edges,b.bank.read(n),now);
         if (edges) kpi_thread_wakeup_prim(&record,false,kThreadAwakened);
     }
     b.irq.acknowledge(0);
@@ -40,7 +41,7 @@ inline void watch(unsigned n, bool enable) {
         b.watched &= ~bit(n);
         kpi_thread_wakeup_prim(&b.events[n],false,kThreadAwakened);
     }
-    b.events[n]={};
+    b.events[n].clear();
     io.wr32(ctrl,flags|(1u<<28)|(enable ? 3u<<20 : 0));
     if (enable) {
         b.watched |= bit(n);

@@ -200,7 +200,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
             stopClock(n);
             break;
         case RP1Pulse:
-            if (!(claims.outputs & bit(n))) return kIOReturnBadArgument;
+            if (!(claims.outputs & ~b.watched & bit(n))) return kIOReturnBadArgument;
             if (!b.pulses.prepare(b.clocks,udelay)) return kIOReturnOffline;
             stopClock(n);
             // GPIO14 and 18 share a channel, and so do 15 and 19.
@@ -208,7 +208,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
             pins.select(n,pwm::output(n).function);
             break;
         case RP1Clock:
-            if (!(claims.outputs & bit(n))) return kIOReturnBadArgument;
+            if (!(claims.outputs & ~b.watched & bit(n))) return kIOReturnBadArgument;
             if (!b.pulses.prepare(b.clocks,udelay)) return kIOReturnOffline;
             stopPulse(n);
             // GPIO4 and 20 share a clock, and so do 5, 18 and 21.
@@ -219,7 +219,8 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         case RP1Release: releasePin(n,client); break;
         case RP1Watch:
             if (!(b.irq.enabled&1)) return kIOReturnOffline;
-            if ((claims.outputs | b.wires.running()) & bit(n)) return kIOReturnBadArgument;
+            // A pin that switches by itself would interrupt all the time.
+            if ((b.pulses.running() | b.outputs.running() | b.wires.running()) & bit(n)) return kIOReturnBadArgument;
             watch(n,r.level);
             break;
         default: return kIOReturnUnsupported;
@@ -245,12 +246,9 @@ IOReturn collect(void *client,const RP1Request &r,RP1Reply &out) {
             if (!(b.watched&bit(n))) return kIOReturnNotReady;
             EdgeGuard events;
             auto &record=b.events[n];
-            if (!wait || record.rising || record.falling) {
+            if (!wait || !record.empty()) {
                 out.version=RP1Version;
-                out.rising=record.rising;
-                out.falling=record.falling;
-                out.edges=(out.rising ? RP1Rising : 0) | (out.falling ? RP1Falling : 0);
-                record={};
+                record.take(out);
                 return kIOReturnSuccess;
             }
             result=kpi_assert_wait_deadline(&record,2,deadline);
