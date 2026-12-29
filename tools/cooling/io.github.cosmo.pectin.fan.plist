@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>io.github.cosmo.pectin.fan</string>
+  <key>ProgramArguments</key><array><string>/usr/local/libexec/pectin-fan</string><string>apply</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>1</integer>
+  <key>WatchPaths</key><array><string>/Library/Application Support/PectinFan/config</string></array>
+  <key>StartCalendarInterval</key><dict><key>Minute</key><integer>0</integer></dict>
+</dict></plist>
