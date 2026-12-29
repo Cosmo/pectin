@@ -11,6 +11,7 @@ Use the 40-pin header for GPIO, UART, I²C and SPI. The [shared configuration](.
 | SPI0 MOSI, MISO, clock | 10, 9, 11 | 19, 21, 23 |
 | SPI0 CE0, CE1 | 8, 7 | 24, 26 |
 | GPIO17 example | 17 | 11 |
+| PWM | 12, 13, 18, 19 | 32, 33, 12, 35 |
 
 ## Controller discovery
 
@@ -60,6 +61,23 @@ GPIO0 and GPIO1 are reserved for identification. Enabled interfaces reserve thei
 Claim a pin with `RP1Claim` as an input with an optional pull or an output with its initial level. Claims are exclusive. Use `RP1Read` and `RP1Write` for pin access. `RP1Release` or closing the connection restores the previous configuration.
 
 For a claimed input, call `RP1Watch` with `level = 1` to enable edge interrupts. `RP1Edges` reads and clears the rising and falling counts. Set `timeoutMs` to zero for an immediate read or 1–1000 to wait. Repeated edges can merge before the hardware acknowledges them. Call `RP1Watch` with `level = 0` to stop.
+
+### PWM
+
+`RP1Pulse` switches a claimed output on and off in hardware, to dim an LED, move a servo or set the speed of a motor. Set `periodNs` to the length of one period and `highNs` to the time the pin is high in it. The shortest period is 1,000 ns. The clock runs at 50 MHz, so times are in steps of 20 ns. New values take effect at the end of a period, without a glitch.
+
+| GPIO | PWM0 channel |
+| --- | --- |
+| 12 | 0 |
+| 13 | 1 |
+| 14 or 18 | 2 |
+| 15 or 19 | 3 |
+
+Each channel has its own period. Two pins on the same channel can’t run at once, the second one gets `kIOReturnExclusiveAccess`. GPIO14 and 15 belong to UART0 in the shared configuration.
+
+`RP1Write` returns the pin to a plain output. `RP1Release` or closing the connection stops PWM and restores the pin. `RP1Inventory` lists the running pins in `pulsing`.
+
+You don’t need `dtoverlay=pwm`. On Raspberry Pi OS, that overlay connects a pin to PWM at startup. Here a program does this when it needs it, and other programs can use the pin afterwards. The [hardware check](../tests/pi/header_pwm.c) runs PWM on a free pin and measures it there.
 
 ### Bus transfers
 

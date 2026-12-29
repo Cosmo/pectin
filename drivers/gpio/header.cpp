@@ -103,6 +103,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
                 out.interrupts=b.irq.enabled&1;
                 out.reserved=claims.reserved;
                 out.claimed=claims.used;
+                out.pulsing=b.pulses.running();
                 break;
             case Interface::i2c: out.i2cHz=c.i2cHz; break;
             case Interface::spi: out.spiMask=!!c.spiHz[0] | (!!c.spiHz[1]<<1); break;
@@ -148,6 +149,14 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         case RP1Write:
             if (!(claims.outputs & bit(n))) return kIOReturnBadArgument;
             pins.set(n,r.level);
+            stopPulse(n);
+            break;
+        case RP1Pulse:
+            if (!(claims.outputs & bit(n))) return kIOReturnBadArgument;
+            if (!b.pulses.prepare(b.clocks,udelay)) return kIOReturnOffline;
+            // GPIO14 and 18 share a channel, and so do 15 and 19.
+            if (!b.pulses.run(n,r.periodNs,r.highNs)) return kIOReturnExclusiveAccess;
+            pins.select(n,pwm::output(n).function);
             break;
         case RP1Release: releasePin(n,client); break;
         case RP1Watch:
@@ -412,6 +421,7 @@ void start() noexcept {
     if (!b.lock || !pins.control.map(base+0xd0000,0x4000) || !pins.rio.map(base+0xe0000,0x4000) ||
         !pins.pads.map(base+0xf0000,0x80) || !b.clocks.map(base+0x18000,0x100) ||
         pins.control.rd32(4)==UINT32_MAX) return;
+    b.pulses.mapped=b.pulses.control.map(base+pwm::offset,0x100);
     auto &c=b.config;
     c=plan;
     // A firmware owner may already be driving a pad independently of

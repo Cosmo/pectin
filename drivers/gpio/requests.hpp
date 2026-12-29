@@ -1,6 +1,7 @@
 #pragma once
 #include "RP1IO.h"
 #include "pins.hpp"
+#include "pwm.hpp"
 
 // Strictly check the fixed, inline ABI before any register access.
 namespace pectin::header {
@@ -9,7 +10,7 @@ constexpr bool accepts(Interface port, unsigned op) {
     if (op==RP1Inventory) return true;
     if (port==Interface::i2c) return op==RP1I2CTransfer;
     if (port==Interface::spi) return op==RP1SPITransfer;
-    return op==RP1Watch || (op>=RP1Claim && op<=RP1Edges);
+    return op==RP1Watch || op==RP1Pulse || (op>=RP1Claim && op<=RP1Edges);
 }
 // Anyone can look. Using the pins takes a user who is logged in on this Mac, or root.
 constexpr bool permits(unsigned op, bool localUser, uint32_t uid) {
@@ -26,6 +27,9 @@ constexpr bool valid(unsigned op, const RP1Request &r) {
     if (op == RP1SPITransfer)
         return r.target <= 1 && r.mode < 4 && r.hz && r.readCount == r.writeCount &&
                r.writeCount && !(r.direction | r.bias | r.level);
+    if (op == RP1Pulse)
+        return pwm::output(r.target).valid && r.periodNs >= pwm::minimumPeriodNs && r.highNs <= r.periodNs &&
+               !(r.writeCount | r.readCount | r.mode | r.direction | r.bias);
     if (r.writeCount || r.readCount || r.hz || r.mode || r.target>=pinCount ||
         r.direction > RP1Output || r.bias > RP1PullDown || r.level > 1) return false;
     if (op == RP1Watch) return !(r.direction | r.bias);

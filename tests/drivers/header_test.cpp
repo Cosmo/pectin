@@ -113,6 +113,34 @@ int main(){
     r.target=0x78; r.readCount=1;
     assert(!valid(RP1I2CTransfer,r)); r.target=1; r.hz=1000000;
     assert(valid(RP1SPITransfer,r)); r.mode=4; assert(!valid(RP1SPITransfer,r));
+    r={}; r.version=1; r.target=18; r.periodNs=20000000; r.highNs=1500000;
+    assert(valid(RP1Pulse,r) && !valid(RP1Write,r)); r.highNs=r.periodNs+1;
+    assert(!valid(RP1Pulse,r)); r.highNs=0; r.periodNs=999;
+    assert(!valid(RP1Pulse,r)); r.periodNs=1000; r.target=17;
+    assert(!valid(RP1Pulse,r));
+    {
+        pwm::Generator<Registers> pulses{};
+        Registers clock{};
+        unsigned waited=0;
+        auto wait=[&](unsigned us){ waited+=us; };
+        clock.data[0x74/4]=1u<<5;
+        assert(!pulses.prepare(clock,wait)); // not mapped
+        pulses.mapped=true;
+        pulses.control.data[0]=4;
+        assert(!pulses.prepare(clock,wait)); // already in use
+        pulses.control.data[0]=0;
+        assert(!pulses.run(18,20000000,1500000));
+        assert(pulses.prepare(clock,wait) && waited && clock.data[0x74/4]==(0x800u|(2u<<5)) && clock.data[0x78/4]==1);
+        assert(pulses.run(18,20000000,1500000) && pulses.running()==bit(18));
+        assert(pulses.control.data[0x34/4]==0x101 && pulses.control.data[0x38/4]==1000000 && pulses.control.data[0x40/4]==75000);
+        assert((pulses.control.data[0]&15)==4);
+        assert(!pulses.run(14,1000,0) && pulses.run(12,1000,1000));
+        pulses.stop(14);
+        assert(pulses.running()==(bit(18)|bit(12)));
+        pulses.stop(18);
+        assert(pulses.running()==bit(12) && (pulses.control.data[0]&15)==1 && pulses.run(14,1000,0));
+        static_assert(pwm::output(19).channel==3 && pwm::output(19).function==3 && !pwm::output(16).valid);
+    }
     unsigned ticks=0;
     auto now=[&](){ return ++ticks; };
     uint8_t input[256]{1,2,3,4}, output[256]{};

@@ -47,10 +47,18 @@ inline void watch(unsigned n, bool enable) {
         io.wr32(0x211c,bit(n));
     }
 }
+// Returns the pin to its plain output level.
+inline void stopPulse(unsigned n) {
+    auto &b=*board;
+    if (!(b.pulses.running()&bit(n))) return;
+    b.bank.select(n,5);
+    b.pulses.stop(n);
+}
 inline void releasePin(unsigned n,void *client) {
     auto &b=*board;
     if (b.claims.owner[n]!=client) return;
     if (b.watched&bit(n)) watch(n,false);
+    stopPulse(n);
     b.claims.release(b.bank,n,client);
 }
 } // namespace pectin::header

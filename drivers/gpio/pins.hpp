@@ -39,6 +39,10 @@ struct Bank {
         drive(n,s.enabled);
         pads.wr32(pad(n),s.pad);
     }
+    // Hands a driven pin to another block and back.
+    void select(unsigned n, unsigned function) {
+        control.wr32(ctrl(n),(control.rd32(ctrl(n)) & 0xfe0u) | function | (1u<<28));
+    }
     void mux(unsigned n, unsigned function, unsigned bias, bool output=false, bool high=false,
              bool fast=false) {
         const auto old = pads.rd32(pad(n));

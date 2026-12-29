@@ -2,6 +2,7 @@
 #include "vma2_kpi.hpp"
 #include "header_config.hpp"
 #include "pins.hpp"
+#include "pwm.hpp"
 #include "rp1_msi.hpp"
 
 namespace pectin::header {
@@ -28,6 +29,7 @@ struct Controller {
     IOLock *lock;
     Claims claims;
     MmioRegion wire, ssi, clocks;
+    pwm::Generator<MmioRegion> pulses;
     bool i2cIrq, spiIrq;
     Service gpio, i2c, spi;
     CustomMetaClass clientClass, serialClass, peripheralClass;
