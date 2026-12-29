@@ -24,7 +24,7 @@ bool Interrupts::prepare(uint64_t base) {
 }
 
 bool Interrupts::route(unsigned vector, IOInterruptHandlerFn handler, void *argument) {
-    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector && vector-kWireVector >= wires::buses) || !nub || (enabled & bit(vector))) return false;
+    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector && vector != kShiftVector && vector-kWireVector >= wires::buses) || !nub || (enabled & bit(vector))) return false;
     auto *owner = reinterpret_cast<OSObject *>(nub);
     if (kpi_IOService_registerInterrupt(nub, vector, owner, handler, argument)) return false;
     if (kpi_IOService_enableInterrupt(nub, vector)) {
@@ -69,13 +69,15 @@ void wireInterrupt(OSObject *, void *argument, IOService *, int) {
     kpi_IOSimpleLockUnlock(b.edgeLock);
 }
 
-void spiInterrupt(OSObject *, void *, IOService *, int) {
+void spiInterrupt(OSObject *, void *argument, IOService *, int) {
     auto &b = *board;
+    const bool pins = argument;
+    auto &woken = pins ? b.shifter.woken : b.spiIrq;
     kpi_IOSimpleLockLock(b.edgeLock);
-    b.ssi.wr32(0x2c, 0);
-    b.spiIrq = true;
-    b.irq.acknowledge(kSpiVector);
-    kpi_thread_wakeup_prim(&b.spiIrq, false, kThreadAwakened);
+    (pins ? b.shifter.control : b.ssi).wr32(0x2c, 0);
+    woken = true;
+    b.irq.acknowledge(pins ? kShiftVector : kSpiVector);
+    kpi_thread_wakeup_prim(&woken, false, kThreadAwakened);
     kpi_IOSimpleLockUnlock(b.edgeLock);
 }
 
@@ -137,6 +139,41 @@ IOReturn transferOverPins(void *client, const RP1Request &r, RP1Reply &out) {
                                 out.bytes,r.readCount,wait),r.readCount,r.hz,out);
 }
 
+// Turns three claimed pins into SPI1 and sends one transfer to the device behind a fourth.
+IOReturn shiftOverPins(void *client, const RP1Request &r, RP1Reply &out) {
+    auto &b=*board;
+    auto &bus=b.shifter;
+    const unsigned chip=r.target;
+    const uint32_t used=spipins::shared|bit(chip);
+    for (unsigned i=0;i<pinCount;++i) if ((used&bit(i)) && b.claims.owner[i]!=client) return kIOReturnNotOpen;
+    if ((b.claims.outputs&used)!=(spipins::driven|bit(chip)) || ((b.pulses.running()|b.outputs.running())&bit(chip))) return kIOReturnBadArgument;
+    if (!b.config.busClock) return kIOReturnOffline;
+    if (!bus.mapped) {
+        if (!bus.control.map(rp1::base()+spipins::offset,0x1000) || bus.control.rd32(8)) return kIOReturnOffline;
+        bus.mapped=true;
+    }
+    if (!(bus.pins&bit(chip))) b.bank.set(chip,true);
+    if (!(bus.pins&spipins::shared)) {
+        for (unsigned i=spipins::dataIn;i<=spipins::clock;++i) {
+            if (b.watched&bit(i)) watch(i,false);
+            stopPulse(i);
+            stopClock(i);
+            if (spipins::driven&bit(i)) b.bank.strengthen(i);
+            b.bank.select(i,spipins::function);
+        }
+        if (b.irq.enabled) b.irq.route(kShiftVector,spiInterrupt,&bus);
+    }
+    bus.pins|=used;
+    auto select=[&b,chip](bool on){ b.bank.set(chip,!on); };
+    auto wait=[&b,&bus](uint32_t mask, uint64_t remUs){
+        if (b.irq.enabled & (1u<<kShiftVector)) waitBusIrq(bus.control, 0x2c, 0x34, bus.woken, mask, remUs);
+    };
+    if (!spi::exchange(bus.control,now_usec,select,b.config.busClock,r.hz,r.mode,0,r.bytes,out.bytes,r.writeCount,wait)) return kIOReturnIOError;
+    out.hz=b.config.busClock/spi::divisor(b.config.busClock,r.hz);
+    out.count=r.readCount;
+    return kIOReturnSuccess;
+}
+
 IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out) {
     auto &b=*board;
     auto &c=b.config;
@@ -154,6 +191,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
                 out.pulsing=b.pulses.running();
                 out.clocking=b.outputs.running();
                 out.wired=b.wires.running();
+                out.shifting=b.shifter.pins;
                 for (unsigned i=0;i<pinCount;++i) if (b.bank.readable(i)) {
                     out.readable |= bit(i);
                     if (b.bank.read(i)) out.high |= bit(i);
@@ -175,6 +213,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         return report(result,r.readCount,c.i2cHz,out);
     }
     if (op==RP1I2CPins) return transferOverPins(client,r,out);
+    if (op==RP1SPIPins) return shiftOverPins(client,r,out);
     if (op==RP1SPITransfer) {
         if (!c.spiHz[n]) return kIOReturnOffline;
         for (auto *d=c.targets;d;d=d->next)
@@ -195,6 +234,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         return claims.claim(pins,n,client,r.bias,r.direction,r.level) ?
                kIOReturnSuccess : kIOReturnExclusiveAccess;
     if (claims.owner[n]!=client) return kIOReturnNotOpen;
+    if ((b.shifter.pins & bit(n)) && op!=RP1Read && op!=RP1Release) return kIOReturnBadArgument;
     switch (op) {
         case RP1Read: out.level=pins.read(n); break;
         case RP1Write:

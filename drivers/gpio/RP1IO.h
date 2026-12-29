@@ -8,7 +8,8 @@
 #define RP1_SPI_SERVICE "PectinRP1SPI"
 enum RP1Operation {
     RP1Inventory, RP1Claim, RP1Read, RP1Write, RP1Release, RP1Edges,
-    RP1I2CTransfer, RP1SPITransfer, RP1Watch, RP1Pulse, RP1Clock, RP1I2CPins
+    RP1I2CTransfer, RP1SPITransfer, RP1Watch, RP1Pulse, RP1Clock, RP1I2CPins,
+    RP1SPIPins
 };
 enum RP1Bias { RP1NoPull, RP1PullUp, RP1PullDown };
 enum RP1Direction { RP1Input, RP1Output };
@@ -18,7 +19,7 @@ enum { RP1MaxBytes = 256, RP1MaxTimes = 32, RP1Version = 1 };
 
 typedef struct {
     uint32_t version;
-    uint32_t target;       // GPIO number, 7-bit I2C address, or SPI chip select
+    uint32_t target;       // GPIO number, 7-bit I2C address, or SPI chip select, a GPIO number for RP1SPIPins
     uint32_t direction, bias;
     union { uint32_t level, highNs, sda; }; // RP1Pulse uses the time spent high in each period, RP1I2CPins the GPIO of SDA
     uint32_t mode;          // SPI mode 0..3
@@ -32,7 +33,7 @@ typedef struct {
     uint32_t version;
     uint32_t reserved, claimed; // GPIO bitmaps. Claimed includes all connections.
     union { uint32_t i2cHz, wired; }; // Inventory of the GPIO controller lists the pins that run RP1I2CPins
-    uint32_t spiMask; // Only the opened controller supplies inventory.
+    union { uint32_t spiMask, shifting; }; // Only the opened controller supplies inventory. The GPIO controller lists the pins that run RP1SPIPins
     union { uint32_t level, pulsing; }; // Inventory lists the pins that run RP1Pulse
     union { uint32_t edges, clocking; }; // Inventory lists the pins that run RP1Clock
     uint32_t hz, count;

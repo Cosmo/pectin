@@ -50,6 +50,8 @@ struct Bank {
     void select(unsigned n, unsigned function) {
         control.wr32(ctrl(n),(control.rd32(ctrl(n)) & 0xfe0u) | function | (1u<<28));
     }
+    // Full drive strength and fast edges
+    void strengthen(unsigned n) { pads.wr32(pad(n),pads.rd32(pad(n)) | 0x31); }
     void mux(unsigned n, unsigned function, unsigned bias, bool output=false, bool high=false,
              bool fast=false) {
         const auto old = pads.rd32(pad(n));

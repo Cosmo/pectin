@@ -221,6 +221,19 @@ int main(){
         r.target=0x78; assert(!valid(RP1I2CPins,r)); r.target=0x27;
         r.writeCount=0; assert(!valid(RP1I2CPins,r)); r.readCount=1; assert(valid(RP1I2CPins,r));
     }
+    {
+        spipins::Bus<Registers> bus{};
+        bus.pins=spipins::shared|bit(18)|bit(5);
+        assert(!bus.leave(4) && bus.leave(18)==bit(18) && bus.pins==(spipins::shared|bit(5)));
+        assert(bus.leave(21)==(spipins::shared|bit(5)) && !bus.pins && !bus.leave(19));
+        RP1Request r{};
+        r.version=RP1Version; r.target=18; r.hz=1000000; r.writeCount=r.readCount=3;
+        assert(valid(RP1SPIPins,r) && accepts(Interface::gpio,RP1SPIPins) && !accepts(Interface::spi,RP1SPIPins));
+        for (unsigned pin : {19u,20u,21u,28u,40u}) { r.target=pin; assert(!valid(RP1SPIPins,r)); }
+        r.target=5; r.mode=4; assert(!valid(RP1SPIPins,r)); r.mode=3; assert(valid(RP1SPIPins,r));
+        r.hz=9999; assert(!valid(RP1SPIPins,r)); r.hz=50000001; assert(!valid(RP1SPIPins,r)); r.hz=50000000; assert(valid(RP1SPIPins,r));
+        r.readCount=2; assert(!valid(RP1SPIPins,r)); r.writeCount=r.readCount=0; assert(!valid(RP1SPIPins,r));
+    }
     unsigned ticks=0;
     auto now=[&](){ return ++ticks; };
     uint8_t input[256]{1,2,3,4}, output[256]{};

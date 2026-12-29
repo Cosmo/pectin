@@ -67,6 +67,12 @@ inline void stopWires(unsigned n) {
     const auto pair=b.wires.leave(n);
     for (unsigned i=0;i<pinCount;++i) if (pair&bit(i)) b.bank.mux(i,5,b.claims.bias[i]);
 }
+// Without one of the shared pins there is no bus. Its outputs return to their plain level.
+inline void stopShifter(unsigned n) {
+    auto &b=*board;
+    const auto left=b.shifter.leave(n) & spipins::shared;
+    for (unsigned i=0;i<pinCount;++i) if (left&bit(i)) b.bank.select(i,5);
+}
 inline void releasePin(unsigned n,void *client) {
     auto &b=*board;
     if (b.claims.owner[n]!=client) return;
@@ -74,6 +80,7 @@ inline void releasePin(unsigned n,void *client) {
     stopPulse(n);
     stopClock(n);
     stopWires(n);
+    stopShifter(n);
     b.claims.release(b.bank,n,client);
 }
 } // namespace pectin::header
