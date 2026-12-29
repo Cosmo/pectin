@@ -1,4 +1,5 @@
 #include "dwc2.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -139,7 +140,7 @@ struct Device {
         auto &size = ep(n, reg::ep_size);
         const uint32_t room = n ? size & 0x7ffff : 64;
         assert(sent.size() <= room);
-        memcpy(dma(n, uint32_t(sent.size())), sent.data(), sent.size());
+        std::copy(sent.begin(), sent.end(), dma(n, uint32_t(sent.size())));
         ep(n, reg::ep_dma) += uint32_t(sent.size());
         size -= uint32_t(sent.size());
         ep(n, reg::ep_control) = (ep(n, reg::ep_control) & ~bit::enable) | bit::nak_status;
@@ -165,7 +166,7 @@ struct Client {
 
     void load(Request &r, uint32_t offset, uint8_t *to, uint32_t n) {
         assert(offset + n <= r.data.size());
-        memcpy(to, r.data.data() + offset, n);
+        std::copy_n(r.data.begin() + offset, n, to);
     }
     void store(Request &r, const uint8_t *from, uint32_t n) {
         assert(n <= r.length);
