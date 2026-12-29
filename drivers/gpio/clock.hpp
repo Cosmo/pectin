@@ -24,13 +24,16 @@ struct Generator {
     // Only GPCLK0 can use the crystal itself. The others get it through the PWM0 clock, which has to run at 50 MHz.
     static constexpr uint32_t source(unsigned channel) { return (channel==0 ? 0 : channel==1 ? 12 : 11)<<5; }
 
+    // Whether no other pin and no one else uses the clock of this one.
+    template<class Clock> bool available(Clock &clock,unsigned gpio) const {
+        const auto o=output(gpio);
+        return o.valid && (owner[o.channel] ? owner[o.channel]==bit(gpio) : !(clock.rd32(ctrl(o.channel))&0x800));
+    }
     // A running clock changes its rate without stopping.
     template<class Clock> bool run(Clock &clock,unsigned gpio,uint32_t hz) {
+        if (!available(clock,gpio)) return false;
         const auto o=output(gpio);
-        if (!o.valid || (owner[o.channel] && owner[o.channel]!=bit(gpio))) return false;
         const auto base=ctrl(o.channel), d=divider(hz);
-        // Leave the clock alone if someone else already runs it.
-        if (!owner[o.channel] && (clock.rd32(base)&0x800)) return false;
         clock.wr32(base+4,d>>16);
         clock.wr32(base+8,d<<16);
         if (!owner[o.channel]) {

@@ -206,17 +206,19 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         case RP1Pulse:
             if (!(claims.outputs & ~b.watched & bit(n))) return kIOReturnBadArgument;
             if (!b.pulses.prepare(b.clocks,udelay)) return kIOReturnOffline;
+            // GPIO14 and 18 share a channel, and so do 15 and 19. Check first, so that a refused pin goes on as before.
+            if (!b.pulses.available(n)) return kIOReturnExclusiveAccess;
             stopClock(n);
-            // GPIO14 and 18 share a channel, and so do 15 and 19.
-            if (!b.pulses.run(n,r.periodNs,r.highNs)) return kIOReturnExclusiveAccess;
+            b.pulses.run(n,r.periodNs,r.highNs);
             pins.select(n,pwm::output(n).function);
             break;
         case RP1Clock:
             if (!(claims.outputs & ~b.watched & bit(n))) return kIOReturnBadArgument;
             if (!b.pulses.prepare(b.clocks,udelay)) return kIOReturnOffline;
-            stopPulse(n);
             // GPIO4 and 20 share a clock, and so do 5, 18 and 21.
-            if (!b.outputs.run(b.clocks,n,r.hz)) return kIOReturnExclusiveAccess;
+            if (!b.outputs.available(b.clocks,n)) return kIOReturnExclusiveAccess;
+            stopPulse(n);
+            b.outputs.run(b.clocks,n,r.hz);
             pins.select(n,clockout::output(n).function);
             out.hz=clockout::rate(clockout::divider(r.hz));
             break;

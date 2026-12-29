@@ -103,7 +103,9 @@ int main(){
     assert(pins.pads.rd32(72)==0x56 && pins.control.rd32(17*8+4)==31);
     assert(claims.claim(pins,17,&owner,1,false,false));
     pins.control.wr32(17*8,3u<<20);
-    assert(pins.edges(17)==3 && (pins.pads.rd32(72)&12)==8);
+    assert(pins.edges(17).kinds==3 && !pins.edges(17).high && (pins.pads.rd32(72)&12)==8 && claims.bias[17]==1);
+    pins.control.wr32(17*8,(1u<<20)|(1u<<17));
+    assert(pins.edges(17).kinds==1 && pins.edges(17).high);
     {
         static EdgeLog log{};
         assert(log.empty());
@@ -122,6 +124,20 @@ int main(){
             for (unsigned i=0;i<out.count;++i,++next) assert((out.times[i]&~RP1TimeRising)==next);
         }
         assert(next==1000+EdgeLog::size);
+        // Once a time is lost, no new one may follow the old ones.
+        for (unsigned i=0;i<130;++i) log.add(RP1Rising,true,2000+i);
+        out={};
+        log.take(out);
+        log.add(RP1Rising,true,3000);
+        for (next=2000+RP1MaxTimes;log.count;) {
+            out={};
+            log.take(out);
+            for (unsigned i=0;i<out.count;++i,++next) assert((out.times[i]&~RP1TimeRising)==next);
+        }
+        assert(next==2000+EdgeLog::size);
+        log.add(RP1Rising,true,4000);
+        assert(log.count==1);
+        log.clear();
         log.add(RP1Falling,false,5);
         log.clear();
         assert(log.empty());
@@ -161,6 +177,7 @@ int main(){
         assert(pulses.run(18,20000000,1500000) && pulses.running()==bit(18));
         assert(pulses.control.data[0x34/4]==0x101 && pulses.control.data[0x38/4]==1000000 && pulses.control.data[0x40/4]==75000);
         assert((pulses.control.data[0]&15)==4);
+        assert(!pulses.available(14) && pulses.available(18) && pulses.available(12) && !pulses.available(17));
         assert(!pulses.run(14,1000,0) && pulses.run(12,1000,1000));
         pulses.stop(14);
         assert(pulses.running()==(bit(18)|bit(12)));
@@ -182,6 +199,7 @@ int main(){
         assert(outputs.run(clock,4,1000000) && outputs.run(clock,18,12288000) && outputs.running()==(bit(4)|bit(18)));
         assert(clock.data[0x174/4]==0x800 && clock.data[0x178/4]==50 && !clock.data[0x17c/4]);
         assert(clock.data[0x184/4]==(0x800u|(12u<<5)) && clock.data[0x188/4]==4 && clock.data[0]==3);
+        assert(!outputs.available(clock,20) && outputs.available(clock,4) && !outputs.available(clock,17));
         assert(!outputs.run(clock,20,1000) && !outputs.run(clock,21,1000) && outputs.run(clock,6,1000) && clock.data[0x198/4]==50000);
         outputs.stop(clock,20);
         outputs.stop(clock,4);

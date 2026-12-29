@@ -22,9 +22,9 @@ inline void gpioInterrupt(OSObject *,void *,IOService *,int) {
         const unsigned n=__builtin_ctz(pending);
         pending &= pending-1;
         auto &record=b.events[n];
-        auto edges=b.bank.edges(n);
+        const auto [edges,high]=b.bank.edges(n);
         b.bank.clear(n);
-        record.add(edges,b.bank.read(n),now);
+        record.add(edges,high,now);
         if (edges) kpi_thread_wakeup_prim(&record,false,kThreadAwakened);
     }
     b.irq.acknowledge(0);
@@ -65,7 +65,7 @@ inline void stopClock(unsigned n) {
 inline void stopWires(unsigned n) {
     auto &b=*board;
     const auto pair=b.wires.leave(n);
-    for (unsigned i=0;i<pinCount;++i) if (pair&bit(i)) b.bank.mux(i,5,RP1PullUp);
+    for (unsigned i=0;i<pinCount;++i) if (pair&bit(i)) b.bank.mux(i,5,b.claims.bias[i]);
 }
 inline void releasePin(unsigned n,void *client) {
     auto &b=*board;

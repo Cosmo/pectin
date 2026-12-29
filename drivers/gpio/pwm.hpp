@@ -35,10 +35,15 @@ template<class IO> struct Generator {
         wait(10);
         return ready=true;
     }
+    // Whether no other pin uses the channel of this one.
+    bool available(unsigned gpio) const {
+        const auto o=output(gpio);
+        return ready && o.valid && (!owner[o.channel] || owner[o.channel]==bit(gpio));
+    }
     // New values take effect together, at the end of a period.
     bool run(unsigned gpio,uint32_t periodNs,uint32_t highNs) {
+        if (!available(gpio)) return false;
         const auto o=output(gpio);
-        if (!ready || !o.valid || (owner[o.channel] && owner[o.channel]!=bit(gpio))) return false;
         const auto base=0x14+16u*o.channel;
         if (!owner[o.channel]) {
             control.wr32(base,0x101);

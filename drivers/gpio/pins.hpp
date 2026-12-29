@@ -32,7 +32,12 @@ struct Bank {
     bool readable(unsigned n) const { return pads.rd32(pad(n)) & 64; }
     unsigned read(unsigned n) const { return (control.rd32(8*n) >> 17) & 1; }
     void clear(unsigned n) { control.wr32(ctrl(n), control.rd32(ctrl(n)) | (1u<<28)); }
-    unsigned edges(unsigned n) const { return (control.rd32(8*n) >> 20) & 3; }
+    struct Edges { unsigned kinds; bool high; };
+    // The edges since the last clear and the level after them, from one read.
+    Edges edges(unsigned n) const {
+        const auto status=control.rd32(8*n);
+        return {(status>>20)&3, bool((status>>17)&1)};
+    }
     void restore(unsigned n, SavedPin s) {
         pads.wr32(pad(n),s.pad | 128);
         drive(n,false);
@@ -61,17 +66,19 @@ struct Bank {
 struct Claims {
     uint32_t reserved, used, outputs;
     void *owner[pinCount];
+    uint8_t bias[pinCount];
     SavedPin saved[pinCount];
 
     template<class IO>
-    bool claim(Bank<IO> &bank, unsigned n, void *client, unsigned bias, bool output, bool high) {
+    bool claim(Bank<IO> &bank, unsigned n, void *client, unsigned pull, bool output, bool high) {
         if (!bit(n) || !client || ((reserved | used) & bit(n))) return false;
         if (!bank.available(n)) return false;
         owner[n]=client;
+        bias[n]=uint8_t(pull);
         used |= bit(n);
         saved[n]=bank.save(n);
         if (output) outputs |= bit(n);
-        bank.mux(n,5,bias,output,high);
+        bank.mux(n,5,pull,output,high);
         bank.clear(n);
         return true;
     }

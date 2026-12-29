@@ -78,6 +78,16 @@ int main(void) {
             bad += !ok;
             printf("GPIO18 PWM after the clock: %.1f %%%s\n", high * 100, ok ? "  ok" : "  WRONG");
         }
+        // Another pin has the clock. PWM goes on as if nobody had asked.
+        if (pin == 18) {
+            call(RP1Claim, (RP1Request){.target = 5, .direction = RP1Output});
+            IOReturn other = call(RP1Clock, (RP1Request){.target = 5, .hz = 1000}), refused = call(RP1Clock, (RP1Request){.target = pin, .hz = 1000});
+            double high = share(pin);
+            int ok = !other && refused == kIOReturnExclusiveAccess && fabs(high - 0.25) < 0.03;
+            bad += !ok;
+            printf("GPIO18 PWM after a refused clock: %.1f %%%s\n", high * 100, ok ? "  ok" : "  WRONG");
+            call(RP1Release, (RP1Request){.target = 5});
+        }
         call(RP1Write, (RP1Request){.target = pin, .level = 1});
         double level = share(pin);
         call(RP1Inventory, (RP1Request){0});
