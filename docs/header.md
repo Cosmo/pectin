@@ -12,6 +12,7 @@ Use the 40-pin header for GPIO, UART, I²C and SPI. The [shared configuration](.
 | SPI0 CE0, CE1 | 8, 7 | 24, 26 |
 | GPIO17 example | 17 | 11 |
 | PWM | 12, 13, 18, 19 | 32, 33, 12, 35 |
+| Clock output | 4, 5, 6, 18, 20, 21 | 7, 29, 31, 12, 38, 40 |
 
 ## Controller discovery
 
@@ -78,6 +79,20 @@ Each channel has its own period. Two pins on the same channel can’t run at onc
 `RP1Write` returns the pin to a plain output. `RP1Release` or closing the connection stops PWM and restores the pin. `RP1Inventory` lists the running pins in `pulsing`.
 
 You don’t need `dtoverlay=pwm`. On Raspberry Pi OS, that overlay connects a pin to PWM at startup. Here a program does this when it needs it, and other programs can use the pin afterwards. The [hardware check](../tests/pi/header_pwm.c) runs PWM on a free pin and measures it there.
+
+### Clock output
+
+`RP1Clock` sends a steady clock out of a claimed output, for chips that need one from outside. Set `hz` to a rate from 1 kHz to 25 MHz. The reply has the exact rate in `hz`.
+
+| GPIO | Clock |
+| --- | --- |
+| 4 or 20 | GPCLK0 |
+| 5, 18 or 21 | GPCLK1 |
+| 6 | GPCLK2 |
+
+Two pins on the same clock can’t run at once, the second one gets `kIOReturnExclusiveAccess`. The rate comes from the 50 MHz crystal. If it divides 50 MHz evenly, all periods have the same length. Otherwise they differ by up to 20 ns and the average is right.
+
+`RP1Write` returns the pin to a plain output. `RP1Release` or closing the connection stops the clock and restores the pin. `RP1Inventory` lists the running pins in `clocking`. The [hardware check](../tests/pi/header_clock.c) runs all six pins and measures them.
 
 ### Bus transfers
 

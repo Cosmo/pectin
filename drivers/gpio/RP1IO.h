@@ -8,7 +8,7 @@
 #define RP1_SPI_SERVICE "PectinRP1SPI"
 enum RP1Operation {
     RP1Inventory, RP1Claim, RP1Read, RP1Write, RP1Release, RP1Edges,
-    RP1I2CTransfer, RP1SPITransfer, RP1Watch, RP1Pulse
+    RP1I2CTransfer, RP1SPITransfer, RP1Watch, RP1Pulse, RP1Clock
 };
 enum RP1Bias { RP1NoPull, RP1PullUp, RP1PullDown };
 enum RP1Direction { RP1Input, RP1Output };
@@ -21,7 +21,7 @@ typedef struct {
     uint32_t direction, bias;
     union { uint32_t level, highNs; }; // RP1Pulse uses the time spent high in each period
     uint32_t mode;          // SPI mode 0..3
-    union { uint32_t hz, periodNs; }; // Maximum SPI clock, or the period of RP1Pulse
+    union { uint32_t hz, periodNs; }; // Maximum SPI clock, the rate of RP1Clock, or the period of RP1Pulse
     uint32_t writeCount, readCount;
     uint32_t timeoutMs;     // RP1Edges only, zero returns immediately
     uint8_t bytes[RP1MaxBytes];
@@ -32,7 +32,7 @@ typedef struct {
     uint32_t reserved, claimed; // GPIO bitmaps. Claimed includes all connections.
     uint32_t i2cHz, spiMask; // Only the opened controller supplies inventory.
     union { uint32_t level, pulsing; }; // Inventory lists the pins that run RP1Pulse
-    uint32_t edges;
+    union { uint32_t edges, clocking; }; // Inventory lists the pins that run RP1Clock
     uint32_t hz, count;
     uint32_t interrupts, rising, falling;
     uint8_t bytes[RP1MaxBytes];

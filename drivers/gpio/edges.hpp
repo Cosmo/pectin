@@ -54,11 +54,18 @@ inline void stopPulse(unsigned n) {
     b.bank.select(n,5);
     b.pulses.stop(n);
 }
+inline void stopClock(unsigned n) {
+    auto &b=*board;
+    if (!(b.outputs.running()&bit(n))) return;
+    b.bank.select(n,5);
+    b.outputs.stop(b.clocks,n);
+}
 inline void releasePin(unsigned n,void *client) {
     auto &b=*board;
     if (b.claims.owner[n]!=client) return;
     if (b.watched&bit(n)) watch(n,false);
     stopPulse(n);
+    stopClock(n);
     b.claims.release(b.bank,n,client);
 }
 } // namespace pectin::header

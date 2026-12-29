@@ -104,6 +104,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
                 out.reserved=claims.reserved;
                 out.claimed=claims.used;
                 out.pulsing=b.pulses.running();
+                out.clocking=b.outputs.running();
                 break;
             case Interface::i2c: out.i2cHz=c.i2cHz; break;
             case Interface::spi: out.spiMask=!!c.spiHz[0] | (!!c.spiHz[1]<<1); break;
@@ -150,13 +151,24 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
             if (!(claims.outputs & bit(n))) return kIOReturnBadArgument;
             pins.set(n,r.level);
             stopPulse(n);
+            stopClock(n);
             break;
         case RP1Pulse:
             if (!(claims.outputs & bit(n))) return kIOReturnBadArgument;
             if (!b.pulses.prepare(b.clocks,udelay)) return kIOReturnOffline;
+            stopClock(n);
             // GPIO14 and 18 share a channel, and so do 15 and 19.
             if (!b.pulses.run(n,r.periodNs,r.highNs)) return kIOReturnExclusiveAccess;
             pins.select(n,pwm::output(n).function);
+            break;
+        case RP1Clock:
+            if (!(claims.outputs & bit(n))) return kIOReturnBadArgument;
+            if (!b.pulses.prepare(b.clocks,udelay)) return kIOReturnOffline;
+            stopPulse(n);
+            // GPIO4 and 20 share a clock, and so do 5, 18 and 21.
+            if (!b.outputs.run(b.clocks,n,r.hz)) return kIOReturnExclusiveAccess;
+            pins.select(n,clockout::output(n).function);
+            out.hz=clockout::rate(clockout::divider(r.hz));
             break;
         case RP1Release: releasePin(n,client); break;
         case RP1Watch:
@@ -419,7 +431,7 @@ void start() noexcept {
     auto &pins=b.bank;
     b.lock=kpi_IOLockAlloc();
     if (!b.lock || !pins.control.map(base+0xd0000,0x4000) || !pins.rio.map(base+0xe0000,0x4000) ||
-        !pins.pads.map(base+0xf0000,0x80) || !b.clocks.map(base+0x18000,0x100) ||
+        !pins.pads.map(base+0xf0000,0x80) || !b.clocks.map(base+0x18000,0x200) ||
         pins.control.rd32(4)==UINT32_MAX) return;
     b.pulses.mapped=b.pulses.control.map(base+pwm::offset,0x100);
     auto &c=b.config;

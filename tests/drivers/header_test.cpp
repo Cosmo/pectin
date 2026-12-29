@@ -141,6 +141,27 @@ int main(){
         assert(pulses.running()==bit(12) && (pulses.control.data[0]&15)==1 && pulses.run(14,1000,0));
         static_assert(pwm::output(19).channel==3 && pwm::output(19).function==3 && !pwm::output(16).valid);
     }
+    r={}; r.version=1; r.target=4; r.hz=1000000;
+    assert(valid(RP1Clock,r) && accepts(Interface::gpio,RP1Clock) && !accepts(Interface::spi,RP1Clock)); r.hz=999;
+    assert(!valid(RP1Clock,r)); r.hz=25000001;
+    assert(!valid(RP1Clock,r)); r.hz=25000000; r.target=17;
+    assert(!valid(RP1Clock,r));
+    {
+        clockout::Generator outputs{};
+        Registers clock{};
+        clock.data[0x184/4]=0x800;
+        assert(!outputs.run(clock,5,1000000)); // already in use
+        clock.data[0x184/4]=1u<<5;
+        assert(outputs.run(clock,4,1000000) && outputs.run(clock,18,12288000) && outputs.running()==(bit(4)|bit(18)));
+        assert(clock.data[0x174/4]==0x800 && clock.data[0x178/4]==50 && !clock.data[0x17c/4]);
+        assert(clock.data[0x184/4]==(0x800u|(12u<<5)) && clock.data[0x188/4]==4 && clock.data[0]==3);
+        assert(!outputs.run(clock,20,1000) && !outputs.run(clock,21,1000) && outputs.run(clock,6,1000) && clock.data[0x198/4]==50000);
+        outputs.stop(clock,20);
+        outputs.stop(clock,4);
+        assert(outputs.running()==(bit(18)|bit(6)) && clock.data[0]==6 && !(clock.data[0x174/4]&0x800) && outputs.run(clock,20,25000000));
+        static_assert(clockout::rate(clockout::divider(12288000))==12287985 && clockout::rate(clockout::divider(1000))==1000);
+        static_assert(clockout::output(18).function==8 && clockout::output(21).channel==1 && !clockout::output(7).valid);
+    }
     unsigned ticks=0;
     auto now=[&](){ return ++ticks; };
     uint8_t input[256]{1,2,3,4}, output[256]{};
