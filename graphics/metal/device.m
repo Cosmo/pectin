@@ -12162,7 +12162,7 @@ static int pectin_present_timing_fd(void) {
     if (!capture) return;
     /* The other process reads the picture as soon as WindowServer answers. Unlike Apple: there IOSurfaceLock waits
      * for the GPU, which has no fence for the surface here. */
-    [self waitUntilCompleted];
+    mf_stream_drain();   /* not until the handlers ran: they may wait for this thread */
     rv_tex_sync_for_cpu(capture);
     [self release];
 }
