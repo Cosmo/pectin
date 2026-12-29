@@ -42,13 +42,15 @@ struct Wire {
     }
 };
 struct Ssi {
-    unsigned config=0, active=0, selected=0, width=7, frequency=0;
+    unsigned config=0, active=0, selected=0, width=7, frequency=0, depth=64, threshold=0, deepest=0;
     bool stuck=false, overflow=false;
     std::vector<unsigned> fifo;
     unsigned rd32(unsigned off) {
         switch(off) {
         case 0: return config;
-        case 0x28: return (stuck ? 0 : 2) | (fifo.empty()?0:8);
+        case 0x1c: return threshold;
+        case 0x24: return stuck ? 0 : fifo.size();
+        case 0x28: return 0;
         case 0x34: return overflow ? 8 : 0;
         case 0x60: { auto v=fifo.front(); fifo.erase(fifo.begin()); return v; }
         default: return 0;
@@ -59,7 +61,12 @@ struct Ssi {
         if (off==8) active=val;
         if (off==0x10) selected=val;
         if (off==0x14) frequency=val;
-        if (off==0x60) { assert(active && selected && fifo.size()<4); fifo.push_back(val); }
+        if (off==0x1c && val<depth) threshold=val;
+        if (off==0x60) {
+            assert(active && selected && fifo.size()<depth);
+            fifo.push_back(val);
+            deepest=std::max(deepest,unsigned(fifo.size()));
+        }
     }
 };
 int main(){
@@ -250,13 +257,14 @@ int main(){
     assert(!spi::divisor(200000000,1));
     for(unsigned mode=0;mode<4;mode++) for(unsigned kind=0;kind<4;kind++) {
         Ssi bus;
-        if (kind==1) bus.width=7<<16;
+        if (kind==1) { bus.width=7<<16; bus.depth=16; }
         bus.stuck=kind==2;bus.overflow=kind==3;
         std::vector<bool> cs;
         auto select=[&](bool on){cs.push_back(on);};
         auto ok=spi::exchange(bus,now,select,200000000,1000000,mode,1,input,output,256);
         assert(ok==(kind<2) && !bus.active && !bus.selected && bus.frequency==200);
         assert((cs==std::vector<bool>{true,false}));
+        assert(bus.deepest==(kind==1 ? 4 : kind==3 ? 0 : 32));
         if (ok) for (unsigned i=0;i<256;i++) assert(input[i]==output[i]);
     }
     // Verify IRQ wait callbacks fire with the expected masks and wake transfers.
@@ -279,13 +287,19 @@ int main(){
         Ssi bus;
         unsigned waits = 0;
         uint32_t lastMask = 0;
-        // Inject 1 byte via normal path, then stall RX once so wait() fires
-        auto ok = spi::exchange(bus, now, [&](bool){}, 200000000, 1000000, 0, 0, input, output, 4,
+        // A slow transfer sleeps until half of what is under way has arrived.
+        bus.stuck = true;
+        auto ok = spi::exchange(bus, now, [&](bool){}, 200000000, 1000000, 0, 0, input, output, 100,
             [&](uint32_t mask, uint64_t) {
                 ++waits;
                 lastMask = mask;
+                assert(bus.threshold == 15 && bus.fifo.size() == 32);
+                bus.stuck = false;
             });
-        assert(ok && waits == 0 && lastMask == 0);
+        assert(ok && waits == 1 && lastMask == 0x1e);
+        // A fast one does not sleep.
+        assert(spi::exchange(bus, now, [&](bool){}, 200000000, 50000000, 0, 0, input, output, 100,
+            [&](uint32_t, uint64_t) { ++waits; }) && waits == 1);
     }
     puts("RP1 pin ownership, requests, repeated starts, SPI modes and aborts passed");
 }
