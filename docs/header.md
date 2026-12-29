@@ -13,6 +13,7 @@ Use the 40-pin header for GPIO, UART, I²C and SPI. The [shared configuration](.
 | GPIO17 example | 17 | 11 |
 | PWM | 12, 13, 18, 19 | 32, 33, 12, 35 |
 | Clock output | 4, 5, 6, 18, 20, 21 | 7, 29, 31, 12, 38, 40 |
+| I²C on other pins, SDA and SCL | 4 and 5, 6 and 7, 12 and 13, 22 and 23 | 7 and 29, 31 and 26, 32 and 33, 15 and 16 |
 
 ## Controller discovery
 
@@ -94,11 +95,29 @@ Two pins on the same clock can’t run at once, the second one gets `kIOReturnEx
 
 `RP1Write` returns the pin to a plain output. `RP1Release` or closing the connection stops the clock and restores the pin. `RP1Inventory` lists the running pins in `clocking`. The [hardware check](../tests/pi/header_clock.c) runs all six pins and measures them.
 
+### I²C on other pins
+
+`RP1I2CPins` turns two claimed inputs into an I²C bus and sends one transfer. Use it for a second device with the same address, or when GPIO2 and 3 are taken. Set `sda` to the GPIO of SDA, `target` to the address and `hz` to 100000 or 400000. SCL is always the next GPIO.
+
+| SDA, SCL | Bus |
+| --- | --- |
+| 8, 9 | I2C0 |
+| 10, 11 | I2C1, only while the bus on GPIO2 and 3 is off |
+| 4, 5 or 12, 13 | I2C2 |
+| 6, 7 or 14, 15 or 22, 23 | I2C3 |
+
+Two pairs on the same bus can’t run at once, the second one gets `kIOReturnExclusiveAccess`. Pins of an enabled interface are reserved, by default GPIO7 to 11 for SPI0 and GPIO14 and 15 for UART0. You don’t need `dtoverlay=i2c2-pi5` or similar lines.
+
+The driver turns on the pull-ups of the Raspberry Pi, which are weak. Most modules bring their own. For a bare chip or long wires, add resistors from SDA and SCL to 3.3 V, for example 4.7 kΩ.
+
+`RP1Release` of either pin or closing the connection ends the bus. `RP1Inventory` lists the running pins in `wired`. The [hardware check](../tests/pi/header_i2c.c) looks for devices on three pairs.
+
 ### Bus transfers
 
 | Operation | Addressing and timing | Transfer limits |
 | --- | --- | --- |
 | `RP1I2CTransfer` | 7-bit addresses `0x08`–`0x77`, 100 or 400 kHz as configured by firmware | Up to 256 bytes each way. A combined write and read uses a repeated start. An address NACK returns `kIOReturnNoDevice`. |
+| `RP1I2CPins` | As above, on two claimed pins. The request chooses 100 or 400 kHz. | As above |
 | `RP1SPITransfer` | CE0 or CE1, modes 0–3. Honor the declared device mode and clock limit. | Equal read and write counts of 1–256 bytes. Chip select stays active throughout the transfer. The reply reports the actual clock. |
 
 See [hardware results](status.md#networking-and-peripherals) for the limits of the UART, I²C and SPI tests. The UART test used internal loopback. The I²C and SPI tests ran without external peripherals.

@@ -51,7 +51,7 @@ While no one is signed in, `audiomxd` and `configd` keep more than one core busy
 - **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
 - **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
 - **USB-C.** The [network connection](usb-c.md) from a Pi 500+ to a Mac works. Windows and Linux are untested.
-- **40-pin header.** GPIO input, output and interrupts work on GPIO17. PWM works on GPIO12, 13, 18 and 19, measured on the pins at periods from 1 µs to 20 ms. Clock output works on GPIO4, 5, 6, 18, 20 and 21, measured on the pins at 1 kHz. Faster rates only show that the pin switches evenly, without a scope. UART0 passed a loopback test, and I²C1 and SPI0 ran without a device connected. External serial, I²C and SPI devices are untested.
+- **40-pin header.** GPIO input, output and interrupts work on GPIO17. PWM works on GPIO12, 13, 18 and 19, measured on the pins at periods from 1 µs to 20 ms. Clock output works on GPIO4, 5, 6, 18, 20 and 21, measured on the pins at 1 kHz. Faster rates only show that the pin switches evenly, without a scope. I²C on GPIO4/5, 12/13 and 22/23 asks every address at the right speed, without a device connected. UART0 passed a loopback test, and I²C1 and SPI0 ran without a device connected. External serial, I²C and SPI devices are untested.
 - **Geekbench.** The Geekbench Browser drops results from prototype hardware, so Pectin reports a production device. The boot argument `pectin_devfused=1` keeps the original production status.
 
 ## NVMe

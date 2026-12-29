@@ -24,7 +24,7 @@ bool Interrupts::prepare(uint64_t base) {
 }
 
 bool Interrupts::route(unsigned vector, IOInterruptHandlerFn handler, void *argument) {
-    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector) || !nub || (enabled & bit(vector))) return false;
+    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector && vector-kWireVector >= wires::buses) || !nub || (enabled & bit(vector))) return false;
     auto *owner = reinterpret_cast<OSObject *>(nub);
     if (kpi_IOService_registerInterrupt(nub, vector, owner, handler, argument)) return false;
     if (kpi_IOService_enableInterrupt(nub, vector)) {
@@ -55,6 +55,17 @@ void i2cInterrupt(OSObject *, void *, IOService *, int) {
     b.i2cIrq = true;
     b.irq.acknowledge(kI2cVector);
     kpi_thread_wakeup_prim(&b.i2cIrq, false, kThreadAwakened);
+    kpi_IOSimpleLockUnlock(b.edgeLock);
+}
+
+void wireInterrupt(OSObject *, void *argument, IOService *, int) {
+    auto &b = *board;
+    const auto bus = static_cast<unsigned>(reinterpret_cast<uintptr_t>(argument));
+    kpi_IOSimpleLockLock(b.edgeLock);
+    b.wires.control[bus].wr32(i2c::kDwIcIntrMask, 0);
+    b.wires.woken[bus] = true;
+    b.irq.acknowledge(kWireVector + bus);
+    kpi_thread_wakeup_prim(&b.wires.woken[bus], false, kThreadAwakened);
     kpi_IOSimpleLockUnlock(b.edgeLock);
 }
 
@@ -89,6 +100,43 @@ void waitBusIrq(MmioRegion &reg, uint32_t maskOff, uint32_t rawOff, bool &flag,
     reg.wr32(maskOff, 0);
 }
 
+IOReturn report(i2c::Result result, unsigned count, uint32_t hz, RP1Reply &out) {
+    if (result==i2c::Result::noDevice) return kIOReturnNoDevice;
+    if (result!=i2c::Result::success) return kIOReturnIOError;
+    out.count=count;
+    out.hz=hz;
+    return kIOReturnSuccess;
+}
+
+// Turns two claimed inputs into an I2C bus and sends one transfer over it.
+IOReturn transferOverPins(void *client, const RP1Request &r, RP1Reply &out) {
+    auto &b=*board;
+    const unsigned sda=r.sda, bus=wires::pair(sda).bus;
+    if (b.claims.owner[sda]!=client || b.claims.owner[sda+1]!=client) return kIOReturnNotOpen;
+    if (b.claims.outputs & wires::mask(sda)) return kIOReturnBadArgument;
+    auto &control=b.wires.control[bus];
+    if (!b.config.busClock) return kIOReturnOffline;
+    if (!b.wires.mapped[bus]) {
+        if (!control.map(rp1::base()+wires::offset(bus),0x1000) || control.rd32(0xfc)!=0x44570140u) return kIOReturnOffline;
+        b.wires.mapped[bus]=true;
+    }
+    if (!(b.wires.running() & bit(sda))) {
+        // GPIO2 and 3 already use I2C1.
+        if ((bus==1 && b.config.i2cHz) || !b.wires.join(sda)) return kIOReturnExclusiveAccess;
+        for (unsigned i=sda;i<=sda+1;++i) {
+            if (b.watched & bit(i)) watch(i,false);
+            b.bank.mux(i,wires::function,RP1PullUp);
+        }
+        if (b.irq.enabled) b.irq.route(kWireVector+bus,wireInterrupt,reinterpret_cast<void *>(uintptr_t(bus)));
+    }
+    auto wait=[&b,&control,bus](uint32_t mask, uint64_t remUs){
+        if (b.irq.enabled & (1u<<(kWireVector+bus)))
+            waitBusIrq(control, i2c::kDwIcIntrMask, i2c::kDwIcRawIntrStat, b.wires.woken[bus], mask, remUs);
+    };
+    return report(i2c::transfer(control,now_usec,b.config.busClock,r.hz,r.target,r.bytes,r.writeCount,
+                                out.bytes,r.readCount,wait),r.readCount,r.hz,out);
+}
+
 IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out) {
     auto &b=*board;
     auto &c=b.config;
@@ -105,6 +153,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
                 out.claimed=claims.used;
                 out.pulsing=b.pulses.running();
                 out.clocking=b.outputs.running();
+                out.wired=b.wires.running();
                 break;
             case Interface::i2c: out.i2cHz=c.i2cHz; break;
             case Interface::spi: out.spiMask=!!c.spiHz[0] | (!!c.spiHz[1]<<1); break;
@@ -119,12 +168,9 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         };
         auto result=i2c::transfer(b.wire,now_usec,c.busClock,c.i2cHz,n,r.bytes,r.writeCount,
                                   out.bytes,r.readCount,wait);
-        if (result==i2c::Result::noDevice) return kIOReturnNoDevice;
-        if (result!=i2c::Result::success) return kIOReturnIOError;
-        out.count=r.readCount;
-        out.hz=c.i2cHz;
-        return kIOReturnSuccess;
+        return report(result,r.readCount,c.i2cHz,out);
     }
+    if (op==RP1I2CPins) return transferOverPins(client,r,out);
     if (op==RP1SPITransfer) {
         if (!c.spiHz[n]) return kIOReturnOffline;
         for (auto *d=c.targets;d;d=d->next)
@@ -173,7 +219,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         case RP1Release: releasePin(n,client); break;
         case RP1Watch:
             if (!(b.irq.enabled&1)) return kIOReturnOffline;
-            if (claims.outputs & bit(n)) return kIOReturnBadArgument;
+            if ((claims.outputs | b.wires.running()) & bit(n)) return kIOReturnBadArgument;
             watch(n,r.level);
             break;
         default: return kIOReturnUnsupported;

@@ -4,6 +4,7 @@
 #include "pins.hpp"
 #include "pwm.hpp"
 #include "clock.hpp"
+#include "wires.hpp"
 #include "rp1_msi.hpp"
 
 namespace pectin::header {
@@ -32,6 +33,7 @@ struct Controller {
     MmioRegion wire, ssi, clocks;
     pwm::Generator<MmioRegion> pulses;
     clockout::Generator outputs;
+    wires::Buses<MmioRegion> wires;
     bool i2cIrq, spiIrq;
     Service gpio, i2c, spi;
     CustomMetaClass clientClass, serialClass, peripheralClass;

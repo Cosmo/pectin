@@ -60,12 +60,19 @@ inline void stopClock(unsigned n) {
     b.bank.select(n,5);
     b.outputs.stop(b.clocks,n);
 }
+// Both pins become plain inputs again.
+inline void stopWires(unsigned n) {
+    auto &b=*board;
+    const auto pair=b.wires.leave(n);
+    for (unsigned i=0;i<pinCount;++i) if (pair&bit(i)) b.bank.mux(i,5,RP1PullUp);
+}
 inline void releasePin(unsigned n,void *client) {
     auto &b=*board;
     if (b.claims.owner[n]!=client) return;
     if (b.watched&bit(n)) watch(n,false);
     stopPulse(n);
     stopClock(n);
+    stopWires(n);
     b.claims.release(b.bank,n,client);
 }
 } // namespace pectin::header

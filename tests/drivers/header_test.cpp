@@ -162,6 +162,20 @@ int main(){
         static_assert(clockout::rate(clockout::divider(12288000))==12287985 && clockout::rate(clockout::divider(1000))==1000);
         static_assert(clockout::output(18).function==8 && clockout::output(21).channel==1 && !clockout::output(7).valid);
     }
+    {
+        wires::Buses<Registers> buses{};
+        assert(buses.join(4) && buses.join(4) && buses.join(22) && buses.running()==(wires::mask(4)|wires::mask(22)));
+        assert(!buses.join(12) && !buses.join(6) && !buses.join(5) && !buses.leave(12));
+        assert(buses.leave(5)==wires::mask(4) && buses.join(12) && buses.running()==(wires::mask(12)|wires::mask(22)));
+        static_assert(wires::pair(8).bus==0 && wires::pair(10).bus==1 && !wires::pair(2).valid && wires::offset(3)==0x7c000);
+        RP1Request r{};
+        r.version=RP1Version; r.target=0x27; r.sda=4; r.hz=100000; r.writeCount=1;
+        assert(valid(RP1I2CPins,r) && accepts(Interface::gpio,RP1I2CPins) && !accepts(Interface::i2c,RP1I2CPins));
+        r.sda=5; assert(!valid(RP1I2CPins,r)); r.sda=4;
+        r.hz=50000; assert(!valid(RP1I2CPins,r)); r.hz=400000;
+        r.target=0x78; assert(!valid(RP1I2CPins,r)); r.target=0x27;
+        r.writeCount=0; assert(!valid(RP1I2CPins,r)); r.readCount=1; assert(valid(RP1I2CPins,r));
+    }
     unsigned ticks=0;
     auto now=[&](){ return ++ticks; };
     uint8_t input[256]{1,2,3,4}, output[256]{};
