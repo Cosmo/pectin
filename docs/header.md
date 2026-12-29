@@ -62,6 +62,8 @@ GPIO0 and GPIO1 are reserved for identification. Enabled interfaces reserve thei
 
 Claim a pin with `RP1Claim` as an input with an optional pull or an output with its initial level. Claims are exclusive. Use `RP1Read` and `RP1Write` for pin access. `RP1Release` or closing the connection restores the previous configuration.
 
+`RP1Inventory` lists the pins that are high right now in `high`, for programs that only show the header. It includes pins that others have claimed and does not change any pin. `readable` lists the pins whose input is on. The others always read as low. Most free pins have their input off.
+
 For a claimed input, call `RP1Watch` with `level = 1` to enable edge interrupts. `RP1Edges` reads and clears the rising and falling counts. Set `timeoutMs` to zero for an immediate read or 1–1000 to wait. Repeated edges can merge before the hardware acknowledges them. Call `RP1Watch` with `level = 0` to stop. A claimed output works too, as long as it does not run PWM or a clock.
 
 The reply also has the time of each edge, to measure how long a signal lasts, for example the echo of a distance sensor. `times` holds `count` entries in the unit of `mach_absolute_time`. The top bit, `RP1TimeRising`, is set for a rising edge. One reply has up to 32 times, the next call returns the rest. A pin keeps up to 128 times, after that only the counts go on. The time is taken when the interrupt arrives, a few microseconds after the edge.

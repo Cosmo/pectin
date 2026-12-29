@@ -36,7 +36,9 @@ typedef struct {
     union { uint32_t level, pulsing; }; // Inventory lists the pins that run RP1Pulse
     union { uint32_t edges, clocking; }; // Inventory lists the pins that run RP1Clock
     uint32_t hz, count;
-    uint32_t interrupts, rising, falling;
+    uint32_t interrupts;
+    union { uint32_t rising, high; };      // Inventory lists the pins that are high
+    union { uint32_t falling, readable; }; // Inventory lists the pins whose level the hardware can read
     union {
         uint8_t bytes[RP1MaxBytes];
         uint64_t times[RP1MaxTimes]; // RP1Edges: mach_absolute_time of `count` edges, with RP1TimeRising for a rising one

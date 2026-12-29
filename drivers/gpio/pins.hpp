@@ -28,6 +28,8 @@ struct Bank {
     }
     void set(unsigned n, bool high) { rio.wr32(high ? 0x2000 : 0x3000,bit(n)); }
     void drive(unsigned n, bool on) { rio.wr32(on ? 0x2004 : 0x3004,bit(n)); }
+    // A pin whose input is off at the pad always reads as low.
+    bool readable(unsigned n) const { return pads.rd32(pad(n)) & 64; }
     unsigned read(unsigned n) const { return (control.rd32(8*n) >> 17) & 1; }
     void clear(unsigned n) { control.wr32(ctrl(n), control.rd32(ctrl(n)) | (1u<<28)); }
     unsigned edges(unsigned n) const { return (control.rd32(8*n) >> 20) & 3; }

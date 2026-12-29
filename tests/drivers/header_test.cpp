@@ -95,6 +95,10 @@ int main(){
     claims.release(pins,17,&other);
     assert(claims.used==bit(17));
     claims.release(pins,17,&owner);
+    assert(pins.readable(17));
+    pins.pads.wr32(72,0x16);
+    assert(!pins.readable(17));
+    pins.pads.wr32(72,0x56);
     assert(!claims.used && pins.rio.rd32(0)==bit(10) && !pins.rio.rd32(4));
     assert(pins.pads.rd32(72)==0x56 && pins.control.rd32(17*8+4)==31);
     assert(claims.claim(pins,17,&owner,1,false,false));

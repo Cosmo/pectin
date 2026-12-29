@@ -154,6 +154,10 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
                 out.pulsing=b.pulses.running();
                 out.clocking=b.outputs.running();
                 out.wired=b.wires.running();
+                for (unsigned i=0;i<pinCount;++i) if (b.bank.readable(i)) {
+                    out.readable |= bit(i);
+                    if (b.bank.read(i)) out.high |= bit(i);
+                }
                 break;
             case Interface::i2c: out.i2cHz=c.i2cHz; break;
             case Interface::spi: out.spiMask=!!c.spiHz[0] | (!!c.spiHz[1]<<1); break;
