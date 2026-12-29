@@ -175,7 +175,7 @@ int main(){
         assert(!pulses.run(18,20000000,1500000));
         assert(pulses.prepare(clock,wait) && waited && clock.data[0x74/4]==(0x800u|(2u<<5)) && clock.data[0x78/4]==1);
         assert(pulses.run(18,20000000,1500000) && pulses.running()==bit(18));
-        assert(pulses.control.data[0x34/4]==0x101 && pulses.control.data[0x38/4]==1000000 && pulses.control.data[0x40/4]==75000);
+        assert(pulses.control.data[0x34/4]==0x101 && pulses.control.data[0x38/4]==999999 && pulses.control.data[0x40/4]==75000);
         assert((pulses.control.data[0]&15)==4);
         assert(!pulses.available(14) && pulses.available(18) && pulses.available(12) && !pulses.available(17));
         assert(!pulses.run(14,1000,0) && pulses.run(12,1000,1000));

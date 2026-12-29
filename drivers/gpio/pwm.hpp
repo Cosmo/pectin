@@ -49,7 +49,7 @@ template<class IO> struct Generator {
             control.wr32(base,0x101);
             control.wr32(base+8,0);
         }
-        control.wr32(base+4,periodNs/tickNs);
+        control.wr32(base+4,periodNs/tickNs-1); // counts from zero
         control.wr32(base+12,highNs/tickNs);
         control.wr32(0,(control.rd32(0)&15)|(1u<<o.channel)|(1u<<31));
         owner[o.channel]=bit(gpio);

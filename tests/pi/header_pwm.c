@@ -53,7 +53,7 @@ int main(int argc, char **argv) {
         // A new value starts with the next period.
         mach_wait_until(mach_absolute_time() + 50000000ull * 24 / 1000 + periods[p] / 20);
         double measured = share(pin);
-        int ok = fabs(measured - shares[i]) < 0.03;
+        int ok = fabs(measured - shares[i]) < (shares[i] == 1 ? 0.002 : 0.03);
         bad += !ok;
         printf("%9u ns  wanted %5.1f %%  measured %5.1f %%  %s\n", periods[p], shares[i] * 100, measured * 100, ok ? "ok" : "WRONG");
         // Shorter periods are too fast for the reads.
