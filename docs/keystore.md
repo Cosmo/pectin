@@ -19,10 +19,11 @@ Because `PectinPi5AESAccelerator` provides UID0 (`0x7d0`) and `PectinNVStoreEAN`
 
 ## Remaining kernel patches
 
-Only two targeted patches remain in [kernel/patch.py](../kernel/patch.py) (both resolved by symbol):
+Targeted patches of [kernel/patch.py](../kernel/patch.py), resolved by symbol unless the item says otherwise:
 
 1. **`_avp_late_init`**: skips the indefinite `waitForMatchingService("AppleVirtualPlatformSealedRegisters")` wait. On Apple’s virtual platform that service drives a hypervisor MMIO device (`avp,sealed-registers`, detached in `pack.py`) for cryptex/boot-policy sealed-register updates. `_avp_sealed_register_update` already checks for a `NULL` pointer and returns cleanly. Rather than fabricating sealed-register measurements without immutable hardware registers, pectin leaves the service absent.
 2. **`AppleKeyStore::secureRoot()`**: returns `false` immediately instead of blocking forever on `AppleARMPE::callPlatformFunction("SecureRoot")` waiting for a sealed-snapshot `SecureRootName` callback on an unsealed bare-metal APFS root.
+3. **`filt_wlupdate()`** (by fixed address, `0xfffffe000a49efb0`, as the function is static in XNU): macOS 27's libdispatch sends a guess of who runs a workloop. The kernel took it beside a pending thread request, which was then lost and could block a dispatch queue for ever. The guess is now taken only when nothing was asked for ([test program](../tests/pi/lost_request.c)).
 
 ## Security model and tradeoffs
 

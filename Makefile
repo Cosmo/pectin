@@ -55,6 +55,7 @@ test-boot:
 .PHONY: test-fileset
 test-fileset:
 	python3 -B -m unittest discover -s tests -p test_fileset.py
+	python3 -B -m unittest discover -s tests -p test_kernel_patch.py
 	python3 -B -m unittest discover -s tests -p test_bindings.py
 	python3 -B -m unittest discover -s tests -p test_tree.py
 	python3 -B -m unittest discover -s tests -p test_apple_usb.py

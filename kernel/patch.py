@@ -27,6 +27,9 @@ VA_BZERO_PHYS_UNMAP       = 0xFFFFFE000A0A3604
 VA_TLB_REGION_FULL        = 0xFFFFFE000A0825CC
 VA_TLB_REGION_PAGES       = 0xFFFFFE000A0825F0
 
+VA_WLUPDATE_NO_GUESS      = 0xFFFFFE000A49EFB0  # filt_wlupdate: a static function of the kernel, so by address
+VA_WLUPDATE_NO_SERVICER   = 0xFFFFFE000A49F0A4  # where "no servicer" went before
+
 
 def find_fileset_symbol(buf: bytes | bytearray, bundle_id: bytes, sym_name: bytes) -> int | None:
     ncmds = struct.unpack_from("<I", buf, 16)[0]
@@ -439,6 +442,25 @@ def apply_tlb_support(img):
     print("[pectin:tlb] Region flushes invalidate up to 256 pages one by one, larger regions by ASID")
 
 
+def apply_workloop_guess(img):
+    # libdispatch of macOS 27 guesses who runs a workloop (bit 0x200 of EVFILT_WORKLOOP). filt_wlupdate() took
+    # the guess even when a thread had already been asked for and had not come yet. While an owner is known no
+    # event is given out: that thread came for nothing, and the request was lost for ever. Take the guess only
+    # when the request is idle and no QoS was registered: otherwise jump where "not idle" already goes.
+    # filt_wlupdate() is static in XNU, so it is looked up by its address in 26B131 vma2 and not by a symbol.
+    first = VA_WLUPDATE_NO_GUESS
+    found = struct.unpack_from("<7I", img, va_to_fo(first))
+    assert found == (0x3942CE88, 0x7100151F, 0x54000721, 0xF8498288, 0xF100011F, 0x1A9F07E8, 0x14000036), (
+        f"Unexpected filt_wlupdate @ {first:#x}: {[hex(x) for x in found]}"
+    )
+    struct.pack_into("<4I", img, va_to_fo(first + 4),
+                     0x3942DA8A,                               # ldrb w10, [x20, #0xb6]: QoS of a registered request
+                     0x2A0A0108,                               # orr w8, w8, w10
+                     0x35FFFCA8,                               # cbnz w8, 0xfffffe000a49ef50: not taken beside a request
+                     branch(first + 16, VA_WLUPDATE_NO_SERVICER))
+    print(f"[pectin:workloop] Patched filt_wlupdate+4 @ {first + 4:#x}: a guess is not taken beside a request")
+
+
 def finish(drivers, destination, platform):
     if not __debug__:
         raise RuntimeError("The release checks require Python assertions")
@@ -447,6 +469,7 @@ def finish(drivers, destination, platform):
     apply_platform_services(image)
     apply_cache_support(image, platform.cache_start)
     apply_tlb_support(image)
+    apply_workloop_guess(image)
     platform.verify(image)
     with output_file(destination) as stream:
         stream.write(image)
