@@ -127,11 +127,11 @@ The driver turns on the pull-ups of the Raspberry Pi, which are weak. Most modul
 
 ### SPI on other pins
 
-`RP1SPIPins` turns GPIO19 to 21 into a second SPI bus, SPI1, and sends one transfer. Claim GPIO19 (MISO) as an input, GPIO20 (MOSI) and 21 (SCLK) as outputs, and any other pin as an output for chip select. Set `target` to the GPIO of chip select, `mode` to 0–3 and `hz` to 10000–50000000. You don’t need `dtoverlay=spi1-1cs` or similar lines.
+`RP1SPIPins` turns GPIO19 to 21 into a second SPI bus, SPI1, and sends one transfer. Claim GPIO19 (MISO) as an input, GPIO20 (MOSI) and 21 (SCLK) as outputs, and any other pin as an output for chip select. Claim the chip select of every device with `level = 1` before the first transfer, so that none of them listens to the others. Set `target` to the GPIO of chip select, `mode` to 0–3 and `hz` to 100000–50000000. You don’t need `dtoverlay=spi1-1cs` or similar lines.
 
 Each device has its own chip select, and the transfers of one connection can switch between them. One connection has to claim all pins, so the devices on this bus belong to one program.
 
-The driver holds chip select low during a transfer and high otherwise. While the bus runs, its pins refuse `RP1Write`, `RP1Pulse`, `RP1Clock` and `RP1Watch` with `kIOReturnBadArgument`.
+The driver holds chip select low during a transfer and high otherwise. While the bus runs, its pins refuse `RP1Write`, `RP1Pulse`, `RP1Clock` and new `RP1Watch` requests with `kIOReturnBadArgument`.
 
 `RP1Release` of chip select ends the use of one device. Releasing GPIO19, 20 or 21, or closing the connection, ends the bus. `RP1Inventory` lists the running pins in `shifting`. The [hardware check](../tests/pi/header_spi.c) runs without a device, or with a wire that returns the data.
 
@@ -141,7 +141,7 @@ The driver holds chip select low during a transfer and high otherwise. While the
 | --- | --- | --- |
 | `RP1I2CTransfer` | 7-bit addresses `0x08`–`0x77`, 100 or 400 kHz as configured by firmware | Up to 256 bytes each way. A combined write and read uses a repeated start. An address NACK returns `kIOReturnNoDevice`. |
 | `RP1I2CPins` | As above, on two claimed pins. The request chooses 100 or 400 kHz. | As above |
-| `RP1SPIPins` | Any pin as chip select, modes 0–3, 10 kHz–50 MHz | As `RP1SPITransfer` |
+| `RP1SPIPins` | Any pin as chip select, modes 0–3, 100 kHz–50 MHz | As `RP1SPITransfer` |
 | `RP1SPITransfer` | CE0 or CE1, modes 0–3. Honor the declared device mode and clock limit. | Equal read and write counts of 1–256 bytes. Chip select stays active throughout the transfer. The reply reports the actual clock. |
 
 See [hardware results](status.md#networking-and-peripherals) for the limits of the UART, I²C and SPI tests. The UART test used internal loopback. The I²C and SPI tests ran without external peripherals.

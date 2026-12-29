@@ -75,9 +75,9 @@ int main(void) {
         check("resting clock", (high >> 21 & 1) == mode / 2);
         check("chip select rests high", high >> 18 & 1);
     }
-    const uint32_t rates[] = {10000, 100000, 1000000, 10000000, 50000000};
-    for (unsigned i = 0; i < 5; i++) {
-        uint32_t count = rates[i] == 10000 ? 16 : RP1MaxBytes;
+    const uint32_t rates[] = {100000, 1000000, 10000000, 50000000};
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t count = RP1MaxBytes;
         uint64_t start = mach_absolute_time();
         expect("rate", transfer(18, rates[i], 0, count), 0);
         double us = (double)(mach_absolute_time() - start) / 24, least = count * 8e6 / reply.hz;
@@ -97,6 +97,7 @@ int main(void) {
         check("length", us > 7900 && us < 9000);
     } else { printf("%u edges instead of 2\n", reply.count); bad++; }
 
+    expect("stop watching", call(RP1Watch, (RP1Request){.target = 16}), 0);
     expect("write to the clock", call(RP1Write, (RP1Request){.target = 21, .level = 1}), kIOReturnBadArgument);
     expect("PWM on the data in", call(RP1Pulse, (RP1Request){.target = 19, .periodNs = 1000000, .highNs = 1000}), kIOReturnBadArgument);
     expect("shared pin as chip select", transfer(21, 1000000, 0, 1), kIOReturnBadArgument);

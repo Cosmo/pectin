@@ -239,7 +239,7 @@ int main(){
         assert(valid(RP1SPIPins,r) && accepts(Interface::gpio,RP1SPIPins) && !accepts(Interface::spi,RP1SPIPins));
         for (unsigned pin : {19u,20u,21u,28u,40u}) { r.target=pin; assert(!valid(RP1SPIPins,r)); }
         r.target=5; r.mode=4; assert(!valid(RP1SPIPins,r)); r.mode=3; assert(valid(RP1SPIPins,r));
-        r.hz=9999; assert(!valid(RP1SPIPins,r)); r.hz=50000001; assert(!valid(RP1SPIPins,r)); r.hz=50000000; assert(valid(RP1SPIPins,r));
+        r.hz=99999; assert(!valid(RP1SPIPins,r)); r.hz=50000001; assert(!valid(RP1SPIPins,r)); r.hz=50000000; assert(valid(RP1SPIPins,r));
         r.readCount=2; assert(!valid(RP1SPIPins,r)); r.writeCount=r.readCount=0; assert(!valid(RP1SPIPins,r));
     }
     unsigned ticks=0;

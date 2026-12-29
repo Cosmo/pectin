@@ -38,6 +38,8 @@ bool exchange(IO &io, Time now, Select select, uint32_t source, uint32_t limit,
     io.wr32(0x10,1u << cs);
     (void)io.rd32(0x48);
     io.wr32(8,1);
+    // Wait until the clock rests at the level of this mode, before a device looks at it.
+    (void)io.rd32(0x28);
     select(true);
     unsigned sent = 0, got = 0;
     const auto end = now() + 10000 + (uint64_t(count)*8000000*div)/source;

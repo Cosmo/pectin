@@ -119,9 +119,10 @@ IOReturn transferOverPins(void *client, const RP1Request &r, RP1Reply &out) {
     auto &control=b.wires.control[bus];
     if (!b.config.busClock) return kIOReturnOffline;
     if (!b.wires.mapped[bus]) {
-        if (!control.map(rp1::base()+wires::offset(bus),0x1000) || control.rd32(0xfc)!=0x44570140u) return kIOReturnOffline;
+        if (!control.map(rp1::base()+wires::offset(bus),0x1000)) return kIOReturnOffline;
         b.wires.mapped[bus]=true;
     }
+    if (control.rd32(0xfc)!=0x44570140u) return kIOReturnOffline;
     if (!(b.wires.running() & bit(sda))) {
         // GPIO2 and 3 already use I2C1.
         if ((bus==1 && b.config.i2cHz) || !b.wires.join(sda)) return kIOReturnExclusiveAccess;
@@ -149,9 +150,10 @@ IOReturn shiftOverPins(void *client, const RP1Request &r, RP1Reply &out) {
     if ((b.claims.outputs&used)!=(spipins::driven|bit(chip)) || ((b.pulses.running()|b.outputs.running())&bit(chip))) return kIOReturnBadArgument;
     if (!b.config.busClock) return kIOReturnOffline;
     if (!bus.mapped) {
-        if (!bus.control.map(rp1::base()+spipins::offset,0x1000) || bus.control.rd32(8)) return kIOReturnOffline;
+        if (!bus.control.map(rp1::base()+spipins::offset,0x1000)) return kIOReturnOffline;
         bus.mapped=true;
     }
+    if (bus.control.rd32(8)) return kIOReturnOffline;
     if (!(bus.pins&bit(chip))) b.bank.set(chip,true);
     if (!(bus.pins&spipins::shared)) {
         for (unsigned i=spipins::dataIn;i<=spipins::clock;++i) {
@@ -234,7 +236,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
         return claims.claim(pins,n,client,r.bias,r.direction,r.level) ?
                kIOReturnSuccess : kIOReturnExclusiveAccess;
     if (claims.owner[n]!=client) return kIOReturnNotOpen;
-    if ((b.shifter.pins & bit(n)) && op!=RP1Read && op!=RP1Release) return kIOReturnBadArgument;
+    if ((b.shifter.pins & bit(n)) && op!=RP1Read && op!=RP1Release && (op!=RP1Watch || r.level)) return kIOReturnBadArgument;
     switch (op) {
         case RP1Read: out.level=pins.read(n); break;
         case RP1Write:
@@ -342,6 +344,7 @@ void reclaim(void *client) {
 }
 IOReturn close(void *client) {
     reclaim(client);
+    kpi_IORegistryEntry_setPropU64(static_cast<IOService *>(client),"GPIOPinMask",0,32);
     kpi_IOService_terminate(static_cast<IOService *>(client),0);
     return kIOReturnSuccess;
 }

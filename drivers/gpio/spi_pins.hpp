@@ -5,7 +5,7 @@
 namespace pectin::header::spipins {
 constexpr unsigned function = 0, dataIn = 19, dataOut = 20, clock = 21;
 constexpr uint32_t offset = 0x54000, driven = bit(dataOut)|bit(clock), shared = bit(dataIn)|driven;
-constexpr uint32_t minimumHz = 10000, maximumHz = 50000000;
+constexpr uint32_t minimumHz = 100000, maximumHz = 50000000;
 
 constexpr bool select(unsigned gpio) { return bit(gpio) & ~shared; }
 
