@@ -324,6 +324,9 @@ IOReturn invoke(void *client, uint32_t op, IOExternalMethodArguments *args,
     else {
         platform::ScopedIoLock guard(board->lock);
         result=dispatch(client,op,request,out);
+        // Next to IOUserClientCreator, this tells which program has a pin.
+        if (!result && (op==RP1Claim || op==RP1Release))
+            kpi_IORegistryEntry_setPropU64(static_cast<IOService *>(client),"GPIOPinMask",board->claims.of(client),32);
     }
     if (!result) mem_copy(args->structureOutput,&out,sizeof(out));
     else args->structureOutputSize=0;

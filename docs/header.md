@@ -100,6 +100,14 @@ Two pins on the same clock can’t run at once, the second one gets `kIOReturnEx
 
 `RP1Write` returns the pin to a plain output. `RP1Release` or closing the connection stops the clock and restores the pin. `RP1Inventory` lists the running pins in `clocking`. The [hardware check](../tests/pi/header_clock.c) runs all six pins and measures them.
 
+### Who uses a pin
+
+The registry entry of each connection, `PectinRP1IOClient`, lists its claimed pins in `GPIOPinMask` and its program in `IOUserClientCreator`:
+
+```sh
+ioreg -rc PectinRP1IOClient
+```
+
 ### I²C on other pins
 
 `RP1I2CPins` turns two claimed inputs into an I²C bus and sends one transfer. Use it for a second device with the same address, or when GPIO2 and 3 are taken. Set `sda` to the GPIO of SDA, `target` to the address and `hz` to 100000 or 400000. SCL is always the next GPIO.

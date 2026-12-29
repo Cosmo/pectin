@@ -88,7 +88,7 @@ int main(){
     assert(q.flags()&serial::kPdSTxqEmpty);
     Bank<Registers> pins{};
     Claims claims{};
-    int owner, other;
+    int owner=0, other=0;
     pins.control.wr32(17*8+4,31);
     pins.pads.wr32(72,0x56);
     pins.rio.wr32(0,1<<10);
@@ -97,6 +97,7 @@ int main(){
     assert(!claims.claim(pins,28,&owner,0,true,true));
     assert(!claims.claim(pins,4,&owner,0,true,true)); // alternate function
     assert(claims.claim(pins,17,&owner,0,true,true));
+    assert(claims.of(&owner)==bit(17) && !claims.of(&other) && !claims.of(nullptr));
     assert(pins.rio.rd32(0)==(bit(17)|bit(10)) && pins.rio.rd32(4)==bit(17));
     assert(!claims.claim(pins,17,&other,0,false,false));
     claims.release(pins,17,&other);

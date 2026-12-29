@@ -71,6 +71,11 @@ struct Claims {
     uint8_t bias[pinCount];
     SavedPin saved[pinCount];
 
+    uint32_t of(const void *client) const {
+        uint32_t pins=0;
+        for (unsigned n=0;n<pinCount;++n) if (client && owner[n]==client) pins|=bit(n);
+        return pins;
+    }
     template<class IO>
     bool claim(Bank<IO> &bank, unsigned n, void *client, unsigned pull, bool output, bool high) {
         if (!bit(n) || !client || ((reserved | used) & bit(n))) return false;
