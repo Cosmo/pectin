@@ -20,9 +20,13 @@ def identity(manifest, build):
     if build != "26B131" or hashlib.sha256(manifest).hexdigest() != "45be69d19a69efd09e7ccf75664e524117604dc8257a4e1a03e6462f952face2":
         raise ValueError("Unsupported Apple build manifest")
     data = plistlib.loads(manifest)
-    match, = [i["Manifest"] for i in data["BuildIdentities"]
-              if i["Info"]["DeviceClass"] == "vma2macosap" and i["Info"]["Variant"] == "Customer Erase Install (IPSW)"]
-    return match
+
+    def manifest(device):
+        match, = [i["Manifest"] for i in data["BuildIdentities"]
+                  if i["Info"]["DeviceClass"] == device and i["Info"]["Variant"] == "Customer Erase Install (IPSW)"]
+        return match
+    # The kernel of a Mac17,7 has the drivers for USB serial ports, see kernel/usb_serial.py.
+    return manifest("vma2macosap") | {"MacKernelCache": manifest("j714cap")["KernelCache"]}
 
 
 def payload(im4p, kind):
@@ -80,6 +84,8 @@ def read_components(archive, manifest, directory):
         (apple / Path(manifest[key]["Info"]["Path"]).name).write_bytes(read(key))
     (apple / "vma2_raw.img").write_bytes(decompress(payload(read("KernelCache"), b"krnl"), 81674240,
         "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142"))
+    (apple / "mac_raw.img").write_bytes(decompress(payload(read("MacKernelCache"), b"krnl"), 123961344,
+        "2d5bd65de9a4e6b6df5bea206b782fc81dd4f7506c7f201c7f4073a6c6ef429c"))
     (apple / "DeviceTree.vma2macosap.bin").write_bytes(decompress(payload(read("DeviceTree"), b"dtre"), 61212,
         "c37e061292b2f9c21f5f30c735f0fa5702dd3dd8cd1606b3189e4dce50946903"))
     # AppOS is already a raw APFS image.

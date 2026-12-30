@@ -25,6 +25,7 @@
 #include "smc_pi5.hpp"
 #include "sysinfo_pi5.hpp"
 #include "usb_device.hpp"
+#include "usb_host.hpp"
 #include "v3d71_hw.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -116,11 +117,12 @@ void discover_board() {
     mbox::init();
     watchdog::take_over(bootdev::watchdog_open_timeout());
     sysinfo::publish();
+    // Before the store, which looks for the startup drive and then for nvram.bin on it.
+    nvram::register_controller();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
-    nvram::register_controller();
     sdhci::register_service();
     nvme::register_nvme();
     start_addon();
@@ -178,6 +180,7 @@ void finish_search(bool selected) {
     hdmi_audio::register_device();
     cam::init();
     usb::port::start();
+    usb::host::start();
     supply::publish();
 }
 

@@ -13,6 +13,7 @@ from fileset import check_translation, map_instructions
 from image import DEVICE_TREES, output_file
 from translation import compatibility_26b131, el1
 import patch
+import usb_serial
 
 KERNEL = Path(__file__).resolve().parent
 ROOT = KERNEL.parent
@@ -34,13 +35,16 @@ def run(script, *args):
     subprocess.run([sys.executable, "-IB", KERNEL / script, *args], cwd=WORK, check=True)
 
 
-def prepare_kernel(source, reference, platform):
+def prepare_kernel(source, mac, reference, platform):
     """Produce the two inputs needed by the interface generator from one work copy."""
     image = bytearray(source)
     tool = reference.parent / "a76-host"
     subprocess.run(["xcrun", "clang", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
                     KERNEL / "translation/host.c", "-o", tool], check=True)
-    map_instructions(image, lambda span: subprocess.check_output([tool], input=span))
+
+    def translate(span):
+        return subprocess.check_output([tool], input=span)
+    map_instructions(image, translate)
     applied = Counter()
     compatibility_26b131.apply_version_rules(image, applied)
     print(f"26B131 compatibility adjustments: {sum(applied.values())}")
@@ -54,6 +58,7 @@ def prepare_kernel(source, reference, platform):
     with output_file(reference) as before, output_file(platform) as after:
         before.write(image)
         linked.bind(image)
+        usb_serial.add(image, mac, translate)
         after.write(image)
     return linked
 
@@ -69,6 +74,9 @@ def main():
     source = (APPLE / "vma2_raw.img").read_bytes()
     if hashlib.sha256(source).hexdigest() != "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142":
         raise ValueError("Expected the unpacked 26B131 vma2 kernelcache")
+    mac = (APPLE / "mac_raw.img").read_bytes()
+    if hashlib.sha256(mac).hexdigest() != usb_serial.MAC_SHA256:
+        raise ValueError("Expected the unpacked 26B131 kernelcache of a Mac17,7")
     subprocess.run(["codesign", "--verify", "--strict", "--all-architectures", BUNDLE], check=True)
     WORK.mkdir(parents=True, exist_ok=True)
     BOOT.mkdir(exist_ok=True)
@@ -81,8 +89,8 @@ def main():
         PECTIN_PROBES_DIR=str(ROOT / "platform/device-tree"), PECTIN_WORK_DIR=str(WORK),
         PECTIN_WIFI_NATIVE_RUNTIME="1",
         PYTHONDONTWRITEBYTECODE="1")
-    linked = prepare_kernel(source, translated, shim)
-    del source
+    linked = prepare_kernel(source, mac, translated, shim)
+    del source, mac
     run("interfaces/build.py", "--kc-ref", translated, "--kc-in", shim,
         "--kc-out", drivers, "--build-dir", WORK / "objects")
     patch.finish(drivers, WORK / "vma2_arm64_e.img", linked)
