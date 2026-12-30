@@ -182,6 +182,7 @@ struct AddonDisplay {
     uint8_t *copy = nullptr;       // what edid points to
     bool holds = false;            // no monitor, but connected for macOS because of the add-on
     bool gone = false;             // the add-on said that its monitor was unplugged
+    bool away = false;             // and macOS hasn't connected the display again since
 };
 AddonDisplay g_addon[2]; // of g_primary and g_secondary
 
@@ -3392,7 +3393,11 @@ void scanout_release(uintptr_t owner) noexcept {
     auto &d = display ? g_secondary : g_primary;
     if (!d.fb.phys_addr || !d.fb_lock || d.fb.hdr_white) return false;
     __atomic_store_n(&addon_of(d).seen_us, now_usec(), __ATOMIC_RELEASE);
-    if (display && __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u) return false;
+    if (__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u) {
+        if (!addon_of(d).gone) addon_of(d).away = false;
+    } else if (display || addon_of(d).away) {
+        return false;
+    }
     kpi_IOLockLock(d.fb_lock);
     const bool native = !d.scan_layout.width;
     out.phys = d.scan_address && !d.scan_broken ? d.scan_address : d.fb.phys_addr;
@@ -4765,6 +4770,7 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
     if (!a.copy) a.copy = static_cast<uint8_t *>(kpi_IOMallocData(128u));
     a.edid = edid ? a.copy : nullptr;
     if (a.edid) mem_copy(a.copy, edid, 128u);
+    a.away |= gone;
     __atomic_store_n(&a.gone, gone, __ATOMIC_RELEASE);
     __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
     kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
