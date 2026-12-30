@@ -135,7 +135,7 @@ def check_lock(tools):
             "Incomplete Linux tools or changed lock. Choose a new toolchain directory.")
 
 
-def build(action, tools, cache, output, work_dir):
+def build(action, tools, cache, output, work_dir, *, compiled=None):
     check_host()
     tools, cache = tools.resolve(), cache.resolve()
     check_lock(tools)
@@ -149,7 +149,7 @@ def build(action, tools, cache, output, work_dir):
             if stub:
                 source_build.firmware(cache, work, staged, PREFIX)
             else:
-                package = source_build.assemble(cache, work, tools / "liblzfse.so", metal_build.build)
+                package = source_build.assemble(cache, work, tools / "liblzfse.so", metal_build.build, compiled=compiled)
                 update.write_archive(staged, package)
                 del package
     if not stub:

@@ -36,7 +36,12 @@ def lock_file(file):
 
 
 def using(args):
-    return locked(getattr(args, k, None) for k in ("cache", "packages"))
+    compiled = getattr(args, "compiled", None)
+    if compiled:
+        compiled.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(compiled.resolve() == compiled and not linked(compiled.lstat()),
+                "Use a private local directory for compiled bundles.")
+    return locked(getattr(args, k, None) for k in ("cache", "packages", "compiled"))
 
 
 @contextmanager

@@ -7,7 +7,7 @@ import sources
 from kernel.signatures import signature_table
 from tools.installer.core import components, reference, update
 from tools.installer.core.components import require
-from tools.installer.toolchain import cross_build
+from tools.installer.toolchain import cross_build, metal_cache
 
 
 def firmware(cache, work, staged, prefix):
@@ -48,7 +48,7 @@ def check_records(image, slices, caches):
     print(f"Verified {len(entries):,} signature records from Apple inputs, add-on slots and new Metal")
 
 
-def assemble(cache, work, library, build_metal):
+def assemble(cache, work, library, build_metal, *, compiled=None):
     archive = cache / "boot.zip"
     if not archive.exists():
         components.fetch(archive, None)
@@ -57,7 +57,10 @@ def assemble(cache, work, library, build_metal):
     (inputs / "firmware").mkdir()
     for blob in sources.radio(cache / "firmware"):
         shutil.copyfile(blob, inputs / "firmware" / blob.name)
-    build_metal(cache, work, runtime)
+    slot = metal_cache.Slot(compiled) if compiled else None
+    reused = slot is not None and slot.restore(runtime)
+    if not reused:
+        build_metal(cache, work, runtime)
     caches = cross_build.compile_kernel(inputs, runtime)
     files = {name: (runtime / name).read_bytes() for name in update.FILES}
     files["SHA256SUMS"] = update.checksums(files)
@@ -66,4 +69,7 @@ def assemble(cache, work, library, build_metal):
     check_records(files[update.KERNEL], slices, caches)
     require(not reference.matches(files[update.KERNEL]) and update.sha(files[update.DRIVER]) != reference.METAL,
             "Expected a new 26B131 kernel and Metal driver")
-    return update.package_files(files, reference.previous_manifest(), slices)
+    package = update.package_files(files, reference.previous_manifest(), slices)
+    if slot and not reused:
+        slot.publish(files)
+    return package

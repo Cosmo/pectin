@@ -9,6 +9,7 @@ PHASES = (
     ("Verified TF-A", "Firmware complete"),
     ("Verified Apple boot", "Preparing Apple components"),
     ("Extracting the verified macOS SDK", "Preparing the macOS SDK"),
+    ("Verified cached PectinMetal", "Reusing verified PectinMetal"),
     ("Preparing Mesa", "Compiling graphics libraries"),
     ("[METAL]", "Building PectinMetal"),
     ("26B131 compatibility", "Compiling the kernel and drivers"),

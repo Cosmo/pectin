@@ -77,13 +77,16 @@ def unpack_sdk(archive, work):
     return work / "Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk"
 
 
+SOURCE_TREES = ("graphics", "media/hevc", "third_party/mesa", "third_party/licenses",
+                "kernel/runtime", "drivers", "platform/bcm2712")
+
+
 def stage_sources(tree):
     tree.mkdir()
     shutil.copytree(Path(__file__).resolve().parents[1] / "native", tree / "imager-native",
                     ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copyfile(update.PROJECT / "LICENSE", tree / "LICENSE")
-    for name in ("graphics", "media/hevc", "third_party/mesa", "third_party/licenses",
-                 "kernel/runtime", "drivers", "platform/bcm2712"):
+    for name in SOURCE_TREES:
         shutil.copytree(update.PROJECT / name, tree / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 

@@ -64,6 +64,7 @@ class SelectorTests(unittest.TestCase):
             cli.dispatch(cli.parser(), ["build-update", "--source", LINK + "/pull/17", "--trust-commit", SHA])
             plan = run.call_args.args[0]
             self.assertEqual(plan["revision"], REVIEWED)
+            self.assertNotIn("compiled", plan)
             self.assertIn("custom-" + SHA[:12], plan["output"])
             self.assertNotIn("revision", service.plan("build-update"))
             with self.assertRaises(ValueError):
@@ -131,6 +132,7 @@ class CustomBuildTests(unittest.TestCase):
         self.assertNotEqual(self.commit, revision.commit)
         task = service.plan("build-image", size=62_000_000_000, revision=revision)
         self.assertIn(revision.commit[:12], task["output"])
+        self.assertNotIn("compiled", task)
         with source.sandbox(self.home / "work", self.home / "sources", task["revision"]) as tree:
             self.assertEqual((tree / "driver.cpp").read_text(), "original")
             pin = json.loads((tree / "tools/installer/profile.json").read_bytes())

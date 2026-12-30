@@ -42,13 +42,13 @@ def firmware(cache, work, staged):
     print(f"Verified TF-A entry point, stub header, counter patch and {len(data):,} bytes")
 
 
-def assemble(cache, work, tools):
+def assemble(cache, work, tools, compiled):
     from tools.installer.toolchain import windows_metal
 
-    return source_build.assemble(cache, work, tools / "lzfse.dll", windows_metal.build)
+    return source_build.assemble(cache, work, tools / "lzfse.dll", windows_metal.build, compiled=compiled)
 
 
-def build(action, tools, cache, output, work_dir):
+def build(action, tools, cache, output, work_dir, *, compiled=None):
     windows_tools.activate(tools)
     cache = cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
@@ -61,7 +61,7 @@ def build(action, tools, cache, output, work_dir):
             if stub:
                 firmware(cache, work, staged)
             else:
-                package = assemble(cache, work, tools.resolve())
+                package = assemble(cache, work, tools.resolve(), compiled)
                 update.write_archive(staged, package)
                 del package
     if not stub:

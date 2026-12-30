@@ -30,6 +30,12 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(self.command("build-image", "--size", str(SD)),
                          service.plan("build-image", size=SD))
 
+    def test_compiled_cache_is_private_and_can_be_bypassed(self):
+        for args in [("build-image", "--size", str(SD)), ("build-update",)]:
+            self.assertEqual(self.command(*args)["compiled"], str(self.home / "compiled"))
+            self.assertNotIn("compiled", self.command(*args, "--no-build-cache"))
+        self.assertNotIn("compiled", self.command("setup"))
+
     def test_guided_build_never_asks_for_a_revision(self):
         from pectin_imager import jobs
         with patch.object(cli.console, "picker", side_effect=["2", "q"]), \

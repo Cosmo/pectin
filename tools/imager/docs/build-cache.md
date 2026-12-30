@@ -1,0 +1,31 @@
+# Repeated builds
+
+A local image build and a local Pi update build can share the signed PectinMetal bundle. The first build compiles everything from the checkout. On subsequent builds look for `Verified cached PectinMetal` in the log. To force a fresh compile without reading or replacing the bundle, run
+
+```sh
+python -B pectin-imager build-update --no-build-cache
+```
+
+The same switch works with `build-image`. The GUI uses the cache automatically for local source. Selecting a custom GitHub revision bypasses this cache in both interfaces.
+
+## What gets reused
+
+| Data | Lifetime |
+| --- | --- |
+| Apple inputs, Mesa and LLVM archives, firmware and tool downloads | Existing download cache and input checks. `cache list` and `cache clean` refer to these inputs. |
+| Metal executable, Info.plist, resource seal and notices | One uncompressed ZIP per host OS and CPU in `<workspace>/compiled/`. The default workspace is `tools/imager/build/`. |
+| Kernel, kernel drivers and update archive | Rebuilt and verified on every update. |
+| TF-A, BOOT, APFS, GPT, disk image and checksums | Created for each new image. A Pi update does not build a disk image. |
+| Extracted SDK, compiler objects, temporary sources and generated headers | Private job directories, removed on exit. |
+
+## Invalidation and trust
+
+[The key](../engine/toolchain/metal_cache.py) hashes the staged graphics inputs, including the complete driver tree, relevant runtime and platform files, WebKit pins, notices, build scripts, toolchain locks, profile and host tool identities. It includes the SDK path and build on macOS. A changed key causes a full Metal build. A change confined to kernel translation code can reuse Metal. A change in any driver currently invalidates it, even if unrelated to graphics. This conservative choice avoids overlooking shared ABI headers.
+
+The worker locks the directory and publishes a replacement atomically after the kernel and Metal checks. A hit rechecks the four files, SHA-256, link dependencies, exports and signatures. The new kernel still has to match the Metal CDHashes and the complete expected signature table. A failed integrity check stops the build. Keep this cache private and under your control. Checksums detect accidental damage. Anyone able to replace an entire local cache can also replace its manifest. Never import archives into this folder.
+
+To reset the cache, close active builds and remove only your workspace's `compiled/metal-<platform>-<architecture>.zip`. Keep downloads and outputs. For changes to host libraries outside the pinned tooling, use a clean comparison or reset the bundle. A separate `PECTIN_HOME` gives each checkout its own workspace.
+
+## Windows measurement
+
+The previous Windows log showed two Mesa builds with 427 and 429 Ninja steps. A cache hit skips both, SDK extraction, graphics compilation and signing. A temporary test cache populated from the existing verified 26B131 update occupied 78,682,602 bytes. Two Windows x64 reads took 0.09–0.10 s to compute the key, 0.85–1.00 s to restore and verify Metal, and 0.26–0.27 s to compare the files and recheck the existing pair. The fixture was discarded. These are component timings only. End-to-end cold and warm update times and other hosts remain unmeasured.

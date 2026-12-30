@@ -47,6 +47,8 @@ def parser():
         if action in service.SUFFIX:
             source_args(cmd, build=True)
             cmd.add_argument("-o", "--output", type=Path)
+            cmd.add_argument("--no-build-cache", action="store_true",
+                             help="Compile Metal from scratch without reading or updating local build products")
             cmd.add_argument("--ipsw", type=Path, help="Complete local 26B131 IPSW")
         if action == "build-image":
             pick = cmd.add_mutually_exclusive_group(required=True)
@@ -119,6 +121,7 @@ def options(args):
         size = found[0].capacity
     revision = selection(args) if args.action in service.SUFFIX else None
     return service.plan(args.action, revision=revision, output=getattr(args, "output", None), size=size, folders=folders,
+                        no_build_cache=getattr(args, "no_build_cache", False),
                         ipsw=getattr(args, "ipsw", None), threads=getattr(args, "threads", None))
 
 

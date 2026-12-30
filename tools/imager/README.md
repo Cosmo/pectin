@@ -29,7 +29,7 @@ The desktop follows **Device → OS → Storage → Review → Build**. Only the
 
 The slider starts at 32 decimal GB and ends at the exact drive capacity. Slightly smaller nominal 32 GB cards use their measured capacity. Choose **Full** to use the whole drive or lower the slider to leave space unallocated. A smaller image can also be flashed to a larger drive. Imager places the backup GPT in the last sector of the destination and keeps the original partitions unchanged. The iBoot container follows APFS, so growing the installation on first boot would require moving a live partition. No boot service or partition mover is installed.
 
-Sparse files keep long zero ranges unallocated on supporting filesystems such as NTFS. Copying one to another filesystem can allocate its full length. A smaller image needs a temporary sparse copy for a larger drive. The writer still writes and verifies the full address range. Over 64 GB this may take several minutes. Speed and ETA are estimates based on the [writer’s whole percentage points](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/src/cli.cpp), restarted for verification. See [file and drive checks](docs/flashing.md).
+Sparse files keep long zero ranges unallocated on supporting filesystems such as NTFS. Copying one to another filesystem can allocate its full length. A smaller image needs a temporary sparse copy for a larger drive. The writer still processes the full address range. See the [64 GB on 250 GB analysis](docs/flashing.md#smaller-images-on-larger-drives). Over 64 GB this may take several minutes. Speed and ETA are estimates based on the [writer’s whole percentage points](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/src/cli.cpp), restarted for verification. See [file and drive checks](docs/flashing.md).
 
 ## Build a Pi update
 
@@ -38,6 +38,12 @@ python -B pectin-imager build-update
 ```
 
 In the desktop app choose **App Options → Build → Pi update → Save**. The archive targets the exact `53baed0` baseline recorded in [reference.py](engine/core/reference.py). It carries the kernel and PectinMetal. Additional firmware and BOOT settings require separate review. Extract the archive on the Pi and run `bash update.sh check` from the extracted directory before deciding whether to install.
+
+### Repeated builds
+
+The GUI and CLI can reuse the last locally compiled PectinMetal bundle for both image and update builds. The first local build fills the cache. Look for `Verified cached PectinMetal` in the log. Every build still compiles the kernel and its drivers and verifies the pair. Custom GitHub builds always compile from scratch.
+
+Use `python -B pectin-imager build-update --no-build-cache` for a clean comparison. The same switch works with `build-image`. Verified downloads remain available. See [cache keys, storage and measurements](docs/build-cache.md).
 
 ## Source and host tools
 
@@ -51,7 +57,7 @@ For a separate experiment, choose **App Options → Source → Edit** or use [an
 
 ## Downloads and storage
 
-The OS picker caches [installer icons](ACKNOWLEDGMENTS.md#catalogue-artwork) in `build/artwork/` when first opened. It checks their SHA-256 digests and remains usable offline.
+The OS picker caches [installer icons](ACKNOWLEDGMENTS.md#macos-installer-icons) in `build/artwork/` when first opened. It checks their SHA-256 digests and remains usable offline.
 
 Set `PECTIN_HOME` before launching to move the entire workspace. Or run `python -B pectin-imager config show` and `python -B pectin-imager config set cache PATH`. Choose paths without spaces or commas for tools and scratch. Reuse a local restore archive with `--ipsw PATH`. Otherwise the worker fetches required components. Use `download` for a complete IPSW, `setup` for tools and `cache list` for inventory. Preview `cache clean volumes` before adding `--apply`. Never clean shared inputs during another build.
 

@@ -36,7 +36,8 @@ def suggest(action, directory=None, revision=None, *, raw=False):
     raise ValueError("Choose a different output folder.")
 
 
-def plan(action, *, output=None, size=None, ipsw=None, threads=None, folders=None, revision=None, **extra):
+def plan(action, *, output=None, size=None, ipsw=None, threads=None, folders=None, revision=None,
+         no_build_cache=False, **extra):
     if action not in TITLES:
         raise ValueError("Unknown build task")
     paths = settings.paths()
@@ -56,6 +57,8 @@ def plan(action, *, output=None, size=None, ipsw=None, threads=None, folders=Non
         revision.pin(source.profile()["source"])
         result["revision"] = revision
     if action in SUFFIX:
+        if revision is None and not no_build_cache:
+            result["compiled"] = str(settings.HOME / "compiled")
         if action == "build-image":
             result["size"] = drives.size(size)
             count = int(threads) if threads is not None else min(os.cpu_count() or 1, 4)

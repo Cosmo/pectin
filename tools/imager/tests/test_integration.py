@@ -144,6 +144,90 @@ class AssembledTests(unittest.TestCase):
                     staged.write_bytes(b"partial")
             self.assertFalse(bad.exists())
 
+    def test_cache_key_tracks_source_toolchain_and_recipes(self):
+        from tools.installer.toolchain import metal_cache
+        with tempfile.TemporaryDirectory() as tmp, patch.object(metal_cache, "tool_identity", return_value=["a"]) as tools:
+            root = Path(tmp)
+            with patch.object(metal_cache.update, "PROJECT", root):
+                before = metal_cache.cache_key()
+                for name in ("graphics/shader.m", "drivers/gpu/jobs.h", "third_party/windows/msys2.json",
+                             "tools/installer/native/metal.py", "media/hevc/spi/HEADERS.sha",
+                             "tools/imager_prepare/sources.py", "third_party/licenses/mesa.txt"):
+                    file = root / name
+                    file.parent.mkdir(exist_ok=True, parents=True)
+                    file.write_bytes(b"input")
+                    self.assertNotEqual(before, metal_cache.cache_key())
+                    file.unlink()
+                    self.assertEqual(before, metal_cache.cache_key())
+                tools.return_value = ["b"]
+                self.assertNotEqual(before, metal_cache.cache_key())
+
+    def test_only_restore_verified_metal_members(self):
+        from tools.installer.toolchain import metal_cache
+        with tempfile.TemporaryDirectory() as tmp, patch.object(metal_cache, "cache_key", return_value="a") as key, \
+                patch.object(metal_cache, "verify") as verify:
+            folder = Path(tmp).resolve()
+            slot = metal_cache.Slot(folder)
+            files = {name: name.encode() for name in metal_cache.update.FILES}
+            self.assertFalse(slot.restore(folder / "first"))
+            slot.publish(files)
+            runtime = folder / "restored"
+            self.assertTrue(slot.restore(runtime))
+            verify.assert_called_once_with(runtime)
+            self.assertFalse((runtime / metal_cache.update.KERNEL).exists())
+            for name in metal_cache.MEMBERS:
+                self.assertEqual((runtime / name).read_bytes(), files[name])
+            key.return_value = "b"
+            self.assertFalse(metal_cache.Slot(folder).restore(folder / "new"))
+            self.assertFalse((folder / "new").exists())
+            with patch.object(metal_cache, "verify", side_effect=ValueError("bad seal")):
+                with self.assertRaisesRegex(ValueError, "bad seal"):
+                    slot.restore(folder / "bad-seal")
+            slot.path.write_bytes(slot.path.read_bytes().replace(b"PectinMetal", b"PectinMetax", 1))
+            with self.assertRaisesRegex(ValueError, "Invalid Metal cache"):
+                slot.restore(folder / "bad-archive")
+
+    def test_metal_hit_still_compiles_and_checks_kernel(self):
+        from argparse import Namespace
+        from tools.installer.core import storage, update
+        from tools.installer.toolchain import metal_cache, source_build as compiler
+
+        def metal(cache, work, runtime):
+            for name in metal_cache.MEMBERS:
+                path = runtime / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+
+        def kernel(inputs, runtime):
+            path = runtime / update.KERNEL
+            path.parent.mkdir()
+            path.write_bytes(b"test kernel")
+            return []
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        args = Namespace(cache=root / "downloads", compiled=root / "compiled")
+        self.enterContext(storage.using(args))
+        (args.cache / "boot.zip").touch()
+        self.enterContext(patch.object(compiler.components, "unpack", side_effect=lambda a, b, p: p.mkdir(parents=True)))
+        self.enterContext(patch.object(compiler.sources, "radio", return_value=[]))
+        self.enterContext(patch.object(metal_cache, "cache_key", return_value="fixture"))
+        verifier = self.enterContext(patch.object(metal_cache, "verify"))
+        kernels = self.enterContext(patch.object(compiler.cross_build, "compile_kernel", side_effect=kernel))
+        self.enterContext(patch.object(compiler.cross_build, "check_image"))
+        self.enterContext(patch.object(compiler.reference, "matches", return_value=False))
+        self.enterContext(patch.object(update, "check_pair"))
+        self.enterContext(patch.object(update, "package_files"))
+        records = self.enterContext(patch.object(compiler, "check_records"))
+        with patch.object(compiler, "check_records", side_effect=ValueError("bad records")), \
+                self.assertRaisesRegex(ValueError, "bad records"):
+            compiler.assemble(args.cache, root / "bad", None, metal, compiled=args.compiled)
+        self.assertFalse(list(args.compiled.glob("*.zip")))
+        compiler.assemble(args.cache, root / "first", None, metal, compiled=args.compiled)
+        compiler.assemble(args.cache, root / "second", None, self.fail, compiled=args.compiled)
+        verifier.assert_called_once_with(root / "second/runtime")
+        self.assertEqual(kernels.call_count, 3)
+        self.assertEqual(records.call_count, 2)
+
     def test_validate_local_artifacts(self):
         from tools.installer.core import update
         from tools.installer.filesystem import builder

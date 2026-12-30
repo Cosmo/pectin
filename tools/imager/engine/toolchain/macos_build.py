@@ -45,7 +45,7 @@ def build_metal(cache, work, runtime):
     metal_build.verify_darwin_link(runtime / update.DRIVER)
 
 
-def build(action, tools, cache, output, work_dir):
+def build(action, tools, cache, output, work_dir, *, compiled=None):
     macos_tools.check_host()
     tools, cache = tools.resolve(), cache.resolve()
     require((tools / "pectin.sha256").read_text() == macos_tools.fingerprint(),
@@ -60,7 +60,7 @@ def build(action, tools, cache, output, work_dir):
             if stub:
                 source_build.firmware(cache, work, staged, macos_tools.PREFIX)
             else:
-                package = source_build.assemble(cache, work, None, build_metal)
+                package = source_build.assemble(cache, work, None, build_metal, compiled=compiled)
                 update.write_archive(staged, package)
                 del package
     if not stub:

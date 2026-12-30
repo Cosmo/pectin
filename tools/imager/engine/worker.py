@@ -27,7 +27,7 @@ def media(args):
 
 def run(options):
     args = argparse.Namespace(**options)
-    for name in ("cache", "packages", "work_dir", "toolchain", "download_dir", "output", "ipsw"):
+    for name in ("cache", "packages", "compiled", "work_dir", "toolchain", "download_dir", "output", "ipsw"):
         if getattr(args, name, None):
             setattr(args, name, Path(getattr(args, name)))
     if args.action == "download":

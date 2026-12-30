@@ -105,7 +105,7 @@ def compile_payload(action, args, output, work):
     else:
         raise ValueError("Unsupported source build host")
     check_space((work, (1 if action == "build-tfa" else 6) * GIB))
-    compiler.build(action, tools, args.cache.resolve(), output, work)
+    compiler.build(action, tools, args.cache.resolve(), output, work, compiled=getattr(args, "compiled", None))
 
 
 def image_inputs(args, work):
