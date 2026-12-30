@@ -84,6 +84,7 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     host->monitor(nullptr); // no monitor known, but the desktop stays
     assert(!monitor && !monitor_gone);
     assert(host->display_view(1, &screen) == 1 && screen.width == 1280 && host->display_view(2, &screen) == 0);
+    assert(host->displays == 2);
     host->display_monitor(1, edid);
     assert(monitor == edid && monitor_display == 1 && !monitor_gone);
     host->display_monitor(1, nullptr); // unplugged

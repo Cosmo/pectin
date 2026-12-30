@@ -70,6 +70,7 @@ const addon_host kAddonHost = {
     .monitor = addon_monitor,
     .display_view = addon_display_view,
     .display_monitor = addon_display_monitor,
+    .displays = 2,
 };
 
 void start_addon() {

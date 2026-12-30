@@ -67,6 +67,7 @@ struct addon_host {
     /* As monitor(), and null says that the display's monitor was unplugged: the display goes away after a few seconds,
      * number 0 as well, although display_view is still called. */
     void (*display_monitor)(uint32_t display, const uint8_t *edid);
+    uint32_t displays; /* how many there can be */
 };
 
 typedef void (*addon_entry_t)(const struct addon_host *host);
