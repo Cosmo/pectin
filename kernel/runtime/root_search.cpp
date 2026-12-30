@@ -58,7 +58,7 @@ int addon_flip(uintptr_t owner, uint32_t index) {
     return owner && display::scanout_flip(owner, index, nullptr) == display::ScanoutResult::kOk;
 }
 
-const addon_host kAddonHost = {
+addon_host g_addon_host = {
     .bytes = sizeof(addon_host),
     .reserved = 0,
     .name = "pectin",
@@ -70,12 +70,12 @@ const addon_host kAddonHost = {
     .monitor = addon_monitor,
     .display_view = addon_display_view,
     .display_monitor = addon_display_monitor,
-    .displays = 2,
+    .displays = 2, // until they are registered
 };
 
 void start_addon() {
     const uint32_t entry = pectin_addon_slot.entry;
-    if (entry) reinterpret_cast<addon_entry_t>(reinterpret_cast<uintptr_t>(&pectin_addon_slot) + entry)(&kAddonHost);
+    if (entry) reinterpret_cast<addon_entry_t>(reinterpret_cast<uintptr_t>(&pectin_addon_slot) + entry)(&g_addon_host);
 }
 
 void start_flag_sites() {
@@ -125,6 +125,7 @@ void connect_peripherals() {
     klog("[pectin:platform] attaching display and peripherals\n");
     if (v3d::init()) v3d_svc::register_service();
     display::register_display();
+    __atomic_store_n(&g_addon_host.displays, display::addon_displays(), __ATOMIC_RELEASE);
     header::start();
     eth::register_ethernet();
     fan::init();

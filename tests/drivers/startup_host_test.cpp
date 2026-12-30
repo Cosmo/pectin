@@ -65,6 +65,7 @@ static uintptr_t released;
 static const uint8_t *monitor;
 static uint32_t monitor_display;
 static bool monitor_gone;
+[[maybe_unused]] static const addon_host *kept;
 extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->bytes == sizeof(addon_host) && strcmp(host->name, "pectin") == 0);
     assert(host->kext_lock == reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock));
@@ -89,6 +90,7 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(monitor == edid && monitor_display == 1 && !monitor_gone);
     host->display_monitor(1, nullptr); // unplugged
     assert(!monitor && monitor_display == 1 && monitor_gone);
+    kept = host;
     record("add-on");
 }
 
@@ -117,6 +119,7 @@ bool nvme::register_nvme() noexcept { return record("nvme"); }
 bool v3d::init() noexcept { return record("gpu"); }
 bool v3d_svc::register_service() noexcept { return record("accelerator"); }
 bool display::register_display() noexcept { return record("display"); }
+uint32_t display::addon_displays() noexcept { return 4; }
 bool display::addon_view(uint32_t display, addon_scanout &out) noexcept {
     out.width = display ? 1280 : 1920;
     return display < 2;
@@ -184,6 +187,9 @@ int main(int argc, char **argv) {
         once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));
         events.erase(events.begin(), events.begin() + once.size());
+#ifdef FILLED_SLOT
+        assert(kept->displays == 4);
+#endif
         assert(pectin_kept_sites && count(pectin_kept_sites, pectin_kept_sites + KEPT_SITES, 0u) == KEPT_SITES);
     } else {
         assert(!events.empty() && events.front() == "check" && !pectin_kept_sites);

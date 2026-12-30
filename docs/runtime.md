@@ -27,7 +27,7 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 | `reference.json` | Matching installation profile with kernel arguments, configuration, signature records and version 1 persistent storage metadata |
 | `tests/fisheye_coreimage.ci.metal` | Local shader fixture for the Metal host tests |
 
-Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.json`. The installation profile also controls dual HDMI (`pectin_dual_hdmi`), HDMI audio (`pectin_hdmi_audio`) and the [camera](../drivers/camera/cam_rp1_csi.hpp) (`pectin_cam`).
+Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.json`. The installation profile also controls dual HDMI (`pectin_dual_hdmi`), displays for monitors on an add-on's card beyond the first two (`pectin_card_displays`, 0 to 2, by default 2), HDMI audio (`pectin_hdmi_audio`) and the [camera](../drivers/camera/cam_rp1_csi.hpp) (`pectin_cam`).
 
 ### Device trees
 

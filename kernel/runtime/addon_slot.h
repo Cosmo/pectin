@@ -33,7 +33,7 @@ struct addon_slot {
 
 /* One screen's picture in RAM, as the display controller reads it, and its cursor. */
 struct addon_scanout {
-    uint64_t phys; /* 32-bit XRGB */
+    uint64_t phys; /* 32-bit XRGB; 0: a display that only the add-on's card draws */
     uint32_t width, height, pitch, flip; /* flip: counts the host's flips; for scanout_target, the buffer's index */
     uint64_t cursor;                     /* 0: none */
     int32_t cursor_x, cursor_y;

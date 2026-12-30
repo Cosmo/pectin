@@ -119,7 +119,9 @@ bool direct_finish(void *task, uintptr_t owner, uint32_t display, uint32_t sid, 
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display = 0u) noexcept;
 
-/* An output for an add-on (addon_slot.h), 0 the primary: its picture and cursor as scanned out now. */
+/* How many displays an add-on can use, known after register_display(). */
+uint32_t addon_displays() noexcept;
+/* A display for an add-on (addon_slot.h), 0 the primary: its picture and cursor as scanned out now. */
 bool addon_view(uint32_t display, addon_scanout &out) noexcept;
 /* The hidden buffer, for an add-on that writes a picture back. Shown with scanout_flip(), given up with
  * scanout_release(). Never waits. kUnavailable: no monitor; kBadState: the last flip is still pending;
