@@ -128,7 +128,9 @@ void connect_peripherals() {
     klog("[pectin:platform] attaching display and peripherals\n");
     if (v3d::init()) v3d_svc::register_service();
     display::register_display();
-    __atomic_store_n(&g_addon_host.displays, display::addon_displays(), __ATOMIC_RELEASE);
+    const uint32_t displays = display::addon_displays();
+    g_addon_host.displays_in_ram = displays < 2u ? displays : 2u;
+    __atomic_store_n(&g_addon_host.displays, displays, __ATOMIC_RELEASE);
     header::start();
     eth::register_ethernet();
     fan::init();
