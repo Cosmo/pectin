@@ -4,10 +4,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import tarfile
-import tempfile
 
 import sources
 from tools.installer.core import update
+from tools.installer.core.temporary import build_directory
 from tools.installer.core.artifact import publish
 from tools.installer.core.components import require
 from tools.installer.toolchain import source_build, windows_tools
@@ -54,7 +54,7 @@ def build(action, tools, cache, output, work_dir, *, compiled=None):
     cache.mkdir(parents=True, exist_ok=True)
     stub = action == "build-tfa"
     with publish(output.resolve(), ".bin" if stub else ".tar.gz") as staged:
-        with tempfile.TemporaryDirectory(dir=work_dir, prefix="pectin-") as scratch:
+        with build_directory(dir=work_dir, prefix="pectin-") as scratch:
             work = Path(scratch).resolve()
             require(not any(c.isspace() or c == "," for c in str(work)),
                     "Choose --work-dir without spaces or commas")

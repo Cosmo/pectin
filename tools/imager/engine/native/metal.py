@@ -118,8 +118,8 @@ def link(arch: str, webkit: Path) -> Path:
         "-syslibroot", sdk, "-framework", "IOKit", "-lexpat", "-lz", "-lc++", "-lSystem",
         str(rt / "lib" / "darwin" / "libclang_rt.osx.a")]
     print(f"[METAL] linking the V3D back end from {GRAPHICS}")
-    subprocess.run([
-        LD64_LLD, "-arch", arch, "-platform_version", "macos", "15.0", "15.0",
+    args = [
+        "-arch", arch, "-platform_version", "macos", "15.0", "15.0",
         "-fixup_chains", "-bundle", "-adhoc_codesign", *(["-S"] if CROSS else []),
         # Metal only looks up this class. If the C++ symbols were exported as well, dyld would merge the
         # weak ones with those of an app that has its own LLVM, and the two versions would share data.
@@ -127,7 +127,15 @@ def link(arch: str, webkit: Path) -> Path:
         str(obj), *hevc_objs,
         *link_libs, "-framework", "CoreFoundation",
         "-o", str(binary),
-    ], check=True)
+    ]
+    if sys.platform == "win32":
+        # The full paths to LLVM archives can exceed CreateProcess's 32K limit.
+        # Use forward slashes so the response parser preserves path separators.
+        response = WORK / f"link-{arch}.rsp"
+        response.write_text(subprocess.list2cmdline([str(arg).replace("\\", "/") for arg in args]),
+                            encoding="utf-8")
+        args = ["@" + str(response)]
+    subprocess.run([LD64_LLD, *args], check=True)
     return binary
 
 

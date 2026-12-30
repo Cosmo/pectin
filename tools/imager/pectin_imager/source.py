@@ -10,7 +10,8 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-import time
+
+from engine.core.temporary import build_directory
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / "profiles/26B131.json"
@@ -190,25 +191,12 @@ def assemble(tree, metadata):
     (worker / "profile.json").write_text(json.dumps(metadata), encoding="utf8")
 
 
-def _cleanup_source(temp):
-    """Briefly retry a Windows sharing violation on this job's private source copy."""
-    for delay in (0.05, 0.15, 0.4, 1.0, None):
-        try:
-            temp.cleanup()
-            return
-        except OSError as exc:
-            if delay is None or getattr(exc, "winerror", None) not in (32, 33, 145):
-                raise
-            time.sleep(delay)
-
-
 @contextmanager
 def sandbox(folder, sources, revision=None):
     metadata = profile()
     folder.mkdir(parents=True, exist_ok=True)
-    temp = tempfile.TemporaryDirectory(prefix="pi-", dir=folder)
-    try:
-        tree = Path(temp.name).resolve()
+    with build_directory(prefix="pi-", dir=folder) as tmp:
+        tree = Path(tmp).resolve()
         if revision is None:
             checkout(tree, metadata["source"])
             print(f"Pectin source  {REPOSITORY}", flush=True)
@@ -221,5 +209,3 @@ def sandbox(folder, sources, revision=None):
             print("Verified Pectin " + pin["commit"] + " / macOS 26B131", flush=True)
         assemble(tree, metadata)
         yield tree
-    finally:
-        _cleanup_source(temp)

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from engine.core import temporary
 from pectin_imager import source
 
 
@@ -60,12 +61,12 @@ class CheckoutTests(unittest.TestCase):
         busy = PermissionError("locked")
         busy.winerror = 32
         temp.cleanup.side_effect = [busy, None]
-        with patch.object(source.time, "sleep") as sleep:
-            source._cleanup_source(temp)
+        with patch.object(temporary.time, "sleep") as sleep:
+            temporary.cleanup(temp)
             sleep.assert_called_once()
         temp.cleanup.side_effect = PermissionError("access denied")
         with self.assertRaisesRegex(PermissionError, "access denied"):
-            source._cleanup_source(temp)
+            temporary.cleanup(temp)
 
     def test_working_files_only(self):
         (self.repo / "drivers/new.h").write_bytes(b"new")

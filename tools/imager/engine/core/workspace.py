@@ -8,6 +8,7 @@ import tempfile
 
 from tools.installer.core import update
 from tools.installer.core.artifact import checksum
+from tools.installer.core.temporary import build_directory
 
 GIB = 1 << 30
 SOURCE = (update.PROJECT / "kernel/build.py").is_file()
@@ -43,7 +44,7 @@ def scratch(parent):
     """Redirect subprocess scratch too. Never remove a caller-supplied directory."""
     parent = parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=parent, prefix="job-") as job:
+    with build_directory(dir=parent, prefix="job-") as job:
         temp = ("TMP", "TEMP", "TMPDIR")
         git = ("GIT_CEILING_DIRECTORIES", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
         before = {k: os.environ.get(k) for k in (*temp, *git)}
