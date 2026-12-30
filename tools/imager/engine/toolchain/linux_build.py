@@ -74,6 +74,9 @@ def verify_tools(tools):
         path = shutil.which(name)
         require(path and Path(path).resolve().is_relative_to(tools), f"Missing private Linux tool {name}")
     cross_build.check_tools()
+    # GCC --version does not load the assembler or its binutils libraries.
+    for tool in ("as", "ld", "objcopy"):
+        subprocess.run([PREFIX + tool, "--version"], check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["pkg-config", "--atleast-version=2.4.109", "libdrm"], check=True)
     for tool in ("meson", "ninja"):
         subprocess.run([tool, "--version"], check=True)

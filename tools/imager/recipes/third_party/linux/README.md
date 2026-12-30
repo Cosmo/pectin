@@ -1,6 +1,21 @@
 # Linux compiler inputs
 
-[Linux setup](../../../engine/toolchain/linux_build.py) installs the build tools in a user-owned directory. Use Ubuntu 24.04 x86-64 with [these prerequisites](../../../README.md#linux). Keep the private compiler, all archive files, SDK and Apple payloads outside Git. No Linux host libraries are copied into the Pi runtime.
+[Linux setup](../../../engine/toolchain/linux_build.py) installs the build tools in a user-owned directory. The packages target Ubuntu 24.04 x86-64. Keep the private compiler, all archive files, SDK and Apple payloads outside Git. No Linux host libraries are copied into the Pi runtime.
+
+## Preparing Ubuntu
+
+Install missing host prerequisites from the Ubuntu repositories. Review the proposed changes before accepting. Run the remaining commands as your normal user from `tools/imager`.
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-upgrade --no-install-recommends git curl make g++ pkg-config libarchive-tools flex bison m4 libexpat1-dev zlib1g-dev python3-venv
+python3 -B pectin-imager doctor
+python3 -B pectin-imager setup
+```
+
+Ubuntu 26.04 ships newer library ABIs than the pinned tools require. The private lock includes libxml2 and ICU 74 for LLVM 18 and libsframe1 for AArch64 binutils. Setup checks the assembler, linker and object copier before starting a build. Keep the system libraries intact. If a previous setup reports a changed lock, choose an empty directory with `python3 -B pectin-imager config set toolchain "$HOME/pectin-tools-new"` and rerun setup. The package cache can be reused.
+
+## Verified inputs
 
 - [Ubuntu packages](ubuntu-24.04.json) are pinned by filename and SHA-256 from the Ubuntu Noble amd64 main and universe package indices. The download root is [archive.ubuntu.com/ubuntu](https://archive.ubuntu.com/ubuntu/). Use `apt-cache show <package>=<version>` on a machine with Ubuntu's authenticated package lists to review each Filename and SHA256. The private tools include LLVM, Clang and LLD 18, AArch64 GCC 13, binutils, DRM development headers and the LLVM performance monitoring library. Keep the package copyright files under `usr/share/doc`.
 - [Python wheels](requirements.txt) use the PyPI release digests for CPython 3.11 through 3.14 on glibc x86-64. Meson, Ninja, Mako, MarkupSafe, PyYAML and packaging run only in the private build environment.
