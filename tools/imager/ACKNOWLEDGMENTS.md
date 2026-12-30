@@ -15,7 +15,7 @@ This repository carries forward the local Pectin Installer prototype and the bui
 | [tools/prepare](https://github.com/Cosmo/pectin/tree/623e4d1/tools/prepare) and [third_party](https://github.com/Cosmo/pectin/tree/623e4d1/third_party) | [Preparation code](recipes/tools/imager_prepare/) retains geometry, firmware options, Apple component decoding and source selection. [Build recipes](recipes/third_party/) supply the host tool options and locks. |
 | Prototype `tools/installer` | [Engine](engine/) retains compiler, packaging, image and verification code. [Frontend](pectin_imager/) owns source isolation, shared plans, storage, CLI and Qt integration. |
 | [assets/pectin-black.svg](https://github.com/Cosmo/pectin/blob/623e4d1/assets/pectin-black.svg) | The [application icon](ui/assets/pectin.svg) uses the original fruit group with a square view box. |
-| [Catalogue icons](ui/assets/) | The board, system and storage SVGs are drawn for Imager. Hardware icons installed on the Pi are Pectin's own renders from Raspberry Pi Ltd’s models. See the [Raspberry Pi model notice](licenses/raspberry-pi.txt). |
+| [Device artwork](ui/assets/) | The [catalogue](#catalogue-artwork) uses Raspberry Pi board and storage images. Hardware icons installed on the Pi are Pectin's own renders from Raspberry Pi Ltd’s models. See the [Raspberry Pi model notice](licenses/raspberry-pi.txt). |
 
 ## Raspberry Pi Imager
 
@@ -24,6 +24,19 @@ The [upstream Qt interface](https://github.com/raspberrypi/rpi-imager/tree/59702
 - [ImButton, ImButtonRed and ImTextField](https://github.com/raspberrypi/rpi-imager/tree/59702384339f6096b9b84c98935384564a705fd1/src/qmlcomponents) live in [ui/controls](ui/controls/). The adaptations use local imports, new styling and sizes, Qt's native editing operations, keyboard navigation and accessibility signals. Unused C++-specific dependencies and OS catalogue helpers were removed.
 - [CommonStrings.qml](ui/controls/CommonStrings.qml) retains the upstream accessibility name helper. [Style.qml](ui/controls/Style.qml) adapts the color and metric interface to Pectin. The wizard pages and Python backend are local implementations.
 - The optional [flash workflow](pectin_imager/flash/) invokes the unmodified [Raspberry Pi Imager 2.1.0 CLI](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/src/cli.cpp) from a [separate release](https://github.com/raspberrypi/rpi-imager/releases/tag/v2.1.0). The upstream application manages device access and verification. No Imager executables or privileged helpers are bundled. See [platform checks and removal](docs/flashing.md) and the [upstream license](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/license.txt).
+
+## Catalogue artwork
+
+The [hardware model](https://github.com/raspberrypi/rpi-imager/blob/59702384339f6096b9b84c98935384564a705fd1/src/hwlistmodel.cpp) reads icon URLs from Raspberry Pi’s [device list](https://downloads.raspberrypi.com/os_list_imagingutility_v4.json). These Raspberry Pi Ltd images are stored unchanged in [ui/assets](ui/assets/). The USB SVG comes from the same Apache-2.0 Imager revision as the controls. Board artwork retains its original rights.
+
+| Source | Local filename | SHA-256 |
+| --- | --- | --- |
+| [Pi 5](https://downloads.raspberrypi.com/imager/icons/RPi_5.png) | `RPi_5.png` | `91d98096a897a73a392bd3adf5d9ae60fa727d1fd93d460174a98307c5523a37` |
+| [Pi 4](https://downloads.raspberrypi.com/imager/icons/RPi_4.png) | `RPi_4.png` | `c625e888d1bac36c0b1a3531571d86d3c1d483d9b74d30576c097437f4f83c68` |
+| [Pi 3](https://downloads.raspberrypi.com/imager/icons/RPi_3.png) | `RPi_3.png` | `b4dcafd09532a1417a236779d21addffcde29cef95fdd055d548ed80580050ff` |
+| [USB](https://github.com/raspberrypi/rpi-imager/blob/59702384339f6096b9b84c98935384564a705fd1/src/icons/ic_usb_40px.svg) | `usb.svg` | `b3ef394e8eb6e221b9f47535f03c3bcdadc8c6a1df1a5bba0339dc2662d16cdf` |
+
+Apple's installer icons for Golden Gate, Tahoe, Sequoia, Sonoma and the generic installer come from the [erase-install icon collection](https://github.com/grahampugh/erase-install/tree/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons) maintained by Graham Pugh. [artwork.py](pectin_imager/artwork.py) pins the revision and each PNG digest. The desktop fetches missing icons from raw.githubusercontent.com when opening the OS list. The files remain in the local artwork cache outside Git and the disk image. The generic icon identifies a future release. Apple retains its rights to its artwork.
 
 ## Filesystems and tools
 

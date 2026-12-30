@@ -10,7 +10,7 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from .flash.controller import FlashController
-from . import __version__, drives, jobs, revisions, service, settings, source
+from . import __version__, artwork, drives, jobs, revisions, service, settings, source
 
 UI = source.ROOT / "ui"
 
@@ -22,9 +22,11 @@ class Backend(QObject):
     devices = Signal("QVariantList", str)
     _fetched = Signal(object)
     sourcePreview = Signal("QVariantMap", str)
+    artworkReady = Signal("QVariantMap")
 
-    def __init__(self):
+    def __init__(self, *, fetch_artwork=False):
         super().__init__()
+        self.fetch_artwork = fetch_artwork
         self.flasher = FlashController()
         self.revision = self._candidate = None
         self.resolving = False
@@ -44,6 +46,18 @@ class Backend(QObject):
         return {"version": __version__, "build": pin["apple_build"], "repository": str(source.REPOSITORY),
                 "host": service.HOST.replace("AMD64", "x64").replace("Darwin", "macOS"),
                 "brew": platform.system() == "Darwin" and platform.machine() == "arm64"}
+
+    @Slot()
+    def loadArtwork(self):
+        cached = dict(artwork.icons())
+        self.artworkReady.emit(cached)
+        if self.fetch_artwork and len(cached) < len(artwork.ICONS):
+            self.fetch_artwork = False
+
+            def fetch():
+                result = dict(artwork.icons(download=True))
+                self.artworkReady.emit(result)
+            Thread(target=fetch, daemon=True).start()
 
     @Slot(str, str)
     def resolveSource(self, link, ref):
@@ -140,8 +154,9 @@ class Backend(QObject):
             self._preferred = None
             if size and 0 <= drive_index < len(self._found):
                 selected = self._found[drive_index]
-                if selected.capacity == size:
-                    self._preferred = selected
+                if size > selected.capacity:
+                    raise ValueError("The image is larger than the selected drive.")
+                self._preferred = selected
             return {"file": path.name, "folder": str(path.parent),
                     "source": self.revision.label if self.revision else "",
                     "commit": self.revision.commit if self.revision else "",
@@ -227,7 +242,7 @@ def start():
     app.setApplicationVersion(__version__)
     app.setWindowIcon(QIcon(str(UI / "assets/pectin.svg")))
     QQuickStyle.setStyle("Basic")
-    backend = Backend()
+    backend = Backend(fetch_artwork=True)
     engine = load(backend)
     result = app.exec()
     del engine

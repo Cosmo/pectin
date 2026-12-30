@@ -113,6 +113,7 @@ class FlashController(QObject):
         elif stage == "checking":
             self._plan = result
             self._set(stage="confirm", busy=False, digest=result.image.raw_sha256,
+                      unallocated=result.image.unallocated,
                       target=str(result.disk), device=targets.destination(result.disk))
         elif stage == "writing":
             self._set(stage="done", busy=False, log=True, percent=100, detail="")
@@ -131,7 +132,7 @@ class FlashController(QObject):
             return
         disk = self._disks[index - 1]
         self._preferred = disk
-        self._set(target=str(disk), selected=index)
+        self._set(target=str(disk), selected=index, unallocated=0)
 
         def inspect():
             self._progress.emit("Checking the drive", -1)
@@ -146,7 +147,7 @@ class FlashController(QObject):
                     last = value
                     self._progress.emit("Checking image and SHA-256", value)
             work = None
-            if self._path.suffix == ".xz":
+            if self._path.suffix == ".xz" or self._path.stat().st_size < disk.capacity:
                 parent = settings.paths()["work-dir"]
                 parent.mkdir(parents=True, exist_ok=True)
                 self._scratch = tempfile.TemporaryDirectory(dir=parent, prefix="flash-")

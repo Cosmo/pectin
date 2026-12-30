@@ -3,4 +3,5 @@ singleton CommonStrings 1.0 CommonStrings.qml
 ImButton 1.0 ImButton.qml
 ImButtonRed 1.0 ImButtonRed.qml
 ImTextField 1.0 ImTextField.qml
+ImComboBox 1.0 ImComboBox.qml
 LabelText 1.0 LabelText.qml

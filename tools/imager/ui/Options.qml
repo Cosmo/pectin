@@ -139,16 +139,15 @@ ColumnLayout {
         font.pixelSize: 13
         color: "#93510c"
         text: !options.image ? qsTr("Requires the 53baed0 kernel and Metal pair.") :
-              options.capped ? qsTr("Export only. Select Full to flash this drive.") :
+              options.capped ? qsTr("%1 GB will remain unallocated.").arg(((options.maximum - Number(capacity)) / 1e9).toFixed(2)) :
               Number(bytes.text) > 64e9 ? qsTr("Over 64 GB. Writing and verification may take longer.") : ""
     }
     RowLayout {
         visible: options.image && options.advanced
         LabelText { text: qsTr("Format"); Layout.preferredWidth: 74 }
-        ComboBox {
+        ImComboBox {
             id: format
             objectName: "formatChoice"
-            background: Rectangle { color: "white"; radius: 4; border.color: Style.line }
             Accessible.name: qsTr("Image format")
             Layout.fillWidth: true
             Layout.preferredHeight: 33

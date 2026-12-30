@@ -5,6 +5,7 @@ import json
 import lzma
 from pathlib import Path
 import plistlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
+from zlib import crc32
 
 from pectin_imager import drives
 from pectin_imager.flash import media, targets, writer
@@ -67,10 +69,51 @@ class ImageTests(unittest.TestCase):
 
     def test_wrong_capacity_or_backup_gpt(self):
         with self.assertRaisesRegex(ValueError, "requires"):
-            media.check(self.path, SIZE + 512, lambda _: None, Event())
+            media.check(self.path, SIZE - 512, lambda _: None, Event())
         pack(self.path, self.data[:-1] + b"\xff")
         with self.assertRaisesRegex(ValueError, "GPT"):
             inspect(self.path)
+
+    def test_larger_drives_move_gpt_only_and_preserve_exports(self):
+        raw = self.folder / "source.img"
+        raw.write_bytes(self.data)
+        raw.with_suffix(".img.sha256").write_text(f"{hashlib.sha256(self.data).hexdigest()}  {raw.name}\n")
+        for path in (self.path, raw):
+            original = path.read_bytes()
+            for gap in (512, 5 * layout.MIB):
+                with self.subTest(kind=path.suffix, gap=gap), tempfile.TemporaryDirectory() as tmp:
+                    capacity = SIZE + gap
+                    ticks = []
+                    image = media.check(path, capacity, ticks.append, Event(), scratch=Path(tmp).resolve())
+                    self.assertEqual(image.capacity, capacity)
+                    self.assertEqual(image.unallocated, gap)
+                    self.assertEqual(ticks, sorted(ticks))
+                    self.assertEqual(ticks[-1], 100)
+                    result = image.path.read_bytes()
+                    self.assertEqual(len(result), capacity)
+                    self.assertEqual(hashlib.sha256(result).hexdigest(), image.raw_sha256)
+                    self.assertEqual(result[1024:SIZE-33*512], self.data[1024:-33*512])
+                    self.assertEqual(result[SIZE-33*512:-33*512], bytes(gap))
+                    self.assertEqual(result[-33*512:-512], self.data[-33*512:-512])
+                    last = capacity // 512 - 1
+                    self.assertEqual(struct.unpack_from("<I", result, 458)[0], last)
+                    for block, here, there, entries in ((result[512:1024], 1, last, 2),
+                                                        (result[-512:], last, 1, last-32)):
+                        self.assertEqual(struct.unpack_from("<QQQQ", block, 24), (here, there, 34, last-33))
+                        self.assertEqual(struct.unpack_from("<Q", block, 72)[0], entries)
+                        header = bytearray(block[:92])
+                        header[16:20] = bytes(4)
+                        self.assertEqual(struct.unpack_from("<I", block, 16)[0], crc32(header))
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_partial_flash_cannot_skip_gpt_preparation(self):
+        image = self.prepare_raw()
+        larger = replace(DISK, capacity=SIZE+512)
+        targets.guard(larger, self.path, SIZE)
+        with self.assertRaisesRegex(ValueError, "GPT"):
+            writer.flash(None, image, larger, lambda *_: None)
+        with self.assertRaisesRegex(ValueError, "at least"):
+            targets.guard(DISK, self.path, SIZE+512)
 
     def test_wrong_checksum_trailing_data_and_cancellation(self):
         stop = Event()

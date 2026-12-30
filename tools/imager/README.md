@@ -27,9 +27,9 @@ Replace `DRIVE_ID` with a listed identifier. This reads the drive size only. For
 
 The desktop follows **Device → OS → Storage → Review → Build**. Only the Raspberry Pi 5 family and macOS 27.2.1 (26B131) are selectable. Dimmed entries are placeholders. Under **Image Options**, use **Fast flash** for a local sparse `.img` or **Compressed** for portable `.img.xz`. The CLI defaults to XZ. For raw output use `--output build/output/pi.img`.
 
-The slider starts at 32 decimal GB and ends at the exact drive capacity. Slightly smaller nominal 32 GB cards use their measured capacity. A smaller export will fit only a drive of that exact size. Choose **Full** for the selected drive. The last sector contains the backup GPT. The iBoot container follows APFS, so growing the installation on first boot would require moving a live partition. No boot service or partition mover is installed.
+The slider starts at 32 decimal GB and ends at the exact drive capacity. Slightly smaller nominal 32 GB cards use their measured capacity. Choose **Full** to use the whole drive or lower the slider to leave space unallocated. A smaller image can also be flashed to a larger drive. Imager places the backup GPT in the last sector of the destination and keeps the original partitions unchanged. The iBoot container follows APFS, so growing the installation on first boot would require moving a live partition. No boot service or partition mover is installed.
 
-Sparse files keep long zero ranges unallocated on supporting filesystems such as NTFS. Copying one to another filesystem can allocate its full length. The writer still writes and verifies the full address range. Over 64 GB this may take several minutes. Speed and ETA are estimates based on the [writer’s whole percentage points](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/src/cli.cpp), restarted for verification. See [file and drive checks](docs/flashing.md).
+Sparse files keep long zero ranges unallocated on supporting filesystems such as NTFS. Copying one to another filesystem can allocate its full length. A smaller image needs a temporary sparse copy for a larger drive. The writer still writes and verifies the full address range. Over 64 GB this may take several minutes. Speed and ETA are estimates based on the [writer’s whole percentage points](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/src/cli.cpp), restarted for verification. See [file and drive checks](docs/flashing.md).
 
 ## Build a Pi update
 
@@ -50,6 +50,8 @@ The [26B131 profile](profiles/26B131.json) checks the Apple configuration and re
 For a separate experiment, choose **App Options → Source → Edit** or use [an explicit GitHub source](docs/custom-source.md). This is the only mode that asks you to review a Git commit.
 
 ## Downloads and storage
+
+The OS picker caches [installer icons](ACKNOWLEDGMENTS.md#catalogue-artwork) in `build/artwork/` when first opened. It checks their SHA-256 digests and remains usable offline.
 
 Set `PECTIN_HOME` before launching to move the entire workspace. Or run `python -B pectin-imager config show` and `python -B pectin-imager config set cache PATH`. Choose paths without spaces or commas for tools and scratch. Reuse a local restore archive with `--ipsw PATH`. Otherwise the worker fetches required components. Use `download` for a complete IPSW, `setup` for tools and `cache list` for inventory. Preview `cache clean volumes` before adding `--apply`. Never clean shared inputs during another build.
 

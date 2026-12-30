@@ -22,6 +22,7 @@ class Image:
     raw_sha256: str
     file_sha256: str
     stamp: tuple
+    unallocated: int = 0
 
     def recheck(self):
         if (stamp(self.path) != self.stamp or
@@ -56,21 +57,71 @@ def built_image(path, capacity, digest):
     return Image(path, capacity, digest, expected_hash(path), stamp(path))
 
 
+def _fit_drive(path, size, capacity, original_hash, progress, cancelled):
+    """Relocate GPT only in the private copy and bind its payload to the source."""
+    with path.open("r+b") as target:
+        start = target.read(2 * layout.MIB)
+        primary, backup = layout.map_for_drive(start, capacity)
+        original = hashlib.sha256(start[:len(primary)])
+        written = hashlib.sha256(primary)
+        target.seek(len(primary))
+        end = size - len(backup)
+        while target.tell() < end:
+            if cancelled.is_set():
+                raise InterruptedError("Image check cancelled.")
+            data = target.read(min(CHUNK, end - target.tell()))
+            if not data:
+                raise ValueError("Truncated staging file.")
+            original.update(data)
+            written.update(data)
+            progress(50 + target.tell() * 50 // capacity)
+        original.update(target.read(len(backup)))
+        if original.hexdigest() != original_hash:
+            raise ValueError("Staged payload differs from the checked image.")
+
+        # Drop the old backup even when the two positions overlap. A sparse
+        # hole is logically zero. Include it in the hash without reading it.
+        target.truncate(end)
+        target.seek(0)
+        target.write(primary)
+        target.seek(capacity - len(backup))
+        target.write(backup)
+        target.flush()
+        target.seek(0)
+        if target.read(len(primary)) != primary:
+            raise ValueError("Primary GPT read-back failed.")
+        target.seek(capacity - len(backup))
+        if target.read() != backup:
+            raise ValueError("Secondary GPT read-back failed.")
+        zeros = bytes(CHUNK)
+        gap = capacity - size
+        while gap:
+            if cancelled.is_set():
+                raise InterruptedError("Image check cancelled.")
+            count = min(gap, CHUNK)
+            written.update(zeros[:count])
+            gap -= count
+            progress(50 + (capacity - gap - len(backup)) * 50 // capacity)
+        written.update(backup)
+    return written.hexdigest()
+
+
 def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
-    """Validate both GPTs and the logical stream. Stage XZ only for a pending flash."""
+    """Check the original image first. Only a flash plan can stage a drive-sized copy."""
     before = stamp(path)
     expected = expected_hash(path)
     archive = path.suffix == ".xz"
+    size = built.capacity if built else (None if archive else before[2])
+    if size is not None and size > capacity:
+        raise ValueError(f"The image requires {size:,} bytes. Choose a larger drive.")
     if built is not None:
-        if built.path != path or built.capacity != capacity:
-            raise ValueError("Choose a drive with exactly the image capacity.")
+        if built.path != path:
+            raise ValueError("The selected image differs from the build receipt.")
         built.recheck()
-    if not archive and before[2] != capacity:
-        raise ValueError(f"The image requires {before[2]:,} bytes. Select a matching drive.")
 
     # The writer only reports integer input percentages. Feed it raw bytes so
     # percentages, speed and remaining time share the same unit as the drive.
-    staged = scratch / "Pectin.img" if archive and scratch else None
+    staged = scratch / "Pectin.img" if scratch and (archive or size < capacity) else None
     decode = archive and (not built or staged)
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=128 << 20) if decode else None
     stored = hashlib.sha256()
@@ -106,7 +157,7 @@ def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
                     chunk = block
                 length += len(chunk)
                 if length > capacity:
-                    raise ValueError("The image is larger than the selected drive.")
+                    raise ValueError("The image requires a larger drive.")
                 if staged:
                     if chunk == zeros:
                         target.seek(CHUNK, os.SEEK_CUR)
@@ -114,12 +165,19 @@ def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
                         target.write(chunk)
                 trailer.extend(chunk)
                 if secondary is None and length >= 2 * layout.MIB:
-                    size, secondary, _ = layout.geometry(bytes(trailer[:2 * layout.MIB]))
-                    if size != capacity:
-                        raise ValueError(f"The image requires {size:,} bytes. Select a matching drive.")
+                    actual, secondary, _ = layout.geometry(bytes(trailer[:2 * layout.MIB]))
+                    if actual > capacity:
+                        raise ValueError(f"The image requires {actual:,} bytes. Choose a larger drive.")
+                    if size is not None and actual != size:
+                        raise ValueError("The GPT does not match the original image length.")
+                    size = actual
                 if secondary is not None:
                     del trailer[:-len(secondary)]
-                progress(min(99, length * 100 // capacity))
+                if size and length > size:
+                    raise ValueError("Unexpected trailing image data.")
+                if size:
+                    scale = 50 if staged and size < capacity else 100
+                    progress(min(scale - 1, length * scale // size))
                 if not decoder or decoder.needs_input or decoder.eof:
                     break
         if staged:
@@ -127,17 +185,20 @@ def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
     if stored.hexdigest() != expected:
         raise ValueError("Image SHA-256 mismatch. Nothing was written.")
     if (decoder and (not decoder.eof or decoder.unused_data)) or (
-            (decoder or not archive) and (length != capacity or secondary is None or trailer != secondary)):
+            (decoder or not archive) and (length != size or secondary is None or trailer != secondary)):
         raise ValueError("Incomplete image, trailing data or invalid backup GPT.")
     digest = built.raw_sha256 if built and archive and not decoder else raw.hexdigest()
     if built and digest != built.raw_sha256:
         raise ValueError("Image differs from the build receipt.")
-    result = Image(path, capacity, digest, expected, before)
+    result = Image(path, size, digest, expected, before)
     result.recheck()
     if staged:
-        if stamp(staged)[2] != capacity:
+        if stamp(staged)[2] != size:
             raise ValueError("Incorrect staged image size.")
+        if size < capacity:
+            digest = _fit_drive(staged, size, capacity, digest, progress, cancelled)
         staged.with_name(staged.name + ".sha256").write_bytes(f"{digest}  {staged.name}\n".encode())
-        result = built_image(staged, capacity, digest)
+        result = Image(staged, capacity, digest, digest, stamp(staged), capacity - size)
+        result.recheck()
     progress(100)
     return result

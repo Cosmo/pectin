@@ -95,25 +95,18 @@ Dialog {
             LabelText { text: qsTr("Destination drive"); font.weight: Font.DemiBold }
             RowLayout {
                 spacing: 10
-                ComboBox {
+                ImComboBox {
                     id: drive
                     objectName: "flashDrive"
                     Layout.fillWidth: true
                     Layout.minimumWidth: 1
                     Layout.preferredWidth: 1
                     Layout.preferredHeight: 44
-                    leftPadding: 12
-                    rightPadding: 32
-                    font.pixelSize: 14
                     Accessible.name: qsTr("Select a drive to erase")
                     model: [qsTr("Choose an external drive")].concat(dialog.stateInfo.items)
                     currentIndex: dialog.stateInfo.selected
                     enabled: dialog.choosing && count > 1
                     displayText: dialog.choosing ? currentText : qsTr("Looking for drives…")
-                    background: Rectangle {
-                        radius: 7
-                        border.color: drive.activeFocus ? Style.raspberryRed : Style.line
-                    }
                 }
                 ImButton { text: qsTr("Refresh"); enabled: dialog.choosing; onClicked: dialog.controller.refresh() }
             }
@@ -161,6 +154,15 @@ Dialog {
                     maximumLineCount: 3
                 }
                 LabelText {
+                    objectName: "freeSpaceNotice"
+                    visible: dialog.confirm && !!dialog.stateInfo.unallocated
+                    text: qsTr("%1 GB will remain unallocated. The entire drive will be written.")
+                          .arg((Number(dialog.stateInfo.unallocated || 0) / 1e9).toFixed(2))
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    font.pixelSize: 13
+                }
+                LabelText {
                     visible: dialog.confirm
                     text: dialog.stateInfo.device || ""
                     color: Style.muted
@@ -177,7 +179,7 @@ Dialog {
                 font.pixelSize: 13
                 color: Style.muted
                 wrapMode: Text.WrapAnywhere
-                text: qsTr("Image SHA-256   ") + (dialog.stateInfo.digest || "")
+                text: qsTr("Write SHA-256   ") + (dialog.stateInfo.digest || "")
             }
             LabelText {
                 Layout.fillWidth: true

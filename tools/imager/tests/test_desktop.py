@@ -1,5 +1,6 @@
 """Exercise the real QML controls with a temporary workspace and synthetic jobs."""
 import os
+from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
@@ -254,6 +255,29 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(staged.path.exists())
         self.click("flashAction")
         self.stage("idle")
+
+    def test_smaller_image_keeps_drive_and_warns_before_erase(self):
+        path = self.prepare_flash()
+        drive = replace(DISK, capacity=SIZE + 10_000_384)
+        with patch.object(drives, "scan", return_value=[drive]):
+            self.backend._found = [drive]
+            self.backend.review("build-image", "", str(SIZE), "", 0)
+            self.assertEqual(self.backend._preferred, drive)
+            self.backend._built = inspect(path)
+            self.assertTrue(self.backend.openFlash(False))
+            self.find("flashDialog").open()
+            self.stage("choose")
+            self.assertEqual(self.controller.view["selected"], 1)
+            self.click("flashAction")
+            self.stage("confirm")
+            self.assertEqual(self.controller.view["unallocated"], drive.capacity - SIZE)
+            self.assertIn("0.01 GB", self.find("freeSpaceNotice").property("text"))
+            self.assertFalse(self.find("flashAction").property("enabled"))
+            copy = self.controller._plan.image.path
+            self.click("flashCancel")
+            self.stage("idle")
+            self.assertFalse(copy.exists())
+            self.flash.assert_not_called()
 
     def test_existing_image_requires_selection_and_cancel_discards_plan(self):
         path = self.prepare_flash()

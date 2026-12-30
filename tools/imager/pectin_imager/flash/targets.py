@@ -25,8 +25,8 @@ def guard(drive, path, capacity=None):
     drives.size(drive.capacity)
     if not drive.identity:
         raise ValueError("Choose a uniquely identifiable writable drive.")
-    if capacity is not None and drive.capacity != capacity:
-        raise ValueError(f"The image needs exactly {capacity:,} bytes. This drive has {drive.capacity:,}.")
+    if capacity is not None and drive.capacity < capacity:
+        raise ValueError(f"The image needs at least {capacity:,} bytes. This drive has {drive.capacity:,}.")
     protected = (path, source.ROOT, settings.HOME, Path(sys.executable), Path.cwd(), Path.home(),
                  *settings.paths().values())
     for mount in drive.mounts:

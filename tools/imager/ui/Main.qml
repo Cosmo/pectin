@@ -60,7 +60,10 @@ ApplicationWindow {
     function advance() {
         if (busy) return
         issue = ""
-        if (step === 0 && devicePage.chosen) step = 1
+        if (step === 0 && devicePage.chosen) {
+            backend.loadArtwork()
+            step = 1
+        }
         else if (step === 1 && osPage.chosen) {
             options.prepare(previousAction !== action)
             previousAction = action
@@ -103,6 +106,7 @@ ApplicationWindow {
     }
     Connections {
         target: window.backend
+        function onArtworkReady(icons) { osPage.icons = icons }
         function onCompleted(ok, value) {
             window.busy = false
             window.issue = ""
@@ -245,10 +249,9 @@ ApplicationWindow {
             LabelText { Layout.alignment: Qt.AlignHCenter; text: qsTr("App Options"); font.pixelSize: 17; font.weight: Font.Bold; Layout.bottomMargin: 12 }
             RowLayout {
                 LabelText { text: qsTr("Build"); font.weight: Font.DemiBold; Layout.fillWidth: true }
-                ComboBox {
+                ImComboBox {
                     id: choices
                     objectName: "choices"
-                    background: Rectangle { color: "white"; radius: 4; border.color: Style.line }
                     model: [qsTr("Disk image"), qsTr("Pi update")]
                     Layout.preferredWidth: 152
                     Layout.preferredHeight: 34

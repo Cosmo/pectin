@@ -162,6 +162,8 @@ def flash(writer, image, selected, notify):
     """Only called for a single-use confirmed plan. Never retry destructive operations."""
     if image.path.suffix != ".img":
         raise ValueError("Prepare a checked raw image before flashing.")
+    if image.capacity != selected.capacity or image.path.stat().st_size != selected.capacity:
+        raise ValueError("Prepare both GPT headers for this drive before flashing.")
     if locate() != writer:
         raise ValueError("Imager changed. Start a new image check.")
     device = targets.refresh(selected, image.path, image.capacity)
