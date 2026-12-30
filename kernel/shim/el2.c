@@ -403,10 +403,14 @@ static uint64_t suspend(TrapFrame *frame) {
     g_early_wake = 0;
     const uint32_t watchdog = pause_watchdog(power);
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
-     * CPU interface of the interrupt controller to let the wake source through. */
-    __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
+     * CPU interface of the interrupt controller to let the wake source through.
+     * macOS leaves a far faster stream of its own on, which would keep this core running. */
+    uint64_t stream;
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(stream));
+    __asm__ volatile("msr cntkctl_el1, xzr\nmsr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
     while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)))
         __asm__ volatile("dsb sy\nwfe" ::: "memory");
+    __asm__ volatile("msr cntkctl_el1, %0" :: "r"(stream));
     resume_watchdog(power, watchdog);
     restore_interrupts(gicd, enabled);
     g_woken_by = line;
