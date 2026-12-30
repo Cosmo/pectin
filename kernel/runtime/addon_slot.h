@@ -76,6 +76,10 @@ struct addon_host {
      * number 0 as well, although display_view is still called. modes: for a display without a picture in RAM, all that the
      * monitor and the card can do, copied; it starts with the first. */
     void (*display_monitor)(uint32_t display, const uint8_t *edid, const struct addon_mode *modes, uint32_t count);
+    /* As scanout_target() and scanout_flip(), for each display with a picture in RAM, for a driver whose card draws the desktop
+     * and copies it to monitors on the host's own ports. target also gives `swap`. scanout_release() covers all of them. */
+    int32_t (*display_target)(uint32_t display, uintptr_t owner, struct addon_scanout *out);
+    int (*display_flip)(uint32_t display, uintptr_t owner, uint32_t index);
     uint32_t displays;        /* how many there can be */
     uint32_t displays_in_ram; /* of them, the first ones, which have a picture in RAM. The others are only for monitors on the
                                * driver's card, and only it draws them */

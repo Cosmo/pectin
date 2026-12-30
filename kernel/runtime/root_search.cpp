@@ -47,8 +47,8 @@ void addon_display_monitor(uint32_t display, const uint8_t *edid, const addon_mo
     display::addon_monitor(display, edid, !edid, modes, count);
 }
 
-int32_t addon_target(uintptr_t owner, addon_scanout *out) {
-    switch (display::addon_target(owner, *out)) {
+int32_t addon_display_target(uint32_t display, uintptr_t owner, addon_scanout *out) {
+    switch (display::addon_target(display, owner, *out)) {
         case display::ScanoutResult::kOk: return kIOReturnSuccess;
         case display::ScanoutResult::kUnavailable: return kIOReturnNotReady;
         case display::ScanoutResult::kBadState: return kIOReturnBusy;
@@ -56,9 +56,9 @@ int32_t addon_target(uintptr_t owner, addon_scanout *out) {
     }
 }
 
-int addon_flip(uintptr_t owner, uint32_t index) {
-    return owner && display::scanout_flip(owner, index, nullptr) == display::ScanoutResult::kOk;
-}
+int addon_display_flip(uint32_t display, uintptr_t owner, uint32_t index) { return display::addon_flip(display, owner, index); }
+int32_t addon_target(uintptr_t owner, addon_scanout *out) { return addon_display_target(0, owner, out); }
+int addon_flip(uintptr_t owner, uint32_t index) { return addon_display_flip(0, owner, index); }
 
 addon_host g_addon_host = {
     .bytes = sizeof(addon_host),
@@ -68,10 +68,12 @@ addon_host g_addon_host = {
     .scanout_view = addon_view,
     .scanout_target = addon_target,
     .scanout_flip = addon_flip,
-    .scanout_release = display::scanout_release,
+    .scanout_release = display::addon_release,
     .monitor = addon_monitor,
     .display_view = addon_display_view,
     .display_monitor = addon_display_monitor,
+    .display_target = addon_display_target,
+    .display_flip = addon_display_flip,
     .displays = 2, // until they are registered
     .displays_in_ram = 2,
 };

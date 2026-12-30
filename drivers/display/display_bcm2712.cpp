@@ -3508,8 +3508,9 @@ uint32_t addon_displays() noexcept {
     return true;
 }
 
-[[clang::minsize]] ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept {
-    auto &d = g_primary;
+[[clang::minsize]] ScanoutResult addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept {
+    if (display > 1u || display >= addon_displays()) return ScanoutResult::kUnavailable;
+    auto &d = display ? g_secondary : g_primary;
     if (__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&addon_of(d).holds, __ATOMIC_ACQUIRE) || d.fb.hdr_white) return ScanoutResult::kUnavailable;
     // scanout_setup() gives up on two buffers for good when the output is not running.
@@ -3527,11 +3528,22 @@ uint32_t addon_displays() noexcept {
             out.width = d.fb.width;
             out.height = d.fb.height;
             out.pitch = d.fb.stride;
+            out.swap = __atomic_load_n(&addon_of(d).swap, __ATOMIC_ACQUIRE);
             result = ScanoutResult::kOk;
         }
     }
     kpi_IOLockUnlock(d.fb_lock);
     return result;
+}
+
+bool addon_flip(uint32_t display, uintptr_t owner, uint32_t index) noexcept {
+    return owner && display < 2u &&
+           scanout_flip_for_display(display ? g_secondary : g_primary, owner, index, nullptr) == ScanoutResult::kOk;
+}
+
+void addon_release(uintptr_t owner) noexcept {
+    scanout_release_for_display(g_primary, owner);
+    scanout_release_for_display(g_secondary, owner);
 }
 
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display) noexcept {

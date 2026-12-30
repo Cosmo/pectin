@@ -65,6 +65,7 @@ static uintptr_t released;
 static const uint8_t *monitor;
 static uint32_t monitor_display;
 static bool monitor_gone;
+static uint32_t written; // the display of the last addon_target() or addon_flip()
 static const addon_mode *monitor_modes;
 static uint32_t monitor_mode_count;
 [[maybe_unused]] static const addon_host *kept;
@@ -79,6 +80,9 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->scanout_target(4, &screen) == pectin::kIOReturnError);
     assert(host->scanout_flip(1, 1) == 1 && host->scanout_flip(1, 0) == 0);
     assert(host->scanout_flip(0, 1) == 0); // 0 is nobody
+    assert(written == 0);
+    assert(host->display_target(1, 1, &screen) == pectin::kIOReturnSuccess && written == 1);
+    assert(host->display_flip(1, 1, 1) == 1 && written == 1);
     host->scanout_release(1);
     assert(released == 1);
     static const uint8_t edid[128]{};
@@ -127,16 +131,18 @@ bool display::addon_view(uint32_t display, addon_scanout &out) noexcept {
     out.width = display ? 1280 : 1920;
     return display < 2;
 }
-display::ScanoutResult display::addon_target(uintptr_t owner, addon_scanout &out) noexcept {
+display::ScanoutResult display::addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept {
+    written = display;
     out.flip = 1;
     constexpr ScanoutResult results[] = {ScanoutResult::kOk, ScanoutResult::kUnavailable, ScanoutResult::kBadState,
                                          ScanoutResult::kBusy};
     return results[owner - 1];
 }
-display::ScanoutResult display::scanout_flip(uintptr_t, uint32_t index, uint32_t *) noexcept {
-    return index ? ScanoutResult::kOk : ScanoutResult::kBadState;
+bool display::addon_flip(uint32_t display, uintptr_t owner, uint32_t index) noexcept {
+    written = display;
+    return owner && index;
 }
-void display::scanout_release(uintptr_t owner) noexcept { released = owner; }
+void display::addon_release(uintptr_t owner) noexcept { released = owner; }
 void display::addon_monitor(uint32_t display, const uint8_t *edid, bool gone, const addon_mode *modes,
                             uint32_t count) noexcept {
     monitor = edid, monitor_display = display, monitor_gone = gone, monitor_modes = modes, monitor_mode_count = count;
