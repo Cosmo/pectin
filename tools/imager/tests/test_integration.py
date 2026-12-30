@@ -1,0 +1,155 @@
+"""Opt in with PECTIN_INTEGRATION=1. Use this checkout and temporary files."""
+from contextlib import ExitStack
+from hashlib import sha256
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from pectin_imager import settings, source
+
+
+@unittest.skipUnless(os.environ.get("PECTIN_INTEGRATION") == "1", "requires Pectin checkout")
+class AssembledTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        stack = ExitStack()
+        cls.addClassCleanup(stack.close)
+        cls.tree = stack.enter_context(source.sandbox(settings.paths()["work-dir"], settings.HOME / "sources"))
+        cls.prepare = cls.tree / "tools/imager_prepare"
+        stack.enter_context(patch.object(sys, "path", [str(cls.tree), str(cls.prepare), str(cls.tree / "tools/prepare"), *sys.path]))
+
+    def test_preserve_runtime_and_config(self):
+        for name in ("kernel", "graphics", "drivers", "config", "platform", "tools/prepare"):
+            for path in (source.REPOSITORY / name).rglob("*"):
+                if not path.is_file() or path.name.startswith(".") or "__pycache__" in path.parts:
+                    continue
+                data = path.read_bytes()
+                if b"\0" not in data:
+                    data = data.replace(b"\r\n", b"\n")
+                self.assertEqual(data, (self.tree / path.relative_to(source.REPOSITORY)).read_bytes(), str(path))
+
+    def test_wifi_verifier(self):
+        self.assertTrue((self.tree / "tests/wifi/verify_wifi_native_wcl.py").is_file())
+
+    def test_build_profile(self):
+        import restore
+        from tools.installer.toolchain import macos_build
+        self.assertEqual(macos_build.mesa_targets("arm64"), ("arm64",))
+        self.assertEqual(macos_build.mesa_targets("x86_64"), ("x86_64", "arm64"))
+        with self.assertRaises(ValueError):
+            restore.identity(b"invalid", "26B131")
+
+    def test_publish_exclusive_and_verify(self):
+        from tools.installer.core import artifact
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.bin"
+            with artifact.publish(out, ".bin") as staged:
+                staged.write_bytes(b"test")
+            self.assertEqual(artifact.verify_file(out), sha256(b"test").hexdigest())
+            with self.assertRaises(FileExistsError):
+                with artifact.publish(out, ".bin"):
+                    self.fail("overwrote existing output")
+            out.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                artifact.verify_file(out)
+
+    def test_cleanup_rechecks_hash_and_protects_unrelated_files(self):
+        from argparse import Namespace
+        from tools.installer.core import storage
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = {k.replace("-", "_"): Path(tmp) / v for k, v in settings.FOLDERS.items()}
+            root = folders["cache"]
+            root.mkdir()
+            args = Namespace(**folders, group="sources", operation="clean", apply=False)
+            known = {"one": sha256(b"one").hexdigest(), "two": "0" * 64}
+            for name in ("one", "two", "unknown"):
+                (root / name).write_bytes(name.encode())
+            with patch.object(storage, "pins", return_value=known):
+                storage.cache(args)
+                self.assertTrue((root / "one").is_file())
+                args.apply = True
+                storage.cache(args)
+                self.assertFalse((root / "one").exists())
+                self.assertTrue((root / "two").is_file())
+                self.assertTrue((root / "unknown").is_file())
+
+    def test_reject_wrong_baseline_before_processing_payload(self):
+        from tools.installer.core import update
+        with patch.object(update, "read_archive", return_value={"PREVIOUS.sha256": b"unreviewed"}), \
+                self.assertRaisesRegex(ValueError, "53baed0"):
+            update.verify(None)
+
+    def test_fat32_overlay_directory_offline(self):
+        from tools.installer.filesystem import boot, file_io, volume_tools
+        cache = settings.paths()["cache"]
+        if not volume_tools.cached(cache):
+            self.skipTest("no local filesystem modules")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            tools = volume_tools.filesystem(cache, folder, offline=True)
+            files = {"config.txt": b"test", "overlays": {"one.dtbo": b"x", "long-name.dtbo": bytes(5300)}}
+            with (folder / "boot.img").open("x+b") as stream:
+                file_io.allocate(stream, 1 << 30)
+                boot.write(tools.fat, stream, 1 << 30, files, volume_id=1, hidden_sectors=4096)
+                self.assertEqual(tools.fat.read_files(stream, 0), {"config.txt": b"test"})
+
+    def test_worker_passes_verified_image_digest_to_flash(self):
+        from tools.installer import worker
+        from tools.installer.filesystem import builder, disk_image
+        from pectin_imager.flash.media import built_image
+        from test_flash import SIZE, fixture, inspect
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            _, data = fixture(self, folder)
+            source = folder / "input.img"
+            source.write_bytes(data)
+            output = folder / "built.img.xz"
+            options = dict(action="build-image", cache=folder / "cache", work_dir=folder,
+                           download_dir=folder, size=SIZE, output=output, ipsw=None, threads=2)
+
+            def export(*args, **kwargs):
+                return disk_image.export(source, output, 1, threads=2, fast=True)
+
+            with patch.object(worker, "tree", folder), patch.object(builder, "preflight"), \
+                    patch.object(worker.workspace, "image_inputs", return_value=(None, None)), \
+                    patch.object(builder, "build", side_effect=export), \
+                    patch.multiple(disk_image.layout, MIN_DRIVE=SIZE, BOOT=1 << 20, ISC_SIZE=1 << 20):
+                worker.run(options)
+            digest = (folder / "verified-image.sha256").read_text()
+            self.assertEqual(digest, sha256(data).hexdigest())
+            self.assertEqual(built_image(output, SIZE, digest), inspect(output))
+
+    def test_sparse_export_writes_a_complete_image_and_rejects_bad_hash(self):
+        from tools.installer.core import artifact
+        from tools.installer.filesystem import disk_image
+        from test_flash import SIZE, fixture, inspect
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            _, data = fixture(self, folder)
+            original = folder / "source.img"
+            original.write_bytes(data)
+            output = folder / "test.img"
+            with patch.multiple(disk_image.layout, MIN_DRIVE=SIZE, BOOT=1 << 20, ISC_SIZE=1 << 20):
+                digest = disk_image.export(original, output, 1)
+            self.assertEqual(inspect(output).raw_sha256, digest)
+            self.assertEqual(output.read_bytes(), data)
+            bad = folder / "bad.img"
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                with artifact.publish(bad, ".img", expected=sha256(data)) as staged:
+                    staged.write_bytes(b"partial")
+            self.assertFalse(bad.exists())
+
+    def test_validate_local_artifacts(self):
+        from tools.installer.core import update
+        from tools.installer.filesystem import builder
+        packages = sorted(settings.HOME.glob("*/*.update.tar.gz"))
+        if not packages:
+            self.skipTest("no local builds")
+        for path in packages:
+            with self.subTest(file=path.name):
+                self.assertEqual(set(builder.payload(path)), set(update.FILES))

@@ -4,6 +4,10 @@ Special thanks to **Cam396** for showing how to adapt an Apple kernelcache for R
 
 Thank you to the ravynOS community and the developers of the open-source projects below.
 
+## Pectin Imager
+
+The optional [image builder](tools/imager/README.md) adapts Raspberry Pi Imager controls and uses Project Malum filesystem modules by Cam396. See the [component credits, revisions and licenses](tools/imager/ACKNOWLEDGMENTS.md).
+
 ## Graphics and firmware
 
 - **Mesa** provides the VideoCore VII compiler. The project adapts Mesa’s [V3D submission interface](graphics/v3d/mfv3d.h), [NIR options](graphics/v3d/nir_options.h), [command packing](graphics/v3d/mfv3d_cl.h), [render jobs](graphics/v3d/mfv3d_job.c) and [BC6H and BC7 tables](graphics/compiler/bc67.h). The [Mesa 26.3.2 notices](third_party/licenses/mesa.txt) cover these adaptations from V3D, V3DV, Gallium and Mesa’s texture formats and the [compiler patches](third_party/mesa/patches/). See also the [Mesa runtime notices](third_party/licenses/mesa-runtime.txt).

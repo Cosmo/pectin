@@ -1,0 +1,10 @@
+# Linux compiler inputs
+
+[Linux setup](../../../engine/toolchain/linux_build.py) installs the build tools in a user-owned directory. Use Ubuntu 24.04 x86-64 with [these prerequisites](../../../README.md#linux). Keep the private compiler, all archive files, SDK and Apple payloads outside Git. No Linux host libraries are copied into the Pi runtime.
+
+- [Ubuntu packages](ubuntu-24.04.json) are pinned by filename and SHA-256 from the Ubuntu Noble amd64 main and universe package indices. The download root is [archive.ubuntu.com/ubuntu](https://archive.ubuntu.com/ubuntu/). Use `apt-cache show <package>=<version>` on a machine with Ubuntu's authenticated package lists to review each Filename and SHA256. The private tools include LLVM, Clang and LLD 18, AArch64 GCC 13, binutils, DRM development headers and the LLVM performance monitoring library. Keep the package copyright files under `usr/share/doc`.
+- [Python wheels](requirements.txt) use the PyPI release digests for CPython 3.11 through 3.14 on glibc x86-64. Meson, Ninja, Mako, MarkupSafe, PyYAML and packaging run only in the private build environment.
+- [LZFSE 1.0](https://github.com/lzfse/lzfse/tree/lzfse-1.0) shares its download and archive digest with Windows in [sources.py](../../tools/imager_prepare/sources.py). The host compiles four unmodified decoder sources into a local shared library. Keep the upstream license in the extracted tree.
+- [Metal](../../../engine/toolchain/metal_build.py) uses the pinned Apple SDK and LLVM ARM64 static libraries. Mesa and TF-A keep their existing upstream sources and patches.
+
+The installer extracts package data with `dpkg-deb`, adds a local alias for the versioned cross GCC and adjusts the private libdrm pkg-config prefix. It leaves the operating system's compiler and package database alone. For pin updates, review the archive contents, package dependencies, release terms and the [runtime notices](https://github.com/Cosmo/pectin/blob/623e4d102a181a5bb1e22eec6123f4776370564e/docs/runtime.md#runtime-distribution), then repeat setup in a fresh directory and run both source builds and verification.

@@ -1,0 +1,158 @@
+"""Single task runner and validation layer for both frontends."""
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from . import __version__, drives, settings, source
+
+TITLES = {"build-image": "Build a disk image", "build-update": "Build a Pi update",
+          "download": "Download macOS", "setup": "Set up build tools", "cache": "Manage the cache"}
+SUFFIX = {"build-image": ".img.xz", "build-update": ".update.tar.gz"}
+HOST = f"{platform.system()} {platform.machine()}"
+
+
+def targets(path, action):
+    files = [path]
+    if action == "build-image":
+        base = path.name.removesuffix(".xz").removesuffix(".img")
+        files.extend(path.with_name(base + suffix) for suffix in (".update.tar.gz", ".tf-a.bin"))
+    return [f for p in files for f in (p, p.with_name(p.name + ".sha256"))]
+
+
+def suggest(action, directory=None, revision=None, *, raw=False):
+    label = "-custom-" + revision.commit[:12] if revision else ""
+    folder = directory or settings.paths()["output-dir"]
+    for n in range(10000):
+        stem = f"Pectin-26B131{label}" + (f"-{n}" if n else "")
+        suffix = ".img" if raw and action == "build-image" else SUFFIX[action]
+        path = folder / (stem + suffix)
+        if not any(os.path.lexists(p) for p in targets(path, action)):
+            return path
+    raise ValueError("Choose a different output folder.")
+
+
+def plan(action, *, output=None, size=None, ipsw=None, threads=None, folders=None, revision=None, **extra):
+    if action not in TITLES:
+        raise ValueError("Unknown build task")
+    paths = settings.paths()
+    for key, value in (folders or {}).items():
+        if value is not None:
+            paths[key] = Path(value).expanduser().resolve()
+    for key, path in paths.items():
+        if path.resolve().is_relative_to(settings.HOME / "sources"):
+            raise ValueError("The source cache is reserved for Git.")
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"Choose a directory for {settings.LABELS[key]}.")
+    result = {k.replace("-", "_"): str(p) for k, p in paths.items()}
+    result.update(action=action, **extra)
+    if revision is not None:
+        if action not in SUFFIX:
+            raise ValueError("A custom revision is only available for image and update builds.")
+        revision.pin(source.profile()["source"])
+        result["revision"] = revision
+    if action in SUFFIX:
+        if action == "build-image":
+            result["size"] = drives.size(size)
+            count = int(threads) if threads is not None else min(os.cpu_count() or 1, 4)
+            if not 1 <= count <= 8:
+                raise ValueError("Choose between 1 and 8 XZ workers.")
+            result["threads"] = count
+        if ipsw:
+            path = Path(ipsw).expanduser().resolve()
+            if not path.is_file() or path.suffix.lower() != ".ipsw":
+                raise ValueError("Select a local .ipsw file or leave it blank for automatic downloads.")
+            ipsw = str(path)
+        result["ipsw"] = ipsw or None
+        file = Path(output).expanduser().absolute() if output else suggest(action, paths["output-dir"], revision)
+        suffix = (".img.xz", ".img") if action == "build-image" else ".tar.gz"
+        if not file.name.endswith(suffix) or any(os.path.lexists(p) for p in targets(file, action)):
+            raise ValueError("Choose a new output with a supported extension. Existing artifacts and checksums are protected.")
+        if file.resolve().is_relative_to(settings.HOME / "sources"):
+            raise ValueError("Keep output files outside the source cache.")
+        result["output"] = str(file)
+    if action in (*SUFFIX, "setup"):
+        for name in ("toolchain", "work-dir"):
+            if any(c.isspace() or c == "," for c in str(paths[name])):
+                raise ValueError(f"Choose a {name} path without spaces or commas in Storage settings.")
+    return result
+
+
+def child_environment():
+    keys = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMDATA", "PROGRAMFILES",
+            "PROGRAMFILES(X86)", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "USER", "USERNAME",
+            "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "HOMEDRIVE", "HOMEPATH", "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE", "OS", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "NO_PROXY")
+    env = {k: v for k, v in os.environ.items() if k.upper() in keys}
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+    return env
+
+
+def execute(options, emit=print):
+    """Run builds out of process. A child's compiler environment never survives a job."""
+    action = options["action"]
+    options = dict(options)
+    revision = options.pop("revision", None)
+    image = None
+    if revision and not shutil.which("git"):
+        raise ValueError("Install Git and make it available on PATH.")
+    directory = settings.HOME / "logs"
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=action + "-", suffix=".log", delete=False,
+                                     mode="w", encoding="utf8") as log:
+        emit("Log  " + log.name)
+
+        def report(message):
+            print(message, file=log, flush=True)
+            emit(message)
+
+        report(f"Pectin Imager {__version__}  /  {HOST}")
+        if revision:
+            report(f"Custom source  {revision.permalink}")
+            report(f"Selected ref  {revision.selector}")
+            report(f"Git tree  {revision.tree}")
+            report(f"Export SHA-256  {revision.digest}")
+        else:
+            report(f"Local source  {source.REPOSITORY}")
+        if HOST == "Darwin arm64" and action in (*SUFFIX, "setup"):
+            report("Setup may install missing Homebrew formulas in /opt/homebrew.")
+        report("Preparing macOS 26B131 build files")
+        scratch = Path(options["work_dir"])
+        with source.sandbox(scratch, settings.HOME / "sources", revision) as tree:
+            worker = tree / "tools/installer/worker.py"
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            with subprocess.Popen([sys.executable, "-IBu", "-X", "utf8", worker], cwd=tree,
+                                  env=child_environment(), creationflags=flags, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  encoding="utf8", errors="replace") as proc:
+                proc.stdin.write(json.dumps(options))
+                proc.stdin.close()
+                last = ""
+                for line in proc.stdout:
+                    if line.strip():
+                        last = line.rstrip()
+                        report(last)
+                if proc.wait():
+                    raise ValueError(f"{last[:270] or 'Build stopped'}\nSee {log.name}")
+            if action == "build-image":
+                from .flash.media import built_image
+                digest = (tree / "verified-image.sha256").read_text(encoding="ascii")
+                image = built_image(Path(options["output"]), options["size"], digest)
+        if action in SUFFIX:
+            output = Path(options["output"])
+            for file in targets(output, action)[::2]:
+                sidecar = file.with_name(file.name + ".sha256")
+                checksum = sidecar.read_text(encoding="utf8").strip()
+                if not file.is_file() or not checksum.endswith("  " + file.name):
+                    raise ValueError(f"Expected a completed artifact at {file}")
+                report(f"Created  {file}")
+            if action == "build-image":
+                report("To write this image, choose Flash and verify in Pectin Imager.")
+            else:
+                report("This update requires the exact 53baed0 baseline. No device was modified.")
+        report(TITLES[action] + " completed.")
+    return image

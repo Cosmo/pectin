@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "apple_build": "26B131",
+  "source": {
+    "profile": "tools/prepare/26B131.json",
+    "profile_sha256": "683b6e7510e3758c77823aa9f40c8e146a27046baa4da374964e9f7edcb9fab4"
+  },
+  "build_manifest_sha256": "45be69d19a69efd09e7ccf75664e524117604dc8257a4e1a03e6462f952face2",
+  "status": "experimental"
+}

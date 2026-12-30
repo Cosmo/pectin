@@ -1,0 +1,69 @@
+"""Validate new kernel and Metal pairs using only the installed profile's metadata."""
+import shutil
+import subprocess
+
+import restore
+import sources
+from kernel.signatures import signature_table
+from tools.installer.core import components, reference, update
+from tools.installer.core.components import require
+from tools.installer.toolchain import cross_build
+
+
+def firmware(cache, work, staged, prefix):
+    """Run the shared POSIX TF-A recipe and verify its own ELF and boot image."""
+    from tools.installer.filesystem.builder import armstub
+
+    sources.tf_a(cache)
+    stub = armstub(cache, work, prefix)
+    elf = work / "build/tf-a/build/rpi5/release/bl31/bl31.elf"
+    symbols = subprocess.check_output([prefix + "nm", elf], text=True)
+    require("0000000000001000 T bl31_entrypoint" in symbols and " rpi5_measured_ticks" in symbols,
+            "Missing Pi 5 entry point or timebase patch")
+    subprocess.run([prefix + "objcopy", "-O", "binary", elf, staged], check=True)
+    require(staged.read_bytes() == stub and stub[240:244] == bytes.fromhex("0b57fe5a")
+            and b"rpi5: counter %u Hz" in stub, "Invalid Pi 5 TF-A boot image")
+    print(f"Verified TF-A entry point, stub header, counter patch and {len(stub):,} bytes")
+
+
+def check_records(image, slices, caches):
+    """Verify every byte of the sorted TrustCache v2 table against the packer inputs."""
+    require(len(caches) == len(set(caches)) == len(restore.CACHES), "Expected all four Apple caches")
+    entries = {}
+    for path in caches:
+        module = restore.payload(path.read_bytes(), None)
+        count = int.from_bytes(module[20:24], "little")
+        require(int.from_bytes(module[:4], "little") == 2 and count and len(module) == 24 + 24 * count,
+                f"Invalid 26B131 record table in {path.name}")
+        for i in range(24, len(module), 24):
+            # kernel/pack.py preserves the first hash type and flags for duplicate
+            # CDHashes. The two trailing bytes in the packed record are zero.
+            entries.setdefault(module[i:i+20], module[i+20:i+22] + bytes(2))
+    extra = [b"ADDON SPARE HASH" + i.to_bytes(4, "big") for i in range(32)]
+    extra.extend(bytes.fromhex(value) for value in slices.values())
+    for digest in extra:
+        entries[digest] = bytes((2, 0, 0, 0))
+    expected = b"".join(digest + entries[digest] for digest in sorted(entries))
+    require(signature_table(image) == expected, "Unexpected kernel signature records")
+    print(f"Verified {len(entries):,} signature records from Apple inputs, add-on slots and new Metal")
+
+
+def assemble(cache, work, library, build_metal):
+    archive = cache / "boot.zip"
+    if not archive.exists():
+        components.fetch(archive, None)
+    inputs, runtime = work / "inputs", work / "runtime"
+    components.unpack(archive, library, inputs)
+    (inputs / "firmware").mkdir()
+    for blob in sources.radio(cache / "firmware"):
+        shutil.copyfile(blob, inputs / "firmware" / blob.name)
+    build_metal(cache, work, runtime)
+    caches = cross_build.compile_kernel(inputs, runtime)
+    files = {name: (runtime / name).read_bytes() for name in update.FILES}
+    files["SHA256SUMS"] = update.checksums(files)
+    slices = update.check_pair(files)
+    cross_build.check_image(files, runtime, inputs)
+    check_records(files[update.KERNEL], slices, caches)
+    require(not reference.matches(files[update.KERNEL]) and update.sha(files[update.DRIVER]) != reference.METAL,
+            "Expected a new 26B131 kernel and Metal driver")
+    return update.package_files(files, reference.previous_manifest(), slices)
