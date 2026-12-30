@@ -36,7 +36,21 @@ The [hardware model](https://github.com/raspberrypi/rpi-imager/blob/59702384339f
 | [Pi 3](https://downloads.raspberrypi.com/imager/icons/RPi_3.png) | `RPi_3.png` | `b4dcafd09532a1417a236779d21addffcde29cef95fdd055d548ed80580050ff` |
 | [USB](https://github.com/raspberrypi/rpi-imager/blob/59702384339f6096b9b84c98935384564a705fd1/src/icons/ic_usb_40px.svg) | `usb.svg` | `b3ef394e8eb6e221b9f47535f03c3bcdadc8c6a1df1a5bba0339dc2662d16cdf` |
 
-Apple's installer icons for Golden Gate, Tahoe, Sequoia, Sonoma and the generic installer come from the [erase-install icon collection](https://github.com/grahampugh/erase-install/tree/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons) maintained by Graham Pugh. [artwork.py](pectin_imager/artwork.py) pins the revision and each PNG digest. The desktop fetches missing icons from raw.githubusercontent.com when opening the OS list. The files remain in the local artwork cache outside Git and the disk image. The generic icon identifies a future release. Apple retains its rights to its artwork.
+### macOS installer icons
+
+The OS picker uses the [icon collection](https://github.com/grahampugh/erase-install/tree/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons) maintained by Graham Pugh in **erase-install**, revision `db45e0d1ed85754ef5e906e3f2bc30ea79918c43`. [artwork.py](pectin_imager/artwork.py) downloads the original PNGs without modification into `<workspace>/artwork/` and verifies each SHA-256 before display. These files are outside Git, update packages and disk images. The macOS 28 row uses a generic installer image as a placeholder.
+
+| macOS row | Upstream PNG | Local cache file | SHA-256 |
+| --- | --- | --- | --- |
+| 27.2.1 and 27 | [Install macOS 27 Golden Gate.png](https://github.com/grahampugh/erase-install/blob/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons/Install%20macOS%2027%20Golden%20Gate.png) | `macos-27.png` | `045d0b85b9bbe1f40f7bbc642f4aa8c4b790f97732a55d7eccd9c5fc7558645d` |
+| 26 | [Install macOS Tahoe.png](https://github.com/grahampugh/erase-install/blob/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons/Install%20macOS%20Tahoe.png) | `macos-26.png` | `09e431a65d226e82916159ccf050254ce00011b0b989f803c119c4c19afe0ef0` |
+| 15 | [Install macOS Sequoia.png](https://github.com/grahampugh/erase-install/blob/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons/Install%20macOS%20Sequoia.png) | `macos-15.png` | `6948265ecd16fd5a4de51c494dab89da21d7e81efea4de44efff211c3cbae36c` |
+| 14 | [Install macOS Sonoma.png](https://github.com/grahampugh/erase-install/blob/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons/Install%20macOS%20Sonoma.png) | `macos-14.png` | `bc13f8646ab16c3a41acd78699a93d39defc580c2b33a80e6df93d76a01ddd75` |
+| 28 (placeholder) | [Install macOS.png](https://github.com/grahampugh/erase-install/blob/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/icons/Install%20macOS.png) | `macos-generic.png` | `7b7484dde6c9614a7b499b28af18af54f305538eefe1067b3ffbb914ef19b7f2` |
+
+The [repository license](https://github.com/grahampugh/erase-install/blob/db45e0d1ed85754ef5e906e3f2bc30ea79918c43/LICENSE) is Apache License 2.0. The pinned icon directory contains no separate grant for Apple artwork. Apple retains its rights to its installer artwork and trademarks. We found no evidence of an Apple trademark license covering these icons in Pectin. The repository license, attribution, hash verification and on-demand download do not establish permission to use or redistribute them.
+
+Apple's [third-party guidelines](https://www.apple.com/legal/intellectual-property/guidelinesfor3rdparties.html) restrict use of Apple-owned icons in products. Before public distribution, confirm the applicable permissions with [Apple Rights and Permissions](https://www.apple.com/legal/contact/rights-permissions.html) or use original artwork. Keep the artwork cache out of releases.
 
 ## Filesystems and tools
 

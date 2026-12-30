@@ -4,8 +4,20 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 
 from pectin_imager import artwork, settings
+
+
+class CreditTests(unittest.TestCase):
+    def test_pinned_icons_are_credited(self):
+        notes = (Path(__file__).resolve().parents[1] / "ACKNOWLEDGMENTS.md").read_text(encoding="utf8")
+        revision = artwork.BASE.split("/")[-3]
+        for key, (name, digest) in artwork.ICONS.items():
+            filename = ("Install macOS " + name).strip() + ".png"
+            self.assertIn(f"/blob/{revision}/icons/{quote(filename)}", notes)
+            self.assertIn(f"macos-{key}.png", notes)
+            self.assertIn(digest, notes)
 
 
 class ArtworkTests(unittest.TestCase):

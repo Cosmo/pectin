@@ -30,6 +30,33 @@ class LayoutTests(unittest.TestCase):
                     self.assertEqual(left[3] % layout.MIB, 0)
                     self.assertLess(left[2], left[3])
 
+    def test_64gb_installation_geometry_on_a_larger_nvme(self):
+        """Model two disjoint ranges in memory. No device, writer or image file."""
+        size, capacity = 64_000_000_000, 250_059_350_016
+        root = uuid4()
+        front, old_backup, parts = layout.partition_map(size, root)
+        primary, backup = layout.map_for_drive(bytes(front).ljust(2 * layout.MIB, b"\0"), capacity)
+        self.assertEqual(len(backup), 33 * 512)
+        self.assertEqual(primary[1024:], front[1024:])
+        self.assertEqual(backup[:-512], old_backup[:-512])
+        self.assertEqual(primary[1296:1312], root.bytes_le)
+        self.assertEqual(primary[568:584], front[568:584])
+        self.assertEqual(struct.unpack_from("<I", primary, 458)[0], capacity // 512 - 1)
+        end = size - len(old_backup)
+        tail = capacity - len(backup)
+        self.assertLessEqual(parts[-1][3], end)
+        self.assertEqual(end + len(backup), size)
+        self.assertEqual(tail - end, 186_059_350_016)
+        last = capacity // 512 - 1
+        for block, here, other, entries in ((primary[512:1024], 1, last, 2),
+                                            (backup[-512:], last, 1, tail // 512)):
+            self.assertEqual(struct.unpack_from("<QQQQ", block, 24), (here, other, 34, last - 33))
+            self.assertEqual(struct.unpack_from("<Q", block, 72)[0], entries)
+            self.assertEqual(struct.unpack_from("<I", block, 88)[0], crc32(front[1024:]))
+            header = bytearray(block[:92])
+            header[16:20] = bytes(4)
+            self.assertEqual(struct.unpack_from("<I", block, 16)[0], crc32(header))
+
     def test_boot_uuid_binding(self):
         root = uuid4()
         template = "quiet root=PARTUUID={root_uuid}\n"
