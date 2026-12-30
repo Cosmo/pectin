@@ -28,4 +28,13 @@ To reset the cache, close active builds and remove only your workspace's `compil
 
 ## Windows measurement
 
-The previous Windows log showed two Mesa builds with 427 and 429 Ninja steps. A cache hit skips both, SDK extraction, graphics compilation and signing. A temporary test cache populated from the existing verified 26B131 update occupied 78,682,602 bytes. Two Windows x64 reads took 0.09–0.10 s to compute the key, 0.85–1.00 s to restore and verify Metal, and 0.26–0.27 s to compare the files and recheck the existing pair. The fixture was discarded. These are component timings only. End-to-end cold and warm update times and other hosts remain unmeasured.
+Two consecutive `build-update` runs from `d3d8138` used Windows x64, CPython 3.13.17, Clang 23.1.8 and the same verified 26B131 inputs and installed tools. The first started with an empty `compiled/` directory. Each command wrote a new archive.
+
+| Run | Elapsed | Update bytes | Cache bytes after build |
+| --- | ---: | ---: | ---: |
+| Compile and populate the cache | 340.12 s | 49,444,777 | 78,682,474 |
+| Verify and reuse Metal | 52.27 s | 49,444,777 | 78,682,474 |
+
+The second run took 84.6% less time in this pair of measurements. It skipped the two Mesa builds (427 and 429 Ninja steps). Both runs checked 18,897 signature records. Download, tool installation and image creation are outside these timings.
+
+Compare the extracted bundle when testing reuse. All four Metal files matched byte for byte. The update archives had different SHA-256 digests because [the boot packer](../../../kernel/pack.py) generates a fresh 256-byte device-tree seed. Only that field in the kernel and the corresponding checksums in `SHA256SUMS` and `update.json` differed. Keep each archive with its own checksum.

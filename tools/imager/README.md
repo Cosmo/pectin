@@ -13,7 +13,7 @@ python -m venv .venv
 python -B pectin-imager gui
 ```
 
-On Linux and macOS use `python3` and `.venv/bin/python`. The launcher finds the local virtual environment. The CLI works without Qt.
+On Linux and macOS use `python3` and `.venv/bin/python`. Check the [Ubuntu prerequisites](recipes/third_party/linux/README.md#preparing-ubuntu) or [macOS build tools](recipes/third_party/macos/README.md) first. The launcher finds the local virtual environment. The CLI works without Qt.
 
 ## Build a disk image
 
@@ -61,6 +61,20 @@ The OS picker caches [installer icons](ACKNOWLEDGMENTS.md#macos-installer-icons)
 
 Set `PECTIN_HOME` before launching to move the entire workspace. Or run `python -B pectin-imager config show` and `python -B pectin-imager config set cache PATH`. Choose paths without spaces or commas for tools and scratch. Reuse a local restore archive with `--ipsw PATH`. Otherwise the worker fetches required components. Use `download` for a complete IPSW, `setup` for tools and `cache list` for inventory. Preview `cache clean volumes` before adding `--apply`. Never clean shared inputs during another build.
 
+**Windows disk space.** A 32 GB image can require considerably more working space than its final size. In a Windows 11 VM, 75.3 GB free after downloading the full IPSW was insufficient during readback. With the verified volumes already cached, the successful retry used at least 56.7 GB of additional free space. The final sparse file occupied 18.2 GB on NTFS. Allow extra space for temporary files and verification, or keep the full IPSW on a separate volume. The default selective download avoids keeping a second copy of the installer.
+
 ## Testing
 
 Run `python -B -m unittest discover -s tests -v` here with the GUI environment. Set `PECTIN_INTEGRATION=1` to include the source sandbox and filesystem fixtures. Tests use regular files and mocked device discovery. A verified image does not certify a Pi boot.
+
+### 26B131 validation
+
+The following x86-64 guests each exported a 32 GB raw image, a Pi update and TF-A. Readback checked the SHA-256 sidecar, both GPTs, BOOT, the root PARTUUID, iBoot and APFS contents. Each guest also passed 16 simulated flash tests, three layout tests and 13 offscreen Qt tests.
+
+| Guest | Download and build path |
+| --- | --- |
+| Windows 11 Pro, Hyper-V | Full IPSW. A retry after a disk-space error used the verified volumes and Metal from the first attempt. |
+| Ubuntu 26.04.1, Hyper-V | Selective download with the private LLVM 18 and AArch64 binutils libraries. |
+| macOS 26.7.5, WSM Intel | Selective download with a fresh Intel toolchain. Native `codesign` also verified the Metal bundles from the two Windows [cache measurements](docs/build-cache.md#windows-measurement). |
+
+This run did not cover Apple silicon, real USB writes, physical readback, installation on a Pi or booting a Pi. The flash tests use a substitute writer and simulated drives.
