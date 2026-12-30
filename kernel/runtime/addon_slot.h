@@ -60,6 +60,13 @@ struct addon_host {
      * null for no monitor. A new size needs another identity (bytes 8 to 17), or it counts as the same monitor.
      * May wait for a mode change. */
     void (*monitor)(const uint8_t *edid);
+
+    /* The same for each of the host's displays, for a card with several monitors. Display 0 is the one above. Another
+     * exists only while display_monitor() has an EDID for it, or a monitor is on its own port. Both or none (null). */
+    int (*display_view)(uint32_t display, struct addon_scanout *out); /* 0: nothing, also for a display that isn't there */
+    /* As monitor(), and null says that the display's monitor was unplugged: the display goes away after a few seconds,
+     * number 0 as well, although display_view is still called. */
+    void (*display_monitor)(uint32_t display, const uint8_t *edid);
 };
 
 typedef void (*addon_entry_t)(const struct addon_host *host);

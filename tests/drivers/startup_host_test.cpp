@@ -63,6 +63,8 @@ asm(".text\n.globl _pectin_addon_slot\n.p2align 12\n_pectin_addon_slot:\n"
     "1: b _addon_entry\n");
 static uintptr_t released;
 static const uint8_t *monitor;
+static uint32_t monitor_display;
+static bool monitor_gone;
 extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(host->bytes == sizeof(addon_host) && strcmp(host->name, "pectin") == 0);
     assert(host->kext_lock == reinterpret_cast<void *const *>(&kpi_OSKext_sKextLock));
@@ -78,7 +80,14 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
     assert(released == 1);
     static const uint8_t edid[128]{};
     host->monitor(edid);
-    assert(monitor == edid);
+    assert(monitor == edid && monitor_display == 0 && !monitor_gone);
+    host->monitor(nullptr); // no monitor known, but the desktop stays
+    assert(!monitor && !monitor_gone);
+    assert(host->display_view(1, &screen) == 1 && screen.width == 1280 && host->display_view(2, &screen) == 0);
+    host->display_monitor(1, edid);
+    assert(monitor == edid && monitor_display == 1 && !monitor_gone);
+    host->display_monitor(1, nullptr); // unplugged
+    assert(!monitor && monitor_display == 1 && monitor_gone);
     record("add-on");
 }
 
@@ -107,9 +116,9 @@ bool nvme::register_nvme() noexcept { return record("nvme"); }
 bool v3d::init() noexcept { return record("gpu"); }
 bool v3d_svc::register_service() noexcept { return record("accelerator"); }
 bool display::register_display() noexcept { return record("display"); }
-bool display::addon_view(addon_scanout &out) noexcept {
-    out.width = 1920;
-    return true;
+bool display::addon_view(uint32_t display, addon_scanout &out) noexcept {
+    out.width = display ? 1280 : 1920;
+    return display < 2;
 }
 display::ScanoutResult display::addon_target(uintptr_t owner, addon_scanout &out) noexcept {
     out.flip = 1;
@@ -121,7 +130,9 @@ display::ScanoutResult display::scanout_flip(uintptr_t, uint32_t index, uint32_t
     return index ? ScanoutResult::kOk : ScanoutResult::kBadState;
 }
 void display::scanout_release(uintptr_t owner) noexcept { released = owner; }
-void display::addon_monitor(const uint8_t *edid) noexcept { monitor = edid; }
+void display::addon_monitor(uint32_t display, const uint8_t *edid, bool gone) noexcept {
+    monitor = edid, monitor_display = display, monitor_gone = gone;
+}
 bool eth::register_ethernet() noexcept { return record("ethernet"); }
 bool fan::init() noexcept { return record("fan"); }
 void wifi::probe() noexcept { record("wifi"); }

@@ -40,7 +40,10 @@ extern "C" uint64_t *volatile pectin_kept_sites;
 namespace pectin {
 namespace {
 
-int addon_view(addon_scanout *out) { return display::addon_view(*out); }
+int addon_view(addon_scanout *out) { return display::addon_view(0, *out); }
+int addon_display_view(uint32_t display, addon_scanout *out) { return display::addon_view(display, *out); }
+void addon_monitor(const uint8_t *edid) { display::addon_monitor(0, edid, false); }
+void addon_display_monitor(uint32_t display, const uint8_t *edid) { display::addon_monitor(display, edid, !edid); }
 
 int32_t addon_target(uintptr_t owner, addon_scanout *out) {
     switch (display::addon_target(owner, *out)) {
@@ -64,7 +67,9 @@ const addon_host kAddonHost = {
     .scanout_target = addon_target,
     .scanout_flip = addon_flip,
     .scanout_release = display::scanout_release,
-    .monitor = display::addon_monitor,
+    .monitor = addon_monitor,
+    .display_view = addon_display_view,
+    .display_monitor = addon_display_monitor,
 };
 
 void start_addon() {

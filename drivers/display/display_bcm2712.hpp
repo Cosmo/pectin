@@ -119,13 +119,13 @@ bool direct_finish(void *task, uintptr_t owner, uint32_t display, uint32_t sid, 
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display = 0u) noexcept;
 
-/* The primary output for an add-on (addon_slot.h): its picture and cursor as scanned out now. */
-bool addon_view(addon_scanout &out) noexcept;
+/* An output for an add-on (addon_slot.h), 0 the primary: its picture and cursor as scanned out now. */
+bool addon_view(uint32_t display, addon_scanout &out) noexcept;
 /* The hidden buffer, for an add-on that writes a picture back. Shown with scanout_flip(), given up with
  * scanout_release(). Never waits. kUnavailable: no monitor; kBadState: the last flip is still pending;
  * kBusy: there is no second buffer, WindowServer uses it, or owner is 0. */
 ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept;
-/* The EDID of the monitor on the add-on's card: see addon_slot.h. */
-void addon_monitor(const uint8_t *edid) noexcept;
+/* The EDID of the monitor on the add-on's card: see addon_slot.h. gone: it was unplugged, so the display goes too. */
+void addon_monitor(uint32_t display, const uint8_t *edid, bool gone) noexcept;
 
 }  // namespace pectin::display
