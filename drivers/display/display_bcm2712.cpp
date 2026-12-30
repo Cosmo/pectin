@@ -4256,9 +4256,19 @@ bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept 
     send_hotplug(g_primary, state);
 }
 
+// Whether the add-on needs the first display without a monitor. Not while its card's monitors have displays of their own.
+[[gnu::cold, clang::minsize]] bool addon_needs_first() noexcept {
+    if (!addon_watching(g_primary)) return false;
+    for (uint32_t i = 0u; i < kCardDisplays; ++i) {
+        const auto *d = card_display(i);
+        if (d && __atomic_load_n(&d->digital_out_state, __ATOMIC_ACQUIRE) != 0u) return false;
+    }
+    return true;
+}
+
 // The monitor has gone, but the add-on still shows the desktop: macOS must keep drawing it.
 [[gnu::cold, clang::minsize]] bool hold_for_addon() noexcept {
-    if (!addon_watching(g_primary)) return false;
+    if (!addon_needs_first()) return false;
     klog("[pectin:hotplug] no monitor, but an add-on shows the desktop: staying connected\n");
     hdmi_audio::remove_sink(g_primary.port);
     __atomic_store_n(&g_addon[0].holds, true, __ATOMIC_RELEASE);
@@ -4271,7 +4281,7 @@ bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept 
     bool &holds = addon_of(d).holds;
     if (monitor.state == hotplug::State::kConnected) __atomic_store_n(&holds, monitor.stand_in(), __ATOMIC_RELEASE);
     if (monitor.state != hotplug::State::kAbsent || d.secondary) return;
-    const bool watched = addon_watching(d);
+    const bool watched = addon_needs_first();
     const bool connected = __atomic_load_n(&g_primary.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
     if (watched == holds || (watched && connected)) return;
     klog("[pectin:hotplug] add-on %s the desktop\n", watched ? "shows" : "no longer shows");
