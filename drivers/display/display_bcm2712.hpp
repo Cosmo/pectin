@@ -10,6 +10,7 @@ struct IOMemoryDescriptor;
 }
 
 struct addon_scanout;
+struct addon_mode;
 
 namespace pectin::display {
 
@@ -128,6 +129,7 @@ bool addon_view(uint32_t display, addon_scanout &out) noexcept;
  * kBusy: there is no second buffer, WindowServer uses it, or owner is 0. */
 ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept;
 /* The EDID of the monitor on the add-on's card: see addon_slot.h. gone: it was unplugged, so the display goes too. */
-void addon_monitor(uint32_t display, const uint8_t *edid, bool gone) noexcept;
+void addon_monitor(uint32_t display, const uint8_t *edid, bool gone, const addon_mode *modes = nullptr,
+                   uint32_t count = 0u) noexcept;
 
 }  // namespace pectin::display

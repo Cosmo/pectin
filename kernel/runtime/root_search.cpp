@@ -43,7 +43,9 @@ namespace {
 int addon_view(addon_scanout *out) { return display::addon_view(0, *out); }
 int addon_display_view(uint32_t display, addon_scanout *out) { return display::addon_view(display, *out); }
 void addon_monitor(const uint8_t *edid) { display::addon_monitor(0, edid, false); }
-void addon_display_monitor(uint32_t display, const uint8_t *edid) { display::addon_monitor(display, edid, !edid); }
+void addon_display_monitor(uint32_t display, const uint8_t *edid, const addon_mode *modes, uint32_t count) {
+    display::addon_monitor(display, edid, !edid, modes, count);
+}
 
 int32_t addon_target(uintptr_t owner, addon_scanout *out) {
     switch (display::addon_target(owner, *out)) {
@@ -71,6 +73,7 @@ addon_host g_addon_host = {
     .display_view = addon_display_view,
     .display_monitor = addon_display_monitor,
     .displays = 2, // until they are registered
+    .displays_in_ram = 2,
 };
 
 void start_addon() {

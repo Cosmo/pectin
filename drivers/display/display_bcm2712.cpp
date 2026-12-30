@@ -185,18 +185,21 @@ struct AddonDisplay {
     uint64_t seen_us = 0u;
     uint64_t swap = 0u;            // addon_scanout::swap
     const uint8_t *edid = nullptr; // first block, of the monitor on the add-on's card; under g_dual_lock
-    uint8_t *copy = nullptr;       // what edid points to
+    uint8_t *copy = nullptr;       // what edid points to, and after it the modes
+    uint32_t mode_count = 0u;
     bool holds = false;            // no monitor, but connected for macOS because of the add-on
     bool gone = false;             // the add-on said that its monitor was unplugged
     bool away = false;             // and macOS hasn't connected the display again since
 };
-constexpr uint32_t kCardDisplays = 2u;
+constexpr uint32_t kCardDisplays = 4u; // as many outputs as a card has
 DisplayState *g_cards[kCardDisplays]{}; // published before anything reads them, and kept
 AddonDisplay g_addon[2u + kCardDisplays]; // by DisplayState::index
 
 AddonDisplay &addon_of(const DisplayState &d) noexcept { return g_addon[d.index]; }
 
 uint32_t g_hp_mode_list_gen = 0u;
+
+constexpr uint32_t kCardMaxRefresh = 500000u;
 
 uint32_t card_timing_ids(const DisplayState &d) noexcept {
     return kTimingIdBase + 256u * d.index + 32u * (g_hp_mode_list_gen & 7u);
@@ -209,7 +212,7 @@ void resize_card_display(DisplayState &d, uint32_t width, uint32_t height, uint3
     d.fb.height = height;
     d.fb.stride = width * 4u;
     d.fb.size = d.fb.stride * height;
-    d.active_refresh_mhz = refresh_mhz >= 23000u && refresh_mhz <= 240000u ? refresh_mhz : 60000u;
+    d.active_refresh_mhz = refresh_mhz >= 23000u && refresh_mhz <= kCardMaxRefresh ? refresh_mhz : 60000u;
     kpi_IOLockUnlock(d.fb_lock);
 }
 
@@ -945,7 +948,7 @@ void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_
         if (d.has_edid && !display_guard::permits(dtd->pclk_hz, d.edid_mode.max_tmds_mhz,
                                                   d.edid_mode.scdc_supported)) return;
     }
-    if (refresh_mhz < 23000u || refresh_mhz > 240000u) refresh_mhz = 60000u;
+    if (refresh_mhz < 23000u || refresh_mhz > (d.on_card() ? kCardMaxRefresh : 240000u)) refresh_mhz = 60000u;
     for (uint32_t i = 0; i < d.mode_count; ++i) {
         const uint32_t diff = (d.modes[i].refresh_mhz > refresh_mhz)
             ? (d.modes[i].refresh_mhz - refresh_mhz) : (refresh_mhz - d.modes[i].refresh_mhz);
@@ -3490,7 +3493,7 @@ uint32_t addon_displays() noexcept {
     out.width = native ? d.fb.width : d.scan_layout.width;
     out.height = native ? d.fb.height : d.scan_layout.height;
     out.pitch = native ? d.fb.stride : d.scan_layout.pitch;
-    out.flip = static_cast<uint32_t>(d.scan_stats.armed);
+    out.flip = d.on_card() ? d.active_refresh_mhz : static_cast<uint32_t>(d.scan_stats.armed);
     const auto &c = d.pointer.rect;
     const bool shown = d.cursor_memory.valid() && c.width > 0 && c.height > 0;
     out.cursor = shown ? d.cursor_memory.phys + d.cursor_storage.current * cursor::bank_bytes : 0u;
@@ -3824,7 +3827,7 @@ namespace {
     return published;
 }
 
-// Displays without a port of the Pi's, for monitors three and four on an add-on's card. macOS shows them only while
+// Displays without a port of the Pi's, for monitors on an add-on's card that also draws them. macOS shows them only while
 // addon_monitor() has a monitor for them. pectin_card_displays=0 leaves them out.
 [[gnu::cold, clang::minsize]] void register_card_displays() noexcept {
     uint32_t wanted = kCardDisplays;
@@ -4744,8 +4747,45 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     send_hotplug(d, 1u);
 }
 
-bool card_display_settled(const DisplayState *d) noexcept {
-    return !d || (addon_of(*d).edid != nullptr) == (__atomic_load_n(&d->digital_out_state, __ATOMIC_ACQUIRE) != 0u);
+bool card_displays_settled() noexcept {
+    for (uint32_t i = 0u; i < kCardDisplays; ++i) {
+        const auto *d = card_display(i);
+        if (d && (addon_of(*d).edid != nullptr) != (__atomic_load_n(&d->digital_out_state, __ATOMIC_ACQUIRE) != 0u)) return false;
+    }
+    return true;
+}
+
+// The add-on's list replaces the timings of the first EDID block, which are only some of the monitor's.
+void take_card_modes(const AddonDisplay &a, mbox::EdidMode &mode) noexcept {
+    const auto *modes = reinterpret_cast<const addon_mode *>(a.copy + 128u);
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < a.mode_count; ++i) {
+        const auto &m = modes[i];
+        if (m.hdisplay < 640u || m.hdisplay > 4096u || m.vdisplay < 480u || m.vdisplay > 2160u || !m.clock ||
+            m.htotal <= m.hdisplay || m.vtotal <= m.vdisplay) continue;
+        mbox::EdidTiming t{};
+        t.width = m.hdisplay;
+        t.height = m.vdisplay;
+        t.h_blank = static_cast<uint16_t>(m.htotal - m.hdisplay);
+        t.h_fp = static_cast<uint16_t>(m.hsync_start - m.hdisplay);
+        t.h_sw = static_cast<uint16_t>(m.hsync_end - m.hsync_start);
+        t.v_blank = static_cast<uint16_t>(m.vtotal - m.vdisplay);
+        t.v_fp = static_cast<uint16_t>(m.vsync_start - m.vdisplay);
+        t.v_sw = static_cast<uint16_t>(m.vsync_end - m.vsync_start);
+        t.refresh_mhz = static_cast<uint32_t>(m.clock * 1000000ull / (static_cast<uint32_t>(m.htotal) * m.vtotal));
+        t.pclk_hz = m.clock > ~0u / 1000u ? ~0u : m.clock * 1000u;
+        t.flags = mbox::kEdidFlagHasDtd;
+        if (!(m.negative & 1u)) t.flags |= mbox::kEdidFlagHPos;
+        if (!(m.negative & 2u)) t.flags |= mbox::kEdidFlagVPos;
+        t.preferred = n == 0u;
+        mode.timings[n] = t;
+        if (++n == mbox::kEdidMaxTimings) break;
+    }
+    if (!n) return;
+    mode.timing_count = n;
+    mode.width = mode.timings[0].width;
+    mode.height = mode.timings[0].height;
+    mode.refresh_mhz = mode.timings[0].refresh_mhz;
 }
 
 // The add-on's word is all there is about the monitor.
@@ -4768,6 +4808,7 @@ bool card_display_settled(const DisplayState *d) noexcept {
     if (!same) {
         mbox::EdidMode mode;
         if (!mbox::parse_edid_full(edid, 128u, mode)) return;
+        take_card_modes(addon_of(d), mode);
         mem_copy(d.edid_raw, edid, d.edid_len = 128u);
         mem_copy(&d.edid_mode, &mode, sizeof(mode));
         d.has_edid = true;
@@ -4827,7 +4868,7 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
     for (;;) {
         const bool settled = dual_started
             ? (hp_monitor_settled(per_port[0]) && hp_monitor_settled(per_port[1]) &&
-               card_display_settled(card_display(0u)) && card_display_settled(card_display(1u)))
+               card_displays_settled())
             : hp_monitor_settled(g_mon);
         const uint32_t interval = (g_hpd_irq_enabled && settled)
             ? 15000u
@@ -4928,13 +4969,18 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
 
 }  // namespace
 
-[[gnu::cold, clang::minsize]] void addon_monitor(uint32_t display, const uint8_t *edid, bool gone) noexcept {
+[[gnu::cold, clang::minsize]] void addon_monitor(uint32_t display, const uint8_t *edid, bool gone, const addon_mode *modes,
+                                                   uint32_t count) noexcept {
     if (display >= addon_displays()) return;
     DisplayWatchGuard guard;
     auto &a = g_addon[display];
-    if (!a.copy) a.copy = static_cast<uint8_t *>(kpi_IOMallocData(128u));
+    if (!a.copy) a.copy = static_cast<uint8_t *>(kpi_IOMallocData(128u + kMaxModes * sizeof(addon_mode)));
     a.edid = edid ? a.copy : nullptr;
-    if (a.edid) mem_copy(a.copy, edid, 128u);
+    if (a.edid) {
+        mem_copy(a.copy, edid, 128u);
+        a.mode_count = !modes ? 0u : count < kMaxModes ? count : kMaxModes;
+        if (a.mode_count) mem_copy(a.copy + 128u, modes, a.mode_count * sizeof(addon_mode));
+    }
     a.away |= gone;
     __atomic_store_n(&a.gone, gone, __ATOMIC_RELEASE);
     __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
