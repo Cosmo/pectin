@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pectin_imager import source
 
@@ -54,6 +54,18 @@ class CheckoutTests(unittest.TestCase):
         self.enterContext(patch.object(source, "profile", return_value=self.pin))
         self.enterContext(patch.object(source, "git", side_effect=AssertionError("unexpected Git command")))
         self.enterContext(patch.object(source, "acquire", side_effect=AssertionError("unexpected download")))
+
+    def test_retry_only_temporary_directory_sharing_violations(self):
+        temp = Mock()
+        busy = PermissionError("locked")
+        busy.winerror = 32
+        temp.cleanup.side_effect = [busy, None]
+        with patch.object(source.time, "sleep") as sleep:
+            source._cleanup_source(temp)
+            sleep.assert_called_once()
+        temp.cleanup.side_effect = PermissionError("access denied")
+        with self.assertRaisesRegex(PermissionError, "access denied"):
+            source._cleanup_source(temp)
 
     def test_working_files_only(self):
         (self.repo / "drivers/new.h").write_bytes(b"new")
