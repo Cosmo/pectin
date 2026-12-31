@@ -113,7 +113,7 @@ On subsequent runs, open a terminal in `tools/imager` and repeat just the `gui` 
 
 <p align="center"><img src="docs/images/review.png" width="610" alt="Review shows a local checkout, the exact size in bytes, an automatic IPSW download and the image path"></p>
 
-The output folder contains the image, its matching `.update.tar.gz` and `.tf-a.bin`, each with a `.sha256` file. Keep these checksums alongside their files. Use the **image** for a new installation.
+The output folder contains the image and its matching `.tf-a.bin`, each with a `.sha256` file. Keep each checksum next to its file. A fresh installation uses only the image. Build a [Pi update](#build-a-pi-update) separately for compatible revisions.
 
 ### Choosing a smaller size
 
@@ -168,11 +168,13 @@ python -B pectin-imager build-image --detect-size
 python -B pectin-imager build-image --size 32000000000 -o build/output/pi5-32.img.xz
 ```
 
-Use a size divisible by 512, at least 31,000,000,000 bytes and no larger than the target. A nominal 32 GB card may expose fewer than 32 billion bytes. Prefer the detected size. Explicit output names must be unused, including matching update, TF-A and checksum names. Omit `-o` to let Pectin choose a free name.
+Use a size divisible by 512, at least 31,000,000,000 bytes and no larger than the target. A nominal 32 GB card may expose fewer than 32 billion bytes. Prefer the detected size. Explicit output names must be unused, including the TF-A and checksum names. Omit `-o` to let Pectin choose a free name.
 
 ### Build a Pi update
 
-Choose **App Options → Build → Pi update → Save** or run
+**Use a disk image for `ef493f5`.** Its signed Metal resources have changed since `53baed0`. The updater replaces only the kernel and the Metal executable. It checks the notices before downloading inputs and checks all sealed resources before packaging.
+
+For a [compatible earlier revision](docs/custom-source.md), choose **App Options → Build → Pi update → Save** or run
 
 ```sh
 python -B pectin-imager build-update
@@ -215,7 +217,15 @@ The last command previews cleanup. Review the list while builds are idle, then a
 
 ## Testing
 
-Three x86-64 guests each built a **32 GB raw image**, an update and TF-A. Each image passed independent SHA-256 readback, primary and backup GPT checks, BOOT and root PARTUUID checks, and validation of APFS, iBoot, Preboot and Cryptex contents.
+### Windows native on Pectin `ef493f5`
+
+The CLI built a 32,000,000,000-byte `.img` from the local checkout with cached Apple inputs and a private Windows x64 toolchain. The sparse file occupied 18.16 GB on NTFS. The build verified the complete image SHA-256 on readback. A separate read of the finished file checked both GPT copies, BOOT, the root PARTUUID, 32 KiB NVRAM, TF-A, kernel, APFS volume groups and the signed Metal executable on Data.
+
+The image build produced no update archive. The separate two-file updater rejected the changed Metal resources before compilation. This run covered file creation and verification on Windows. Physical flashing, Pi startup, Linux and macOS builds still need testing for this revision.
+
+### Earlier builds
+
+Before the image and update workflows were separated, three x86-64 guests each built a **32 GB raw image**, an update and TF-A. Each image passed independent SHA-256 readback, primary and backup GPT checks, BOOT and root PARTUUID checks, and validation of APFS, iBoot, Preboot and Cryptex contents.
 
 | Build host | Image build | Readback and checks | Conditions |
 | --- | ---: | ---: | --- |
@@ -225,7 +235,7 @@ Three x86-64 guests each built a **32 GB raw image**, an update and TF-A. Each i
 
 The Windows and Mac tests used `d3d8138`. Ubuntu included the Linux toolchain fix in `e7ad655`. Times exclude initial tool installation. Download and cache conditions differed. On the Windows host, two [update builds](docs/build-cache.md#windows-measurement) took **340 s** and **52 s**. Native macOS `codesign` accepted both Windows Metal bundles and the Intel Mac bundle.
 
-An earlier Windows prototype built and flashed an image based on `623e4d1`. The current VM tests used simulated drives and a substitute writer. Each guest passed 16 flash tests, three layout tests and 13 offscreen Qt tests. **Physical writes, USB readback, booting the current images on a Pi, installing the update and Apple silicon builds remain unverified in this run.**
+An earlier Windows prototype built and flashed an image based on `623e4d1`. The VM tests used simulated drives and a substitute writer. Each guest passed 16 flash tests, three layout tests and 13 offscreen Qt tests. These VM runs did not cover physical writes, USB readback, Pi startup, update installation or Apple silicon builds.
 
 <details>
 <summary>Run the tests locally</summary>
@@ -247,6 +257,8 @@ For a bug report, include the host OS, CPU, Python version, Pectin revision, ima
 
 ## How it works
 
-The [desktop and CLI](pectin_imager/) share build plans. The [source staging code](pectin_imager/source.py) copies local inputs into a temporary directory. [Host tools](engine/native/) supply compilers and signing alongside Pectin's driver generator, kernel packer, firmware configuration and dependency recipes. The [preparation helpers](recipes/tools/imager_prepare/) assemble the disk layout. The builder leaves Pectin's source files untouched.
+The [desktop and CLI](pectin_imager/) share build plans. Each job runs in a [private copy of the checkout](pectin_imager/source.py). [Pectin Prepare](../prepare/) supplies Apple component selection, partition layout and BOOT configuration. [Integration tests](tests/test_integration.py) compare the download URLs and checksums with the Prepare release catalog and runtime dependencies. The [Makefile](../../Makefile) drives TF-A through `make timebase`, including the checkout's ordered patches. [Pectin's kernel builder](../../kernel/build.py) compiles and packs the kernel with the selected host tools.
+
+Apple silicon uses `make graphics`. Intel Macs, Windows and Linux use cross-compilation recipes for Metal. Imager handles tool setup, verification, offline filesystem creation and export. The [build cache](docs/build-cache.md) can reuse a verified Metal bundle. A fresh image is independent of the update baseline.
 
 Thanks to **Cam396** for [Project Malum](https://github.com/Cam396/ProjectMalum) and the filesystem tools, and to **Raspberry Pi Ltd** for [Raspberry Pi Imager](https://github.com/raspberrypi/rpi-imager). See [credits, sources and licenses](ACKNOWLEDGMENTS.md).

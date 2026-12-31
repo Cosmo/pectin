@@ -3,10 +3,10 @@
 A local image build and a local Pi update build can share the signed PectinMetal bundle. The first build compiles everything from the checkout. On subsequent builds look for `Verified cached PectinMetal` in the log. To force a fresh compile without reading or replacing the bundle, run
 
 ```sh
-python -B pectin-imager build-update --no-build-cache
+python -B pectin-imager build-image --size 32000000000 --no-build-cache
 ```
 
-The same switch works with `build-image`. The GUI uses the cache automatically for local source. Selecting a custom GitHub revision bypasses this cache in both interfaces.
+The same switch works with `build-update` on compatible sources. The GUI uses the cache automatically for local source. Selecting a custom GitHub revision bypasses this cache in both interfaces.
 
 ## What gets reused
 
@@ -18,9 +18,11 @@ The same switch works with `build-image`. The GUI uses the cache automatically f
 | TF-A, BOOT, APFS, GPT, disk image and checksums | Created for each new image. A Pi update does not build a disk image. |
 | Extracted SDK, compiler objects, temporary sources and generated headers | Private job directories, removed on exit. |
 
+The boot cache for a checkout that needs the additional Mac17,7 kernelcache is `boot-26B131-mac17-7.zip`. Earlier revisions use `boot.zip`. Leave both in place when switching between these revisions. Their contents are checked against the Apple manifest.
+
 ## Invalidation and trust
 
-[The key](../engine/toolchain/metal_cache.py) hashes the staged graphics inputs, including the complete driver tree, relevant runtime and platform files, WebKit pins, notices, build scripts, toolchain locks, profile and host tool identities. It includes the SDK path and build on macOS. A changed key causes a full Metal build. A change confined to kernel translation code can reuse Metal. A change in any driver currently invalidates it, even if unrelated to graphics. This conservative choice avoids overlooking shared ABI headers.
+[The key](../engine/toolchain/metal_cache.py) hashes the staged graphics inputs, including the complete driver tree, relevant runtime and platform files, WebKit pins, notices, the root `Makefile`, `tools/prepare/sources.py`, build scripts, toolchain locks, profile and host tool identities. It includes the SDK path and build on macOS. A changed key causes a full Metal build. A change confined to kernel translation code can reuse Metal. A change in any driver currently invalidates it, even if unrelated to graphics. This conservative choice avoids overlooking shared ABI headers.
 
 The worker locks the directory and publishes a replacement atomically after the kernel and Metal checks. A hit rechecks the four files, SHA-256, link dependencies, exports and signatures. The new kernel still has to match the Metal CDHashes and the complete expected signature table. A failed integrity check stops the build. Keep this cache private and under your control. Checksums detect accidental damage. Anyone able to replace an entire local cache can also replace its manifest. Never import archives into this folder.
 

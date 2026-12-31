@@ -35,7 +35,7 @@ python -B pectin-imager source https://github.com/Cosmo/pectin/pull/84
 python -B pectin-imager source https://github.com/OWNER/pectin --ref feature/name
 ~~~
 
-Use a reviewed full SHA for an automated build. This example goes through the custom source workflow with the same revision as the default.
+Use a reviewed full SHA for an automated build. This example selects an earlier revision with Metal resources compatible with the two-file updater.
 
 ~~~powershell
 $sha = "3fe0705be7b96dc822ed074476ec808b1b0c9222"
