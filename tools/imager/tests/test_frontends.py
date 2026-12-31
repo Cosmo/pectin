@@ -93,6 +93,19 @@ class InterfaceTests(unittest.TestCase):
                 patch.object(drives, "read", return_value=data):
             self.assertEqual(drives.scan(), [drives.Drive("3", "SD", SD)])
 
+    def test_worker_error_preserves_the_underlying_build_failure(self):
+        wrapper = "subprocess.CalledProcessError: Command " + "x" * 1000
+        for diagnostic in ("AssertionError: RX overflow: 0x9391c > 0x91830",
+                           "ld.lld: error: undefined symbol: memmove",
+                           "driver.cpp:12:3: fatal error: header not found"):
+            with self.subTest(diagnostic=diagnostic):
+                lines = ["33 warnings generated.", diagnostic, wrapper, "Traceback (most recent call last):",
+                         "raise CalledProcessError(retcode, process.args,", wrapper]
+                self.assertEqual(service.failure_summary(lines), diagnostic)
+        self.assertEqual(service.failure_summary(["error: old", "ValueError: bad image"]), "ValueError: bad image")
+        self.assertEqual(service.failure_summary([]), "Build stopped")
+        self.assertEqual(len(service.failure_summary([wrapper])), 270)
+
     def test_image_ignores_existing_update(self):
         output = self.home / "pi.img"
         (self.home / "pi.update.tar.gz").touch()

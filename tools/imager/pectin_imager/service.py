@@ -1,4 +1,5 @@
 """Single task runner and validation layer for both frontends."""
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -95,6 +96,22 @@ def child_environment():
     return env
 
 
+def failure_summary(lines):
+    """Show the diagnostic that caused a nested subprocess to stop."""
+    if not lines:
+        return "Build stopped"
+    last = lines[-1]
+    wrapper = "subprocess.CalledProcessError:"
+    if last.startswith(wrapper):
+        for line in reversed(lines):
+            if line.startswith(wrapper):
+                continue
+            if (line.startswith(("AssertionError:", "ValueError:", "RuntimeError:", "ERROR:", "error:"))
+                    or ": error:" in line or ": fatal error:" in line):
+                return line[:270]
+    return last[:270]
+
+
 def execute(options, emit=print):
     """Run builds out of process. A child's compiler environment never survives a job."""
     action = options["action"]
@@ -134,13 +151,13 @@ def execute(options, emit=print):
                                   encoding="utf8", errors="replace") as proc:
                 proc.stdin.write(json.dumps(options))
                 proc.stdin.close()
-                last = ""
+                tail = deque(maxlen=48)
                 for line in proc.stdout:
                     if line.strip():
-                        last = line.rstrip()
-                        report(last)
+                        tail.append(line.strip()[:512])
+                        report(line.rstrip())
                 if proc.wait():
-                    raise ValueError(f"{last[:270] or 'Build stopped'}\nSee {log.name}")
+                    raise ValueError(f"{failure_summary(tail)}\nSee {log.name}")
             if action == "build-image":
                 from .flash.media import built_image
                 digest = (tree / "verified-image.sha256").read_text(encoding="ascii")

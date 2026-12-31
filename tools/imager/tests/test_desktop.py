@@ -139,6 +139,27 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.property("step"), 2)
         self.assertEqual(self.find("bytes").property("text"), "63887638528")
 
+    def test_build_shows_driver_error_and_keeps_full_log(self):
+        self.open_storage()
+        self.wait(lambda: not self.backend.scanning)
+        self.click("drive0")
+        self.click("next")
+        self.assertEqual(self.window.property("step"), 3)
+        diagnostic = "AssertionError: RX overflow: 0x9391c > 0x91830"
+        command = "subprocess.CalledProcessError: Command " + "/kernel/interfaces/build.py " * 40 + "failed"
+        with patch.object(service.source, "sandbox") as sandbox, patch.object(service.subprocess, "Popen") as popen:
+            sandbox.return_value.__enter__.return_value = settings.HOME
+            worker = popen.return_value.__enter__.return_value
+            worker.stdout = [diagnostic + "\n", "Traceback (most recent call last):\n", command + "\n"]
+            worker.wait.return_value = 1
+            self.click("next")
+            self.wait(lambda: self.window.property("step") == 4 and not self.backend.running)
+            result = self.find("progress").property("result")
+            self.assertIn(diagnostic, result)
+            self.assertNotIn("CalledProcessError", result)
+            self.assertIn(str(self.backend.last_log), result)
+            self.assertIn(command, self.backend.last_log.read_text(encoding="utf8"))
+
     def test_keyboard_update_and_completion(self):
         self.click("settingsButton")
         self.find("choices").forceActiveFocus()
