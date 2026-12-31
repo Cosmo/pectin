@@ -1,0 +1,74 @@
+# Pectin Imager compatibility
+
+[User guide](../README.md) · [Test results](#test-results) · [Integration points](#what-can-break-when-pectin-changes) · [Run tests](#run-the-tests)
+
+## Test results
+
+The current profile targets **macOS 27.2.1 (26B131)**. These results cover the integration with [Pectin `ef493f5`](https://github.com/Cosmo/pectin/commit/ef493f56145f458151cb3a4cf6eac255f297df91) and the [Linux driver fix](https://github.com/vietnhatthai/pectin/commit/3874178). A successful image build checks the file on the host. Flash verification and a physical boot are separate tests.
+
+| Environment | Evidence |
+| --- | --- |
+| Ubuntu x86-64, Hyper-V | The CLI produced `pi5.img.xz` and `pi5.tf-a.bin`. Writing indexed XZ blocks took **202.7 s** and reading back the compressed image took **104.6 s**. These are two stages of the build. |
+| Physical Raspberry Pi | The tester flashed two images, one built on Windows and one on Ubuntu. Both booted successfully. The report did not specify the board variant, storage device or flash verification results. |
+| Windows x64, native | A 32 GB raw image built from the checkout using cached Apple inputs occupied 18.16 GB on NTFS. SHA-256 readback passed. A separate check covered both GPTs, BOOT, root PARTUUID, 32 KiB NVRAM, TF-A, kernel, APFS System/Data pairing and the signed Metal executable. |
+| Ubuntu 24.04 under WSL2 | A separate driver test with Clang 18.1.3 reproduced the RX overflow. The [Linux launcher](../recipes/third_party/linux/README.md#kernel-driver-size) reduced executable code from 604,444 to 587,020 bytes within the 596,016-byte limit. This test reused a verified Windows-built Metal bundle and checked 18,897 signature records. |
+| macOS | An Intel Mac built an earlier revision. This revision still needs testing on Intel and Apple silicon. |
+
+The Ubuntu console output shows the completed build and stage timings. It does not identify the exact checkout SHA or image capacity. Raspberry Pi OS on ARM64 is not a supported build host. Intel Mac host support does not enable Intel apps on the Pi.
+
+<details>
+<summary>Earlier 32 GB raw image tests</summary>
+
+These x86-64 guests built an image, TF-A and an update before image and update generation were separated. Readback covered SHA-256, both GPTs, BOOT, PARTUUID, APFS, iBoot, Preboot and Cryptex contents.
+
+| Host | Revision | Build | Independent checks |
+| --- | --- | ---: | ---: |
+| Windows 11 Pro, Hyper-V | `d3d8138` | 7 min 18 s | 54 s |
+| Ubuntu 26.04.1, Hyper-V | `d3d8138` plus the Linux fix in `e7ad655` | 11 min 41 s | 41 s |
+| macOS 26.7.5, Intel WSM | `d3d8138` | 32 min 53 s | 76 s |
+
+Times exclude initial tool installation. Windows reused verified volumes and Metal after an earlier run exhausted disk space. Ubuntu and macOS used selective downloads. The VM tests used simulated drives and a substitute writer. Native macOS `codesign` accepted the Windows and Intel Mac Metal bundles. See [repeat builds](build-cache.md#windows-measurement) for update timings.
+
+An earlier Windows prototype built and flashed an image based on `623e4d1`.
+
+</details>
+
+## How Imager builds an image
+
+1. The [CLI and desktop](../pectin_imager/service.py) share a build plan. [Source staging](../pectin_imager/source.py) copies the checkout or exports a [reviewed GitHub revision](custom-source.md) into a temporary directory. It rejects helper files that would replace Pectin files. Build scripts run with the user's permissions.
+2. A [worker](../engine/worker.py) selects host tools and verifies Apple inputs. [Runtime assembly](../engine/toolchain/source_build.py) builds or rechecks Metal, compiles the kernel and drivers, and checks that the kernel trusts both signed Metal slices.
+3. For a new image, [the builder](../engine/filesystem/builder.py) uses Pectin Prepare's partition map and boot settings. It creates BOOT, APFS and iBoot offline with [Project Malum modules](../engine/filesystem/volume_tools.py), then [exports and reads back](../engine/filesystem/disk_image.py) the image. Flashing needs [separate confirmation](flashing.md).
+
+[Pi updates](../engine/core/update.py) use the same runtime checks and a separate installed baseline. The current updater can replace two files. A change to signed resources can block an update while a fresh image remains valid.
+
+## What can break when Pectin changes
+
+Changes inside the existing kernel and TF-A build steps flow through the selected checkout. Imager also relies on Python call signatures, file paths and output formats that can change independently of the macOS build number. The [profile](../profiles/26B131.json) identifies approved inputs. Its schema version covers the profile format only.
+
+When syncing with Pectin, start with the [integration tests](../tests/test_integration.py). They compare release and dependency pins, exercise the BOOT layout and check that image builds stay independent of the update baseline. A change to compiler output or hardware behavior still needs a build and a boot test.
+
+| Upstream dependency | What Imager relies on | What to check after a change |
+| --- | --- | --- |
+| [26B131 profile](../../prepare/26B131.json), [Release.swift](../../prepare/Sources/PectinSetup/Release.swift), [restore.py](../../prepare/restore.py) | [Profile hashes](../profiles/26B131.json), [IPSW members](../engine/core/components.py) and [volume digests](../engine/filesystem/volume_inputs.py) | A new release or kernelcache can change device identities, member sizes and cache contents. Test both a fresh download and reuse of older caches. |
+| [Prepare downloads](../../prepare/sources.py) | [Imager download recipes](../recipes/tools/imager_prepare/sources.py) still carry some URLs and digests for selective downloads. | Check parity for firmware, device trees, Mesa, WebKit and TF-A. Review changed pins against the original archives. |
+| [Makefile](../../../Makefile), [TF-A build script](../../../third_party/tf-a/build.sh) | [Firmware build](../engine/toolchain/source_build.py) calls `make timebase`. The checkout controls patch order. | Changes to the target, compiler names, archive layout, ELF symbols or output paths can break staging or verification. |
+| [Kernel builder](../../../kernel/build.py), [driver build](../../../kernel/interfaces/build.py), [packer](../../../kernel/pack.py) | [Host adapter](../engine/native/kernel_host.py) calls `prepare_kernel` and the checkout's driver and packing tools. | Check function arguments, generated objects, memory limits and packer options on each compiler. The Mac17,7 USB serial input and the Linux RX overflow are recent examples. |
+| [Graphics build](../../../graphics/build.sh), [Metal notices](../../../graphics/metal/notices.py) | [Apple silicon](../engine/toolchain/macos_build.py) uses `make graphics`. Windows, Linux and Intel Macs use [cross-build recipes](../engine/toolchain/). | Changes to source lists, SDK or LLVM requirements and sealed files affect [cache invalidation](../engine/toolchain/metal_cache.py), [signature checks](../engine/core/payload.py) and [update compatibility](../engine/core/reference.py). |
+| [Prepare layout](../../prepare/layout.py), [firmware configuration](../../../config/), [install script](../../prepare/install.sh) | [BOOT and GPT creation](../engine/filesystem/builder.py), [APFS provisioning](../engine/filesystem/volumes.py) and [flash geometry checks](../recipes/tools/imager_prepare/layout.py) | Review partition order and sizes, NVRAM, root UUID, volume roles, Metal paths and first-boot settings. Check a finished image and boot it on a Pi. |
+
+## Run the tests
+
+Use the [desktop environment](../README.md#install) from `tools/imager`. Integration tests exercise source staging, release and dependency checks, layout, cache validation and any available local artifacts. Drive tests use simulated devices. Review skipped tests before claiming host coverage.
+
+```powershell
+$env:PECTIN_INTEGRATION = '1'
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
+```
+
+```sh
+PECTIN_INTEGRATION=1 .venv/bin/python -B -m unittest discover -s tests -v
+```
+
+## Reporting a problem
+
+Include the host OS, CPU, Python version, `git rev-parse HEAD`, any local changes, selected source, image format and size, and the failed stage. For flash or boot problems include the drive, board variant and last successful step. Remove personal paths and identifiers from logs. Keep Apple media, firmware and generated images private.

@@ -8,6 +8,29 @@ python -B pectin-imager build-image --size 32000000000 --no-build-cache
 
 The same switch works with `build-update` on compatible sources. The GUI uses the cache automatically for local source. Selecting a custom GitHub revision bypasses this cache in both interfaces.
 
+## Workspace and cleanup
+
+Run these commands from `tools/imager`. Use `python3` on Ubuntu or `python3.13` on macOS.
+
+```sh
+python -B pectin-imager config show
+python -B pectin-imager cache list
+python -B pectin-imager cache clean volumes
+```
+
+The last command previews verified volumes eligible for removal. Add `--apply` only after reviewing the list and stopping any builds. The next image build will need those volumes again. To move future full IPSW downloads, run `python -B pectin-imager config set download-dir build/ipsw` or choose **App Options → Tools and storage → Edit**.
+
+| Workspace folder | Contents |
+| --- | --- |
+| `downloads/` | Optional full IPSW, about 25.6 GB |
+| `cache/` | Verified components, extracted volumes, firmware and source archives |
+| `tools/`, `packages/` | Installed toolchain and downloaded packages |
+| `compiled/` | Verified Metal bundle for repeat builds |
+| `tmp/`, `logs/` | Per-job files and diagnostic logs |
+| `output/` | Images, updates, TF-A and checksums |
+
+[Image preflight](../engine/filesystem/builder.py) budgets 30 GiB for missing volumes, 18 GiB for scratch space and 17 GiB for output. It adds reservations on the same filesystem. A Windows run with 75.3 GB free ran out of space during readback. Budget **100 GB free** for a first 32 GB image and another 26 GB to keep the full IPSW. Larger images and [flash staging](flashing.md#checks-and-limitations) may need more. Copying a sparse file can allocate its entire logical size.
+
 ## What gets reused
 
 | Data | Lifetime |
