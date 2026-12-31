@@ -299,24 +299,20 @@ enum class HoldResult : uint32_t {
     measureReply, measureValue, finalState, thermalChanged
 };
 struct HoldReport {
-    uint32_t temperature, throttle, maximum, hz;
+    uint32_t temperature, maximum, hz;
     ClockPair initial, enabled, final;
 };
 
 bool hold_health(HoldReport &r,uint32_t id) noexcept {
-    // GET_THROTTLED takes one word. Zero requests no sticky-bit clearing.
-    uint32_t m[17] = {68u,0u,kTagGetTemperature,8u,4u,0u,0u,
-                      kTagGetThrottled,4u,4u,0u,
+    uint32_t m[13] = {52u,0u,kTagGetTemperature,8u,4u,0u,0u,
                       kTagGetMaxClockRate,8u,4u,id,0u,0u};
-    const bool received=call_property(m,17u);
+    const bool received=call_property(m,13u);
     if (!received || m[0] != sizeof(m) || m[1] != 0x80000000u ||
         m[2] != kTagGetTemperature || m[3] != 8u || m[4] != 0x80000008u || m[5] ||
-        m[7] != kTagGetThrottled || m[8] != 4u || m[9] != 0x80000004u ||
-        m[11] != kTagGetMaxClockRate || m[12] != 8u || m[13] != 0x80000008u ||
-        m[14] != id || !m[15] || m[16]) return false;
+        m[7] != kTagGetMaxClockRate || m[8] != 8u || m[9] != 0x80000008u ||
+        m[10] != id || !m[11] || m[12]) return false;
     r.temperature=m[6];
-    r.throttle=m[10];
-    r.maximum=m[15];
+    r.maximum=m[11];
     return true;
 }
 
@@ -353,7 +349,7 @@ bool hold_enable(uint32_t id) noexcept {
 
 HoldResult hold_once(HoldReport &r,uint32_t id) noexcept {
     if (!hold_health(r,id)) return HoldResult::healthReply;
-    if (!r.temperature || r.temperature>=75000u || (r.throttle & 0xffffu) ||
+    if (!r.temperature || r.temperature>=75000u ||
         __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::healthUnsafe;
     if (!clock_pair(r.initial,id) || r.initial.rate>r.maximum) return HoldResult::initialState;
     if (id==kClkHevc && (r.maximum!=910000000u || r.initial.rate!=500000000u)) return HoldResult::initialState;
@@ -483,7 +479,7 @@ bool init() noexcept {
     query_u32(kTagGetClockRate, kClkEmmc2, &emmc_cur);
     query_u32(kTagGetTemperature, 0u, &temp);
     query_u32(kTagGetMaxTemp, 0u, &max_temp);
-    query_u32(kTagGetThrottled, 0u, &throttled);
+    query_no_id(kTagGetThrottled, &throttled);
 
     klog("[pectin:mailbox] BCM2712 rev=0x%x temp=%u.%u C (max=%u.%u C) throttled=0x%x\n",
               g.board_rev, temp / 1000u, (temp % 1000u) / 100u,
@@ -723,13 +719,23 @@ bool edid_block0_header_ok(const uint8_t block[128]) noexcept {
 }
 
 /* One ml_io_map per DDC controller for the life of the kernel (read_ddc_edid used to map on
- * every call; the hot-plug monitor reads EDID and probes repeatedly). Only the display driver
- * touches these controllers: register_display() at boot, then its monitor thread. */
+ * every call; the hot-plug monitor reads EDID and probes repeatedly). register_display() is the
+ * first to use one, before anything else runs. Later the monitor thread, mode changes and apps
+ * that control the monitor take turns. */
 MmioRegion g_ddc[2]{};
+IOLock *g_ddc_lock = nullptr;
+
+struct DdcTurn {
+    DdcTurn() noexcept { if (g_ddc_lock) kpi_IOLockLock(g_ddc_lock); }
+    ~DdcTurn() { if (g_ddc_lock) kpi_IOLockUnlock(g_ddc_lock); }
+    DdcTurn(const DdcTurn &) = delete;
+    DdcTurn &operator=(const DdcTurn &) = delete;
+};
 
 bool ddc_region(uint32_t port, MmioRegion &out) noexcept {
     bus_contract::Resource range{};
     if (!bus_contract::lookup(port, range)) return false;
+    if (!g_ddc_lock) g_ddc_lock = kpi_IOLockAlloc();
     if (!g_ddc[port].valid() && !g_ddc[port].map(range.base, range.size)) return false;
     out = g_ddc[port];
     return true;
@@ -1003,6 +1009,7 @@ uint8_t *g_full_edid[2];
     if (!full) full = static_cast<uint8_t *>(kpi_IOMallocData(::edid::max_blocks * ::edid::block_size));
     if (!full) return;
     mem_copy(full, edid, 2u * ::edid::block_size);
+    DdcTurn turn;
     const uint32_t clk_bits = ddc_clock_bits(bsc.rd32(kBscRegCtl));
     for (unsigned n = 2u; n < count; ++n) {
         uint8_t *const block = full + n * ::edid::block_size;
@@ -1106,6 +1113,7 @@ bool aspect_consistent(uint32_t aw, uint32_t ah, uint32_t bw, uint32_t bh) noexc
             const auto acquire = [&](uint32_t selected, uint8_t *destination) noexcept -> record_pair::acquisition {
                 ++pass;
                 mem_zero(destination, 256u);
+                DdcTurn turn;
                 uint32_t last_st = 0u;
                 const bool rd_ok = bsc_ddc_read_block(bsc[selected], 0u, destination, clk_bits, &last_st);
                 if (!rd_ok || !edid_block0_header_ok(destination)) {
@@ -1195,9 +1203,24 @@ bool read_ddc_edid_on_port(uint32_t port, uint8_t out_edid[256], uint32_t *out_l
 bool scdc_write(uint32_t port, uint8_t reg, uint8_t val) noexcept {
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return false;
+    DdcTurn turn;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
     const uint32_t clk_bits = ddc_clock_bits(init_ctl);
     return monitor_controller::write(bsc, reg, val, clk_bits, now_usec, udelay);
+}
+
+bool ddc_ci_send(uint32_t port, const uint8_t *bytes, uint32_t count) noexcept {
+    MmioRegion bsc{};
+    if (!ddc_region(port, bsc)) return false;
+    DdcTurn turn;
+    return monitor_controller::send(bsc, kDdcCiAddress, bytes, count, ddc_clock_bits(bsc.rd32(kBscRegCtl)), now_usec, udelay);
+}
+
+bool ddc_ci_receive(uint32_t port, uint8_t *out, uint32_t count) noexcept {
+    MmioRegion bsc{};
+    if (!ddc_region(port, bsc)) return false;
+    DdcTurn turn;
+    return monitor_controller::receive(bsc, kDdcCiAddress, out, count, ddc_clock_bits(bsc.rd32(kBscRegCtl)), now_usec, udelay);
 }
 
 void compute_cvt_rb_timing(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &out) noexcept {
@@ -1210,6 +1233,7 @@ DdcProbe probe_ddc(uint32_t port, uint8_t out_head[32], uint32_t *out_st) noexce
     mem_zero(out_head, 32u);
     MmioRegion bsc{};
     if (!ddc_region(port, bsc)) return DdcProbe::kUnavailable;
+    DdcTurn turn;
     const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
     const uint32_t clk_bits = ddc_clock_bits(init_ctl);
     if (!monitor_controller::read(bsc, 0u, out_head, clk_bits, out_st, now_usec, udelay)) {
@@ -1557,7 +1581,7 @@ void query_telemetry(Telemetry &out) noexcept {
     query_u32(kTagGetClockRate, kClkV3d, &out.v3d_cur_hz);
     query_u32(kTagGetClockMeasured, kClkV3d, &out.v3d_meas_hz);
     query_u32(kTagGetTemperature, 0u, &out.temp_millic);
-    query_u32(kTagGetThrottled, 0u, &out.throttled);
+    query_no_id(kTagGetThrottled, &out.throttled);
 }
 
 void set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz,
@@ -1716,7 +1740,6 @@ bool dvfs_set_hz(uint32_t hz, uint32_t skip_turbo, uint32_t *ack_out, bool relea
     if (release || (ceiling && hz > ceiling)) hz = ceiling;
     const uint32_t ack = hz ? clock_locked<kClkArm>(hz, skip_turbo) : 0;
     if (release) __atomic_store_n(&g.arm_governed, false, __ATOMIC_RELEASE);
-    kpi_IOLockUnlock(g.lock);
     const bool called = ack != 0;
     if (ack_out) *ack_out = called ? ack : 0u;
     if (called && ack != 0u) {
@@ -1724,6 +1747,7 @@ bool dvfs_set_hz(uint32_t hz, uint32_t skip_turbo, uint32_t *ack_out, bool relea
         __atomic_store_n(&gd.cur_hz, ack, __ATOMIC_RELEASE);
         gd.st.idx = dv::index_of_rate(gd.table, ack);
     }
+    kpi_IOLockUnlock(g.lock);
     if (!called || !dv::ack_accepted(hz, ack)) {
         ++gd.set_failures;
         ++gd.consecutive_failures;
@@ -1929,6 +1953,22 @@ void cpu_dvfs_thread(void *) {
 
 }  // namespace
 
+// No call may be under way while the firmware sleeps.
+void system_sleep() noexcept {
+    if (g.lock) kpi_IOLockLock(g.lock);
+}
+
+// The firmware starts with its own clock rates again.
+void system_wake() noexcept {
+    if (!g.lock) return;
+    if (g.initialized) {
+        apply_locked(true, true, false);
+        if (__atomic_load_n(&g.arm_governed, __ATOMIC_ACQUIRE)) (void)clock_locked<kClkArm>(gd.cur_hz);
+    }
+    __atomic_store_n(&g.hevc_claimed, false, __ATOMIC_RELEASE);
+    kpi_IOLockUnlock(g.lock);
+}
+
 void cpu_dvfs_start() noexcept {
     setup_mbox_irq();
     uint32_t on = 1u, ms = dv::kDefaultSampleMs, up = dv::kDefaultUpPermille / 10u;
@@ -1972,6 +2012,26 @@ void cpu_dvfs_start() noexcept {
          gd.enabled ? "starts after the 60 s boot hold" : "off", why ? " - " : "", why ? why : "");
     if (!gd.enabled && on == 0u) set_state_text("off (pi5_dvfs=0)");
     kpi_IOCreateThread(cpu_dvfs_thread, nullptr);
+}
+
+/* Falling asleep is work, and the governor's thread stops before it can lower the clock again. */
+void set_asleep(bool asleep) noexcept {
+    if (!g.ready) return;
+    kpi_IOLockLock(g.lock);
+    if (g.clocks.asleep != asleep) {
+        g.clocks.asleep = asleep;
+        const Rates cap = g.clocks.limits(clock_limited());
+        __atomic_store_n(&g.arm_ceiling, cap.arm, __ATOMIC_RELEASE);
+        // The governor changes the clock only for a new level, so it needs the one it knows back.
+        const bool governed = __atomic_load_n(&g.arm_governed, __ATOMIC_ACQUIRE);
+        const uint32_t arm = governed && gd.cur_hz < cap.arm ? gd.cur_hz : cap.arm;
+        // A change of the ARM clock can move V3D as well.
+        const uint32_t arm_ack = clock_locked<kClkArm>(arm, kDvfsSkipTurbo);
+        const uint32_t v3d_ack = clock_locked<kClkV3d>(cap.v3d);
+        klog("[pectin:clock] %s: ARM/V3D %u/%u MHz\n", asleep ? "falling asleep" : "awake",
+             arm_ack / 1000000u, v3d_ack / 1000000u);
+    }
+    kpi_IOLockUnlock(g.lock);
 }
 
 void cpu_dvfs_status(CpuDvfsStatus &out) noexcept {

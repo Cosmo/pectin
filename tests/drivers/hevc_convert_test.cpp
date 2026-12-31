@@ -181,6 +181,7 @@ bool usable() noexcept { return !dead; }
 bool suitable() noexcept { return true; }
 bool healthy() noexcept { return true; }
 bool start() noexcept { return !dead; }
+void system_wake() noexcept {}
 uint32_t reason() noexcept { return 0; }
 namespace { std::atomic<Space *> current{nullptr}; }
 void enter(Space &s,std::atomic<Space *> &mine,std::atomic<Space *> &other) {
@@ -224,6 +225,35 @@ Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
     if (!steady && !below(40)) return Ran::refused;
     to->written=true;
     ++converted;
+    us=100;
+    return Ran::done;
+}
+Descriptor *raw[2][service::camera_raws], *video[2][service::camera_videos];
+constexpr uint32_t raw_width=1280, raw_height=64, raw_stride=2560;
+std::atomic<unsigned> developed{0};
+Ran convert(Space &s,const isp::RawJob &j,uint32_t &us) noexcept {
+    us=0;
+    if (dead) return Ran::dead;
+    enter(s,converting,decoding);
+    CHECK(!decoding);       // never beside a video, which has another space
+    const auto &p=j.picture;
+    CHECK(p.width==raw_width && p.height==raw_height && j.count==3);
+    // Exactly one buffer of the same camera on each side, and nothing to write but the video.
+    const uint64_t from=where(s,j.input,false), to=where(s,j.output,true);
+    CHECK(!(entry(s,j.input)&pte_write) && !(entry(s,j.tiles)&pte_write));
+    int camera=-1;
+    for (int c=0;c<2;++c) for (auto *d:raw[c]) if (d && d->physical==from) camera=c;
+    CHECK(camera>=0);
+    CHECK(std::any_of(std::begin(video[camera]),std::end(video[camera]),[&](auto *d) { return d->physical==to; }));
+    for (uint32_t y=0;y<p.height;++y) {
+        CHECK(where(s,j.input+y*p.input_stride+p.width*2-1,false)==from+y*p.input_stride+p.width*2-1);
+        CHECK(where(s,j.output+y*p.output_stride+p.width*2-1,true)==to+y*p.output_stride+p.width*2-1);
+    }
+    const auto &first=*reinterpret_cast<const isp::Tile *>(at(where(s,j.tiles,false)));
+    CHECK((first.edge&1) && first.input_height==raw_height);
+    nap(200);
+    CHECK(converting.exchange(nullptr)==&s && !decoding);
+    ++developed;
     us=100;
     return Ran::done;
 }
@@ -287,7 +317,27 @@ void greedy(uintptr_t owner,const std::atomic<bool> &stop) {
     for (uint32_t i=0;!stop;++i) while (!stop && decode(owner,id,i%2,i%6).r==kIOReturnBusy) nap(20);
     service::close_owner(owner);
 }
-std::atomic<unsigned> most{0};
+std::atomic<unsigned> most{0}, longest{0};
+// A camera with 30 pictures per second, or faster. None may fail because of the videos.
+void camera(unsigned which,const std::atomic<bool> &stop) {
+    service::CameraBuffers b;
+    for (unsigned i=0;i<service::camera_raws;++i)
+        b.raw[i]=reinterpret_cast<IOBufferMemoryDescriptor *>(engine::raw[which][i]=new Descriptor(engine::raw_stride*engine::raw_height));
+    for (unsigned i=0;i<service::camera_videos;++i)
+        b.video[i]=reinterpret_cast<IOBufferMemoryDescriptor *>(engine::video[which][i]=new Descriptor(engine::raw_stride*engine::raw_height));
+    CHECK(!service::open_camera({engine::raw_width+1,engine::raw_height,engine::raw_stride,engine::raw_stride},b));
+    auto *c=service::open_camera({engine::raw_width,engine::raw_height,engine::raw_stride,engine::raw_stride},b);
+    CHECK(c);
+    isp::Look look{};
+    uint32_t us=0;
+    CHECK(!service::develop(*c,service::camera_raws,0,look,us) && !service::develop(*c,0,service::camera_videos,look,us));
+    for (unsigned i=0;!stop;++i) {
+        const unsigned before=starts;
+        CHECK(service::develop(*c,i%service::camera_raws,i%service::camera_videos,look,us) && us==100);
+        for (unsigned was=longest,now=starts-before;was<now && !longest.compare_exchange_weak(was,now);) {}
+        nap(2000);
+    }
+}
 void program(uintptr_t owner,unsigned rounds,uint32_t own) {
     for (unsigned n=0;n<rounds;++n) {
         const auto id=open(owner);
@@ -430,12 +480,16 @@ int main() {
     CHECK(service::init());
     std::atomic<bool> stop{false};
     std::thread always([&] { greedy(4,stop); });
+    std::thread one([&] { camera(0,stop); }), two([&] { camera(1,stop); });
     everybody(15);
     stop=true;
     always.join();
+    one.join();
+    two.join();
     CHECK(converted>300 && together>100);
     for (auto *s:surface) CHECK(s->references==1 && !s->memory->wired && !s->written);
-    CHECK(!engine::current);
+    std::printf("PASS %u camera pictures between the videos, at most %u starts during one\n",engine::developed.load(),longest.load());
+    CHECK(engine::developed>100 && longest<100);
     std::printf("PASS %u conversions, %u starts beside the other unit, at most %u starts during one call\n",
                 converted.load(),together.load(),most.load());
     CHECK(most<100);    // nobody starves

@@ -72,6 +72,36 @@ Picture picture(uint32_t depth,uint32_t w,uint32_t h,uint32_t x,uint32_t y,uint3
     const uint32_t stride=(sw*(depth==8 ? 1 : 2)+15)/16*16;
     return {depth,w,h,(h+15)/16*24*128,x,y,sw,sh,{stride+below(more+1)*16,stride+below(more+1)*16}};
 }
+// The same for the pixels of a sensor, which have the same size on both sides.
+void one(const Raw &p) {
+    std::vector<uint8_t> in(size_t(p.input_stride)*p.height), out(size_t(p.output_stride)*p.height), seen(out.size());
+    for (auto &b : in) b=uint8_t(dice());
+    Tile tiles[max_tiles];
+    const auto n=split(p,tiles);
+    CHECK(n && n<=max_tiles);
+    for (uint32_t i=0;i<n;++i) {
+        const auto &t=tiles[i];
+        const uint32_t w=t.output_width[0], h=t.output_height[0];
+        CHECK(t.input_width>=16 && t.input_width<=640 && t.input_height>=16 && t.input_height<=3072);
+        CHECK(w>=16 && !(w&1) && !(t.input_width&1) && !(t.input_x&1) && !(t.cut_left[0]&1));
+        CHECK(!(t.input[0]%16) && !(t.output[0][0]%16) && t.input[0]==t.input_x*2u && t.input_x+t.input_width<=p.width);
+        CHECK(t.cut_left[0]+w+t.cut_right[0]==t.input_width && t.input_height==h && h==p.height && !t.output_y[0]);
+        CHECK(t.cut_width[0]==w && t.cut_height[0]==h && (t.edge&12)==12);
+        CHECK(!!(t.edge&1)==!t.output_x[0] && !!(t.edge&2)==(t.output_x[0]+w==p.width));
+        // The filters look at the neighbors, except at the edge of the picture.
+        CHECK(t.cut_left[0]>=(t.edge&1 ? 0 : 16) && t.cut_right[0]>=(t.edge&2 ? 0 : 16));
+        for (uint32_t y=0;y<h;++y) for (uint32_t b=0;b<w*2;++b) {
+            const size_t to=t.output[0][0]+size_t(y)*p.output_stride+b;
+            CHECK(!seen.at(to)++);
+            out[to]=in.at(t.input[0]+size_t(y)*p.input_stride+t.cut_left[0]*2u+b);
+        }
+    }
+    for (uint32_t y=0;y<p.height;++y) for (uint32_t b=0;b<p.output_stride;++b) {
+        const size_t at=size_t(y)*p.output_stride+b;
+        CHECK(seen[at]==(b<p.width*2));
+        if (b<p.width*2) CHECK(out[at]==in[size_t(y)*p.input_stride+b]);
+    }
+}
 uint32_t even(uint32_t from,uint32_t to) { return from+2*below((to-from)/2+1); }
 }
 int main() {
@@ -106,5 +136,13 @@ int main() {
         CHECK(refused([](Picture &p) { p.stride[1]-=16; }));
         CHECK(refused([](Picture &p) { p.stride[0]+=8; }));
     }
+    one(Raw{1280,720,2560,2560});
+    for (uint32_t w=16;w<=2000;w+=2) {
+        const uint32_t stride=(w*2+63)/64*64;
+        one(Raw{w,16,stride+below(3)*64,stride+below(3)*64});
+    }
+    Tile tiles[max_tiles];
+    for (const auto &bad : {Raw{1281,720,2624,2624},Raw{1280,14,2560,2560},Raw{1280,720,2496,2560},Raw{1280,720,2560,2576},Raw{4098,720,8256,8256}})
+        CHECK(!split(bad,tiles));
     std::puts("PASS tiles of the camera processor cover every picture once, sample by sample");
 }

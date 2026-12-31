@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
+import re
 import selectors
 import time
 import subprocess
@@ -18,9 +19,9 @@ tests = root / "tests/cpu"
 compiler = ["aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-mcpu=cortex-a76", "-mgeneral-regs-only"]
 
 
-def run(image, machine, expected, seconds, *options):
+def run(image, machine, expected, seconds, *options, serial=("-serial", "stdio")):
     command = ["qemu-system-aarch64", "-machine", machine, "-cpu", "cortex-a76",
-               "-nodefaults", "-display", "none", "-serial", "stdio", "-nic", "none", "-kernel", image, *options]
+               "-nodefaults", "-display", "none", *serial, "-nic", "none", "-kernel", image, *options]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as vm, selectors.DefaultSelector() as poll:
         try:
             poll.register(vm.stdout, selectors.EVENT_READ)
@@ -92,7 +93,8 @@ def panic_log(work):
 def sleep(work):
     image, guest = work / "shim.elf", work / "guest.elf"
     subprocess.run([*compiler, "-Os", "-Wall", "-Wextra", "-Werror", "-DTARGET_PI5", "-DGICD_BASE=0x08000000",
-                    "-DGICC_BASE=0x08010000", "-DPOWER_BASE=0x5f000000", "-DCORE_AFFINITY_SHIFT=0", "-T", shim / "resident.ld",
+                    "-DGICC_BASE=0x08010000", "-DPOWER_BASE=0x5f000000", "-DCORE_AFFINITY_SHIFT=0",
+                    "-DFIRMWARE_TREE_RECORD_PA=0x5e000000", "-T", shim / "resident.ld",
                     "-Wl,--defsym=resident_base=0x40080000,--defsym=resident_bytes=65536",
                     shim / "cpu.S", shim / "el2.c", "-o", image], check=True)
     # KERNEL_ENTRY_PA of the shim
@@ -103,6 +105,28 @@ def sleep(work):
                "-smp", "4", "-m", "512", "-device", f"loader,file={guest}")
 
 
+def deep_sleep(work):
+    # The production source with the addresses of QEMU's virt machine.
+    source = (shim / "el2.c").read_text()
+    for name, address in (("UART10_BASE", "0x09000000ULL"), ("KERNEL_ENTRY_PA", "0x45000000ULL")):
+        source, count = re.subn(rf"^(#define {name}\s+).*$", rf"\g<1>{address}", source, flags=re.M)
+        if count != 1:
+            raise RuntimeError(f"{name} is defined {count} times")
+    copy = work / "el2.c"
+    copy.write_text(source)
+    image = work / "deep_sleep.elf"
+    subprocess.run([*compiler, "-Os", "-Wall", "-Wextra", "-Werror", "-mstrict-align", "-DTARGET_PI5",
+                    "-DFIRMWARE_TREE_PA=0x46000000", "-DFIRMWARE_TREE_RECORD_PA=0x46001000ULL",
+                    "-DGICD_BASE=0x08000000ULL", "-DGICC_BASE=0x08010000ULL", "-DPOWER_BASE=0x5f000000",
+                    "-DCORE_AFFINITY_SHIFT=8", "-I", shim, "-T", shim / "resident.ld",
+                    "-Wl,--defsym=resident_base=0x40080000,--defsym=resident_bytes=65536,-e,monitor_entry",
+                    "-Wl,--section-start=.monitor=0x44000000,--section-start=.monitor.c=0x44010000",
+                    "-Wl,--section-start=.guest=0x45000000,--section-start=.guest.c=0x45010000",
+                    shim / "cpu.S", copy, tests / "deep_sleep_entry.S", tests / "deep_sleep.c", "-o", image], check=True)
+    return run(image, "virt,secure=on,virtualization=on,gic-version=2", b"PASS deep sleep and wake\n", 30,
+               "-m", "512", "-smp", "4", serial=("-serial", "null", "-serial", "stdio"))
+
+
 with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor() as pool:
-    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory, panic_log, sleep)):
+    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory, panic_log, sleep, deep_sleep)):
         print(result)

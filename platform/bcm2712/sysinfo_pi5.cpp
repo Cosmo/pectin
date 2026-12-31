@@ -19,6 +19,7 @@
  * is also what XNU reads as iBoot_version at boot, so it is left to the DeviceTree. */
 
 #include "sysinfo_pi5.hpp"
+#include "sleep.hpp"
 
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -26,6 +27,7 @@
 namespace pectin::sysinfo {
 
 namespace {
+
 
 struct JedecVendor {
     uint8_t id;
@@ -332,6 +334,8 @@ void publish_production_status(IOService *chosen) noexcept {
 
 }  // namespace
 
+MemoryLayout memory_layout = MemoryLayout::unknown;
+
 void publish() noexcept {
     static bool s_done = false;
     if (s_done || !mbox::is_ready()) return;
@@ -393,6 +397,7 @@ void publish() noexcept {
         uint32_t len = 0;
         while (config[len]) ++len;
         set_data(chosen, "bootloader-config", config, len + 1u);
+        memory_layout = sleep::keeps_memory(config) ? MemoryLayout::standard : MemoryLayout::changed;
     }
 
     publish_production_status(chosen);

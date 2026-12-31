@@ -26,6 +26,7 @@
 #include "hdmi_audio_bcm2712.hpp"
 #include "display_hotplug.hpp"
 #include "vc_mailbox.hpp"
+#include "monitor_service.hpp"
 #include "platform.hpp"
 #include "vma2_kpi.hpp"
 #include "v3d71_hw.hpp"
@@ -101,6 +102,7 @@ struct DisplayState {
     uint32_t clear_bytes = 0u;     /* part of the reused buffer to blank before a mode change */
     bool mode_busy = false;
     bool kms_uncertain = false;
+    bool lost_power = false;       /* in a deep sleep, and the output has not been set up since */
     bool blocked() const noexcept { return __atomic_load_n(&kms_uncertain, __ATOMIC_ACQUIRE); }
     // A late failure cannot prove which address the hardware still reads.
     ScanoutStorage held_candidate{};
@@ -114,6 +116,9 @@ struct DisplayState {
     IOMemoryMap *fb_map_retired = nullptr;
     bool hvs_cursor_ready = false;
     bool blanked = false;
+    // What the monitor gets. The watch thread lets it follow `blanked`, see follow_power().
+    enum class Signal : uint8_t { on, off, unanswered } signal = Signal::on;
+    uint64_t woken_us = 0u;        /* the signal is back, but the monitor has not answered on DDC since */
     uint32_t hvs_ch = 0u;
     uint32_t hvs_orig_dl = 0u;
     uint32_t hvs_active_slot = 0u;
@@ -1205,6 +1210,23 @@ struct DisplayChange {
         if (!owned) return;
         owned = false;
         __atomic_store_n(&d.mode_busy, false, __ATOMIC_RELEASE);
+        kpi_thread_wakeup_prim(&d.mode_busy, false, kThreadAwakened);
+    }
+    /* macOS sets its mode the moment it has turned the display on, while the signal is still coming back. An error
+     * makes WindowServer give the display up as stuck, and 40 s later the watchdog restarts the desktop.
+     * So wait for what is going on, but not past a new mode: the request would be stale. */
+    void wait() noexcept {
+        const uint32_t generation = __atomic_load_n(&d.fb_generation, __ATOMIC_ACQUIRE);
+        uint64_t now_abs = 0, delta_abs = 0;
+        kpi_clock_get_uptime(&now_abs);
+        kpi_nanoseconds_to_absolutetime(2'000'000'000ull, &delta_abs);
+        for (int woken = kThreadAwakened; !owned && woken == kThreadAwakened;) {
+            const int waiting = kpi_assert_wait_deadline(&d.mode_busy, 0, now_abs + delta_abs);
+            owned = !__atomic_exchange_n(&d.mode_busy, true, __ATOMIC_ACQUIRE);
+            if (owned) kpi_thread_wakeup_prim(&d.mode_busy, false, kThreadAwakened); // ends the wait of this thread
+            woken = waiting == kThreadWaiting ? kpi_thread_block(nullptr) : waiting;
+        }
+        if (owned && generation != __atomic_load_n(&d.fb_generation, __ATOMIC_ACQUIRE)) finish();
     }
     ~DisplayChange() { finish(); }
     DisplayChange(const DisplayChange &) = delete;
@@ -1375,6 +1397,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
     d.fb_is_firmware = true;
     __atomic_store_n(&d.fb_dram, true, __ATOMIC_RELEASE);
     d.kms_active = true;
+    d.signal = DisplayState::Signal::on;
     d.active_kms_timing = timing;
     d.active_refresh_mhz = timing.refresh_mhz;
 
@@ -1466,6 +1489,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
  * Also accept (timing_id, color_id) if a caller swaps the argument order. */
 IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) noexcept {
     DisplayChange admission(d);
+    admission.wait();
     if (!admission.owned) return kIOReturnBusy;
     if (d.blocked()) return kIOReturnIOError;
     uint32_t color_id = arg0;
@@ -1828,6 +1852,11 @@ IOSurfaceRoot *get_surface_root() noexcept {
     return g_surface_root;
 }
 
+void wake_monitor_watch() noexcept {
+    __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
+    kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
+}
+
 bool set_display_blank(DisplayState &d, bool blank) noexcept {
     bool hvs_blanked = false;
     if (d.fb_lock) {
@@ -1843,6 +1872,10 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
         kpi_IOLockLock(g_swaps_lock);
         tints_changed_locked();
         kpi_IOLockUnlock(g_swaps_lock);
+    }
+    if (d.kms_active) {
+        wake_monitor_watch();
+        return true;
     }
     const bool mbox_ok = dual_displays_published()
         ? mbox::blank_screen_on_display(d.firmware_index, blank)
@@ -2752,6 +2785,12 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     return true;
 }
 
+bool monitor_port(const IOService *framebuffer, uint32_t &port) noexcept {
+    const DisplayState &d = mfb_display(framebuffer);
+    port = d.port;
+    return __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u;
+}
+
 [[gnu::cold, clang::minsize]] void register_mobile_framebuffer(IOService *prov) noexcept {
     if (g_primary.mfb_instance || !prov || !g_primary.fb_md) return;
     const int krc = kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
@@ -2809,6 +2848,7 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     g_dual_lock = kpi_IOLockAlloc();
     if (create_mobile_framebuffer(g_primary, prov)) {
         kpi_IOService_registerService(static_cast<IOService *>(g_primary.mfb_instance), 0u);
+        monitor_service::publish(static_cast<IOService *>(g_primary.mfb_instance), monitor_port);
     }
 }
 
@@ -4062,6 +4102,7 @@ namespace {
     publish_mode_properties(g_primary, static_cast<IOService *>(g_primary.mfb_instance));
     __atomic_store_n(&g_dual_published, true, __ATOMIC_RELEASE);
     kpi_IOService_registerService(static_cast<IOService *>(g_secondary.mfb_instance), 0u);
+    monitor_service::publish(static_cast<IOService *>(g_secondary.mfb_instance), monitor_port);
 }
 
 } // namespace
@@ -4735,6 +4776,67 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     return true;
 }
 
+/* macOS turned the display off or on. Without a signal the monitor goes into standby, as on a Mac. A black picture
+ * would leave its backlight on. Every buffer stays where it is, so this is no new mode and the desktop keeps drawing. */
+[[gnu::cold, clang::minsize]] void follow_power(DisplayState &d) noexcept {
+    using Signal = DisplayState::Signal;
+    const bool off = __atomic_load_n(&d.blanked, __ATOMIC_ACQUIRE);
+    if (off == (d.signal == Signal::off) && d.signal != Signal::unanswered) return;
+    DisplayChange admission(d);
+    if (!admission.owned || !d.kms_active || !connected(d)) return;
+    if (off) {
+        hdmi_audio::invalidate_link(d.port);
+        kpi_IOLockLock(d.fb_lock);
+        const bool stopped = hdmi_kms::disable_port(d.port);
+        d.signal = Signal::off;
+        d.woken_us = 0u;
+        kpi_IOLockUnlock(d.fb_lock);
+        klog("[pectin:kms] HDMI%u signal off, confirmed=%u\n", d.port, stopped ? 1u : 0u);
+        return;
+    }
+    if (d.signal == Signal::off) {
+        const auto *sink = d.has_edid ? &d.edid_mode : nullptr;
+        hdmi_kms::ModeSetResult res{};
+        kpi_IOLockLock(d.fb_lock);
+        if (d.lost_power) {
+            load_filter(d);
+            if (!d.secondary && g_film.layers.forget()) film_ended_locked(); // its colors are gone too
+            d.lost_power = false;
+        }
+        (void)hdmi_kms::set_mode(d.port, d.active_kms_timing, scan_phys(d, d.scan_front), d.fb.stride,
+                                 list_base(d.secondary), !sink || sink->is_hdmi, sink && sink->scdc_supported, res, nullptr);
+        if (res.pclk_hz) {
+            d.signal = res.ok ? Signal::on : Signal::unanswered;
+            d.scan_pending = false;
+            commit_planes_locked(d);
+        }
+        kpi_IOLockUnlock(d.fb_lock);
+        d.woken_us = now_usec();
+        klog("[pectin:kms] HDMI%u signal %s\n", d.port, res.ok ? "on" : res.pclk_hz ? "on, no answer yet" : "failed");
+    } else if (hdmi_kms::offer_scrambling(d.port)) {
+        d.signal = Signal::on;
+        klog("[pectin:kms] HDMI%u answered after %llu ms\n", d.port, (now_usec() - d.woken_us) / 1000ull);
+    }
+    if (d.signal == Signal::on && d.has_edid)
+        hdmi_audio::reconnect_sink(d.port, d.edid_raw, d.edid_len, d.edid_mode.monitor_name);
+}
+
+// A monitor in standby may be silent on DDC, and for a while after it wakes up. That is no unplugged cable.
+[[gnu::cold]] bool sleeps(DisplayState &d, bool answered) noexcept {
+    constexpr uint64_t patience_us = 10'000'000u;
+    if (!d.woken_us) return false;
+    if (!answered && now_usec() - d.woken_us < patience_us) return true;
+    klog("[pectin:hotplug] HDMI%u DDC %s %llu ms after the signal\n", d.port, answered ? "answers" : "silent",
+         (now_usec() - d.woken_us) / 1000ull);
+    d.woken_us = 0u;
+    return false;
+}
+
+bool follows_power(const DisplayState &d) noexcept {
+    return !connected(d) || (!d.woken_us && d.signal == (__atomic_load_n(&d.blanked, __ATOMIC_ACQUIRE)
+        ? DisplayState::Signal::off : DisplayState::Signal::on));
+}
+
 // With no monitor here, the one on the add-on's card stands in for it: this port runs at its size with nothing
 // plugged in. Not when the desktop has that size already, so that pulling a cable changes nothing.
 [[gnu::cold, clang::minsize]] bool addon_stands_in(const DisplayState &d, const hotplug::Monitor &monitor) noexcept {
@@ -4747,7 +4849,9 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     DisplayChange admission(d);
     if (!admission.owned || d.blocked()) return;
     uint8_t head[32];
+    if (d.signal == DisplayState::Signal::off && connected(d)) return;
     const bool present = mbox::probe_ddc(d.port, head) == mbox::DdcProbe::kEdid;
+    if (connected(d) && sleeps(d, present)) return;
     const bool stand_in = !present && addon_stands_in(d, monitor);
     const uint32_t id_port = d.port + (stand_in ? hotplug::kStandInPorts : 0u);
     const auto id = present || stand_in ? hotplug::edid_id_from(stand_in ? g_addon_edid : head, id_port) : hotplug::EdidId{};
@@ -4956,7 +5060,7 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
         const bool settled = dual_started
             ? (hp_monitor_settled(per_port[0]) && hp_monitor_settled(per_port[1]))
             : hp_monitor_settled(g_mon);
-        const uint32_t interval = (g_hpd_irq_enabled && settled)
+        const uint32_t interval = (g_hpd_irq_enabled && settled && follows_power(g_primary) && follows_power(g_secondary))
             ? 15000u
             : (dual_started ? hotplug::Monitor::kPollAbsentMs : g_mon.poll_interval_ms());
         const uint32_t elapsed = hp_sleep_or_hpd(interval);
@@ -4982,15 +5086,20 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
                     g_secondary.has_edid ? hotplug::edid_id_from(g_secondary.edid_raw, g_secondary.port) : hotplug::EdidId{});
                 dual_started = true;
             }
+            follow_power(g_primary);
+            follow_power(g_secondary);
             poll_dual_connector(g_primary, per_port[g_primary.port], elapsed);
             poll_dual_connector(g_secondary, per_port[g_secondary.port], elapsed);
             follow_addon(per_port[g_primary.port]);
             continue;
         }
+        follow_power(g_primary);
+        if (g_primary.signal == DisplayState::Signal::off && connected(g_primary)) continue;
         hotplug::EdidId seen{};
         uint32_t port = g_hp_port;
         uint32_t st[2] = {0u, 0u};
         const bool answered = hp_probe(seen, port, st);
+        if (connected(g_primary) && sleeps(g_primary, answered)) continue;
         if (answered != last_answer) {
             if (answered) hp_log_id("monitor answers", port, seen);
             else klog("[pectin:hotplug] DDC silent (DDC0 st=0x%x, DDC1 st=0x%x)\n", st[0], st[1]);
@@ -5051,14 +5160,48 @@ bool hp_monitor_settled(const hotplug::Monitor &m) noexcept {
 
 }  // namespace
 
+// The locks keep every picture, pointer and mode change away from the hardware until system_wake().
+[[gnu::cold, clang::minsize]] void system_sleep() noexcept {
+    if (!g_dual_lock) return;
+    kpi_IOLockLock(g_dual_lock);
+    DisplayState *const displays[] = {&g_primary, &g_secondary};
+    for (auto *d : displays)
+        if (d->present_lock) kpi_IOLockLock(d->present_lock);
+    for (auto *d : displays)
+        if (d->kms_active && d->signal != DisplayState::Signal::off) hdmi_audio::invalidate_link(d->port);
+    for (auto *d : displays)
+        if (d->fb_lock) kpi_IOLockLock(d->fb_lock);
+    if (!g_primary.kms_active && g_primary.fb_is_firmware)
+        klog("[pectin:disp] the firmware's picture does not come back after sleep\n");
+    for (auto *d : displays) {
+        if (!d->kms_active || d->blocked()) continue;
+        if (d->signal != DisplayState::Signal::off) (void)hdmi_kms::disable_port(d->port);
+        d->signal = DisplayState::Signal::off;
+        d->woken_us = 0u;
+        d->lost_power = true;
+    }
+}
+
+// An output starts again when macOS wants a picture, as after the display was turned off.
+[[gnu::cold, clang::minsize]] void system_wake() noexcept {
+    if (!g_dual_lock) return;
+    if (g_primary.lost_power || g_secondary.lost_power) hdmi_kms::power_lost();
+    DisplayState *const displays[] = {&g_primary, &g_secondary};
+    for (auto *d : displays) {
+        if (d->fb_lock) kpi_IOLockUnlock(d->fb_lock);
+        if (d->present_lock) kpi_IOLockUnlock(d->present_lock);
+    }
+    kpi_IOLockUnlock(g_dual_lock);
+    wake_monitor_watch();
+}
+
 [[gnu::cold, clang::minsize]] void addon_monitor(const uint8_t *edid) noexcept {
     static uint8_t *copy = nullptr;
     DisplayWatchGuard guard;
     if (!copy) copy = static_cast<uint8_t *>(kpi_IOMallocData(128u));
     g_addon_edid = edid ? copy : nullptr;
     if (g_addon_edid) mem_copy(copy, edid, 128u);
-    __atomic_store_n(&g_hpd_irq_pending, true, __ATOMIC_RELEASE);
-    kpi_thread_wakeup_prim(&g_hpd_irq_pending, false, kThreadAwakened);
+    wake_monitor_watch();
 }
 
 [[gnu::cold, clang::minsize]] void start_hotplug_monitor(uint32_t mode_arg, bool edid_from_ddc, uint32_t ddc_port, bool firmware_port_known) noexcept {

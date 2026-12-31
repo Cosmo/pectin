@@ -83,5 +83,6 @@ void service_mac80211_scan(StationEndpoint &station, sdio::Dat1Interrupt *dat1 =
 void stop_mac80211_requests(StationEndpoint &station) noexcept;
 bool start_native_station(bool is_d0, const MmioRegion &firmware, const FirmwareDescriptor &descriptor,
                           bool (*identify)(sdio::Bcm2712Host &, Backplane &, WlanCores &, bool) noexcept) noexcept;
+void set_asleep(bool asleep, bool deep) noexcept;
 
 } // namespace pectin::wifi::native

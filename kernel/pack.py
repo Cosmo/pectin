@@ -11,7 +11,7 @@ from image import BootArguments, ImageLayout, align64, keep_panic_log
 from appledt import DeviceTree, Property
 from heat_sensor import add_heat_sensor
 from usb_bridge import add_usb_bridge
-from nvram import NVRAMBootSpec, empty_bank
+from nvram import NVRAMBootSpec, empty_bank, empty_banks
 
 SRC = Path(__file__).resolve().parent / "shim"
 WORK  = Path(os.environ.get("PECTIN_WORK_DIR", "build/work"))
@@ -158,25 +158,7 @@ def main():
         print(f"[pectin:pack] Wi-Fi firmware: PA={WIFI_FW_PA:#x}, bytes={len(wifi_payload)}, "
               f"CRC32={zlib.crc32(wifi_payload):08x}, reserved_end={BT_HCD_PA:#x}")
 
-    # 1. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 @ 0x1c00030000 + Aff1 PSCI)
-    # PECTIN_EL2_SRC_DIR: build the EL2 stub from another directory (local diagnostic copy).
-    el2_src = Path(os.environ.get("PECTIN_EL2_SRC_DIR", str(SRC)))
-    ld_script = el2_src / "resident.ld"
-    subprocess.run([
-        "aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror", "-mcpu=cortex-a76",
-        "-DTARGET_PI5", "-Wl,-T," + str(ld_script),
-        f"-Wl,--defsym=resident_base={EL2_PA},--defsym=resident_bytes={EL2_BYTES}",
-        str(el2_src / "cpu.S"), str(el2_src / "el2.c"),
-        "-o", str(WORK / "vma2_el2_pi5.elf")
-    ], check=True)
-    subprocess.run([
-        "aarch64-elf-objcopy", "-O", "binary",
-        str(WORK / "vma2_el2_pi5.elf"), str(WORK / "vma2_el2_pi5.bin")
-    ], check=True)
-    el2_blob = (WORK / "vma2_el2_pi5.bin").read_bytes()
-    print(f"[pectin:pack] Built vma2_el2_pi5.bin: {len(el2_blob)} bytes")
-
-    # 2. Patch Apple DeviceTree.vma2macosap.bin for REAL Raspberry Pi 5 (BCM2712)
+    # 1. Patch Apple DeviceTree.vma2macosap.bin for REAL Raspberry Pi 5 (BCM2712)
     dt = DeviceTree(DT_IN.read_bytes())
     dt.resolve_placeholders()
 
@@ -306,6 +288,9 @@ def main():
     dt.put("/device-tree/chosen", "dram-type", b"LPDDR4X\x00")
     dt.put("/device-tree/chosen", "random-seed", os.urandom(256))
     dt.put("/device-tree/chosen", "protected-data-access", bytes(4))
+    # Without this table of factory data, libMobileGestalt waits 5 s for a service of Apple hardware in every process
+    # that doesn't see a virtual machine. This one is valid and has no entries.
+    dt.put("/device-tree/chosen", "syscfg-v2-data", struct.pack("<4s5I", b"gfCS", 24, 24, 0x20002, 0, 0))
     dt.put("/device-tree/chosen", "sepfw-load-at-boot", bytes(4))
     # Machine timeouts: values are u64 picoseconds for MACHINE_TIMEOUT_UNIT_TIMEBASE timeouts like
     # debug-ack (converted with nanoseconds_to_absolutetime), -scale factors are u32. Apple's vma2
@@ -338,15 +323,15 @@ def main():
     # Apple's virtual machines cannot sleep. The EL2 shim suspends the Pi.
     dt.nodes.get("/device-tree/defaults", {}).pop("sleep-disabled", None)
     dt.nodes.get("/device-tree/filesystems-props", {}).pop("isc_size", None)
-    nv_spec = NVRAMBootSpec(format="chrp-v2", bank_size=0x4000, bank_count=1, common_end=0x2000)
-    bank = empty_bank(nv_spec)
-    dt.put("/device-tree/chosen", "nvram-proxy-data", bank)
-    # macOS removes nvram-proxy-data once read; pectin's NVRAM controller starts from this copy.
-    dt.put("/device-tree/chosen", "pectin-nvram-bank", bank)
-    dt.put("/device-tree/chosen", "nvram-bank-size", struct.pack("<I", 0x4000))
-    dt.put("/device-tree/chosen", "nvram-bank-count", struct.pack("<I", 1))
+    # Stage 1 replaces the empty NVRAM with BOOT/nvram.bin (kernel/shim/nvram.cpp). macOS reads its variables from
+    # nvram-proxy-data, and pectin's NVRAM controller starts from all banks.
+    nv_spec = NVRAMBootSpec()
+    dt.put("/device-tree/chosen", "nvram-proxy-data", empty_bank(nv_spec))
+    dt.put("/device-tree/chosen", "pectin-nvram-banks", empty_banks(nv_spec))
+    dt.put("/device-tree/chosen", "nvram-bank-size", struct.pack("<I", nv_spec.bank_size))
+    dt.put("/device-tree/chosen", "nvram-bank-count", struct.pack("<I", nv_spec.bank_count))
     dt.put("/device-tree/chosen", "nvram-current-bank", struct.pack("<I", 0))
-    dt.put("/device-tree/chosen", "nvram-total-size", struct.pack("<I", 0x4000))
+    dt.put("/device-tree/chosen", "nvram-total-size", struct.pack("<I", nv_spec.bank_size * nv_spec.bank_count))
     dt.set("/device-tree/memory", "reg", struct.pack("<QQ", PHYS_BASE, managed_mem))
     # XNU check_for_panic_log() maps /pram reg[0] (u64 PA) for /chosen embedded-panic-log-size
     # (u32) bytes and points gPanicBase/panic_info at it. Apple's vma2 template has /pram reg = 0
@@ -459,14 +444,14 @@ def main():
 
     # BCM2712 MIP0 translates MSI-X writes to edge-triggered GIC SPIs.
     # Reserve vectors 0..5 for bank 0 and the five header UARTs, 6 for Ethernet,
-    # 7..8 for RP1 CSI0/CSI1, and 9..10 for header I2C1/SPI0.
+    # 7..8 for RP1 CSI0/CSI1, 9..10 for header I2C1/SPI0, 11..14 for I2C0..3 and 15 for SPI1 on other header pins.
     mip_path = "/device-tree/arm-io/rp1-msi"
     dt.nodes[mip_path] = {
         "name": Property("name", b"rp1-msi\x00"),
         "compatible": Property("compatible", b"brcm,bcm2712-mip\x00"),
         "reg": Property("reg", struct.pack("<QQ", 0x130000, 0xc0)),
         "interrupt-parent": Property("interrupt-parent", gic_phandle),
-        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(11))),
+        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(16))),
     }
     dt.children["/device-tree/arm-io"].append(mip_path)
     dt.children[mip_path] = []
@@ -643,9 +628,47 @@ def main():
     off_fdt, length = dt_offs["/device-tree/chosen/firmware-fdt"]
     if off_fdt % 4 or dt_blob[off_fdt:off_fdt + length] != bytes(16):
         raise ValueError("Invalid firmware device tree reservation")
+    nvram_pa = []
+    for name in ("nvram-proxy-data", "pectin-nvram-banks", "nvram-current-bank"):
+        offset, _ = dt_offs[f"/device-tree/chosen/{name}"]
+        if offset % 4:
+            raise ValueError(f"Unaligned {name}")
+        nvram_pa.append(DT_PA + offset)
+    nvram_asm = f"""
+    mov     x0, x17                   /* the firmware FDT says where the file is */
+    ldr     x1, ={EL2_PA:#x}
+    ldr     x2, ={nvram_pa[0]:#x}
+    ldr     x3, ={nvram_pa[1]:#x}
+    ldr     x4, ={nvram_pa[2]:#x}
+    bl      boot_nvram
+    tbz     w0, #0, nvram_done
+    adr     x0, msg_nvram
+    bl      puts
+nvram_done:
+"""
     panic_log_asm = keep_panic_log(DT_PA + dt_offs["/device-tree/pram/reg"][0],
                                    DT_PA + dt_offs["/device-tree/chosen/pectin-panic-log"][0], PANIC_LOG_PA, PANIC_SIZE)
     (WORK / "vma2_pi5.dt").write_bytes(dt_blob)
+
+    # 2. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 @ 0x1c00030000 + Aff1 PSCI)
+    # PECTIN_EL2_SRC_DIR: build the EL2 stub from another directory (local diagnostic copy).
+    el2_src = Path(os.environ.get("PECTIN_EL2_SRC_DIR", str(SRC)))
+    ld_script = el2_src / "resident.ld"
+    subprocess.run([
+        "aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror", "-mcpu=cortex-a76",
+        "-DTARGET_PI5", "-Wl,-T," + str(ld_script),
+        f"-DFIRMWARE_TREE_RECORD_PA={DT_PA + off_fdt:#x}ULL",
+        f"-Wl,--defsym=resident_base={EL2_PA},--defsym=resident_bytes={EL2_BYTES}",
+        str(el2_src / "cpu.S"), str(el2_src / "el2.c"),
+        "-o", str(WORK / "vma2_el2_pi5.elf")
+    ], check=True)
+    subprocess.run([
+        "aarch64-elf-objcopy", "-O", "binary",
+        str(WORK / "vma2_el2_pi5.elf"), str(WORK / "vma2_el2_pi5.bin")
+    ], check=True)
+    el2_blob = (WORK / "vma2_el2_pi5.bin").read_bytes()
+    print(f"[pectin:pack] Built vma2_el2_pi5.bin: {len(el2_blob)} bytes")
+
     print(f"[pectin:pack] DT: /chosen/firmware-fdt @+{hex(off_fdt)} (Stage-1 records the firmware FDT from x0)")
     fdt_patch_asm = f"""
     /* The Pi firmware enters kernel_2712.img with x0 = its flattened device tree (Linux arm64
@@ -1330,6 +1353,7 @@ mbox_done:
 console_recorded:
 {id_patch_asm}
 {fdt_patch_asm}
+{nvram_asm}
 {tb_patch_asm}
 {layout.transfer("arguments", BA_PA, RD_PA)}
     /* Leave the command terminated unless this UART can transmit.
@@ -1516,6 +1540,7 @@ msg_copy_rd: .asciz "[pectin:boot] Loading restore disk ({rd_sz} bytes) at {RD_P
 msg_fb_ok:   .asciz "[pectin:boot] VideoCore HDMI framebuffer active\\r\\n"
 msg_jump:    .asciz "[pectin:boot] Entering EL2 at {EL2_PA:#x}\\r\\n"
 msg_fdt_ok:  .asciz "[pectin:boot] Firmware device tree recorded for startup drive selection\\r\\n"
+msg_nvram:   .asciz "[pectin:boot] NVRAM loaded from BOOT\\r\\n"
 msg_tb_24:   .asciz "[pectin:boot] System counter 24 MHz (Apple timebase)\\r\\n"
 msg_tb_other: .asciz "[pectin:boot] System counter is not 24 MHz: DT follows CNTFRQ_EL0 (Swift sleeps need the 24 MHz armstub)\\r\\n"
 msg_panic_log: .asciz "[pectin:boot] Kept the panic log for macOS\\r\\n"
@@ -1543,15 +1568,17 @@ console_stack_top:
         ld_s1 = Path(td) / "s1.ld"
         ld_s1.write_text("ENTRY(_start) SECTIONS { . = 0x80000; .text : { *(.text.boot) *(.text*) *(.rodata*) } }")
         root = SRC.parents[1]
-        helper = Path(td) / "console.o"
-        subprocess.run(["clang++", "--target=aarch64-none-elf", "-std=c++20", "-Oz",
-                        "-ffreestanding", "-nostdinc++", "-fno-exceptions", "-fno-rtti",
-                        "-mstrict-align", "-mgeneral-regs-only", "-fno-stack-protector",
-                        "-I", root / "drivers/wifi", "-I", root / "platform/bcm2712",
-                        "-c", SRC / "console.cpp", "-o", helper], check=True)
+        helpers = []
+        for name in ("console", "nvram"):
+            helpers.append(str(Path(td) / f"{name}.o"))
+            subprocess.run(["clang++", "--target=aarch64-none-elf", "-std=c++20", "-Oz",
+                            "-ffreestanding", "-nostdinc++", "-fno-exceptions", "-fno-rtti",
+                            "-mstrict-align", "-mgeneral-regs-only", "-fno-stack-protector",
+                            "-I", root / "drivers/wifi", "-I", root / "platform/bcm2712", "-I", root / "drivers/nvram",
+                            "-c", SRC / f"{name}.cpp", "-o", helpers[-1]], check=True)
         subprocess.run([
             "aarch64-elf-gcc", "-ffreestanding", "-nostdlib",
-            "-Wl,-T," + str(ld_s1), str(s_file), str(helper), "-o", str(elf_file)
+            "-Wl,-T," + str(ld_s1), str(s_file), *helpers, "-o", str(elf_file)
         ], cwd=td, check=True)
         subprocess.run(["aarch64-elf-objcopy", "-O", "binary", str(elf_file), str(bin_file)], check=True)
         stage1_blob = bin_file.read_bytes()

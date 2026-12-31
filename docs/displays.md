@@ -23,6 +23,10 @@ The desktop can be scaled down to half its size. Modes that already need more th
 
 Cam396's [underscan support in Project Malum](https://github.com/Cam396/ProjectMalum/blob/1c006ec/docs/OVERSCAN.md) showed which timing field controls the slider and that the swap request carries the smaller rectangle. The implementation here is independent.
 
+## Monitor controls
+
+Apps such as BetterDisplay can change the brightness, contrast, volume and input of a monitor over HDMI. The monitor has to support DDC/CI, and some have it turned off in their own menu.
+
 ## Night Shift, Color Filters, contrast and Invert Colors
 
 macOS gives each display a color matrix for Night Shift and another one for the Color Filters in the Accessibility settings: grayscale, the filters for color blindness and the color tint. Pectin applies them as macOS defines them: to red, green and blue together and in linear light. The pointer gets the same colors. Screenshots do not, as on a Mac.

@@ -76,6 +76,19 @@ public:
         while (__atomic_load_n(&writers_, __ATOMIC_SEQ_CST) && timer_.rd32(kCounter) - begin < 1000u) {}
     }
 
+    /* The machine sleeps. Nothing could refill the countdown, so it stops. One core is left, and its
+     * interrupts are off, so no refill is running. */
+    void pause() noexcept {
+        if (armed()) power_.wr32(kControl, kPassword | (power_.rd32(kControl) & 0x00ffffffu & ~kActionMask));
+    }
+
+    /* The same core after waking. The timer has lost its settings. */
+    void resume() noexcept {
+        if (!armed()) return;
+        schedule(kPeriodUs);
+        refill(true);
+    }
+
     /* A panic begins: it gets the full 15 seconds to write its log, but only once. */
     void last_refill() noexcept {
         if (armed()) refill(false);
@@ -89,5 +102,9 @@ void take_over(uint32_t open_timeout) noexcept;
 
 /* Starts the watchdog if the firmware hasn't, and the service for watchdogd. */
 void start() noexcept;
+
+/* System sleep, with one core left and its interrupts off. */
+void system_sleep() noexcept;
+void system_wake() noexcept;
 
 }  // namespace pectin::watchdog

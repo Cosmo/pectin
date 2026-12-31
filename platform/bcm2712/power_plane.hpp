@@ -13,6 +13,7 @@ struct State {
     uint64_t power_to_attain, time_to_attain, settle_up, time_to_lower, settle_down, budget;
 };
 static_assert(sizeof(State) == 0x60u);
+inline constexpr uint64_t power_on = 2;   // kIOPMPowerOn
 
 // systemWillShutdown specifiers: kIOMessageSystemWillPowerOff and kIOMessageSystemWillRestart.
 inline constexpr uint32_t will_power_off = 0xe0000250u, will_restart = 0xe0000310u;
@@ -35,6 +36,7 @@ void kpi_IOService_makeUsable(pectin::IOService *);
 pectin::IOReturn kpi_IOService_addPowerChild(pectin::IOService *parent, pectin::IOService *child);
 void kpi_IOService_systemWillShutdown(pectin::IOService *, pectin::IOOptionBits specifier);
 const pectin::OSSymbol *kpi_OSSymbol_withCString(const char *);
+void kpi_IOPMrootDomain_publishFeature(pectin::IOService *root, const char *name);
 // Hands the power settings named in a null-terminated list to a driver, as pmset and powerd change them.
 pectin::IOReturn kpi_IOPMrootDomain_registerPMSettingController(
     pectin::IOService *root, const pectin::OSSymbol *settings[],

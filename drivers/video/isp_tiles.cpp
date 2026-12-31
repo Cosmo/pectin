@@ -59,4 +59,28 @@ uint32_t split(const Picture &p,Tile (&out)[max_tiles]) noexcept {
     }
     return n;
 }
+uint32_t split(const Raw &p,Tile (&out)[max_tiles]) noexcept {
+    // Both sides have two bytes for each pixel, and start on a 64-byte boundary.
+    constexpr uint32_t bytes=2u, step=64u/bytes;
+    if (p.width>4096u || p.height>tall || ((p.width|p.height)&1u) || p.width<least || p.height<least ||
+        p.input_stride%64u || p.input_stride<p.width*bytes || p.output_stride%64u || p.output_stride<p.width*bytes) return 0;
+    uint32_t n=0;
+    for (uint32_t x=0,w;x<p.width;x+=w) {
+        w=next(p.width-x,wide);
+        const auto u=widen(x,w,p.width,step);
+        Tile t{};
+        t.edge=uint8_t(12u|(x ? 0u : 1u)|(x+w<p.width ? 0u : 2u));
+        t.input[0]=u.begin*bytes;
+        t.input_x=uint16_t(u.begin);
+        t.input_width=uint16_t(u.size);
+        t.input_height=t.cut_height[0]=t.output_height[0]=uint16_t(p.height);
+        t.cut_left[0]=uint16_t(x-u.begin);
+        t.cut_right[0]=uint16_t(u.size-(x-u.begin)-w);
+        t.cut_width[0]=t.output_width[0]=uint16_t(w);
+        t.output_x[0]=uint16_t(x);
+        t.output[0][0]=x*bytes;
+        out[n++]=t;
+    }
+    return n;
+}
 }

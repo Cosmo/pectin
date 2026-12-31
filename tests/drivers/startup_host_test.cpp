@@ -44,6 +44,7 @@ extern "C" int kpi_OSKextLoadKextWithIdentifier(const char *id) {
     return record("host") ? 0 : static_cast<int>(0xdc008001);
 }
 extern "C" void pectin_darwin_iolog_tramp(const char *, const uint64_t *, size_t) {}
+void pectin::sleep::start() noexcept {}
 extern "C" { pectin::IORecursiveLock *kpi_OSKext_sKextLock; }
 extern "C" { uint64_t *volatile pectin_kept_sites; }
 extern "C" void *kpi_IOMallocData(size_t size) {
@@ -153,6 +154,7 @@ void dummy_audio::register_device() noexcept { record("dummy audio"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
 bool cam::init() noexcept { return record("camera"); }
 void usb::port::start() noexcept { record("usb-c"); }
+void usb::host::start() noexcept { record("usb-c host"); }
 void supply::publish() noexcept { record("supply"); }
 }
 
@@ -163,7 +165,7 @@ int main(int argc, char **argv) {
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
         vector<string_view> once{"check", "host", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
-                                 "take over", "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
+                                 "take over", "board", "nvram", "store", "led", "rtc", "sd", "nvme"};
 #ifdef FILLED_SLOT
         once.push_back("add-on");
 #endif
@@ -180,9 +182,9 @@ int main(int argc, char **argv) {
     expect({"lookup", "media", "verify", "release sd"});
     result = 0;
     assert(!pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags));
-    expect({"lookup", "media", "verify", "uuid", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "supply"});
+    expect({"lookup", "media", "verify", "uuid", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "usb-c host", "supply"});
     assert(!pectin::pectin_find_bsd_root(nullptr, sizeof(name), &dev, &flags));
-    expect({"lookup", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "supply"});
+    expect({"lookup", "clock", "button", "smc", "watchdog", "release sd", "panic log", "dummy audio", "audio", "camera", "usb-c", "usb-c host", "supply"});
     result = -1;
     assert(pectin::pectin_find_bsd_root(name, 0, &dev, &flags) == -1);
     expect({"lookup", "release sd"});

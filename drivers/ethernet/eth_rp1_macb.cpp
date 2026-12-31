@@ -16,11 +16,12 @@
 #include "eth_rp1_macb.hpp"
 #include "packets.hpp"
 #include "interface.hpp"
-#include "queue_memory.hpp"
+#include "wake.hpp"
 #include "boot_device.hpp"
 #include "rp1.hpp"
 #include "rp1_msi.hpp"
 #include "platform.hpp"
+#include "usb_sleep.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
@@ -28,6 +29,7 @@ namespace pectin::eth {
 
 namespace {
 
+inline constexpr uint32_t kIntid         = rp1::msi::intid(rp1::msi::ethVector);
 inline constexpr uint32_t kDefaultPhyAddr = 1u;  /* Pi 5: ethernet-phy@1; CM5 IO: ethernet-phy@0 */
 uint32_t g_phy_addr                      = kDefaultPhyAddr;
 inline constexpr uint32_t kRxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached ml_io_map ring) */
@@ -220,8 +222,12 @@ struct DriverState {
     uint32_t tx_restarts;  /* starts the GEM missed (tx_lock) */
     IOSimpleLock *irq_lock;
     IOLock *rx_lock;       /* one reader of the receive ring at a time */
+    bool resume;           /* the engines ran before sleep (tx_lock) */
     bool rx_polled;        /* XNU polls the receive ring and its interrupts stay off (rx_lock) */
     bool irq_pending;      /* the GEM interrupted since the worker last armed it (irq_lock) */
+    bool asleep;           /* the GEM only looks for magic packets (written under irq_lock) */
+    bool resting;          /* the worker has noticed that and leaves the GEM alone (irq_lock) */
+    bool armed;            /* the next interrupt can only be a magic packet */
     uint64_t irqs;
     uint64_t dma_hi_mask;  /* 0x10_0000_0000ULL (64 GiB hole-free RC_BAR4) */
     uint64_t rp1_bar1_pa;  /* Live RP1 BAR1 CPU physical base (0x1c_0000_0000 or 0x1f_0000_0000) */
@@ -270,6 +276,7 @@ struct DriverState {
 DriverState *g_drv = nullptr;
 /* Selected once on the serialized bring-up path, before publishing en0. */
 uint8_t g_boot_mac[6]{};
+bool g_wake_on_lan = false;   // macOS can pass the setting before the driver has started
 bool g_boot_mac_valid = false;
 
 bool cache_boot_mac(const uint8_t mac[6], const char *source) noexcept {
@@ -756,6 +763,51 @@ uint32_t reclaim_tx_locked() noexcept {
     return total;
 }
 
+/* Halt the GEM with MDIO management enabled, and give it its clocks. */
+void quiet_gem() noexcept {
+    g_drv->mmio.wr32(kRegNcr, kNcrMpe | kNcrClrstat);
+    g_drv->mmio.wr32(kRegIdr, 0xFFFFFFFFu);
+    (void)g_drv->mmio.rd32(kRegIsr);
+    g_drv->mmio.wr32(kRegTsr, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegRsr, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegUsrio, 1u); /* RGMII */
+    g_drv->mmio.wr32(kRegNcfgr, gem::mdc_div96);
+    /* RP1 clk_eth (RGMII TXC) + clk_eth_tsu */
+    rp1_eth_clocks_setup();
+}
+
+/* DMA setup, rings and address filter. */
+void program_gem() noexcept {
+    /* Program RP1 line-rate AXI pipelining (rp1.dtsi: ar2r=8, aw2w=8, aw2b_fill=1) & DMACFG BEFORE ring bases! */
+    g_drv->mmio.wr32(kRegAmp, 0x00010808u);
+    const uint32_t dcfg6 = g_drv->mmio.rd32(kRegDcfg6);
+    uint32_t dmacfg = kDmacfgFbldo16 | kDmacfgRxbms3 | kDmacfgTxpbms | kDmacfgTxcoen | kDmacfgRxbs2k;
+    if ((dcfg6 & (1u << 23)) != 0u) dmacfg |= kDmacfgAddr64;
+    g_drv->mmio.wr32(kRegDmacfg, dmacfg);
+
+    const auto rx = to_rp1_dma(g_drv->physical[gem::receive]);
+    const auto tx = to_rp1_dma(g_drv->physical[gem::transmit]);
+    gem::program_queues(g_drv->mmio, rx, tx, to_rp1_dma(g_drv->physical[gem::parked]), dcfg6);
+    klog("[pectin:ethernet] Rings rx_dma=0x%llx tx_dma=0x%llx DMACFG=0x%08x\n",
+         static_cast<unsigned long long>(rx), static_cast<unsigned long long>(tx), dmacfg);
+
+    /* Program MAC address & multicast hash filter */
+    write_mac_hw(g_drv->mac);
+    g_drv->mmio.wr32(kRegHrb, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegJml, gem::jumbo_length);
+}
+
+void wake_worker(DriverState &d) noexcept {
+    if (!d.irq_lock) return;
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = true;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
+}
+
 struct InputBatch {
     DriverState &driver;
     mbuf_t first = nullptr, last = nullptr;
@@ -1008,6 +1060,34 @@ void shutdown() noexcept {
     stop_engines_locked(*g_drv);
 }
 
+void system_sleep() noexcept {
+    if (!g_drv || !g_drv->online) return;
+    auto &d = *g_drv;
+    kpi_IOLockLock(d.tx_lock);
+    kpi_IOLockLock(d.rx_lock);
+    d.resume = d.running;
+    stop_engines_locked(d);
+}
+
+// Set the controller and the PHY up again with empty rings. Frames that were
+// still queued are lost. The worker reports the new link.
+void system_wake() noexcept {
+    if (!g_drv || !g_drv->online) return;
+    auto &d = *g_drv;
+    quiet_gem();
+    (void)phy_hw_reset();
+    if (const auto id = phy_wait_id(); id != 0xFFFFFFFFu && id) phy_configure();
+    program_gem();
+    apply_mac_link_config(d.speed_mbps, d.full_duplex, d.promisc);
+    if (d.resume) start_engines_locked(d);
+    const bool stalled = d.tx_stalled;
+    d.tx_stalled = false;
+    kpi_IOLockUnlock(d.rx_lock);
+    kpi_IOLockUnlock(d.tx_lock);
+    wake_worker(d);
+    if (stalled) kpi_ifnet_start(d.ifp);
+}
+
 namespace {
 
 void configure_interface(DriverState &d, ifnet_t interface) noexcept {
@@ -1019,6 +1099,7 @@ void configure_interface(DriverState &d, ifnet_t interface) noexcept {
     if (!update.engine) return;
     {
         platform::ScopedIoLock tx(d.tx_lock), rx(d.rx_lock);
+        if (d.asleep) return;   // set_power looks again
         if (update.running) start_engines_locked(d);
         else stop_engines_locked(d);
     }
@@ -1078,6 +1159,13 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
  * ========================================================================= */
 void eth_interrupt(OSObject *, void *, IOService *, int) noexcept {
     auto &d = *g_drv;
+    if (__atomic_load_n(&d.armed, __ATOMIC_ACQUIRE)) {
+        // macOS takes this interrupt while it falls asleep, but no longer stops for it.
+        const bool matched = gem::wake::take_match(d.mmio);
+        rp1::msi::acknowledge(rp1::msi::eth);
+        if (matched) apple_usb::ends_next_sleep(kIntid, true);
+        return;
+    }
     d.mmio.wr32(kRegIdr, kRxIrqs | kTxIrqs);
     (void)d.mmio.rd32(kRegImr);   // the GEM drops its level request before RP1 re-arms the line
     rp1::msi::acknowledge(rp1::msi::eth);
@@ -1111,16 +1199,6 @@ bool route_interrupt(DriverState &d) noexcept {
         return false;
     }
     return true;   // the interrupt keeps its reference to the nub
-}
-
-void wake_worker(DriverState &d) noexcept {
-    if (!d.irq_lock) return;
-    const bool prev = kpi_ml_set_interrupts_enabled(false);
-    kpi_IOSimpleLockLock(d.irq_lock);
-    d.irq_pending = true;
-    kpi_IOSimpleLockUnlock(d.irq_lock);
-    kpi_ml_set_interrupts_enabled(prev);
-    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
 }
 
 bool rings_have_work(const DriverState &d) noexcept {
@@ -1160,11 +1238,73 @@ void wait_for_interrupt(DriverState &d, uint64_t until_us) noexcept {
     d.mmio.wr32(kRegIdr, irqs);
 }
 
+// Whether the GEM belongs to the sleep. Then waits for up to a second.
+bool rest(DriverState &d) noexcept {
+    uint64_t second = 0, now = 0;
+    kpi_nanoseconds_to_absolutetime(1000000000ULL, &second);
+    kpi_clock_get_uptime(&now);
+    int wait = kThreadAwakened;
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    const bool asleep = d.resting = d.asleep;
+    if (asleep) wait = kpi_assert_wait_deadline(&d.irq_pending, kThreadUnint, now + second);
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    if (wait == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    return asleep;
+}
+
+void set_asleep(DriverState &d, bool asleep) noexcept {
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.asleep = asleep;
+    d.resting = false;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    wake_worker(d);
+}
+
+// Give the GEM to the sleep, if the setting is on. Otherwise it keeps running and wakes nobody.
+void arm_wake(DriverState &d) noexcept {
+    if (d.asleep || !d.running || !__atomic_load_n(&g_wake_on_lan, __ATOMIC_ACQUIRE)) return;
+    set_asleep(d, true);
+    // The worker may still be talking to the PHY.
+    if (!platform::wait_us_until(200000, 50, [&] { return __atomic_load_n(&d.resting, __ATOMIC_ACQUIRE); })) {
+        set_asleep(d, false);
+        klog("[pectin:ethernet] busy, so magic packets don't end this sleep\n");
+        return;
+    }
+    platform::ScopedIoLock tx(d.tx_lock), rx(d.rx_lock);
+    stop_engines_locked(d);
+    d.mmio.wr32(kRegIdr, 0xFFFFFFFFu);
+    (void)d.mmio.rd32(kRegImr);
+    __atomic_store_n(&d.armed, true, __ATOMIC_RELEASE);
+    gem::wake::arm(d.mmio, to_rp1_dma(d.physical[gem::parked]));
+    if (!apple_usb::ends_sleep(kIntid)) klog("[pectin:ethernet] magic packets don't end this sleep\n");
+}
+
+void disarm_wake(DriverState &d) noexcept {
+    if (!d.asleep) return;
+    {
+        platform::ScopedIoLock tx(d.tx_lock), rx(d.rx_lock);
+        gem::wake::disarm(d.mmio);
+        __atomic_store_n(&d.armed, false, __ATOMIC_RELEASE);
+        (void)apple_usb::ends_sleep(kIntid, false);
+        apple_usb::ends_next_sleep(kIntid, false);   // the interrupt that ended this one
+        if (apple_usb::ended_sleep(kIntid)) klog("[pectin:ethernet] a magic packet ended the sleep\n");
+        start_engines_locked(d);
+        set_asleep(d, false);
+    }
+    configure_interface(d, d.ifp);   // it may have been turned off meanwhile
+    kpi_ifnet_start(d.ifp);
+}
+
 void interrupt_worker_thread(void *) {
     auto &d = *g_drv;
     uint64_t last_phy_us = now_usec();
     uint64_t sent = 0;
     for (;;) {
+        if (rest(d)) continue;
         const uint32_t status = d.mmio.rd32(kRegIsr);
         if (status) d.mmio.wr32(kRegIsr, status);
         const uint32_t rx_n = poll_rx_batch();
@@ -1260,7 +1400,25 @@ bool publish_interface(DriverState &d) noexcept {
     return true;
 }
 
+// Tells macOS, which then asks a Bonjour sleep proxy to send the packet when someone needs this Pi.
+void publish_wake_on_lan(DriverState &d) noexcept {
+    constexpr uint32_t magic_packet = 1;   // IFNET_WAKE_ON_MAGIC_PACKET
+    const bool on = __atomic_load_n(&g_wake_on_lan, __ATOMIC_ACQUIRE);
+    kpi_ifnet_set_wake_flags(d.ifp, on ? magic_packet : 0, magic_packet);
+}
+
 }  // namespace
+
+void set_wake_on_lan(bool on) noexcept {
+    __atomic_store_n(&g_wake_on_lan, on, __ATOMIC_RELEASE);
+    if (g_drv && g_drv->online) publish_wake_on_lan(*g_drv);
+}
+
+void set_power(bool on) noexcept {
+    if (!g_drv || !g_drv->online) return;
+    if (on) disarm_wake(*g_drv);
+    else arm_wake(*g_drv);
+}
 
 void prepare_boot_mac() noexcept {
     if (g_boot_mac_valid) return;
@@ -1356,17 +1514,8 @@ bool register_ethernet() noexcept {
      * -> RC_BAR4 64 GiB @ 0x10_0000_0000 -> Host 0x0), eliminating the 0x80000000..0xBFFFFFFF hole! */
     g_drv->dma_hi_mask = 0x1000000000ULL;
 
-    /* Halt GEM cleanly, keep MDIO management enabled */
-    g_drv->mmio.wr32(kRegNcr, kNcrMpe | kNcrClrstat);
-    g_drv->mmio.wr32(kRegIdr, 0xFFFFFFFFu);
-    (void)g_drv->mmio.rd32(kRegIsr);
-    g_drv->mmio.wr32(kRegTsr, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegRsr, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegUsrio, 1u); /* RGMII */
-    g_drv->mmio.wr32(kRegNcfgr, gem::mdc_div96);
-
-    /* RP1 clk_eth (RGMII TXC) + clk_eth_tsu, then pulse the PHY reset line like Linux does */
-    rp1_eth_clocks_setup();
+    /* Halt the GEM, then pulse the PHY reset line like Linux does */
+    quiet_gem();
     const uint32_t id_before = (static_cast<uint32_t>(mdio_read(g_phy_addr, kMiiPhyId1) & 0xFFFF) << 16) |
                                static_cast<uint32_t>(mdio_read(g_phy_addr, kMiiPhyId2) & 0xFFFF);
     (void)phy_hw_reset();
@@ -1391,23 +1540,7 @@ bool register_ethernet() noexcept {
         return false;
     }
 
-    /* Program RP1 line-rate AXI pipelining (rp1.dtsi: ar2r=8, aw2w=8, aw2b_fill=1) & DMACFG BEFORE ring bases! */
-    g_drv->mmio.wr32(kRegAmp, 0x00010808u);
-    uint32_t dmacfg = kDmacfgFbldo16 | kDmacfgRxbms3 | kDmacfgTxpbms | kDmacfgTxcoen | kDmacfgRxbs2k;
-    if ((dcfg6 & (1u << 23)) != 0u) dmacfg |= kDmacfgAddr64;
-    g_drv->mmio.wr32(kRegDmacfg, dmacfg);
-
-    const auto rx = to_rp1_dma(g_drv->physical[gem::receive]);
-    const auto tx = to_rp1_dma(g_drv->physical[gem::transmit]);
-    gem::program_queues(g_drv->mmio, rx, tx, to_rp1_dma(g_drv->physical[gem::parked]), dcfg6);
-    klog("[pectin:ethernet] Rings rx_dma=0x%llx tx_dma=0x%llx DMACFG=0x%08x\n",
-         static_cast<unsigned long long>(rx), static_cast<unsigned long long>(tx), dmacfg);
-
-    /* Program MAC address & multicast hash filter */
-    write_mac_hw(g_drv->mac);
-    g_drv->mmio.wr32(kRegHrb, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegJml, gem::jumbo_length);
+    program_gem();
 
     /* Configure GEM_NCFGR for 1000FD until the PHY reports the real result. Autoneg was just
      * restarted in phy_configure(), so the link is normally still down here; the worker
@@ -1439,6 +1572,7 @@ bool register_ethernet() noexcept {
     g_drv->mmio.wr32(kRegNcr, kNcrRun);
     g_drv->online = true;
     g_drv->last_stats_us = now_usec();
+    publish_wake_on_lan(*g_drv);
     update_timesync_link(g_drv->link_up, g_drv->speed_mbps);
     if (g_drv->link_up) post_link_event(true);
     if (!kpi_IOCreateThread(interrupt_worker_thread, nullptr)) {

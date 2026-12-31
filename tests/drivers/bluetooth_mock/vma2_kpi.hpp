@@ -25,6 +25,7 @@ inline constexpr int kThreadWaiting = -1;
 inline const char *process = "bluetoothd";
 inline uint64_t clock_ns = 1000000000;
 void time_passes();
+inline void (*while_asleep)(); // Runs instead of a wait without a deadline.
 
 struct MmioRegion {
     bool map(uint64_t, size_t) noexcept { return true; }
@@ -40,7 +41,11 @@ inline void udelay(uint32_t us) { clock_ns += us * 1000ull; }
 
 inline void kpi_IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
 inline void kpi_IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; time_passes(); }
-inline int kpi_IOLockSleep(IOLock *l, void *, uint32_t) { l->held = false; throw Blocked{}; }
+inline int kpi_IOLockSleep(IOLock *l, void *, uint32_t) {
+    if (while_asleep) return while_asleep(), 0;
+    l->held = false;
+    throw Blocked{};
+}
 inline int kpi_IOLockSleepDeadline(IOLock *l, void *, uint64_t, uint32_t) { l->held = false; throw Blocked{}; }
 inline void kpi_IOLockWakeup(IOLock *, void *, bool) {}
 inline void kpi_IOSimpleLockLock(IOSimpleLock *l) { assert(!l->held); l->held = true; }
@@ -58,7 +63,7 @@ inline void kpi_IOSleep(uint32_t ms) { clock_ns += ms * 1000000ull; }
 inline IOLock *kpi_IOLockAlloc() { std::abort(); }
 inline IOSimpleLock *kpi_IOSimpleLockAlloc() { std::abort(); }
 inline void *kpi_IOMallocData(size_t) { std::abort(); }
-inline void kpi_IOCreateThread(void (*)(void *), void *) { std::abort(); }
+inline void *kpi_IOCreateThread(void (*)(void *), void *) { std::abort(); }
 inline IORegistryEntry *kpi_IOBSDRegistryEntryForDeviceTree(const char *) { std::abort(); }
 inline OSObject *kpi_IORegistryEntry_copyProperty(IORegistryEntry *, const char *) { std::abort(); }
 inline void kpi_IORegistryEntry_setName(IOService *, const char *, const void *) {}

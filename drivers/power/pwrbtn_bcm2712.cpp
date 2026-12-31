@@ -71,7 +71,7 @@ struct State {
     IOTimerEventSource *timer;
     bool started;
     bool irq_enabled;
-    bool woken; /* set by the interrupt handler, taken by the timer */
+    bool woken; /* set by the interrupt handler or after deep sleep, taken by the timer */
 };
 State g;
 
@@ -268,6 +268,14 @@ bool make_class() noexcept {
 }
 
 }  // namespace
+
+// Only the button ends a deep sleep, and the firmware keeps the press. Report
+// one, so that macOS turns the display on as well.
+void system_wake() noexcept {
+    if (!g.started) return;
+    __atomic_store_n(&g.woken, true, __ATOMIC_RELEASE);
+    (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1u);
+}
 
 bool start() noexcept {
     if (g.started) return true;

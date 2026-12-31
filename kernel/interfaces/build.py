@@ -73,6 +73,7 @@ SOURCES = [
     "v3d_service.cpp",
     "display_iommu.cpp",
     "display_bcm2712.cpp",
+    "monitor_service.cpp",
     "hdmi_kms_bcm2712.cpp",
     "hdmi_audio_bcm2712.cpp",
     "hdmi_audio_iokit.cpp",
@@ -82,10 +83,11 @@ SOURCES = [
     "registry.cpp",
     "rp1.cpp",
     "cam_rp1_csi.cpp",
-    "cam_uvc_bridge.cpp",
+    "cam_service.cpp",
     "fan_rp1.cpp",
     "pwrbtn_bcm2712.cpp",
     "watchdog_service.cpp",
+    "sleep.cpp",
     "smc_pi5.cpp",
     "boot_device.cpp",
     "panic_log.cpp",
@@ -98,6 +100,7 @@ SOURCES = [
     "apple_usb.cpp",
     "apple_usb_dma.cpp",
     "usb_device.cpp",
+    "usb_host.cpp",
     "power_supply.cpp",
     "bluetooth_cyw43455.cpp",
     "sdio_bcm2712.cpp",
@@ -365,17 +368,19 @@ def main() -> None:
     # Fit the drivers in the fixed image budget. Header and discovery code
     # use -Oz, the V3D queue and service use -Os, and block I/O keeps -O2.
     compact = {
-        "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
+        "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_service.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
-        "keystore_identity.cpp", "nvstore_ean.cpp",
+        "keystore_identity.cpp", "nvstore_ean.cpp", "sleep.cpp", "monitor_service.cpp",
+        "wifi_native_boot.cpp",
     }
     size_opt_sources = {
         "v3d_service.cpp", "v3d71_hw.cpp",
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
         "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "usb_host.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):

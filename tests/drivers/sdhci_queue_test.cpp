@@ -625,6 +625,27 @@ static void power_off() {
     assert(!port.open(q) && !m.queue_mode && !port.cache.on && !port.cache.lost && port.online && !m.cuts);
 }
 
+// The machine sleeps: the card loses its power while requests wait, and they
+// go on once it is set up again.
+static void sleep() {
+    Bench b;
+    b.mixture(100);
+    while (b.port.completed < 50) b.hardware(), b.serve();
+    b.port.own();
+    assert(b.q.pause() && card::power_down(b.port.host, b.port.functions, b.port.cache));
+    assert(b.m.notified && b.m.unsaved.empty() && b.q.queueing() && b.port.completed < 100);
+    b.m.cut();
+    b.port.cache = {};
+    b.send(7, 1, false);
+    assert(!b.m.running());
+    assert(card::enter(b.port.host, b.port.functions.performance, b.port.cache));
+    b.q.resume();
+    b.port.disown();
+    b.settle();
+    b.check();
+    assert(b.q.queueing());
+}
+
 // A completion may send the next request, and wait for it.
 static void nested() {
     for (const int after : {-1, 3}) {
@@ -806,6 +827,7 @@ int main() {
     failed_flushes();
     pulled();
     power_off();
+    sleep();
     nested();
     for (unsigned seed = 1; seed <= 3; ++seed) {
         threads(seed, -1, false);

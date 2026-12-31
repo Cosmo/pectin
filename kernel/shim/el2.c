@@ -1,5 +1,7 @@
 // Exception handling, interrupt routing and CPU services for the 26B131 guest.
 // Adapted from the credited port. The GIC-400 signals IRQs to EL1 directly.
+#include "firmware_tree.h"
+#include "gic_state.h"
 #include "power.h"
 #include "sampling.h"
 #include "sleep.h"
@@ -43,6 +45,8 @@
 #define PECTIN_HVC_WAKE_TAKE       0x7777000aULL
 #define PECTIN_HVC_WAKE_EARLY      0x7777000bULL
 #define PECTIN_HVC_CLASS_COUNTS    0x7777000cULL
+#define PECTIN_HVC_SLEEP_KIND      0x7777000dULL /* deep or not, seconds until a light sleep ends */
+#define PECTIN_WOKEN_BY_TIME       1u /* for WAKE_TAKE, where no shared interrupt has this number */
 
 /* UART writes are synchronous while the trapped CPU waits. Stage 1 only
  * requests the full console for a working transmitter without quiet. */
@@ -50,6 +54,7 @@ static uint32_t verbose_uart;
 
 static volatile uint64_t g_cpu_entry[MAX_CPUS];
 static volatile uint64_t g_cpu_ctx[MAX_CPUS];
+static volatile uint32_t g_stopping[MAX_CPUS];    /* CPU_OFF is in progress or done */
 
 #ifdef TARGET_PI5
 #define GIC_PRIO_WORD   0xa0a0a0a0u
@@ -60,6 +65,9 @@ static volatile uint32_t g_gic_if[MAX_CPUS];      /* own GIC CPU interface bit (
 static LineSet g_wake_sources;                    /* shared interrupts that end a sleep */
 static uint32_t g_woken_by;                       /* the one that ended the last sleep, until taken */
 static volatile uint32_t g_early_wake;            /* one that came while macOS fell asleep, or 0 */
+static uint32_t g_deep_offered;                   /* the firmware can suspend to RAM */
+static volatile uint32_t g_deep_sleep;            /* the kernel wants that for the next sleep */
+static uint64_t g_light_seconds;                  /* the longest light sleep, or 0 */
 
 static inline uint64_t read_cntpct(void);
 static inline uint64_t read_cntfrq(void);
@@ -310,7 +318,7 @@ static void el2_flush_xnu_smp_handoff(void) {
 }
 #endif
 
-extern void el2_secondary_trampoline(void);
+extern void el2_secondary_trampoline(uint64_t cpu) __attribute__((noreturn));
 
 static inline uint64_t psci_smc4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     register uint64_t x0 __asm__("x0") = a0;
@@ -361,11 +369,88 @@ static uint64_t restart_at(TrapFrame *frame, uint64_t cpu, uint64_t entry, uint6
     return context;
 }
 
-/* CPU_OFF. The core waits here for the next CPU_ON instead of losing power, so
- * its caches stay coherent and firmware still counts it as on. */
+/* CPU_OFF before a deep sleep. Returns only if the firmware refused. */
+static uint64_t stop_cpu(uint64_t cpu) {
+    g_stopping[cpu] = 1u;
+    g_online[cpu] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint64_t status = psci_smc4(CPU_OFF, 0, 0, 0);
+    g_online[cpu] = 1u;
+    g_stopping[cpu] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    uart_puts("[EL2 stop] status="); uart_hex(status); uart_puts("\n");
+    return status;
+}
+
+static volatile struct gic_state g_gic;
+
+/* PL011 on the SoC: IBRD, FBRD, LCR_H, CR and IMSC, in the order the Arm PL011
+ * manual (DDI 0183) sets them up. Only UART10 can be restored here. The other
+ * console is behind PCIe, which is down until its driver has woken up. */
+static const uint8_t uart_registers[] = {0x24, 0x28, 0x2c, 0x38, 0x30};
+static volatile uint32_t g_uart[sizeof uart_registers];
+
+static void uart_save(void) {
+    if (console_base != UART10_BASE) return;
+    for (unsigned i = 0; i != sizeof uart_registers; ++i)
+        g_uart[i] = *(volatile uint32_t *)(console_base + uart_registers[i]);
+}
+
+static void uart_restore(void) {
+    if (console_base != UART10_BASE) {
+        console_base = 0;
+        return;
+    }
+    *(volatile uint32_t *)(console_base + 0x30) = 0;
+    for (unsigned i = 0; i != sizeof uart_registers; ++i)
+        *(volatile uint32_t *)(console_base + uart_registers[i]) = g_uart[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Enters suspend-to-RAM. The Pi resumes in el2_secondary_main as CPU 0. The
+ * kernel does not handle a refusal: it waits forever for the reset. Continue
+ * at its resume address then, as if the Pi had woken up at once. */
+__attribute__((noreturn)) static void sleep_system(uint64_t start, uint64_t context) {
+    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
+    g_cpu_ctx[0] = context;
+    g_cpu_entry[0] = start;
+    uart_puts("[EL2 sleep] entering\n");
+    /* Every way back restores the registers and starts with the MMU off. */
+    uart_save();
+    gic_save(&g_gic, gicd);
+    el2_flush_xnu_smp_handoff();
+    /* A key pressed while macOS fell asleep: take the same way back as after a refusal. */
+    if (g_woken_by) el2_secondary_trampoline(0);
+    /* The firmware gives up while an interrupt is pending for this CPU. */
+    gicc[0] &= ~1u;
+    /* The kernel does not wait for the last CPU_OFF to finish. */
+    const uint64_t begin = read_cntpct(), budget = read_cntfrq();
+    uint64_t status;
+    do status = psci_smc4(SYSTEM_SUSPEND64, (uintptr_t)el2_secondary_trampoline, 0, 0);
+    while (status == PSCI_DENIED && read_cntpct() - begin < budget);
+    uart_puts("[EL2 sleep] refused status="); uart_hex(status); uart_puts("\n");
+    /* Through the trampoline, which starts again at the top of the stack. */
+    el2_secondary_trampoline(0);
+}
+
+/* Whether the bootloader and the secure firmware can both suspend to RAM. */
+static int can_sleep_deep(void) {
+    const volatile uint32_t *record = (const volatile uint32_t *)FIRMWARE_TREE_RECORD_PA;
+    const uint64_t tree = record[0] | (uint64_t)record[1] << 32;
+    const int bootloader = tree && tree_allows_sleep((const volatile uint8_t *)tree, record[2]);
+    const int firmware = psci_smc4(PSCI_FEATURES, SYSTEM_SUSPEND64, 0, 0) == 0;
+    uart_puts("[pectin:el2] deep sleep: bootloader="); uart_putc('0' + bootloader);
+    uart_puts(" firmware="); uart_putc('0' + firmware); uart_puts("\n");
+    return bootloader && firmware;
+}
+
+/* CPU_OFF otherwise. The core waits here for the next CPU_ON instead of losing power,
+ * so its caches stay coherent and firmware still counts it as on. */
 static uint64_t park(TrapFrame *frame) {
     const uint64_t cpu = el2_current_cpu();
     if (cpu == 0) return PSCI_DENIED;
+    if (g_deep_sleep) return stop_cpu(cpu);
     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
     volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
     gicc[0] &= ~1u;
@@ -381,8 +466,8 @@ static uint64_t park(TrapFrame *frame) {
     return restart_at(frame, cpu, g_cpu_entry[cpu], g_cpu_ctx[cpu]);
 }
 
-/* SYSTEM_SUSPEND. The board keeps its power and memory. This core idles until a
- * wake source interrupts, which the kernel then takes like any other interrupt.
+/* SYSTEM_SUSPEND. In a light sleep the board keeps its power and memory. This core idles until
+ * a wake source interrupts, which the kernel then takes like any other interrupt.
  * Without a wake source nothing could end the sleep, so it ends at once. */
 static uint64_t suspend(TrapFrame *frame) {
     const uint64_t cpu = el2_current_cpu();
@@ -390,6 +475,10 @@ static uint64_t suspend(TrapFrame *frame) {
     if (cpu != 0) return PSCI_DENIED;
     for (unsigned i = 1; i < MAX_CPUS; ++i)
         if (!wait_until_parked(i)) return PSCI_DENIED;
+    unsigned line = g_early_wake;
+    g_early_wake = 0;
+    g_woken_by = line;
+    if (g_deep_sleep) sleep_system(entry, context);
 
     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
     volatile uint32_t *power = (volatile uint32_t *)POWER_BASE;
@@ -399,14 +488,19 @@ static uint64_t suspend(TrapFrame *frame) {
     quiet_interrupts(gicd, g_wake_sources, enabled);
     /* Interrupts go to EL2, where PSTATE masks them, so they stay pending for the kernel. */
     __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(HCR_RW | HCR_IMO | HCR_FMO));
-    unsigned line = g_early_wake;
-    g_early_wake = 0;
     const uint32_t watchdog = pause_watchdog(power);
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
-     * CPU interface of the interrupt controller to let the wake source through. */
-    __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
-    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)))
-        __asm__ volatile("dsb sy\nwfe" ::: "memory");
+     * CPU interface of the interrupt controller to let the wake source through.
+     * macOS leaves a far faster stream of its own on, which would keep this core running. */
+    uint64_t stream;
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(stream));
+    __asm__ volatile("msr cntkctl_el1, xzr\nmsr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
+    const uint64_t begin = read_cntpct(), limit = g_light_seconds * read_cntfrq();
+    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources))) {
+        if (limit && read_cntpct() - begin >= limit) line = PECTIN_WOKEN_BY_TIME;
+        else __asm__ volatile("dsb sy\nwfe" ::: "memory");
+    }
+    __asm__ volatile("msr cntkctl_el1, %0" :: "r"(stream));
     resume_watchdog(power, watchdog);
     restore_interrupts(gicd, enabled);
     g_woken_by = line;
@@ -430,8 +524,10 @@ static uint64_t wake_secondary(unsigned cpu, uint64_t start, uint64_t context) {
     el2_flush_xnu_smp_handoff();
     affinity <<= CORE_AFFINITY_SHIFT;
 #endif
-    uint64_t status = psci_smc4(CPU_ON64, affinity,
-                                (uintptr_t)el2_secondary_trampoline, cpu);
+    uint64_t status;
+    /* A stopping CPU is still on until the firmware has taken it. */
+    do status = psci_smc4(CPU_ON64, affinity, (uintptr_t)el2_secondary_trampoline, cpu);
+    while (status == PSCI_ALREADY_ON && g_stopping[cpu]);
     __asm__ volatile("sev" ::: "memory");
     if (status) {
         uart_puts("[EL2 wake] cpu="); uart_hex(cpu);
@@ -511,6 +607,11 @@ static void el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
         } else if (fid == PECTIN_HVC_WAKE_EARLY) {
             g_early_wake = tf->x[2] ? (uint32_t)tf->x[1] : 0;
             tf->x[0] = 0;
+        } else if (fid == PECTIN_HVC_SLEEP_KIND) {
+            const int valid = !tf->x[1] || g_deep_offered;
+            g_deep_sleep = valid && tf->x[1];
+            g_light_seconds = (uint32_t)tf->x[2];
+            tf->x[0] = valid ? 0ULL : (uint64_t)-2LL;
         } else
 #endif
         if (fid == PECTIN_HVC_SPI_ROUTE) {
@@ -595,8 +696,20 @@ void el2_secondary_main(uint64_t cpu_id) {
     __asm__ volatile("dmb ish" ::: "memory");
     uint64_t entry = g_cpu_entry[cpu_id];
     uint64_t ctx   = g_cpu_ctx[cpu_id];
+#ifdef TARGET_PI5
+    if (cpu_id == 0) uart_restore();
+#endif
     el2_setup_cpu(cpu_id);
-    uart_puts("[EL2 SMP] Secondary CPU online -> EL1 cpu="); uart_hex(cpu_id);
+#ifdef TARGET_PI5
+    /* CPU 0 only comes here after a deep sleep. */
+    if (cpu_id == 0) {
+        gic_restore(&g_gic, (volatile uint32_t *)GICD_BASE);
+        __asm__ volatile("dsb sy\nisb" ::: "memory");
+    }
+#endif
+    g_stopping[cpu_id] = 0u;
+    uart_puts(cpu_id ? "[EL2 SMP] Secondary CPU online -> EL1 cpu=" : "[EL2 sleep] awake -> EL1 cpu=");
+    uart_hex(cpu_id);
 #ifdef TARGET_PI5
     el2_enable_icache();
 #endif
@@ -630,6 +743,7 @@ void el2_main(uintptr_t port) {
 
 #ifdef TARGET_PI5
     uart_puts("[pectin:el2] uart="); uart_puts(verbose_uart ? "verbose" : "quiet"); uart_puts("\n");
+    g_deep_offered = (uint32_t)can_sleep_deep();
 #endif
     el2_setup_cpu(0);
 

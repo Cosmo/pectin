@@ -21,6 +21,7 @@ IOLock engine;
 unsigned chip, port;
 uint32_t clock_ceiling = 700'000'000;
 bool enabled = true;
+bool waking; // from a deep sleep
 uint64_t deny;
 bool empty_success;
 std::set<uint64_t> mapped;
@@ -162,6 +163,11 @@ uint32_t MmioRegion::rd32(uint32_t off) const noexcept {
 void MmioRegion::wr32(uint32_t off, uint32_t value) const noexcept {
     assert(valid() && off % 4 == 0 && off + 4ull <= bytes);
     programming();
+    if (base == banks::hvs.base) {
+        // Without its clocks or its switch, a write to the list memory stops the Pi.
+        assert(!waking || trace.enabled_clocks == 7);
+        assert(off < scanout_image::list_base_bytes || registers[base + scanout_image::global_offset] >> 31);
+    }
     ++trace.writes;
     trace.waits.write(base, off, value);
     if (base == banks::dvp_controller.base && off == 4) {
@@ -189,9 +195,10 @@ bool mbox::set_clock_state(uint32_t id, uint32_t state) noexcept {
     trace.enabled_clocks |= 1u << clock_index(id);
     return true;
 }
-bool mbox::get_clock_rate(uint32_t, uint32_t *) noexcept {
-    assert(false); // No untracked peer in this model.
-    return false;
+bool mbox::get_clock_rate(uint32_t, uint32_t *hz) noexcept {
+    assert(waking); // No untracked peer in this model.
+    *hz = clock_ceiling;
+    return true;
 }
 bool mbox::set_clock_rate(uint32_t id, uint32_t hz, uint32_t, uint32_t *actual) noexcept {
     programming();
@@ -642,5 +649,14 @@ int main(int argc, char **argv) {
     request(true, high);
     assert(trace.scdc);
     wait_matrix();
+
+    // After a deep sleep the scaler is on before an output starts.
+    registers.clear();
+    trace = {.accept = true};
+    waking = true;
+    hdmi_kms::power_lost();
+    waking = false;
+    assert(!engine.held && registers[banks::hvs.base + scanout_image::global_offset] >> 31);
+    request(true);
 #endif
 }

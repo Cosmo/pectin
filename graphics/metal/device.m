@@ -1102,6 +1102,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     BOOL _aheadUsed, _aheadLeft;   /* it has such encoders; and work that ran at once */
     uint32_t _aheadSurface;        /* the display surface they draw to */
     BOOL _aheadGoesOn;             /* its picture is not shown: WindowServer draws on before it swaps */
+    PectinV3DTexture *_rvCapture;  /* the picture of a window or screen that it draws */
     void **_rvHeld;                /* IOSurfaces its recorded work uses, in use until it completes */
     int _rvHeldCount, _rvHeldCap;
     struct rv_cb_op *_rvOps;
@@ -1544,6 +1545,11 @@ static int pectin_surface_kind(PectinV3DTexture *t) {
     }
     if (v) CFRelease((void *)v);
     return t->_rvSurfKind;
+}
+
+/* The picture that WindowServer takes of a window or a screen for another process. */
+static BOOL rv_tex_is_capture(PectinV3DTexture *t) {
+    return gIsWindowServer && pectin_surface_kind(t) == 2 && t->_rvSurfName[0] == 'S';
 }
 
 static int pectin_present_rank_size(PectinV3DTexture *t);
@@ -10965,6 +10971,7 @@ static void rv_cb_release_held(PectinV3DCommandBuffer *cb) {
     rv_cb_hold(cb, start->target);
     PectinV3DTexture *t = start->target;
     if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
+    if (!cb->_rvCapture && rv_tex_is_capture(t)) cb->_rvCapture = [t retain];
     *(struct rv_pass_start *)mf_stream_begin(RV_AHEAD_BEGIN, _h, sizeof(*start)) = *start;
     mf_stream_end(YES);
     return self;
@@ -11183,6 +11190,7 @@ PECTIN_APP_FALLBACK("command buffer")
     free(_rvDrawables);
     for (int i = 0; i < _rvNops; ++i) if (_rvOps[i].obj) [_rvOps[i].obj release];
     free(_rvOps);
+    [_rvCapture release];
     rv_cb_undefer_count(self); /* recorded but never committed */
     rv_cb_release_held(self);
     if (_rvCompletedGroup) {
@@ -11293,6 +11301,7 @@ static int gPectinCommitLog = 0;
     e->_cb = self;
     e->_tileW = start->tileW;
     e->_tileH = start->tileH;
+    if (!_aheadUsed && !_rvCapture && rv_tex_is_capture(start->target)) _rvCapture = [start->target retain];
     {
         {
             PectinV3DTexture *tex = e->_colorTex = start->target;
@@ -12142,9 +12151,20 @@ static int pectin_present_timing_fd(void) {
 }
 
 - (void)commit {
-    if (_aheadUsed && !_aheadLeft) { rv_ahead_commit(self); return; }
-    if (gIsWindowServer) mf_stream_drain();
-    [self rvCommit];
+    PectinV3DTexture *capture = _rvCapture;
+    if (capture) [self retain];
+    if (_aheadUsed && !_aheadLeft) {
+        rv_ahead_commit(self);
+    } else {
+        if (gIsWindowServer) mf_stream_drain();
+        [self rvCommit];
+    }
+    if (!capture) return;
+    /* The other process reads the picture as soon as WindowServer answers. Unlike Apple: there IOSurfaceLock waits
+     * for the GPU, which has no fence for the surface here. */
+    mf_stream_drain();   /* not until the handlers ran: they may wait for this thread */
+    rv_tex_sync_for_cpu(capture);
+    [self release];
 }
 - (void)rvCommit {
     /* The job that draws the display's picture is queued behind the passes it depends on. Wait for them
@@ -13067,6 +13087,28 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
     for (const char *c = info.dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return YES;
     return NO;
 }
+/* Finding the name of a function takes tens of microseconds, and Core Animation asks with every surface it draws to.
+ * Only few places ask, so their answers stay: the address of the code with the answer in the lowest bit. */
+typedef struct { _Atomic uintptr_t places[16]; } PectinCallers;
+static BOOL rv_known_caller(PectinCallers *callers, const void *address, BOOL (*check)(const void *)) {
+    const uintptr_t place = (uintptr_t)address & ~(uintptr_t)1;
+    for (size_t i = 0; i < 16; ++i) {
+        _Atomic uintptr_t *slot = &callers->places[(place / 4 + i) % 16];
+        const uintptr_t known = __c11_atomic_load(slot, __ATOMIC_RELAXED);
+        if (known && (known & ~(uintptr_t)1) == place) return known & 1;
+        if (!known) {
+            const BOOL answer = check(address);
+            uintptr_t empty = 0;
+            __c11_atomic_compare_exchange_strong(slot, &empty, place | (answer ? 1 : 0), __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            return answer;
+        }
+    }
+    return check(address);
+}
+static BOOL rv_called_by_opengl(const void *address) { return rv_called_by(address, "AppleMetalOpenGLRenderer", NULL); }
+static BOOL rv_called_for_formats(const void *address) {
+    return rv_called_by(address, "Metal", "MTLPixelFormatGetInfo") || rv_called_by(address, "libANGLE-shared.dylib", NULL);
+}
 - (BOOL)supportsFamily:(NSInteger)family {
     /* Mac1/Mac2, Common2 and Common3 imply more than this device has (indirect
      * command buffers): applications get Common1 only. Indirect draws and
@@ -13080,11 +13122,10 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
     }
     /* AppleMetalOpenGLRenderer takes the limits of one of Apple's GPUs from this.
      * Unlike Apple: only that caller gets the answer, as the device has not all of Apple7's features. */
-    if (family == 1007) return rv_called_by(__builtin_return_address(0), "AppleMetalOpenGLRenderer", NULL);
+    static PectinCallers opengl, formats;
+    if (family == 1007) return rv_known_caller(&opengl, __builtin_return_address(0), rv_called_by_opengl);
     /* Metal's table of pixel formats has the 16-bit and compressed ones only for these families, and so has WebGL. */
-    if (family == 1001 || family == 1002)
-        return rv_called_by(__builtin_return_address(0), "Metal", "MTLPixelFormatGetInfo") ||
-               rv_called_by(__builtin_return_address(0), "libANGLE-shared.dylib", NULL);
+    if (family == 1001 || family == 1002) return rv_known_caller(&formats, __builtin_return_address(0), rv_called_for_formats);
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this

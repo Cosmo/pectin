@@ -14,4 +14,9 @@ namespace pectin::bt {
 
 bool register_bluetooth() noexcept;
 
+// System sleep. The first call returns once the chip is off. The second one only
+// starts it again, and the worker loads its firmware.
+void system_sleep() noexcept;
+void system_wake() noexcept;
+
 }  // namespace pectin::bt

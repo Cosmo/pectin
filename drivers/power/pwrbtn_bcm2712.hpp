@@ -224,4 +224,7 @@ struct PressStats {
  * Returns false (and leaves the hardware untouched) when disabled or when the line is not an input. */
 bool start() noexcept;
 
+/* After a deep sleep, which the button ends. */
+void system_wake() noexcept;
+
 }  // namespace pectin::pwrbtn

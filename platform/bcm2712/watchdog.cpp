@@ -79,4 +79,7 @@ void start() noexcept {
     publish_service();
 }
 
+void system_sleep() noexcept { dog.pause(); }
+void system_wake() noexcept { dog.resume(); }
+
 }  // namespace pectin::watchdog

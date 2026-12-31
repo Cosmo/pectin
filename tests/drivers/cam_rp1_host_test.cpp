@@ -4,26 +4,30 @@
  *   (a) Synopsys DesignWare I2C register framing, RESTART/STOP, NACK/TX_ABRT & recovery
  *   (b) Multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708+DW9807, IMX477, IMX296)
  *       and IMX219 mode register sequences + exposure/gain math
- *   (c) RP1 Synopsys D-PHY hsfreqrange lookup across all 5 sensors, test-bus 0x44
+ *   (c) RP1 Synopsys D-PHY lane speeds, test-bus 0x44
  *       transaction, LP-11 sequencing, and CSI-2 64-bit RP1 DMA address latching
- *   (d) Integer-only Bayer RGGB10 packed -> YUY2 & NV12 debayer accuracy on synthetic patterns
+ *   (d) White balance and colors, with a model of the sensor and the camera processor
+ *   (e) Automatic exposure
+ *   (f) Properties, formats and buffer queues for macOS's camera service
  */
 
 #include "../../drivers/camera/cam_rp1_regs.hpp"
-#include "../../drivers/camera/cam_uvc_proto.hpp"
+#include "../../drivers/camera/cam_picture.hpp"
+#include "../../drivers/camera/cam_video_protocol.hpp"
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <cstring>
+#include <algorithm>
 #include <map>
+#include <random>
 #include <utility>
 #include <vector>
 
 namespace {
 
 using namespace pectin::cam;
-using namespace pectin::cam::uvc;
 
 void noop_delay_us(uint32_t) noexcept {}
 
@@ -264,6 +268,10 @@ void test_dw_i2c_framing() {
  * Test (b): Multi-sensor auto-probe dispatch & IMX219 exposure/gain/mode math
  * ========================================================================= */
 void test_sensor_probe_and_imx219() {
+    /* The two ports reach their bus through different pin functions (pinctrl-rp1.c in Linux) */
+    assert(kCamPorts[0].i2c_sda_gpio == 38u && kCamPorts[0].i2c_scl_gpio == 39u && kCamPorts[0].i2c_funcsel == 3u);
+    assert(kCamPorts[1].i2c_sda_gpio == 40u && kCamPorts[1].i2c_scl_gpio == 41u && kCamPorts[1].i2c_funcsel == 2u);
+
     /* An interrupted unlock or PLL change must never continue programming. */
     struct Sensor {
         unsigned writes = 0, fail = 0;
@@ -339,6 +347,35 @@ void test_sensor_probe_and_imx219() {
         SensorProbeResult res{};
         assert(probe_known_sensors(i2c, res));
         assert(res.id == SensorId::Ov5647 && res.raw_id_reg == 0x5647u);
+        assert(res.entry->full_mode_init_ready);
+
+        /* 1280x720@30, still in standby with idle lanes */
+        assert(ov5647_configure_mode(i2c) == I2cStatus::Ok);
+        auto &r = bus.slaves[0x36u].regs;
+        auto word = [&](uint16_t reg) { return r[reg] * 256u + r[reg + 1]; };
+        assert(r.count(kOv5647RegStandby) == 0u);
+        assert(r[kOv5647RegMipiCtrl] == 0x25u && r[kOv5647RegFrameOff] == 0x0fu);
+        assert(word(kOv5647RegXOutputSize) == 1280u && word(kOv5647RegYOutputSize) == 720u);
+        assert(word(kOv5647RegLineLength) == 1796u && word(kOv5647RegFrameLength) == 1639u);
+        /* The binned window holds the picture and its offset, and an odd offset makes GBRG RGGB. */
+        const uint32_t rows = (word(kOv5647RegYEnd) - word(kOv5647RegYStart) + 1u) / 2u;
+        assert(word(kOv5647RegYOffset) % 2u == 1u && word(kOv5647RegYOffset) + 720u <= rows);
+        assert(word(0x3804u) - word(0x3800u) + 1u >= (1280u + r[0x3811u]) * 2u);
+        assert(r[kOv5647RegManual] == 3u && r[kOv5647RegAwb] == 0u && r[kOv5647RegTestPattern] == 0u);
+        assert(word(kOv5647RegExposure + 1u) == (1639u / 2u) << 4 && word(kOv5647RegGain) == 16u);
+
+        /* Exposure in 1/16 lines with four lines of margin, gain in 1/16 */
+        assert(ov5647_set_exposure(i2c, 5000u, 1639u) == I2cStatus::Ok);
+        assert(r[kOv5647RegExposure] == 0u && word(kOv5647RegExposure + 1u) == 1635u << 4);
+        assert(ov5647_set_exposure(i2c, 0x1234u, 0x7fffu) == I2cStatus::Ok);
+        assert(r[kOv5647RegExposure] == 1u && word(kOv5647RegExposure + 1u) == 0x2340u);
+        assert(ov5647_gain_x256_to_reg(128u) == 16u && ov5647_gain_x256_to_reg(256u) == 16u);
+        assert(ov5647_gain_x256_to_reg(2048u) == 128u && ov5647_gain_x256_to_reg(99999u) == 1023u);
+
+        assert(ov5647_set_stream(i2c, true) == I2cStatus::Ok);
+        assert(r[kOv5647RegStandby] == 1u && r[kOv5647RegMipiCtrl] == 0x24u && r[kOv5647RegFrameOff] == 0u);
+        assert(ov5647_set_stream(i2c, false) == I2cStatus::Ok);
+        assert(r[kOv5647RegStandby] == 0u && r[kOv5647RegMipiCtrl] == 0x25u && r[kOv5647RegFrameOff] == 0x0fu);
     }
 
     /* 4. IMX708 (v3) + DW9807 VCM */
@@ -395,34 +432,22 @@ void test_sensor_probe_and_imx219() {
 }
 
 /* =========================================================================
- * Test (c): D-PHY hsfreqrange lookup, LP-11 sequencing, and CSI-2 DMA latch
+ * Test (c): D-PHY lane speed, LP-11 sequencing, and CSI-2 DMA latch
  * ========================================================================= */
 void test_dphy_and_csi2() {
-    uint8_t code = 0u;
-    /* Out-of-range checks */
-    assert(!dphy_lookup_hsfreqrange(79u, code));
-    assert(!dphy_lookup_hsfreqrange(1501u, code));
-
-    /* All 5 official Pi cameras' link frequencies (DDR = 2 * link_freq_mhz) */
-    assert(dphy_lookup_hsfreqrange(280u * 2u, code) && code == 0x37u); /* OV5647: 560 Mbps */
-    assert(dphy_lookup_hsfreqrange(450u * 2u, code) && code == 0x29u); /* IMX708/477: 900 Mbps */
-    assert(dphy_lookup_hsfreqrange(456u * 2u, code) && code == 0x29u); /* IMX219: 912 Mbps */
-    assert(dphy_lookup_hsfreqrange(594u * 2u, code) && code == 0x3bu); /* IMX296: 1188 Mbps */
-
-    /* Boundary checks across full 80..1500 Mbps range */
-    assert(dphy_lookup_hsfreqrange(80u, code) && code == 0x00u);
-    assert(dphy_lookup_hsfreqrange(1500u, code) && code == 0x2cu);
-    for (uint32_t mbps = 80u; mbps <= 1500u; ++mbps) {
-        assert(dphy_lookup_hsfreqrange(mbps, code));
+    /* A sensor with a mode has the code for its speed, as in the manual of the SAMA7D65. */
+    for (const auto &sensor : kSensorProbeTable) {
+        const uint32_t mbps = sensor.link_freq_mhz * 2u;
+        if (!sensor.full_mode_init_ready) assert(sensor.lane_speed == 0u);
+        else if (mbps >= 400u && mbps <= 449u) assert(sensor.lane_speed == 0b0001100u);
+        else assert(mbps >= 900u && mbps <= 949u && sensor.lane_speed == 0b0010100u);
     }
 
-    /* Verify D-PHY start sequence & test-bus write of (0x29 << 1) = 0x52 to reg 0x44 */
     MockDphyBus dphy{};
-    assert(!dphy_start_rx(dphy, noop_delay_us, 2u, 0x800001c8u, code));
+    assert(!dphy_start_rx(dphy, noop_delay_us, 0u, kDphy900To949Mbps));
     assert(dphy.log.empty());
-    assert(dphy_start_rx(dphy, noop_delay_us, 2u, 456u, code));
-    assert(code == 0x29u);
-    assert(dphy.test_regs[kDphyTestRegHsRxLane0] == static_cast<uint8_t>(0x29u << 1));
+    assert(dphy_start_rx(dphy, noop_delay_us, 2u, kDphy900To949Mbps));
+    assert(dphy.test_regs[0x44u] == 0x14u);
     /* Final writes must release PHY_SHUTDOWNZ=1, DPHY_RSTZ=1, RESETN=0xffffffff */
     assert(dphy.log.size() >= 10u);
     assert(dphy.log[dphy.log.size() - 3] == std::make_pair(kDphyPhyShutdownZ, 1u));
@@ -432,8 +457,8 @@ void test_dphy_and_csi2() {
     /* Verify CSI-2 16-byte shifted 64-bit RP1 DMA programming & ADDR1-before-ADDR0 latch order */
     MockCsi2Bus csi2{};
     const uint64_t rp1_dma = 0x1012345670ULL; /* phys 0x12345670 | 0x10_0000_0000 */
-    const uint32_t stride = compute_csi_packed_stride(1640u, 10u);
-    assert(stride == 2048u + 64u); /* 1640*5/4 = 2050 -> aligned up to 64B = 2112 */
+    const uint32_t stride = csi_stride(1640u);
+    assert(stride == 3328u);
     const uint32_t frame_sz = stride * 1232u;
     csi2_program_dma_buffer(csi2, 0u, rp1_dma, stride, frame_sz);
     assert(csi2.writes.size() == 4u);
@@ -442,9 +467,9 @@ void test_dphy_and_csi2() {
     assert(csi2.writes[2] == std::make_pair(csi2_ch_addr1(0u), 0x1u));
     assert(csi2.writes[3] == std::make_pair(csi2_ch_addr0(0u), 0x01234567u));
 
-    constexpr uint32_t ctrl = 0x2000f581u;
+    constexpr uint32_t ctrl = 0x20009583u;
     static_assert(csi2_capture_word(kMipiDtRaw10) == ctrl);
-    static_assert(csi2_capture_word(kMipiDtRaw12) == 0x2000f601u);
+    static_assert(csi2_capture_word(kMipiDtRaw12) == 0x20009603u);
 
     /* Verify csi2_start_channel_and_arm writes CH_CTRL BEFORE ADDR0 latch! */
     csi2.writes.clear();
@@ -474,371 +499,243 @@ void test_dphy_and_csi2() {
 }
 
 /* =========================================================================
- * Test (d): Bayer RGGB10 packed -> YUY2 and NV12 debayer correctness
+ * Test (d): Exposure and white balance, in a loop with a model of the sensor
+ * and of the camera processor
  * ========================================================================= */
-void fill_rggb10_packed_patch(std::vector<uint8_t> &raw, uint32_t stride,
-                              uint32_t w, uint32_t h,
-                              uint8_t r8, uint8_t g8, uint8_t b8) {
-    raw.assign(static_cast<size_t>(stride) * h, 0u);
-    for (uint32_t y = 0; y < h; ++y) {
-        uint8_t *row = raw.data() + y * stride;
-        const bool even_y = (y & 1u) == 0u;
-        for (uint32_t x = 0; x < w; x += 4u) {
-            const uint32_t grp = (x >> 2) * 5u;
-            if (even_y) {
-                /* R Gr R Gr */
-                row[grp + 0u] = r8;
-                row[grp + 1u] = g8;
-                row[grp + 2u] = r8;
-                row[grp + 3u] = g8;
-            } else {
-                /* Gb B Gb B */
-                row[grp + 0u] = g8;
-                row[grp + 1u] = b8;
-                row[grp + 2u] = g8;
-                row[grp + 3u] = b8;
+constexpr uint32_t kWidth = 1280u, kHeight = 720u;
+struct Rgb { double c[3]; };
+
+/* Colored fields in light of one color temperature, as the sensor sees them. The fields have
+ * linear sRGB values, so the inverse of the sensor's matrix gives what it measures. */
+struct Scene {
+    std::vector<uint16_t> raw = std::vector<uint16_t>(kWidth * kHeight);
+    Rgb field[9][16];
+
+    void light(const Tuning &tuning, uint32_t kelvin, double brightness) {
+        const White white = WhiteBalance::white_at(tuning, kelvin);
+        const Colors at = WhiteBalance{kelvin, 0u}.colors(tuning);
+        double m[3][3], inverse[3][3];
+        for (int i = 0; i < 9; ++i) m[i / 3][i % 3] = at.matrix[i] / 1024.0;
+        const auto minor = [&](int r, int c) {
+            return m[(r + 1) % 3][(c + 1) % 3] * m[(r + 2) % 3][(c + 2) % 3] - m[(r + 1) % 3][(c + 2) % 3] * m[(r + 2) % 3][(c + 1) % 3];
+        };
+        const double determinant = m[0][0] * minor(0, 0) + m[0][1] * minor(0, 1) + m[0][2] * minor(0, 2);
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) inverse[r][c] = minor(c, r) / determinant;
+        const double tint[3] = {white.red / 4096.0, 1.0, white.blue / 4096.0};
+        for (uint32_t y = 0; y < kHeight; ++y) for (uint32_t x = 0; x < kWidth; ++x) {
+            const Rgb &color = field[y / 80u][x / 80u];
+            const int c = (y & 1u) + (x & 1u);
+            double value = 0.0;
+            for (int k = 0; k < 3; ++k) value += inverse[c][k] * color.c[k];
+            value = tuning.black + value * tint[c] * brightness * (65536.0 - tuning.black);
+            raw[y * kWidth + x] = static_cast<uint16_t>(value < 0.0 ? 0u : value > 65535.0 ? 65535u : static_cast<uint32_t>(value) & ~63u);
+        }
+    }
+    const uint8_t *bytes() const { return reinterpret_cast<const uint8_t *>(raw.data()); }
+    /* What the camera processor makes of the middle of a field: linear sRGB. */
+    Rgb shown(const Tuning &tuning, const Colors &colors, uint32_t row, uint32_t column) const {
+        const uint16_t *at = &raw[(row * 80u + 40u) * kWidth + column * 80u + 40u];
+        const double gain[3] = {colors.red / 1024.0, colors.green / 1024.0, colors.blue / 1024.0};
+        const double sensor[3] = {static_cast<double>(at[0]), static_cast<double>(at[1]), static_cast<double>(at[kWidth + 1u])};
+        Rgb out{};
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+            const double value = std::min(65535.0, std::max(0.0, sensor[c] - tuning.black) * gain[c]) / 65535.0;
+            out.c[r] += colors.matrix[r * 3 + c] / 1024.0 * value;
+        }
+        return out;
+    }
+};
+
+void test_colors() {
+    static_assert(csi_stride(1280u) == 2560u && csi_stride(1290u) % 64u == 0u);
+    assert(tuning_of(SensorId::Ov5647) == &kOv5647Tuning && tuning_of(SensorId::Imx219) == &kImx219Tuning && !tuning_of(SensorId::Imx708));
+    /* The table is the curve: it rises everywhere, and each step ends where the next point begins. */
+    assert((kGamma.point[0] & 0xffffu) == 0u && (kGamma.point[32] & 0xffffu) == 40642u && (kGamma.point[48] & 0xffffu) == 54876u);
+    for (uint32_t n = 0; n < 64u; ++n) {
+        const uint32_t end = (kGamma.point[n] & 0xffffu) + (kGamma.point[n] >> 16);
+        assert(kGamma.point[n] >> 16 > 0u && kGamma.point[n] >> 30 == 0u);
+        assert(end == (n < 63u ? kGamma.point[n + 1u] & 0xffffu : 65535u));
+    }
+
+    Scene scene;
+    std::minstd_rand dice(5u);
+    std::uniform_real_distribution<double> any(0.02, 0.6);
+    for (const Tuning *tuning : {&kOv5647Tuning, &kImx219Tuning}) {
+        for (const uint32_t kelvin : {2700u, 3600u, 4500u, 5600u, 7500u}) {
+            /* A third is gray, a quarter one large green area, and the rest is anything. */
+            for (uint32_t row = 0; row < 9u; ++row) for (uint32_t column = 0; column < 16u; ++column) {
+                const double gray = any(dice);
+                Rgb &field = scene.field[row][column];
+                if (column < 4u) field = {{0.05, 0.30, 0.08}};
+                else if (dice() % 2u) field = {{gray, gray, gray}};
+                else field = {{any(dice), any(dice), any(dice)}};
             }
-            row[grp + 4u] = 0u; /* LSBs */
+            scene.field[0][8] = {{0.25, 0.25, 0.25}};
+            scene.field[0][9] = {{0.40, 0.10, 0.08}};
+            WhiteBalance white{};
+            Measurement measured;
+            scene.light(*tuning, kelvin, 0.6);
+            assert(measure(scene.bytes(), 2560u, kWidth, kHeight, tuning->black, measured));
+            for (uint32_t i = 0; i < 20u; ++i) white.update(*tuning, measured);
+            assert(white.kelvin > kelvin * 9u / 10u && white.kelvin < kelvin * 11u / 10u);
+            const Colors colors = white.colors(*tuning);
+            assert(colors.red >= 1024u && colors.green >= 1024u && colors.blue >= 1024u);
+            const Rgb gray = scene.shown(*tuning, colors, 0u, 8u), red = scene.shown(*tuning, colors, 0u, 9u);
+            for (const double c : gray.c) assert(c / gray.c[1] > 0.92 && c / gray.c[1] < 1.08);
+            assert(red.c[0] > red.c[1] * 3.0 && red.c[0] > red.c[2] * 3.0);
         }
     }
+
+    /* A slow change of the light, and darkness, which says nothing about the color */
+    WhiteBalance white{5000u, 0u};
+    Measurement measured;
+    scene.light(kOv5647Tuning, 3000u, 0.6);
+    assert(measure(scene.bytes(), 2560u, kWidth, kHeight, 1024u, measured));
+    white.update(kOv5647Tuning, measured);
+    assert(white.kelvin > 4600u && white.kelvin < 5000u);
+    scene.light(kOv5647Tuning, 3000u, 0.0);
+    assert(measure(scene.bytes(), 2560u, kWidth, kHeight, 1024u, measured) && measured.all.green == 0u);
+    const uint32_t before = white.kelvin;
+    white.update(kOv5647Tuning, measured);
+    assert(white.kelvin == before);
+    /* Overexposed: no zone counts, the brightness does. */
+    scene.light(kOv5647Tuning, 3000u, 100.0);
+    assert(measure(scene.bytes(), 2560u, kWidth, kHeight, 1024u, measured));
+    assert(measured.zone[4][8].green == 0u && measured.all.green > 60000u);
+    assert(!measure(nullptr, 2560u, kWidth, kHeight, 1024u, measured) && !measure(scene.bytes(), 2552u, kWidth, kHeight, 1024u, measured));
+    printf("[PASS] test_colors\n");
 }
 
-void test_bayer_debayer() {
-    struct ColorCase {
-        const char *name;
-        uint8_t r, g, b;
+/* =========================================================================
+ * Test (e): Automatic exposure
+ * ========================================================================= */
+void test_exposure() {
+    const Tuning &tuning = kOv5647Tuning;
+    const uint16_t frame_lines = kOv5647Mode.vts_default;
+    const Colors plain{1024u, 1024u, 1024u, {}};
+    assert(Exposure::brightness({1000u, 1000u, 1000u}, plain) == 1000u);
+    assert(Exposure::brightness({500u, 1000u, 250u}, {2048u, 1024u, 4096u, {}}) == 1000u);
+    /* The sensor answers with a delay of two pictures, and clips. One is a candle, the last the sun. */
+    for (const double light : {0.001, 0.05, 0.4, 3.0, 30.0}) {
+        Exposure exposure;
+        exposure.reset(frame_lines);
+        const auto seen = [&] {
+            const double value = light * 13107.0 * exposure.lines * exposure.gain_x256 / (400.0 * 256.0);
+            return static_cast<uint32_t>(value < 64511.0 ? value : 64511.0);
+        };
+        uint32_t changes = 0u;
+        for (uint32_t i = 0; i < 60u; ++i) changes = exposure.update(seen(), tuning.brightness, frame_lines) ? i : changes;
+        assert(changes < 45u);      /* six seconds at most */
+        assert(exposure.lines >= Exposure::kShortest && exposure.lines <= frame_lines && exposure.gain_x256 <= Exposure::kMostGain);
+        if (light > 0.01) assert(seen() > 11500u && seen() < 14700u);
+        else assert(exposure.gain_x256 == Exposure::kMostGain);
+        if (light > 0.3) assert(exposure.gain_x256 == 256u);       /* time before gain */
+    }
+    printf("[PASS] test_exposure\n");
+}
+
+/* The picture in the reader's hands must never be the next one to fill. */
+void test_frame_ring() {
+    CamFrameRing ring{};
+    ring.start();
+    assert(ring.filling == 0u && ring.newest == CamFrameRing::kNone);
+    for (uint32_t frame = 0; frame < 200u; ++frame) {
+        const uint32_t done = ring.filling;
+        const uint32_t next = ring.complete();
+        assert(ring.newest == done && next < CamFrameRing::kBuffers);
+        assert(next != ring.newest && next != ring.reading);
+        /* The reader takes a picture at uneven intervals, sometimes twice in a row. */
+        if (frame % 5u == 0u || frame % 7u == 0u) {
+            assert(ring.read() == done);
+            assert(ring.filling != ring.reading);
+        }
+        if (frame == 100u) {
+            ring.start();
+            assert(ring.filling != ring.reading && ring.newest == CamFrameRing::kNone);
+        }
+    }
+    printf("[PASS] test_frame_ring\n");
+}
+
+/* =========================================================================
+ * Test (f): What macOS's camera service asks for
+ * ========================================================================= */
+void test_video_properties() {
+    using namespace video;
+    const Identity camera{"CAM0", "562E3416-A2C1-40BB-945E-EE025C376693", "A386C565-9AA0-47BB-8E99-56EF96016C3D"};
+    Value value;
+    const auto read = [&](uint32_t object, const char (&selector)[5], const char (&scope)[5] = "glob", uint32_t element = 0u) {
+        return read_property(camera, {object, code(selector), code(scope), element}, value);
     };
-    const ColorCase cases[] = {
-        { "black", 0u,   0u,   0u   },
-        { "white", 255u, 255u, 255u },
-        { "red",   255u, 0u,   0u   },
-        { "green", 0u,   255u, 0u   },
-        { "blue",  0u,   0u,   255u },
-        { "gray",  128u, 128u, 128u },
+    const auto is_object = [&](uint32_t id) { return value.count == 4u && !memcmp(value.bytes, &id, 4u); };
+
+    static_assert(kConnection == 0x43566964u && code("2vuy") == 0x32767579u);
+    assert(read(kDriver, "dev#") && is_object(kDevice));
+    assert(read(kDevice, "stm#", "inpt") && is_object(kStream));
+    assert(read(kDevice, "stm#", "outp") && value.count == 0u); /* must be empty, not missing */
+    assert(read(kDevice, "ctrl") && value.count == 0u);
+    assert(!read(kDevice, "stm#") && !read(kDevice, "zzzz") && !read(9u, "dev#") && !read(kDriver, "dev#", "glob", 1u));
+
+    /* As IOCFSerialize writes the string "CAM0" in binary form */
+    const uint8_t name[] = {0xd3, 0, 0, 0, 4, 0, 0, 0x89, 'C', 'A', 'M', '0'};
+    for (const uint32_t object : {kDevice, kStream}) /* the host aborts without either */
+        assert(read(object, "lnam") && value.count == sizeof name && !memcmp(value.bytes, name, sizeof name));
+    Value padded;
+    padded.count = 0u;
+    padded.add("abc");
+    assert(padded.count == 12u && padded.bytes[4] == 3u && padded.bytes[10] == 'c' && padded.bytes[11] == 0u);
+    Name shown;
+    shown.set(kOv5647Tuning.sensor, 1u);
+    assert(!strcmp(shown.text, "Raspberry Pi Camera (OV5647, CAM1)"));
+    shown.set("a name that is longer than any sensor has", 1u);
+    assert(strlen(shown.text) == sizeof shown.text - 1u);
+    assert(read(kDevice, "uid ") && value.count == 44u && read(kStream, "suid") && value.count == 44u);
+
+    assert(read(kStream, "pfta") && value.count == 48u && !memcmp(value.bytes, &kFormat, 48u));
+    assert(read(kStream, "pft ") && value.count == 48u && !memcmp(value.bytes, &kFormat, 48u));
+    const double rate = 30.0;
+    assert(!memcmp(&kFormat.frame_rate, &rate, 8u));
+    printf("[PASS] test_video_properties\n");
+}
+
+void test_video_buffers() {
+    using namespace video;
+    Queue to_host{}, from_host{};
+    Buffers buffers{};
+    buffers.to_host = &to_host;
+    buffers.from_host = &from_host;
+    buffers.reset();
+    const auto give_back = [&](uint32_t buffer) {
+        from_host.entry[from_host.tail].buffer = buffer;
+        from_host.tail = (from_host.tail + 1u) % Queue::kEntries;
     };
-
-    const uint32_t src_w = 16u, src_h = 8u;
-    const uint32_t src_stride = compute_csi_packed_stride(src_w, 10u);
-    std::vector<uint8_t> raw;
-    std::vector<uint8_t> yuy2((src_w / 2u) * 2u * (src_h / 2u), 0u);
-    std::vector<uint8_t> nv12_y(src_w * src_h, 0u);
-    std::vector<uint8_t> nv12_uv(src_w * (src_h / 2u), 0u);
-
-    for (const auto &c : cases) {
-        fill_rggb10_packed_patch(raw, src_stride, src_w, src_h, c.r, c.g, c.b);
-        uint8_t exp_y, exp_u, exp_v;
-        rgb8_to_bt601(c.r, c.g, c.b, exp_y, exp_u, exp_v);
-
-        assert(debayer_rggb10_packed_half_to_yuy2(raw.data(), src_stride, src_w, src_h,
-                                                  yuy2.data(), (src_w / 2u) * 2u));
-        for (size_t i = 0; i < yuy2.size(); i += 4u) {
-            assert(yuy2[i + 0u] == exp_y);
-            assert(yuy2[i + 1u] == exp_u);
-            assert(yuy2[i + 2u] == exp_y);
-            assert(yuy2[i + 3u] == exp_v);
+    /* Many rounds, so that both queues wrap around */
+    for (uint32_t round = 0; round < 23u; ++round) {
+        for (uint32_t i = 0; i < kPictures; ++i) {
+            const uint32_t buffer = buffers.free();
+            assert(buffer == i && buffers.send(buffer, 100u + i));
+            const auto &entry = to_host.entry[to_host.head];
+            assert(entry.buffer == i && entry.data_bytes == 100u + i && entry.control_bytes == kControlBytes);
+            to_host.head = (to_host.head + 1u) % Queue::kEntries;
         }
-
-        assert(debayer_rggb10_packed_to_nv12(raw.data(), src_stride, src_w, src_h,
-                                             nv12_y.data(), src_w, nv12_uv.data(), src_w));
-        for (uint8_t yv : nv12_y) assert(yv == exp_y);
-        for (size_t i = 0; i < nv12_uv.size(); i += 2u) {
-            assert(nv12_uv[i + 0u] == exp_u);
-            assert(nv12_uv[i + 1u] == exp_v);
-        }
+        /* The host holds everything: nothing may be overwritten. */
+        assert(buffers.free() == Buffers::kNone && buffers.reclaim() == 0u);
+        give_back(2u);
+        assert(buffers.reclaim() == 1u && buffers.free() == 2u);
+        give_back(0u);
+        give_back(3u);
+        give_back(1u);
+        assert(buffers.reclaim() == 3u && buffers.out == 0u && from_host.head == from_host.tail);
     }
-
-    /* Invalid geometry / null pointer guards */
-    assert(!debayer_rggb10_packed_half_to_yuy2(nullptr, src_stride, src_w, src_h, yuy2.data(), src_w));
-    assert(!debayer_rggb10_packed_half_to_yuy2(raw.data(), src_stride, 6u, src_h, yuy2.data(), src_w));
-    assert(!debayer_rggb10_packed_to_nv12(raw.data(), src_stride, src_w, 3u,
-                                          nv12_y.data(), src_w, nv12_uv.data(), src_w));
-    printf("[PASS] test_bayer_debayer\n");
-}
-
-/* =========================================================================
- * Test (e): UVC 1.1 Descriptor Tree Integrity & Length Walking
- * ========================================================================= */
-void test_uvc_descriptors() {
-    UvcDeviceState cam0{}, cam1{};
-    cam0.init(0u, "Raspberry Pi Camera (CAM0)", "PI5-CAM0-CSI");
-    cam1.init(1u, "Raspberry Pi Camera (CAM1)", "PI5-CAM1-CSI");
-
-    /* Device descriptor checks (18 B, USB 2.0, 0xEF/0x02/0x01 IAD, PID 0xC001 / 0xC002) */
-    assert(cam0.desc.device[0] == 18u && cam0.desc.device[1] == kUsbDescDevice);
-    assert(cam0.desc.device[4] == 0xEFu && cam0.desc.device[5] == 0x02u && cam0.desc.device[6] == 0x01u);
-    assert(cam0.desc.device[8] == 0x8Au && cam0.desc.device[9] == 0x2Eu);
-    assert(cam0.desc.device[10] == 0x01u && cam0.desc.device[11] == 0xC0u);
-    assert(cam1.desc.device[10] == 0x02u && cam1.desc.device[11] == 0xC0u);
-
-    /* Device Qualifier descriptor (10 B) */
-    assert(cam0.desc.qualifier[0] == 10u && cam0.desc.qualifier[1] == kUsbDescDeviceQualifier);
-
-    /* Walk EVERY descriptor in the 201-byte Config tree and verify lengths sum cleanly */
-    const uint8_t *cfg = cam0.desc.config;
-    const uint16_t wTotalLength = static_cast<uint16_t>(cfg[2] | (cfg[3] << 8));
-    assert(wTotalLength == kUvcConfigTotalLen);
-    assert(kUvcConfigTotalLen == 201u);
-
-    uint32_t off = 0u;
-    uint32_t desc_count = 0u;
-    bool saw_iad = false, saw_vc_hdr = false, saw_vs_hdr = false, saw_bulk_ep = false;
-    uint32_t vs_frames = 0u;
-    while (off < kUvcConfigTotalLen) {
-        const uint8_t len = cfg[off];
-        const uint8_t dtype = cfg[off + 1u];
-        assert(len >= 2u);
-        assert(off + len <= kUvcConfigTotalLen);
-        if (dtype == kUsbDescIad) {
-            assert(len == 8u && cfg[off + 2u] == 0u && cfg[off + 3u] == 2u);
-            assert(cfg[off + 4u] == 0x0Eu && cfg[off + 5u] == 0x03u);
-            saw_iad = true;
-        } else if (dtype == kUsbDescCsInterface && cfg[off + 2u] == 0x01u && len == 13u) {
-            const uint16_t vc_tot = static_cast<uint16_t>(cfg[off + 5u] | (cfg[off + 6u] << 8));
-            assert(vc_tot == kUvcVcTotalLen);
-            saw_vc_hdr = true;
-        } else if (dtype == kUsbDescCsInterface && cfg[off + 2u] == 0x01u && len == 14u) {
-            const uint16_t vs_tot = static_cast<uint16_t>(cfg[off + 4u] | (cfg[off + 5u] << 8));
-            assert(vs_tot == kUvcVsTotalLen);
-            assert(cfg[off + 6u] == kUvcBulkInEpAddr);
-            saw_vs_hdr = true;
-        } else if (dtype == kUsbDescCsInterface && cfg[off + 2u] == 0x05u && len == 30u) {
-            const uint16_t fw = static_cast<uint16_t>(cfg[off + 5u] | (cfg[off + 6u] << 8));
-            const uint16_t fh = static_cast<uint16_t>(cfg[off + 7u] | (cfg[off + 8u] << 8));
-            if (vs_frames == 0u) assert(fw == 1280u && fh == 720u);
-            if (vs_frames == 1u) assert(fw == 640u && fh == 360u);
-            ++vs_frames;
-        } else if (dtype == kUsbDescEndpoint) {
-            assert(len == 7u && cfg[off + 2u] == kUvcBulkInEpAddr && cfg[off + 3u] == 0x02u);
-            const uint16_t mps = static_cast<uint16_t>(cfg[off + 4u] | (cfg[off + 5u] << 8));
-            assert(mps == 512u);
-            saw_bulk_ep = true;
-        }
-        off += len;
-        ++desc_count;
-    }
-    assert(off == kUvcConfigTotalLen);
-    assert(saw_iad && saw_vc_hdr && saw_vs_hdr && saw_bulk_ep && vs_frames == 2u);
-    assert(desc_count == 14u);
-
-    /* String descriptor UTF-16LE encoding */
-    uint8_t sbuf[64]{};
-    const uint32_t slen = build_usb_string_desc("PI5", sbuf, sizeof(sbuf));
-    assert(slen == 8u && sbuf[0] == 8u && sbuf[1] == kUsbDescString);
-    assert(sbuf[2] == 'P' && sbuf[3] == 0u && sbuf[4] == 'I' && sbuf[5] == 0u && sbuf[6] == '5' && sbuf[7] == 0u);
-    printf("[PASS] test_uvc_descriptors (%u descriptors, %uB config)\n", desc_count, kUvcConfigTotalLen);
-}
-
-/* =========================================================================
- * Test (f): UVC 1.1 EP0 Control State Machine (Standard + VS_PROBE/COMMIT + VC)
- * ========================================================================= */
-void test_uvc_ep0_state_machine() {
-    UvcDeviceState dev{};
-    dev.init(0u, "Raspberry Pi Camera (CAM0)", "PI5-CAM0-CSI");
-    uint8_t buf[256]{};
-    uint32_t out_len = 0u;
-    UvcControlSideEffects fx{};
-
-    /* 1. GET_DESCRIPTOR Device & Config & Strings 0..3 */
-    UsbSetupPacket get_dev{0x80u, kUsbReqGetDescriptor, static_cast<uint16_t>(kUsbDescDevice << 8), 0u, 18u};
-    assert(dev.handle_ep0(get_dev, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 18u);
-    assert(buf[0] == 18u && buf[4] == 0xEFu);
-
-    UsbSetupPacket get_cfg{0x80u, kUsbReqGetDescriptor, static_cast<uint16_t>(kUsbDescConfiguration << 8), 0u, 255u};
-    assert(dev.handle_ep0(get_cfg, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == kUvcConfigTotalLen);
-
-    for (uint8_t idx = 0u; idx <= 3u; ++idx) {
-        UsbSetupPacket gs{0x80u, kUsbReqGetDescriptor, static_cast<uint16_t>((kUsbDescString << 8) | idx), 0x0409u, 64u};
-        assert(dev.handle_ep0(gs, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len >= 4u);
-        assert(buf[0] == out_len && buf[1] == kUsbDescString);
-    }
-
-    /* 2. SET_CONFIGURATION(1) + GET_CONFIGURATION */
-    UsbSetupPacket set_cfg{0x00u, kUsbReqSetConfiguration, 1u, 0u, 0u};
-    assert(dev.handle_ep0(set_cfg, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && dev.configuration == 1u);
-    UsbSetupPacket get_cfg_val{0x80u, kUsbReqGetConfiguration, 0u, 0u, 1u};
-    assert(dev.handle_ep0(get_cfg_val, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 1u && buf[0] == 1u);
-
-    /* 3. VS_PROBE GET_LEN / GET_INFO / GET_DEF / SET_CUR(frame 2) / GET_CUR */
-    UsbSetupPacket vs_len{0xA1u, kUvcGetLen, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 2u};
-    assert(dev.handle_ep0(vs_len, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 2u);
-    assert(buf[0] == 26u && buf[1] == 0u);
-
-    UsbSetupPacket vs_info{0xA1u, kUvcGetInfo, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 1u};
-    assert(dev.handle_ep0(vs_info, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 1u && buf[0] == 0x03u);
-
-    UvcStreamingControl req_ctrl{};
-    req_ctrl.bFormatIndex = 1u;
-    req_ctrl.bFrameIndex = 2u; /* 640x360 */
-    req_ctrl.dwFrameInterval = kUvcDefaultInterval;
-    std::memcpy(buf, &req_ctrl, sizeof(req_ctrl));
-    UsbSetupPacket vs_probe_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 26u};
-    assert(dev.handle_ep0(vs_probe_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && !fx.commit_changed);
-
-    UsbSetupPacket vs_probe_get{0xA1u, kUvcGetCur, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 26u};
-    assert(dev.handle_ep0(vs_probe_get, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 26u);
-    UvcStreamingControl got_ctrl{};
-    std::memcpy(&got_ctrl, buf, sizeof(got_ctrl));
-    assert(got_ctrl.bFrameIndex == 2u && got_ctrl.dwMaxVideoFrameSize == 640u * 360u * 2u);
-
-    /* 4. VS_COMMIT SET_CUR triggers commit_changed side effect */
-    req_ctrl.bFrameIndex = 1u; /* 1280x720 */
-    std::memcpy(buf, &req_ctrl, sizeof(req_ctrl));
-    UsbSetupPacket vs_commit_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcVsCommitCtrl << 8), 1u, 26u};
-    assert(dev.handle_ep0(vs_commit_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.commit_changed && fx.committed_frame_index == 1u && dev.committed);
-
-    /* 5. VideoControl: CT_AE_MODE, CT_EXPOSURE_TIME_ABSOLUTE, PU_BRIGHTNESS, PU_GAIN */
-    buf[0] = 0x01u; /* Manual AE */
-    UsbSetupPacket ae_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcCtAeModeCtrl << 8),
-                          static_cast<uint16_t>(kUvcEntityCameraTerm << 8), 1u};
-    assert(dev.handle_ep0(ae_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.ae_mode_changed && !fx.ae_auto);
-
-    const uint32_t exp_val = 250u;
-    std::memcpy(buf, &exp_val, 4u);
-    UsbSetupPacket exp_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcCtExposureAbsCtrl << 8),
-                           static_cast<uint16_t>(kUvcEntityCameraTerm << 8), 4u};
-    assert(dev.handle_ep0(exp_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.exposure_changed && fx.exposure_100us == 250u);
-
-    const int16_t bright = 24;
-    std::memcpy(buf, &bright, 2u);
-    UsbSetupPacket br_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcPuBrightnessCtrl << 8),
-                          static_cast<uint16_t>(kUvcEntityProcUnit << 8), 2u};
-    assert(dev.handle_ep0(br_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && dev.brightness == 24);
-
-    const uint16_t gain = 400u;
-    std::memcpy(buf, &gain, 2u);
-    UsbSetupPacket gn_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcPuGainCtrl << 8),
-                          static_cast<uint16_t>(kUvcEntityProcUnit << 8), 2u};
-    assert(dev.handle_ep0(gn_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.gain_changed && fx.gain_x100 == 400u);
-
-    /* 6. Invalid control -> Stall + non-zero VC_REQUEST_ERROR_CODE_CONTROL */
-    UsbSetupPacket bogus{0xA1u, kUvcGetCur, static_cast<uint16_t>(0x3Fu << 8),
-                         static_cast<uint16_t>(kUvcEntityProcUnit << 8), 2u};
-    assert(dev.handle_ep0(bogus, buf, sizeof(buf), out_len, fx) == Ep0Result::Stall);
-    assert(dev.last_error_code != 0u);
-    UsbSetupPacket err_get{0xA1u, kUvcGetCur, static_cast<uint16_t>(kUvcVcReqErrorCodeCtrl << 8), 0u, 1u};
-    assert(dev.handle_ep0(err_get, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 1u && buf[0] != 0u);
-    printf("[PASS] test_uvc_ep0_state_machine\n");
-}
-
-/* =========================================================================
- * Test (g): Bulk IN 12-Byte UVC Payload Framer & FID/EOF Toggling
- * ========================================================================= */
-void test_uvc_payload_framer() {
-    UvcPayloadFramer framer{};
-    framer.reset();
-
-    const uint32_t frame_bytes = 640u * 360u * 2u; /* 460,800 B */
-    std::vector<uint8_t> src0(frame_bytes), src1(frame_bytes);
-    for (uint32_t i = 0; i < frame_bytes; ++i) {
-        src0[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
-        src1[i] = static_cast<uint8_t>((i * 13u + 91u) & 0xFFu);
-    }
-
-    /* Stream Frame 0 in 64 KiB Bulk IN transfers and Frame 1 in odd 5120 B transfers */
-    const uint32_t xfer_sizes[2] = {65536u, 5120u};
-    const std::vector<uint8_t> *srcs[2] = {&src0, &src1};
-
-    for (uint32_t f = 0; f < 2u; ++f) {
-        std::vector<uint8_t> reassembled;
-        reassembled.reserve(frame_bytes);
-        std::vector<uint8_t> pkt(xfer_sizes[f], 0u);
-        const uint8_t expected_fid = static_cast<uint8_t>(f & 1u);
-        uint32_t chunks = 0u;
-        bool done = false;
-        while (!done) {
-            const uint32_t n = framer.fill_bulk_packet(
-                srcs[f]->data(), frame_bytes, pkt.data(), xfer_sizes[f],
-                0x12345678u + f * 800000u, static_cast<uint16_t>(100u + chunks), done);
-            assert(n > kUvcPayloadHdrLen && n <= xfer_sizes[f]);
-            assert(pkt[0] == kUvcPayloadHdrLen);
-            const uint8_t flags = pkt[1];
-            assert((flags & (kUvcHdrEoh | kUvcHdrPts | kUvcHdrScr)) == (kUvcHdrEoh | kUvcHdrPts | kUvcHdrScr));
-            assert((flags & kUvcHdrFid) == expected_fid);
-            if (done) {
-                assert((flags & kUvcHdrEof) != 0u);
-            } else {
-                assert((flags & kUvcHdrEof) == 0u);
-            }
-            reassembled.insert(reassembled.end(), pkt.begin() + kUvcPayloadHdrLen, pkt.begin() + n);
-            ++chunks;
-            assert(chunks < 200u);
-        }
-        assert(reassembled.size() == frame_bytes);
-        assert(reassembled == *srcs[f]);
-        assert(framer.frame_offset == 0u);
-        assert(framer.fid == ((f + 1u) & 1u)); /* FID flipped ONLY after EOF */
-    }
-    printf("[PASS] test_uvc_payload_framer (2 full frames, 64KiB & 5120B chunks, exact FID/EOF)\n");
-}
-
-/* =========================================================================
- * Test (h): 1:1 ISP Debayer (1280x720) + Mean-Luma AE & Gray-World AWB Stability
- * ========================================================================= */
-void test_uvc_isp_debayer_and_ae_awb() {
-    const uint32_t w = 64u, h = 32u;
-    const uint32_t stride = compute_csi_packed_stride(w, 10u);
-    std::vector<uint8_t> raw;
-    std::vector<uint8_t> yuy2(w * h * 2u, 0u);
-    IspStats stats{};
-
-    /* 1. Neutral mid-gray patch with unity gains and +16 brightness */
-    fill_rggb10_packed_patch(raw, stride, w, h, 100u, 100u, 100u);
-    assert(debayer_rggb10_packed_to_yuy2_isp(raw.data(), stride, w, h, yuy2.data(), w * 2u,
-                                             256u, 256u, 16, stats));
-    assert(stats.samples > 0u);
-    assert(stats.mean_r == 100u && stats.mean_g == 100u && stats.mean_b == 100u);
-    /* Verify Y channel and mean_y reflect BT.601 +16 brightness offset */
-    uint8_t exp_y, exp_u, exp_v;
-    rgb8_to_bt601(100u, 100u, 100u, exp_y, exp_u, exp_v);
-    assert(stats.mean_y == static_cast<uint32_t>(exp_y + 16u));
-    assert(yuy2[0] == static_cast<uint8_t>(exp_y + 16u));
-    assert(yuy2[1] == exp_u && yuy2[3] == exp_v);
-
-    /* 2. AE dark scene -> ramps exposure up, then ramps gain up */
-    AeAwbController ctrl{};
-    ctrl.reset(1763u);
-    const uint32_t exp0 = ctrl.exposure_lines;
-    IspStats dark{20u, 20u, 20u, 20u, 100u};
-    bool exp_ch = false, gain_ch = false;
-    for (uint32_t f = 0; f < 40u; ++f) {
-        (void)ctrl.update(dark, 1763u, exp_ch, gain_ch);
-    }
-    assert(ctrl.exposure_lines > exp0);
-    assert(ctrl.exposure_lines == 1759u);
-    assert(ctrl.gain_x256 > 256u);
-
-    /* 3. AE bright scene -> lowers gain first, then lowers exposure */
-    IspStats bright{230u, 230u, 230u, 230u, 100u};
-    for (uint32_t f = 0; f < 80u; ++f) {
-        (void)ctrl.update(bright, 1763u, exp_ch, gain_ch);
-    }
-    assert(ctrl.gain_x256 == 256u);
-    assert(ctrl.exposure_lines < exp0);
-
-    /* 4. AE deadband stability: scene at target luma causes ZERO changes */
-    const uint32_t stable_exp = ctrl.exposure_lines;
-    const uint32_t stable_gain = ctrl.gain_x256;
-    IspStats neutral{118u, 118u, 118u, 118u, 100u};
-    for (uint32_t f = 0; f < 20u; ++f) {
-        assert(!ctrl.update(neutral, 1763u, exp_ch, gain_ch));
-        assert(!exp_ch && !gain_ch);
-    }
-    assert(ctrl.exposure_lines == stable_exp && ctrl.gain_x256 == stable_gain);
-
-    /* 5. Gray-World AWB: reddish scene lowers r_gain_x256 and raises b_gain_x256 smoothly */
-    ctrl.reset(1763u);
-    IspStats warm{160u, 110u, 70u, 118u, 100u};
-    for (uint32_t f = 0; f < 30u; ++f) {
-        (void)ctrl.update(warm, 1763u, exp_ch, gain_ch);
-    }
-    assert(ctrl.r_gain_x256 < 256u && ctrl.r_gain_x256 >= 128u);
-    assert(ctrl.b_gain_x256 > 256u && ctrl.b_gain_x256 <= 640u);
-    printf("[PASS] test_uvc_isp_debayer_and_ae_awb (r_gain=%u b_gain=%u)\n",
-           ctrl.r_gain_x256, ctrl.b_gain_x256);
+    /* A host that reads nothing fills its queue, and one that writes nonsense changes nothing. */
+    buffers.reset();
+    for (uint32_t i = 0; i < kPictures; ++i) assert(buffers.send(i, 1u));
+    assert(!buffers.send(0u, 1u));
+    give_back(77u);
+    assert(buffers.reclaim() == 0u && buffers.free() == Buffers::kNone);
+    from_host.tail = 1000u;
+    assert(buffers.reclaim() == 0u);
+    printf("[PASS] test_video_buffers\n");
 }
 
 }  // namespace
@@ -847,11 +744,11 @@ int main() {
     test_dw_i2c_framing();
     test_sensor_probe_and_imx219();
     test_dphy_and_csi2();
-    test_bayer_debayer();
-    test_uvc_descriptors();
-    test_uvc_ep0_state_machine();
-    test_uvc_payload_framer();
-    test_uvc_isp_debayer_and_ae_awb();
-    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (8/8) succeeded!\n");
+    test_colors();
+    test_exposure();
+    test_frame_ring();
+    test_video_properties();
+    test_video_buffers();
+    printf("[ALL PASS] RP1 CSI-2 camera host unit tests (8/8) succeeded!\n");
     return 0;
 }

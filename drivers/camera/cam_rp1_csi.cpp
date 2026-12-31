@@ -1,7 +1,7 @@
 /* Raspberry Pi 5 RP1 MIPI CSI-2 camera driver
  * for macOS 27.2.1 (vma2).
  *
- * Hardware verified against official raspberrypi/linux sources:
+ * No code comes from Linux. The hardware map was compared with raspberrypi/linux:
  *   - rp1.dtsi / bcm2712-rpi-5-b.dts (dual-port CAM0 & CAM1 map)
  *   - drivers/pinctrl/pinctrl-rp1.c  (Bank 2 GPIO 34/46 power, 38/39 i2c6, 40/41 i2c4)
  *   - drivers/clk/clk-rp1.c          (CLK_MIPI0_CFG @ 0x0c4, CLK_MIPI1_CFG @ 0x0d4)
@@ -11,7 +11,7 @@
  */
 
 #include "cam_rp1_csi.hpp"
-#include "cam_uvc_bridge.hpp"
+#include "cam_service.hpp"
 #include "rp1_msi.hpp"
 
 #include "rp1.hpp"
@@ -23,7 +23,6 @@ namespace pectin::cam {
 
 namespace {
 
-inline constexpr uint32_t kRingBufCount = 2u; /* Ping-pong CSI-2 ch0 DMA buffers */
 inline constexpr uint32_t kDefaultBootMode = 1u;
 
 struct MmioBusAdapter {
@@ -46,6 +45,7 @@ using KextI2c = DwI2cMaster<MmioBusAdapter, void (*)(uint32_t) noexcept>;
 /* Extensible per-sensor operation hooks */
 struct CamSensorOps {
     SensorId id;
+    const CamModeSpec *video_mode; /* 1280x720@30 for macOS, null while the mode is missing */
     I2cStatus (*init_mode)(KextI2c &i2c, uint32_t mode_idx, bool test_pattern,
                            CamModeSpec &out_mode) noexcept;
     I2cStatus (*set_stream)(KextI2c &i2c, bool on) noexcept;
@@ -75,35 +75,32 @@ I2cStatus imx219_set_gain_op(KextI2c &i2c, uint32_t gain_x256) noexcept {
     return i2c.write_reg16_u8(kImx219I2cAddr, kImx219RegAnalogGain, reg);
 }
 
-/* --- OV5647 (v1) / IMX708 (v3) / IMX477 (HQ) / IMX296 (GS) structured hooks --- */
-I2cStatus sensor_mode_staged_op(KextI2c &, uint32_t, bool, CamModeSpec &) noexcept {
-    /* Mode PLL tables for v1/v3/HQ/GS will be promoted once verified on live sensors. */
-    return I2cStatus::InvalidArg;
+/* --- OV5647 (Raspberry Pi Camera Module v1) full ops --- */
+I2cStatus ov5647_init_mode_op(KextI2c &i2c, uint32_t, bool test_pattern, CamModeSpec &out_mode) noexcept {
+    /* One mode: 1280x720@30 */
+    I2cStatus st = i2c.write_reg16_u8(kOv5647I2cAddr, kOv5647RegReset, 1u);
+    if (st != I2cStatus::Ok) return st;
+    kpi_IOSleep(10u);
+    out_mode = kOv5647Mode;
+    return ov5647_configure_mode(i2c, test_pattern);
 }
 
 I2cStatus ov5647_set_stream_op(KextI2c &i2c, bool on) noexcept {
-    if (on) {
-        (void)i2c.write_reg16_u8(0x36u, 0x4800u, 0x04u);
-        (void)i2c.write_reg16_u8(0x36u, 0x4202u, 0x00u);
-        return i2c.write_reg16_u8(0x36u, 0x0100u, 0x01u);
-    }
-    (void)i2c.write_reg16_u8(0x36u, 0x4202u, 0x0Fu);
-    (void)i2c.write_reg16_u8(0x36u, 0x4800u, 0x25u);
-    return i2c.write_reg16_u8(0x36u, 0x0100u, 0x00u);
+    return ov5647_set_stream(i2c, on);
 }
 
-I2cStatus ov5647_set_exposure_op(KextI2c &i2c, uint32_t lines, uint16_t) noexcept {
-    const uint32_t exp16 = (lines & 0xFFFFu) << 4;
-    I2cStatus st = i2c.write_reg16_u8(0x36u, 0x3500u, static_cast<uint8_t>((exp16 >> 16) & 0x0Fu));
-    if (st != I2cStatus::Ok) return st;
-    st = i2c.write_reg16_u8(0x36u, 0x3501u, static_cast<uint8_t>((exp16 >> 8) & 0xFFu));
-    if (st != I2cStatus::Ok) return st;
-    return i2c.write_reg16_u8(0x36u, 0x3502u, static_cast<uint8_t>(exp16 & 0xFFu));
+I2cStatus ov5647_set_exposure_op(KextI2c &i2c, uint32_t lines, uint16_t vts) noexcept {
+    return ov5647_set_exposure(i2c, lines, vts);
 }
 
 I2cStatus ov5647_set_gain_op(KextI2c &i2c, uint32_t gain_x256) noexcept {
-    const uint16_t g = static_cast<uint16_t>((gain_x256 >> 4) & 0x03FFu);
-    return i2c.write_reg16_u16be(0x36u, 0x350Au, (g < 16u) ? 16u : g);
+    return i2c.write_reg16_u16be(kOv5647I2cAddr, kOv5647RegGain, ov5647_gain_x256_to_reg(gain_x256));
+}
+
+/* --- IMX708 (v3) / IMX477 (HQ) / IMX296 (GS) structured hooks --- */
+I2cStatus sensor_mode_staged_op(KextI2c &, uint32_t, bool, CamModeSpec &) noexcept {
+    /* Mode PLL tables for v1/v3/HQ/GS will be promoted once verified on live sensors. */
+    return I2cStatus::InvalidArg;
 }
 
 I2cStatus imx708_477_set_stream_op(KextI2c &i2c, bool on) noexcept {
@@ -140,15 +137,15 @@ I2cStatus imx296_noop_gain_op(KextI2c &, uint32_t) noexcept {
 }
 
 inline constexpr CamSensorOps kSensorOpsTable[] = {
-    { SensorId::Imx219, imx219_init_mode_op, imx219_set_stream_op,
+    { SensorId::Imx219, &kImx219Modes[1], imx219_init_mode_op, imx219_set_stream_op,
       imx219_set_exposure_op, imx219_set_gain_op },
-    { SensorId::Ov5647, sensor_mode_staged_op, ov5647_set_stream_op,
+    { SensorId::Ov5647, &kOv5647Mode, ov5647_init_mode_op, ov5647_set_stream_op,
       ov5647_set_exposure_op, ov5647_set_gain_op },
-    { SensorId::Imx708, sensor_mode_staged_op, imx708_477_set_stream_op,
+    { SensorId::Imx708, nullptr, sensor_mode_staged_op, imx708_477_set_stream_op,
       imx708_477_set_exposure_op, imx708_477_set_gain_op },
-    { SensorId::Imx477, sensor_mode_staged_op, imx708_477_set_stream_op,
+    { SensorId::Imx477, nullptr, sensor_mode_staged_op, imx708_477_set_stream_op,
       imx708_477_set_exposure_op, imx708_477_set_gain_op },
-    { SensorId::Imx296, sensor_mode_staged_op, imx296_set_stream_op,
+    { SensorId::Imx296, nullptr, sensor_mode_staged_op, imx296_set_stream_op,
       imx296_noop_ctrl_op, imx296_noop_gain_op },
 };
 
@@ -169,6 +166,7 @@ struct CamPortState {
     bool power_on;
     bool probed;
     bool streaming;
+    bool resume; /* was streaming when the system went to sleep */
     bool i2c_ready;
     bool irq_enabled;
     IOSimpleLock *irq_lock;
@@ -176,14 +174,13 @@ struct CamPortState {
     SensorProbeResult probe;
     const CamSensorOps *ops;
     CamModeSpec active_mode;
+    uint32_t mode_idx;
+    bool test_pattern;
     uint32_t dphy_version;
-    uint8_t dphy_hsfreq_code;
     uint32_t stride_bytes;
     uint32_t frame_bytes;
-    platform::UncachedDmaRegion ring[kRingBufCount];
-    uint32_t active_buf_idx;
-    uint32_t ready_buf_idx;
-    bool have_completed_frame;
+    platform::UncachedDmaRegion ring[CamFrameRing::kBuffers];
+    CamFrameRing order;
     uint64_t frames_captured;
 };
 
@@ -449,9 +446,11 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
         return false;
     }
     ps.active_mode = mode;
+    ps.mode_idx = mode_idx;
+    ps.test_pattern = test_pattern;
 
-    /* 2. Compute 64-byte cache-safe stride & allocate ping-pong uncached DMA buffers */
-    const uint32_t stride = compute_csi_packed_stride(mode.width, mode.bpp);
+    /* 2. Compute 64-byte cache-safe stride & allocate uncached DMA buffers */
+    const uint32_t stride = csi_stride(mode.width);
     uint64_t frame_bytes_u64 = 0ULL;
     if (!platform::checked_mul_u64(stride, mode.height, frame_bytes_u64) ||
         frame_bytes_u64 == 0ULL || frame_bytes_u64 > (16ULL * 1024ULL * 1024ULL)) {
@@ -460,7 +459,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
         return false;
     }
     const uint32_t frame_bytes = static_cast<uint32_t>(frame_bytes_u64);
-    for (uint32_t i = 0; i < kRingBufCount; ++i) {
+    for (uint32_t i = 0; i < CamFrameRing::kBuffers; ++i) {
         if (!ps.ring[i].valid() || ps.ring[i].size_bytes < frame_bytes) {
             if (!ps.ring[i].alloc(frame_bytes, 4096u)) {
                 vlog("[pectin:camera] %s: DMA ring[%u] alloc (%u B) failed\n", cfg.name, i, frame_bytes);
@@ -470,9 +469,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     }
     ps.stride_bytes = stride;
     ps.frame_bytes = frame_bytes;
-    ps.active_buf_idx = 0u;
-    ps.ready_buf_idx = 0u;
-    ps.have_completed_frame = false;
+    ps.order.start();
     ps.frames_captured = 0ULL;
 
     /* 3. Start RP1 D-PHY into LP-11 BEFORE enabling sensor streaming */
@@ -482,7 +479,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
 
     MmioBusAdapter dphy_bus{&ps.dphy_mmio};
     if (!dphy_start_rx(dphy_bus, kext_delay_us, ps.probe.entry->mipi_lanes,
-                       ps.probe.entry->link_freq_mhz, ps.dphy_hsfreq_code)) {
+                       ps.probe.entry->lane_speed)) {
         vlog("[pectin:camera] %s: D-PHY start failed (lanes=%u freq=%uMHz)\n",
              cfg.name, ps.probe.entry->mipi_lanes, ps.probe.entry->link_freq_mhz);
         return false;
@@ -496,7 +493,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     ps.csi2_mmio.wr32(kCsi2Qos, 0u);
     ps.csi2_mmio.wr32(kCsi2Status, 0xFFFFFFFFu);
 
-    const uint64_t dma0 = platform::phys_to_rp1_dma(ps.ring[0].phys);
+    const uint64_t dma0 = platform::phys_to_rp1_dma(ps.ring[ps.order.filling].phys);
     const uint32_t ch_ctrl = csi2_start_channel_and_arm(
         csi2_bus, 0u, mode.mipi_dt, mode.width, mode.height, dma0, stride, frame_bytes);
     platform::dsb_sy();
@@ -512,32 +509,28 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     }
 
     ps.streaming = true;
-    vlog("[pectin:camera] %s: STREAMING %s (%ux%u RAW%u DT=0x%02x stride=%uB hsfreq=0x%02x ch_ctrl=0x%08x dma0=0x%llx)\n",
+    vlog("[pectin:camera] %s: STREAMING %s (%ux%u RAW%u DT=0x%02x stride=%uB speed=0x%02x ch_ctrl=0x%08x dma0=0x%llx)\n",
          cfg.name, mode.name, mode.width, mode.height, mode.bpp, mode.mipi_dt,
-         stride, ps.dphy_hsfreq_code, ch_ctrl, static_cast<unsigned long long>(dma0));
+         stride, ps.probe.entry->lane_speed, ch_ctrl, static_cast<unsigned long long>(dma0));
     return true;
 }
 
 bool advance_frame_isr(CamPortState &ps) noexcept {
     if (!ps.streaming) return false;
     const uint32_t st = ps.csi2_mmio.rd32(kCsi2Status);
-    const uint32_t fe_bits = csi2_status_irq_fe(0u) | csi2_status_irq_fe_ack(0u);
-    if ((st & fe_bits) == 0u) return false;
-
-    /* Clear latched channel 0 status bits and flip ping-pong buffer */
-    ps.csi2_mmio.wr32(kCsi2Status, st & csi2_status_irq_ch_mask(0u));
+    /* The line is level triggered: every bit left set, errors too, would raise it again. */
+    ps.csi2_mmio.wr32(kCsi2Status, st);
     platform::dsb_ld();
+    if ((st & csi2_status_irq_fe_ack(0u)) == 0u) return false;
 
-    const uint32_t completed = ps.active_buf_idx;
-    const uint32_t next = (completed + 1u) % kRingBufCount;
+    /* The picture is in memory. Move on to a free buffer. */
+
+    const uint32_t next = ps.order.complete();
     MmioBusAdapter csi2_bus{&ps.csi2_mmio};
     csi2_program_dma_buffer(csi2_bus, 0u, platform::phys_to_rp1_dma(ps.ring[next].phys),
                             ps.stride_bytes, ps.frame_bytes);
     platform::dsb_sy();
 
-    ps.ready_buf_idx = completed;
-    ps.active_buf_idx = next;
-    ps.have_completed_frame = true;
     __atomic_store_n(&ps.frames_captured, ps.frames_captured + 1ULL, __ATOMIC_RELEASE);
     return true;
 }
@@ -611,7 +604,7 @@ void camera_probe_thread(void *arg) noexcept {
     }
 
     if (s->boot_mode >= 1u) {
-        (void)pectin::cam::uvc::register_bridge();
+        video::publish();
     }
 }
 
@@ -636,6 +629,7 @@ bool init() noexcept {
         return false;
     }
     mem_zero(s, sizeof(CamDriverState));
+    for (auto &port : s->ports) port.order = {};
     s->lock = kpi_IOLockAlloc();
     if (!s->lock) {
         kpi_IOFreeData(s, sizeof(CamDriverState));
@@ -669,6 +663,8 @@ bool get_port_info(uint32_t port, CamPortStatus &out) noexcept {
     out.streaming = ps.streaming;
     out.mono = ps.probe.mono;
     out.vcm_present = ps.probe.vcm_present;
+    out.video_ready = ps.ops && ps.ops->video_mode;
+    out.video_lines = out.video_ready ? ps.ops->video_mode->vts_default : 0u;
     out.sensor_id = ps.probe.id;
     out.raw_chip_id = ps.probe.raw_id_reg;
     out.dphy_version = ps.dphy_version;
@@ -693,59 +689,79 @@ bool stop_capture(uint32_t port) noexcept {
     return stop_capture_locked(*g_cam, port);
 }
 
-bool wait_completed_frame(uint32_t port, uint64_t prev_seq, uint64_t deadline_us,
-                          const uint8_t *&out_va, uint32_t &out_stride,
-                          uint32_t &out_w, uint32_t &out_h, uint64_t &out_seq) noexcept {
-    out_va = nullptr;
-    out_stride = 0u;
-    out_w = 0u;
-    out_h = 0u;
-    out_seq = 0ULL;
+/* The lock stays taken until system_wake(), on the same thread. */
+void system_sleep() noexcept {
+    if (!g_cam) return;
+    kpi_IOLockLock(g_cam->lock);
+    for (uint32_t port = 0; port < kNumCamPorts; ++port) {
+        CamPortState &ps = g_cam->ports[port];
+        ps.resume = ps.streaming;
+        (void)stop_capture_locked(*g_cam, port);
+        if (ps.power_on) set_cam_power(*g_cam, kCamPorts[port], false);
+        ps.power_on = false;
+    }
+}
+
+void system_wake(bool rp1_back) noexcept {
+    if (!g_cam) return;
+    for (uint32_t port = 0; port < kNumCamPorts; ++port) {
+        CamPortState &ps = g_cam->ports[port];
+        if (!rp1_back) {
+            ps.probed = false;
+            ps.mmio_mapped = false;
+        } else if (ps.resume) {
+            (void)start_capture_locked(*g_cam, port, ps.mode_idx, ps.test_pattern);
+        }
+    }
+    kpi_IOLockUnlock(g_cam->lock);
+}
+
+bool capture_memory(uint32_t port, IOBufferMemoryDescriptor *(&out)[CamFrameRing::kBuffers]) noexcept {
+    if (!g_cam || port >= kNumCamPorts) return false;
+    platform::ScopedIoLock guard(g_cam->lock);
+    for (uint32_t i = 0; i < CamFrameRing::kBuffers; ++i)
+        if (!(out[i] = g_cam->ports[port].ring[i].desc)) return false;
+    return true;
+}
+
+/* False if there is nothing newer than what the reader has seen. */
+static bool take_newest(CamPortState &ps, uint64_t seen, RawPicture &out) noexcept {
+    if (ps.order.newest == CamFrameRing::kNone || ps.frames_captured == seen) return false;
+    platform::dsb_ld();
+    out.buffer = ps.order.read();
+    out.bytes = ps.ring[out.buffer].as<const uint8_t>();
+    out.stride = ps.stride_bytes;
+    out.width = ps.active_mode.width;
+    out.height = ps.active_mode.height;
+    out.number = ps.frames_captured;
+    return true;
+}
+
+bool wait_picture(uint32_t port, uint64_t seen, uint64_t deadline_us, RawPicture &out) noexcept {
     if (!g_cam || port >= kNumCamPorts) return false;
     CamPortState &ps = g_cam->ports[port];
     for (;;) {
         if (ps.irq_enabled && ps.irq_lock) {
             const bool irq = kpi_ml_set_interrupts_enabled(false);
             kpi_IOSimpleLockLock(ps.irq_lock);
-            const bool streaming = ps.streaming;
-            const bool ready = ps.have_completed_frame && ps.frames_captured != prev_seq;
-            if (ready) {
-                platform::dsb_ld();
-                out_va = ps.ring[ps.ready_buf_idx].as<const uint8_t>();
-                out_stride = ps.stride_bytes;
-                out_w = ps.active_mode.width;
-                out_h = ps.active_mode.height;
-                out_seq = ps.frames_captured;
-                kpi_IOSimpleLockUnlock(ps.irq_lock);
-                kpi_ml_set_interrupts_enabled(irq);
-                return out_va != nullptr;
-            }
+            const bool taken = take_newest(ps, seen, out);
             const uint64_t now = now_usec();
-            if (!streaming || now >= deadline_us) {
-                kpi_IOSimpleLockUnlock(ps.irq_lock);
-                kpi_ml_set_interrupts_enabled(irq);
-                return false;
+            int waiting = kThreadAwakened;
+            if (!taken && ps.streaming && now < deadline_us) {
+                uint64_t delta = 0;
+                kpi_nanoseconds_to_absolutetime((deadline_us - now) * 1000ULL, &delta);
+                waiting = kpi_assert_wait_deadline(&ps.frames_captured, kThreadUnint, kpi_mach_absolute_time() + delta);
             }
-            uint64_t delta = 0;
-            kpi_nanoseconds_to_absolutetime((deadline_us - now) * 1000ULL, &delta);
-            const int ws = kpi_assert_wait_deadline(&ps.frames_captured, kThreadUnint,
-                                                    kpi_mach_absolute_time() + delta);
+            const bool done = taken || !ps.streaming || now >= deadline_us;
             kpi_IOSimpleLockUnlock(ps.irq_lock);
             kpi_ml_set_interrupts_enabled(irq);
-            if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            if (done) return taken;
+            if (waiting == kThreadWaiting) (void)kpi_thread_block(nullptr);
         } else {
             {
                 platform::ScopedIoLock guard(g_cam->lock);
                 (void)poll_frame_locked(*g_cam, port);
-                if (ps.have_completed_frame && ps.frames_captured != prev_seq) {
-                    platform::dsb_ld();
-                    out_va = ps.ring[ps.ready_buf_idx].as<const uint8_t>();
-                    out_stride = ps.stride_bytes;
-                    out_w = ps.active_mode.width;
-                    out_h = ps.active_mode.height;
-                    out_seq = ps.frames_captured;
-                    return out_va != nullptr;
-                }
+                if (take_newest(ps, seen, out)) return true;
             }
             if (now_usec() >= deadline_us) return false;
             kpi_IOSleep(2u);

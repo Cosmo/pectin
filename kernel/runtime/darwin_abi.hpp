@@ -45,7 +45,8 @@ inline constexpr IOReturn kIOReturnNotFound        = static_cast<IOReturn>(0xe00
 inline constexpr IODirection  kIODirectionIn            = 0x1u;
 inline constexpr IODirection  kIODirectionOut           = 0x2u;
 inline constexpr IODirection  kIODirectionInOut         = 0x3u;
-inline constexpr IOOptionBits kIOMemoryKernelUserShared = 0x00000100u;
+inline constexpr IOOptionBits kIOMapInhibitCache        = 0x00000100u; /* IOTypes.h: uncached, writes must be aligned */
+inline constexpr IOOptionBits kIOMemoryKernelUserShared = 0x00010000u;
 
 inline constexpr size_t kHostPageSize = 16384u;  /* Apple ARM64 16 KiB pages */
 
@@ -256,7 +257,9 @@ struct IOExternalMethodArguments {
     IOMemoryDescriptor *structureOutputDescriptor;
     uint32_t structureOutputMaximumSize;
     uint32_t _pad6;
+    OSObject **structureVariableOutputData;
 };
+static_assert(__builtin_offsetof(IOExternalMethodArguments, structureVariableOutputData) == 0x78);
 
 struct IOExternalMethodDispatch;
 
@@ -438,6 +441,7 @@ bool kpi_IORegistryEntry_init(pectin::IORegistryEntry *self, pectin::OSDictionar
 extern const pectin::OSMetaClass kpi_gMetaClass_IORegistryEntry;
 extern const pectin::IORegistryPlane *kpi_gIODTPlane;
 bool kpi_IORegistryEntry_setPropStr(void *self, const char *key, const char *val);
+void kpi_IORegistryEntry_removeProperty(void *self, const char *key);
 bool kpi_IORegistryEntry_setPropU64(void *self, const char *key, uint64_t val, unsigned int bits);
 bool kpi_IORegistryEntry_setPropBool(void *self, const char *key, bool val);
 bool kpi_IORegistryEntry_setPropObj(void *self, const char *key, pectin::OSObject *val);
@@ -480,6 +484,7 @@ void kpi_IOUserClient_setAsyncReference64(uint64_t *asyncRef, void *port, uint64
 pectin::IOReturn kpi_IOUserClient_sendAsyncResult64WithOptions(uint64_t *asyncRef, pectin::IOReturn result,
                                                               uint64_t *args, uint32_t numArgs,
                                                               uint32_t options);
+void kpi_IOUserClient_releaseAsyncReference64(uint64_t *asyncRef);
 void kpi_ipc_port_release_send(void *port);
 void kpi_IOAccelerator_ctor(void *self, const pectin::OSMetaClass *mc);
 void kpi_IOGPU_ctor(void *self, const pectin::OSMetaClass *mc);
@@ -561,6 +566,7 @@ void *kpi_ifnet_softc(pectin::ifnet_t interface);
 uint16_t kpi_ifnet_flags(pectin::ifnet_t interface);
 pectin::errno_t kpi_ifnet_set_flags(pectin::ifnet_t interface, uint16_t new_flags, uint16_t mask);
 pectin::errno_t kpi_ifnet_set_eflags(pectin::ifnet_t interface, uint32_t new_flags, uint32_t mask);
+pectin::errno_t kpi_ifnet_set_wake_flags(pectin::ifnet_t interface, uint32_t properties, uint32_t mask);
 pectin::errno_t kpi_ifnet_set_offload(pectin::ifnet_t interface, pectin::ifnet_offload_t offload);
 pectin::errno_t kpi_ifnet_set_mtu(pectin::ifnet_t interface, uint32_t mtu);
 pectin::errno_t kpi_ifnet_set_addrlen(pectin::ifnet_t interface, uint8_t addrlen);
@@ -635,11 +641,9 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IORTC;
 extern const pectin::OSMetaClass kpi_gMetaClass_IONVRAMController;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOPolledInterface;
 
-/* Registry planes and USB camera interfaces */
+/* Registry planes and service classes */
 const pectin::IORegistryPlane *kpi_IORegistryEntry_getPlane(const char *name);
 bool kpi_IORegistryEntry_attachToParent(void *self, void *parent, const pectin::IORegistryPlane *plane);
-extern const pectin::OSMetaClass kpi_gMetaClass_AppleUSBHostController;
-extern const pectin::OSMetaClass kpi_gMetaClass_IOUSBHostDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleSDXC;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleSDXCSlot;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOPCIDevice;

@@ -105,6 +105,8 @@ struct EdidMode {
 bool prepare() noexcept;
 bool init() noexcept;
 bool is_ready() noexcept;
+void system_sleep() noexcept; // keeps the mailbox locked until system_wake()
+void system_wake() noexcept;
 // Switches the HEVC and ISP clocks on, once per start, after the caller has
 // validated the device tree. Then the decoder's version and registers are valid.
 [[nodiscard]] bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept;
@@ -132,6 +134,10 @@ bool read_ddc_edid_on_port(uint32_t port, uint8_t out_edid[256], uint32_t *out_l
                            uint32_t *out_attempts = nullptr) noexcept;
 /* Write one HDMI 2.0 SCDC register (7-bit I2C slave 0x54) on HDMI port 0/1 DDC bus. */
 bool scdc_write(uint32_t port, uint8_t reg, uint8_t val) noexcept;
+/* A DDC/CI message to the monitor's controls (up to 32 bytes with 0x51 in front), and its answer (up to 128). */
+inline constexpr uint8_t kDdcCiAddress = 0x37u;
+bool ddc_ci_send(uint32_t port, const uint8_t *bytes, uint32_t count) noexcept;
+bool ddc_ci_receive(uint32_t port, uint8_t *out, uint32_t count) noexcept;
 /* Synthesize a VESA CVT Reduced Blanking timing for (w, h, hz). */
 void compute_cvt_rb_timing(uint32_t w, uint32_t h, uint32_t hz, EdidTiming &out) noexcept;
 
@@ -180,6 +186,8 @@ bool get_otp_private_key(uint8_t out_key[32]) noexcept;
 bool gencmd(const char *cmd, char *out, uint32_t out_len, uint32_t *out_status = nullptr) noexcept;
 
 uint32_t restore_v3d_clock() noexcept;
+/* The lowest CPU and GPU clocks while the board sleeps, and the previous ones afterwards. */
+void set_asleep(bool asleep) noexcept;
 
 /* Cortex-A76 idle <-> boost governor (cpu_dvfs_governor.hpp). init() starts it
  * unless the boot-arg pi5_dvfs=0 is set; it then owns the ARM clock and moves it between the

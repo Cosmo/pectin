@@ -34,10 +34,10 @@ The results on this page apply to the Pi 5 unless a row names another board.
 | Feature | Status | Notes |
 | --- | --- | --- |
 | USB | Works | Runs on [Apple’s own USB driver](docs/apple-usb.md). |
-| USB-C | Works | [Network connection](docs/usb-c.md) to a Mac over the cable that powers the Pi. Tested on the Pi 500+. |
-| GPIO | Works | Inputs, outputs, pull resistors and edge interrupts. |
-| UART, I²C and SPI | Ongoing | UART0, I²C1 and SPI0 are available in macOS. More to come. |
-| Camera | Works¹ | Camera Module 2 (IMX219) on CAM0, in QuickTime. |
+| USB-C | Works | [Network connection](docs/usb-c.md) to a Mac over the cable that powers the Pi. Tested on the Pi 500+. [USB devices](docs/usb-c.md#usb-devices) are in testing. |
+| GPIO | Works | Inputs, outputs, pull resistors, edge interrupts, PWM and clock outputs. |
+| UART, I²C and SPI | Ongoing | UART0, I²C1 and SPI0 are available in macOS, and more I²C and SPI buses on free pins. |
+| Camera | Works¹ | Camera Module 1 (OV5647) on both ports at 720p and 30 fps, with natural colors from the Pi’s image processor. Camera Module 2 (IMX219) is in testing. |
 
 ## Displays
 
@@ -163,7 +163,7 @@ The installer downloads macOS from Apple, checks it and writes the drive. Connec
 
 For an existing installation, follow the [runtime build guide](docs/runtime.md).
 
-[40-pin header and pinout](docs/header.md) · [USB-C port](docs/usb-c.md) · [Displays](docs/displays.md) · [Keystore](docs/keystore.md) · [Rosetta 2](docs/rosetta.md) · [UART debugging](docs/uart.md) · [Cooling and fan control](docs/cooling.md) · [Developer tools](tools/README.md)
+[40-pin header and pinout](docs/header.md) · [USB-C port](docs/usb-c.md) · [Displays](docs/displays.md) · [Keystore](docs/keystore.md) · [Rosetta 2](docs/rosetta.md) · [UART debugging](docs/uart.md) · [Cooling and fan control](docs/cooling.md) · [Deep sleep](docs/sleep.md) · [Developer tools](tools/README.md)
 
 ## Malum and Pectin
 

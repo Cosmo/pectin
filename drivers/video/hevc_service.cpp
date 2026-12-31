@@ -24,7 +24,7 @@ namespace pectin::hevc::service {
 namespace {
 using namespace pectin;
 using v3d::CodecPin;
-constexpr uint32_t max_sessions=4, max_queue=max_sessions*MH_MAX_BITSTREAMS, history=16;
+constexpr uint32_t max_sessions=4, max_queue=max_sessions*MH_MAX_BITSTREAMS, history=16, max_cameras=2;
 constexpr uint32_t map_anywhere=1u, map_read_only=0x1000u;    // kIOMapAnywhere, kIOMapReadOnly
 constexpr uint32_t fifo_bytes=MH_MAX_FIFO*8u, max_stream=16u<<20;
 constexpr uint32_t tiles_at=fifo_bytes*MH_MAX_BITSTREAMS+host_page;     // behind the FIFOs and a page of zeros, one page per call
@@ -79,17 +79,29 @@ struct Session {
     Frame frame[MH_MAX_FRAMES];
     Stream stream[MH_MAX_BITSTREAMS];
 };
+} // namespace
+struct Camera {
+    Space space;
+    isp::Raw picture;
+    Memory tiles, tables;
+    uint32_t count;
+    uint64_t list, input[camera_raws], output[camera_videos];
+    uint8_t *cpu[camera_videos];
+    uint64_t asking;                    // since when it waits for its turn, or 0
+};
+namespace {
 struct Entry { Session *s; uint32_t slot; };
 struct State {
     IOLock *lock;                       // everything below and all Session fields
     IOLock *setup;                      // open and close, taken before lock
     Session *session[max_sessions];
+    Camera *camera[max_cameras];
     Entry queue[max_queue];
     uint32_t head, count, closers, opened;
     bool worker;
     // The decoder and the camera processor share one translation, so both can
     // work at the same time, but only for the same session.
-    Session *decoding, *converting;
+    const Space *decoding, *converting;
     uint64_t serial;                    // of jobs and conversions, in order of arrival
     uint64_t done, errors, entropy_us, rebuild_us, converted, convert_us, convert_cpu_us;
     uint8_t event, work;
@@ -100,24 +112,28 @@ struct Locked {
     ~Locked() noexcept { kpi_IOLockUnlock(g.lock); }
 };
 void changed() noexcept { kpi_IOLockWakeup(g.lock,&g.event,false); }
-// Nobody from another session came before this one.
-bool first(const Session &s,uint64_t serial) noexcept {
+// Nobody from another session, and no camera, came before this one.
+bool first(const Space &s,uint64_t serial) noexcept {
     if (g.count) {
         const auto &e=g.queue[g.head];
-        if (e.s!=&s && e.s->stream[e.slot].serial<serial) return false;
+        if (&e.s->space!=&s && e.s->stream[e.slot].serial<serial) return false;
     }
-    for (const auto *o:g.session) if (o && o!=&s)
+    for (const auto *o:g.session) if (o && &o->space!=&s)
         for (const auto &c:o->conversion) if (c.asking && c.asking<serial) return false;
+    for (const auto *c:g.camera) if (c && &c->space!=&s && c->asking && c->asking<serial) return false;
     return true;
 }
 bool decoder_may() noexcept {
     if (!g.count || g.closers) return false;
     const auto &e=g.queue[g.head];
-    return (!g.converting || g.converting==e.s) && first(*e.s,e.s->stream[e.slot].serial);
+    return (!g.converting || g.converting==&e.s->space) && first(e.s->space,e.s->stream[e.slot].serial);
+}
+bool converter_may(const Space &s,uint64_t serial) noexcept {
+    return !g.closers && !g.converting && (!g.decoding || g.decoding==&s) && first(s,serial);
 }
 bool converter_may(const Session &s,const Conversion &mine) noexcept {
     for (const auto &c:s.conversion) if (c.asking && c.asking<mine.asking) return false;
-    return !g.closers && !g.converting && (!g.decoding || g.decoding==&s) && first(s,mine.asking);
+    return converter_may(s.space,mine.asking);
 }
 void put(const char *key,uint64_t v) noexcept {
     if (auto *pe=kpi_IOService_getPlatform()) kpi_IORegistryEntry_setPropU64(pe,key,v,64u);
@@ -149,11 +165,12 @@ void release(Memory &m) noexcept {
 // ---- address space ----
 // Buffers follow each other with at least 64 KiB of unmapped space between.
 struct Plan {
-    Session &s;
+    uint8_t *tables;                    // null while it only measures
+    IOMemoryDescriptor *commands;       // has the zeros
     uint64_t at=guard;
     bool ok=true;
     bool leaves(IOMemoryDescriptor *md,uint64_t offset,uint64_t bytes,uint64_t iova,uint32_t flags) noexcept {
-        auto *pte=reinterpret_cast<uint32_t *>(s.tables.cpu);
+        auto *pte=reinterpret_cast<uint32_t *>(tables);
         for (uint64_t end=offset+bytes;offset<end;) {
             IOByteCount n=0;
             const uint64_t pa=kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md,offset,&n,0x800u);
@@ -169,9 +186,9 @@ struct Plan {
         const uint64_t bytes=up(size,leaf), start=at;
         at=up(start+bytes+(pad?host_page:0u)+guard,guard);
         if (at>space_limit) ok=false;
-        if (ok && s.tables.cpu)
+        if (ok && tables)
             ok=leaves(md,offset,bytes,start,flags) &&
-                (!pad || leaves(s.commands.md,fifo_bytes*MH_MAX_BITSTREAMS,host_page,start+bytes,0u));
+                (!pad || leaves(commands,fifo_bytes*MH_MAX_BITSTREAMS,host_page,start+bytes,0u));
         return {start,size};
     }
     uint64_t skip(uint64_t bytes) noexcept {
@@ -183,7 +200,7 @@ struct Plan {
 };
 // The first call only measures, the second one writes the tables.
 bool layout(Session &s,const struct hfe_sizes &z,uint64_t &end) noexcept {
-    Plan p{s};
+    Plan p{s.tables.cpu,s.commands.md};
     for (uint32_t i=0;i<s.streams;++i) s.source[i]=p.place(s.stream[i].pin.md,0,s.stream[i].bytes,0u,true);
     const auto all=p.place(s.commands.md,0,uint64_t(fifo_bytes)*MH_MAX_BITSTREAMS,0u,true);
     for (uint32_t i=0;i<MH_MAX_CONVERSIONS;++i) {
@@ -204,14 +221,14 @@ bool layout(Session &s,const struct hfe_sizes &z,uint64_t &end) noexcept {
     end=p.at;
     return p.ok;
 }
-bool tables(Session &s,uint64_t end) noexcept {
-    s.space.count=uint32_t(up(end,uint64_t(leaf)<<10)>>22);
-    if (!allocate(s.tables,uint64_t(s.space.count)*leaf)) return false;
-    for (uint32_t i=0;i<s.space.count;++i) {
+bool tables(Space &s,Memory &m,uint64_t end) noexcept {
+    s.count=uint32_t(up(end,uint64_t(leaf)<<10)>>22);
+    if (!allocate(m,uint64_t(s.count)*leaf)) return false;
+    for (uint32_t i=0;i<s.count;++i) {
         IOByteCount n=0;
-        const uint64_t pa=kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(s.tables.md,uint64_t(i)*leaf,&n,0x800u);
+        const uint64_t pa=kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(m.md,uint64_t(i)*leaf,&n,0x800u);
         if (!pa || pa%leaf || n<leaf || pa>=(16ull<<30)) return false;
-        s.space.l1[i]=pte_valid|uint32_t(pa/leaf);
+        s.l1[i]=pte_valid|uint32_t(pa/leaf);
     }
     return true;
 }
@@ -273,7 +290,7 @@ IOReturn open_session(uintptr_t owner,const mh_open &in,uint64_t &id) noexcept {
         !allocate(s->coefficients,z.coefficients) || !allocate(s->motion,in.frames*up(z.motion,host_page)))
         return fail(kIOReturnNoMemory);
     if (!layout(*s,z,end)) return fail(kIOReturnNoResources);
-    if (!tables(*s,end) || !layout(*s,z,end)) return fail(kIOReturnNoMemory);
+    if (!tables(s->space,s->tables,end) || !layout(*s,z,end)) return fail(kIOReturnNoMemory);
     hw::bus::publish(s->tables.cpu,s->tables.bytes);
     // Frames were zeroed when they were made. A client that mapped one may have
     // written since, so nothing dirty may be left over.
@@ -337,7 +354,7 @@ void worker(void *) noexcept {
         auto &f=s.frame[b.frame];
         f.actual=waiting;
         f.actual_motion=false;
-        g.decoding=&s;
+        g.decoding=&s.space;
         ++s.users;
         kpi_IOLockUnlock(g.lock);
 
@@ -387,7 +404,7 @@ struct Surface {
 Ran fill(Session &s,uint64_t output,Surface &o,uint64_t bytes,const isp::Job &j,uint32_t &us) noexcept {
     auto *pte=reinterpret_cast<uint32_t *>(s.tables.cpu)+output/leaf;
     const size_t entries=bytes/leaf*sizeof(uint32_t);
-    const bool mapped=Plan{s}.leaves(o.md,0,bytes,output,pte_write);
+    const bool mapped=Plan{s.tables.cpu,s.commands.md}.leaves(o.md,0,bytes,output,pte_write);
     hw::bus::publish(pte,entries);
     const auto r=mapped ? engine::convert(s.space,j,us) : Ran::refused;
     if (r!=Ran::dead) {
@@ -441,7 +458,7 @@ IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,uin
             changed();
             return r;
         }
-        g.converting=&s;
+        g.converting=&s.space;
     }
     const auto turn=hw::bus::usec();
     const auto r=fill(s,mine.output,o,bytes,j,us);
@@ -486,6 +503,34 @@ IOReturn convert(uintptr_t owner,task_t task,const mh_convert &c,uint64_t &took)
     changed();
     return r;
 }
+
+// ---- camera ----
+// The first call only measures, the second one writes the tables.
+bool layout(Camera &c,const CameraBuffers &b,uint64_t &end) noexcept {
+    const auto md=[](IOBufferMemoryDescriptor *d) { return reinterpret_cast<IOMemoryDescriptor *>(d); };
+    Plan p{c.tables.cpu,nullptr};
+    c.list=p.place(c.tiles.md,0,sizeof(isp::Tile)*isp::max_tiles,0u,false).iova;
+    for (uint32_t i=0;i<camera_raws;++i)
+        c.input[i]=p.place(md(b.raw[i]),0,uint64_t(c.picture.input_stride)*c.picture.height,0u,false).iova;
+    for (uint32_t i=0;i<camera_videos;++i)
+        c.output[i]=p.place(md(b.video[i]),0,uint64_t(c.picture.output_stride)*c.picture.height,pte_write,false).iova;
+    end=p.at;
+    return p.ok;
+}
+} // namespace
+void system_sleep() noexcept {
+    if (!g.setup) return;
+    kpi_IOLockLock(g.setup);
+    kpi_IOLockLock(g.lock);
+    while (g.decoding || g.converting) (void)kpi_IOLockSleep(g.lock,&g.event,kThreadUnint);
+}
+void system_wake() noexcept {
+    if (!g.setup) return;
+    engine::system_wake();
+    kpi_IOLockUnlock(g.lock);
+    kpi_IOLockUnlock(g.setup);
+}
+namespace {
 
 // ---- submit ----
 #ifndef HEVC_COPIED
@@ -657,6 +702,64 @@ bool init() noexcept {
     if (!g.lock) g.lock=kpi_IOLockAlloc();
     if (!g.setup) g.setup=kpi_IOLockAlloc();
     return g.lock && g.setup;
+}
+Camera *open_camera(const isp::Raw &picture,const CameraBuffers &b) noexcept {
+    if (!g.lock || !g.setup) return nullptr;
+    Setup one;
+    uint32_t slot=0;
+    while (slot<max_cameras && g.camera[slot]) ++slot;      // changes only under setup
+    // As for a session: only the very first start touches hardware.
+    if (slot==max_cameras || !engine::start()) return nullptr;
+    auto *c=static_cast<Camera *>(kpi_IOMallocData(sizeof(Camera)));
+    if (!c) return nullptr;
+    mem_zero(c,sizeof(Camera));
+    c->picture=picture;
+    uint64_t end=0;
+    bool ready=allocate(c->tiles,sizeof(isp::Tile)*isp::max_tiles) && layout(*c,b,end) &&
+        tables(c->space,c->tables,end) && layout(*c,b,end);
+    if (ready) {
+        c->count=isp::split(picture,*reinterpret_cast<isp::Tile (*)[isp::max_tiles]>(c->tiles.cpu));
+        for (uint32_t i=0;i<camera_videos;++i) {
+            c->cpu[i]=static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(b.video[i]));
+            ready=ready && c->cpu[i];
+        }
+    }
+    if (!ready || !c->count) {
+        release(c->tables);
+        release(c->tiles);
+        kpi_IOFreeData(c,sizeof(Camera));
+        return nullptr;
+    }
+    hw::bus::publish(c->tiles.cpu,c->tiles.bytes);
+    hw::bus::publish(c->tables.cpu,c->tables.bytes);
+    Locked l;
+    g.camera[slot]=c;
+    return c;
+}
+bool develop(Camera &c,uint32_t raw,uint32_t video,const isp::Look &look,uint32_t &us) noexcept {
+    us=0;
+    if (raw>=camera_raws || video>=camera_videos || !engine::usable()) return false;
+    const isp::RawJob j={c.picture,c.input[raw],c.output[video],c.list,c.count,look};
+    const size_t bytes=size_t(c.picture.output_stride)*c.picture.height;
+    // Nothing dirty may be written back over the new picture.
+    hw::bus::publish(c.cpu[video],bytes);
+    {
+        Locked l;
+        c.asking=++g.serial;
+        while (!converter_may(c.space,c.asking)) (void)kpi_IOLockSleep(g.lock,&g.event,kThreadUnint);
+        c.asking=0;
+        g.converting=&c.space;
+    }
+    const auto r=engine::convert(c.space,j,us);
+    {
+        Locked l;
+        g.converting=nullptr;
+        kpi_IOLockWakeup(g.lock,&g.work,true);
+        changed();
+    }
+    // Lines read ahead while it was writing are stale.
+    if (r==Ran::done) hw::bus::acquire(c.cpu[video],bytes);
+    return r==Ran::done;
 }
 void close_owner(uintptr_t owner) noexcept {
     if (!g.lock || !g.setup || !owner) return;

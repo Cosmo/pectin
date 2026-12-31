@@ -3,11 +3,12 @@
 
 // Values from TF-A include/lib/psci/psci.h. Firmware starts the CPUs, powers
 // the board off and restarts it. This shim itself turns CPUs off and suspends,
-// because TF-A cannot suspend a Raspberry Pi 5.
+// unless the kernel asked for a deep sleep. That one needs Pectin's TF-A.
 #define CPU_OFF          0x84000002ULL
 #define CPU_ON64         0xc4000003ULL
 #define SYSTEM_OFF       0x84000008ULL
 #define SYSTEM_RESET     0x84000009ULL
+#define PSCI_FEATURES    0x8400000aULL
 #define SYSTEM_SUSPEND64 0xc400000eULL
 
 #define PSCI_DENIED     ((uint64_t)-3)
@@ -22,7 +23,7 @@ struct power_call {
 static inline struct power_call power_request(uint64_t fid, uint64_t argument, unsigned count) {
     switch (fid) {
     case 0x84000000: return (struct power_call){Reply, 0x10001}; // PSCI 1.1
-    case 0x8400000a: {
+    case PSCI_FEATURES: {
         int known = argument == CPU_ON64 || argument == CPU_OFF || argument == SYSTEM_OFF ||
                     argument == SYSTEM_RESET || argument == SYSTEM_SUSPEND64;
         return (struct power_call){Reply, known ? 0 : UINT64_MAX};

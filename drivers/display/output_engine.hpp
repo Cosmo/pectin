@@ -70,6 +70,12 @@ static constexpr auto scaler_setup = [] {
     };
 }();
 
+[[nodiscard, gnu::noinline]] static bool scaler_on() noexcept {
+    const auto& hvs = state.regions.shared().hvs;
+    return state.chip == 0x54 ? state.setup.apply<scaler_setup<true>>(hvs)
+                              : state.setup.apply<scaler_setup<false>>(hvs);
+}
+
 [[nodiscard]] static bool select_plane(uint32_t port, const board_mode::Values& values,
                                         ModeSetResult& out) noexcept {
     const auto& hvs = state.regions.shared().hvs;
@@ -78,9 +84,7 @@ static constexpr auto scaler_setup = [] {
         scanout_image::list_base_bytes, scanout_image::capacity, values.slot, channel.head};
     const auto& words = values.plane.words;
     if (!descriptor_setup::valid(target, sizeof(words) / sizeof(words[0]))) return false;
-    const bool ready = state.chip == 0x54 ? state.setup.apply<scaler_setup<true>>(hvs)
-                                          : state.setup.apply<scaler_setup<false>>(hvs);
-    if (!ready || descriptor_setup::publish(hvs, target, words, out.hvs_primary, platform::dsb_sy)
+    if (!scaler_on() || descriptor_setup::publish(hvs, target, words, out.hvs_primary, platform::dsb_sy)
                   != descriptor_setup::Status::ok) return false;
 
     hvs.wr32(channel.control0, 1u << 30);

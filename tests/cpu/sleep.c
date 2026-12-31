@@ -11,6 +11,7 @@ enum { Cores = 4, WakeLine = 34, OtherLine = 50, Usb0 = 160 + 31, Usb1 = 160 + 3
 #define WAKE_SOURCE 0x77770009ULL
 #define WAKE_TAKE   0x7777000aULL
 #define WAKE_EARLY  0x7777000bULL
+#define SLEEP_KIND  0x7777000dULL
 #define CONTEXT     0x1122334455667788ULL
 
 // Execution starts here, for every core and after every suspend.
@@ -87,6 +88,7 @@ static void first_boot(void) {
     CHECK(hvc(WAKE_SOURCE, 27, 1, 0) == (uint64_t)-2 && hvc(WAKE_SOURCE, 512, 1, 0) == (uint64_t)-2);
     CHECK(hvc(WAKE_SOURCE, WakeLine, 1, 0) == 0);
     CHECK(hvc(WAKE_TAKE, WakeLine, 0, 0) == 0);
+    CHECK(hvc(SLEEP_KIND, 1, 0, 0) == (uint64_t)-2 && hvc(SLEEP_KIND, 0, 0, 0) == 0); // only light sleep here
 
     stay_on[2] = 1;
     turn_on(2);
@@ -149,6 +151,11 @@ void start(uint64_t context) {
         GIC[0x280/4 + line/32] = 1u << (line % 32);
     } else if (suspends == 2 + Lines) { // ended by an early event, with no line pending
         CHECK(hvc(WAKE_TAKE, Usb1, 0, 0) == 1 && hvc(WAKE_TAKE, Usb1, 0, 0) == 0);
+    } else if (suspends == 3 + Lines) { // ended by the time limit
+        const uint64_t slept = ticks() - suspended_at;
+        CHECK(slept >= frequency() && slept < 3 * frequency() / 2);
+        CHECK(hvc(WAKE_TAKE, WakeLine, 0, 0) == 0 && hvc(WAKE_TAKE, 1, 0, 0) == 1 && hvc(WAKE_TAKE, 1, 0, 0) == 0);
+        hvc(SLEEP_KIND, 0, 0, 0);
     } else {
         CHECK(hvc(WAKE_TAKE, WakeLine, 0, 0) == 1 && hvc(WAKE_TAKE, WakeLine, 0, 0) == 0);
     }
@@ -164,6 +171,10 @@ void start(uint64_t context) {
     if (suspends == 1 + Lines) {
         CLOCK[4] = 0;
         hvc(WAKE_EARLY, Usb1, 1, 0);
+        suspend();
+    }
+    if (suspends == 2 + Lines) {
+        hvc(SLEEP_KIND, 0, 1, 0);
         suspend();
     }
     // One that is taken back, as when macOS cancels a sleep, does not count.

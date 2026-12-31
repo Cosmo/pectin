@@ -31,6 +31,8 @@ struct BoCreateResult {
 
 bool init() noexcept;
 bool is_online() noexcept;
+void system_sleep() noexcept; // waits for the running job, and starts none until system_wake()
+void system_wake() noexcept;
 
 struct PerfStats {
     uint64_t cl_us;

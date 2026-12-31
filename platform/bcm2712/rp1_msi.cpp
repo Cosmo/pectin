@@ -81,5 +81,11 @@ bool route(unsigned line, unsigned vector, Trigger trigger, unsigned lines) {
     return true;
 }
 
+struct Routes { uint32_t words[5 * vectorCount]; };
+
+Routes *allocate_routes() { return static_cast<Routes *>(kpi_IOMallocData(sizeof(Routes))); }
+void save(Routes &routes) { read_routes(table, bridge, count, routes.words); }
+void restore(const Routes &routes) { write_routes(table, bridge, count, routes.words); }
+
 void acknowledge(unsigned line) { bridge.wr32(apbs::set + apbs::config(line), apbs::iack); }
 } // namespace pectin::rp1::msi

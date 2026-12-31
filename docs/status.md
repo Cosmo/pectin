@@ -16,6 +16,8 @@ Boards with 2 GB of memory are untested. The model identifier `VirtualMac2,1` is
 
 On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (1280 × 720 HiDPI), the other at 1920 × 1080 and 120 Hz. Monitors can be connected and removed while macOS runs. Without one, the desktop is a virtual 1920 × 1080 display.
 
+[Monitor controls](displays.md#monitor-controls) such as brightness work with BetterDisplay on the Pi 5.
+
 - Moving large windows can stutter, even at a high refresh rate.
 - The desktop can be busy for several minutes after startup.
 - An app can pause when it first opens, while Metal compiles its shaders.
@@ -47,11 +49,16 @@ While no one is signed in, `audiomxd` and `configd` keep more than one core busy
 
 - **Ethernet.** Gigabit on all three boards.
 - **USB.** On the Pi 5, a keyboard, a mouse and a second drive work next to a USB startup disk.
-- **Sleep.** On the Pi 500+, sleep works, and the built-in keyboard, a USB mouse and the power button wake it. It also works on a Pi 5 with a USB startup disk, woken through a wireless USB receiver. The power button of the Pi 5, sleep on the other boards and connecting or unplugging USB devices during sleep are untested. A sleeping Pi can't be reached over the network. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
+- **USB serial ports.** On the Pi 500+, a Flipper Zero connects to qFlipper. Other [serial devices](apple-usb.md#serial-ports) and boards are untested.
+- **Sleep.** On the Pi 500+, sleep works, and the built-in keyboard, a USB mouse and the power button wake it. It also works on a Pi 5 with a USB startup disk, woken through a wireless USB receiver. The power button of the Pi 5, sleep on the other boards and connecting or unplugging USB devices during sleep are untested. A sleeping Pi can’t be reached over the network until [Wake on LAN](runtime.md#wake-on-lan) wakes it. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
+- **Deep sleep.** [It turns off almost everything but the memory](sleep.md) and works on a Pi 500+ with an SSD. Only the power button wakes it. It is off by default, needs a bootloader from December 2026 or later and doesn’t work together with [faster memory](memory.md). Other boards are untested.
+- **Wake on LAN.** A magic packet over the network cable [wakes a sleeping Pi 500+](runtime.md#wake-on-lan) if “Wake for network access” is on. It doesn’t work over Wi-Fi or after shutting down. The Pi 5 and sleep proxies are untested.
+- **Display sleep.** The HDMI signal stops while the display is off, so the monitor goes into standby. HDMI audio stops with it. Tested on a Pi 5 with one 4K monitor at 60 Hz.
 - **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
 - **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
-- **USB-C.** The [network connection](usb-c.md) from a Pi 500+ to a Mac works. Windows and Linux are untested.
-- **40-pin header.** GPIO input, output and interrupts work on GPIO17. UART0 passed a loopback test, and I²C1 and SPI0 ran without a device connected. External serial, I²C and SPI devices are untested.
+- **NVRAM.** On a Pi 5 with a USB SSD, [settings survive a restart](runtime.md#nvram), and macOS also starts without the file. A power cut during a save, other boards and starting from NVMe or microSD are untested.
+- **USB-C.** The [network connection](usb-c.md) from a Pi 500+ to a Mac works. Windows and Linux are untested. The mode for [USB devices](usb-c.md#usb-devices) is in testing.
+- **40-pin header.** GPIO, PWM, clock outputs, I²C and SPI work, so you can connect your own LEDs, buttons, sensors and displays. A module needs a program that speaks its protocol, see the [guide](header.md#gpio-ic-and-spi). Currently in testing with connected devices: UART0, reading data over SPI, and the I²C and SPI buses on other pins.
 - **Geekbench.** The Geekbench Browser drops results from prototype hardware, so Pectin reports a production device. The boot argument `pectin_devfused=1` keeps the original production status.
 
 ## NVMe
@@ -79,7 +86,7 @@ A superscript ¹ in the [README](../README.md) refers to the results below.
 | Pi 5, single monitor | 3840 × 2160 at 60 Hz with HiDPI and 2560 × 1080 at up to 120 Hz |
 | Pi 5, built-in wireless | Scanning and joining WPA2-Personal and WPA3-Personal networks through macOS, obtaining an IP address and exchanging data |
 | Pi 5, Bluetooth | Pairing and using a Bluetooth mouse |
-| Pi 5, CSI-2 camera | QuickTime captured color video from an IMX219 on CAM0 |
+| Pi 5, CSI-2 camera | Photo Booth showed an OV5647 (Camera Module 1.3) at 1280 × 720 and 30 fps on CAM/DISP 0 and 1, one at a time, with automatic exposure and white balance. In testing: the IMX219, which last worked in QuickTime before the image processor took over the colors, and a camera during hardware-decoded video. |
 | CM5, storage | USB startup and APFS TRIM on NVMe |
 
 [Build the runtime](runtime.md)

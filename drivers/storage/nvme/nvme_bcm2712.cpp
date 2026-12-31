@@ -13,6 +13,7 @@
 #include "pcie_switch.hpp"
 #include "boot_device.hpp"
 #include "smart.hpp"
+#include "pcie_link.hpp"
 #include "platform.hpp"
 #include "nvstore_ean.hpp"
 #include "storage_props.hpp"
@@ -41,19 +42,13 @@ inline constexpr uint32_t kPcieCapRtCtlOff = 0xC8u;
 inline constexpr uint32_t kPcieCapLnkCtl2Off = 0xDCu;
 
 /* BCM2712 PCIe1 (pcie@1000110000) bring-up registers (Linux drivers/pci/controller/pcie-brcmstb.c) */
-inline constexpr uint64_t kBrcmSwInitPagePhys = 0x1001504000ULL;
-inline constexpr uint32_t kBrcmSwInitBaseOff = 0x318u;   /* reset-controller@1504318 */
-inline constexpr uint32_t kPcie1BridgeResetId = 0x2Bu;   /* bank 1 (+0x18), bit 11 */
 inline constexpr uint32_t kPcieVendorSpec1 = 0x0188u;
 inline constexpr uint32_t kPciePriv1IdVal3 = 0x043Cu;
 inline constexpr uint32_t kPciePriv1LinkCap = 0x04DCu;
-inline constexpr uint32_t kPcieMdioAddr = 0x1100u;
-inline constexpr uint32_t kPcieMdioWrData = 0x1104u;
 inline constexpr uint32_t kPciePhyCtl15 = 0x184Cu;
 inline constexpr uint32_t kPcieMiscMemWin0Lo = 0x400Cu;
 inline constexpr uint32_t kPcieMiscMemWin0Hi = 0x4010u;
 inline constexpr uint32_t kPcieMiscRcRetryTo = 0x405Cu;
-inline constexpr uint32_t kPcieMiscPcieCtrl = 0x4064u;
 inline constexpr uint32_t kPcieMiscWin0BaseLim = 0x4070u;
 inline constexpr uint32_t kPcieMiscWin0BaseHi = 0x4080u;
 inline constexpr uint32_t kPcieMiscWin0LimHi = 0x4084u;
@@ -62,7 +57,6 @@ inline constexpr uint32_t kPcieMiscUbusCtrl = 0x40A4u;
 inline constexpr uint32_t kPcieMiscUbusTo = 0x40A8u;
 inline constexpr uint32_t kPcieMiscAxiIntfCtrl = 0x416Cu;
 inline constexpr uint32_t kPcieMiscAxiRdErr = 0x4170u;
-inline constexpr uint32_t kPcieHardDebug = 0x4304u;
 
 inline constexpr uint64_t kPcie1Win0CpuBase = 0x1B80000000ULL;
 inline constexpr uint64_t kPcie1Win0PciBase = 0x0080000000ULL;
@@ -203,6 +197,7 @@ struct NvmeDriver {
     bool online;          /* takes requests. Read without the lock to refuse early */
     bool io_online;       /* io_q is live and safe for ISR reaping */
     bool resetting;
+    bool asleep;          /* no command may start until the machine wakes */
     bool needs_reset;     /* an admin command timed out or the controller reports a fatal error */
     bool admin_waiting;
     bool irq_pending;     /* an interrupt arrived since the waiter last looked */
@@ -241,9 +236,12 @@ struct NvmeDriver {
     uint64_t io_errors;
     uint32_t resets;
     bool write_cache; /* the drive's volatile write cache is enabled */
+    uint32_t msix_entry; /* offset of the vector's table entry in BAR0 */
+    platform::pcie::Settings link; /* while the machine sleeps */
 };
 
 NvmeDriver *g_nvme = nullptr;
+bool g_switched = false;            /* it sits behind a PCIe switch */
 NvmeDriver *g_nvme_irq = nullptr;   /* the driver whose completions the interrupt signals */
 CustomMetaClass g_pci_meta{};
 CustomMetaClass g_prov_meta{};
@@ -556,7 +554,7 @@ void free_slot_locked(NvmeDriver &d, uint32_t index) noexcept {
     d.io_slots[index].request = nullptr;
     d.slot_mask &= ~(1u << index);
     if (d.slot_waiters) wake_one(&d.slot_waiters);
-    if (!d.slot_mask && !d.online) wake_all(&d.slot_mask);
+    if (!d.slot_mask && (!d.online || d.asleep)) wake_all(&d.slot_mask);
 }
 
 void fail_locked(Request &r, uint64_t offset) noexcept {
@@ -647,6 +645,19 @@ int64_t el2_spi_relay(uint32_t intid) noexcept {
     return static_cast<int64_t>(x0);
 }
 
+// Waits that let other threads run when they are long enough.
+void pause_us(uint32_t us) noexcept {
+    if (us >= 1000u) kpi_IOSleep(us / 1000u);
+    else kpi_IODelay(us);
+}
+
+void write_msix_entry(NvmeDriver &d) noexcept {
+    d.bar0.wr32(d.msix_entry + 0, uint32_t(rp1::msi::messageAddress));
+    d.bar0.wr32(d.msix_entry + 4, uint32_t(rp1::msi::messageAddress >> 32));
+    d.bar0.wr32(d.msix_entry + 8, rp1::msi::nvmeVector);
+    d.bar0.wr32(d.msix_entry + 12, 0);   // unmasked
+}
+
 // Give the drive one MSI-X vector through MIP1, as Raspberry Pi OS does and as Apple's
 // NVMe driver uses MSI-X. The admin and I/O queues share it, one command at a time.
 bool setup_msix(NvmeDriver &d) noexcept {
@@ -689,10 +700,8 @@ bool setup_msix(NvmeDriver &d) noexcept {
     }
     d.irq_nub = nub;
 
-    d.bar0.wr32(entry + 0, uint32_t(msi::messageAddress));
-    d.bar0.wr32(entry + 4, uint32_t(msi::messageAddress >> 32));
-    d.bar0.wr32(entry + 8, msi::nvmeVector);
-    d.bar0.wr32(entry + 12, 0);   // unmasked
+    d.msix_entry = entry;
+    write_msix_entry(d);
     constexpr uint32_t enable = 1u << 31, function_mask = 1u << 30;
     config.write(d.where, cap, (header | enable) & ~function_mask);
     return (config.read(d.where, cap) & (enable | function_mask)) == enable;
@@ -723,27 +732,14 @@ void stop_drive_dma(NvmeDriver &d) noexcept {
     (void)config.read(d.where, pci::command);
 }
 
-/* Reset a drive that stopped answering. The caller holds d.lock.
- *
- * The drive reads and writes memory at physical addresses, with no IOMMU in between. macOS reuses a
- * buffer as soon as its request ends, so no request may end while the drive can still work on it.
- * Clearing CC.EN stops the drive. If even that fails, it loses its access to the bus.
- *
- * The reset also drops commands that would have succeeded. Their buffers are unchanged and macOS
- * still waits for them, so every unfinished command is sent once more, writes included. */
-void reset_drive(NvmeDriver &d) noexcept {
-    {
-        IrqLock held(d);
-        d.resetting = true;
-    }
-    ++d.resets;
-    klog("[pectin:nvme] The drive stopped answering; reset #%u\n", d.resets);
+// Start the drive and send every unfinished command once more. The caller holds d.lock.
+void restart_drive(NvmeDriver &d) noexcept {
     // A controller reset disables the host memory buffer. Return the same one.
     const bool ok = enable_controller_and_create_ioq(d) && (!d.hmb.count || enable_host_memory(d, true));
     if (!ok) {
         stop_drive_dma(d);
         d.info.online = false;
-        klog("[pectin:nvme] The reset failed; the drive is offline\n");
+        klog("[pectin:nvme] The drive did not start again; it is offline\n");
     }
 
     IrqLock held(d);
@@ -764,6 +760,24 @@ void reset_drive(NvmeDriver &d) noexcept {
     d.io_online = ok;
     d.resetting = false;
     wake_all(&d.slot_waiters);
+}
+
+/* Reset a drive that stopped answering. The caller holds d.lock.
+ *
+ * The drive reads and writes memory at physical addresses, with no IOMMU in between. macOS reuses a
+ * buffer as soon as its request ends, so no request may end while the drive can still work on it.
+ * Clearing CC.EN stops the drive. If even that fails, it loses its access to the bus.
+ *
+ * The reset also drops commands that would have succeeded. Their buffers are unchanged and macOS
+ * still waits for them, so every unfinished command is sent once more, writes included. */
+void reset_drive(NvmeDriver &d) noexcept {
+    {
+        IrqLock held(d);
+        d.resetting = true;
+    }
+    ++d.resets;
+    klog("[pectin:nvme] The drive stopped answering; reset #%u\n", d.resets);
+    restart_drive(d);
 }
 
 // Whether the drive has to be reset. Otherwise, when to look again.
@@ -838,7 +852,7 @@ void finish_requests(void *self) noexcept {
             r.sender_waiting = false;
             continue;
         }
-        if (!d.resetting && d.slot_mask != 0xFFFFFFFFu) {
+        if (!d.resetting && !d.asleep && d.slot_mask != 0xFFFFFFFFu) {
             const auto index = static_cast<uint32_t>(__builtin_ctz(~d.slot_mask));
             d.slot_mask |= 1u << index;
             d.io_slots[index].request = &r;
@@ -1314,6 +1328,47 @@ bool publish_smart(NvmeDriver &d, IOService *block) noexcept {
     return true;
 }
 
+// The caller holds d.lock, and no command is at the drive.
+void notify_shutdown(NvmeDriver &d) noexcept {
+    set_io_online(d, false);
+    d.bar0.wr32(protocol::config, protocol::shutdown(d.bar0.rd32(protocol::config)));
+    const bool done = platform::wait_us_until(uint64_t(protocol::shutdown_ms(d.info.rtd3e_us)) * 1000, 1000,
+                                              [&] { return protocol::shut_down(d.bar0.rd32(protocol::status)); });
+    klog("[pectin:nvme] shutdown notification %s\n", done ? "complete" : "timed out");
+}
+
+// The drive loses power while the machine sleeps, so it gets the same
+// notification as before a power-off. New requests wait until release_requests().
+// The commands finish without d.lock, which a reset of the drive needs. Returns
+// with d.lock held, and whether there is a drive to turn off.
+bool hold_requests(NvmeDriver &d) noexcept {
+    {
+        IrqLock held(d);
+        d.asleep = true;
+        while (d.slot_mask) held.sleep(&d.slot_mask);
+    }
+    kpi_IOLockLock(d.lock);
+    if (d.online) notify_shutdown(d);
+    return d.online;
+}
+
+void release_requests(NvmeDriver &d, bool back) noexcept {
+    if (back) {
+        restart_drive(d);
+        if (d.online && d.info.supports_vwc)
+            (void)admin_command(d, protocol::write_cache(d.write_cache), 1000000ULL);
+    } else {
+        d.info.online = false;
+    }
+    {
+        IrqLock held(d);
+        if (!back) d.online = false;
+        d.asleep = false;
+        wake_all(&d.slot_waiters);
+    }
+    kpi_IOLockUnlock(d.lock);
+}
+
 // IONVMeController::systemWillShutdown: a normal shutdown notification before
 // power-off or restart, so the drive saves its state and counts no unsafe shutdown.
 void prov_systemWillShutdown(void *self, uint32_t specifier) noexcept {
@@ -1329,11 +1384,7 @@ void prov_systemWillShutdown(void *self, uint32_t specifier) noexcept {
         }
         platform::ScopedIoLock guard(d.lock);
         if (notify) {
-            set_io_online(d, false);
-            d.bar0.wr32(protocol::config, protocol::shutdown(d.bar0.rd32(protocol::config)));
-            const bool done = platform::wait_us_until(uint64_t(protocol::shutdown_ms(d.info.rtd3e_us)) * 1000, 1000,
-                                                      [&] { return protocol::shut_down(d.bar0.rd32(protocol::status)); });
-            klog("[pectin:nvme] shutdown notification %s\n", done ? "complete" : "timed out");
+            notify_shutdown(d);
         }
     }
     kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
@@ -1486,6 +1537,40 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
 
 } // namespace
 
+// RP1's GPIO 28 switches the 3.3 V of the SSD, as pcie1_3v3 in Raspberry Pi's device tree, and keeps its level in a deep
+// sleep. A drive that stays powered while the PCIe bridge loses its power doesn't bring the link up after the first
+// reset. So its power goes off after the link and comes back once the bridge is ready, as in Linux's
+// brcm_pcie_suspend_noirq() and brcm_pcie_resume_noirq().
+constexpr uint64_t slot_power = 0x1c000e4000; // registered IO of GPIO 28 to 33
+constexpr uint32_t line = 1, level = 0x0000, output = 0x0004, turn_on = 0x2000, turn_off = 0x3000;
+
+void system_sleep() noexcept {
+    if (!g_nvme) return;
+    auto &d = *g_nvme;
+    if (!hold_requests(d) || !d.link.save(d.rc)) return;
+    platform::pcie::turn_off(d.rc, pause_us);
+    MmioRegion slot;
+    if (slot.map(slot_power, 0x4000) && (slot.rd32(level) & slot.rd32(output) & line)) slot.wr32(turn_off, line);
+}
+
+void system_wake(bool rp1) noexcept {
+    if (!g_nvme) return;
+    auto &d = *g_nvme;
+    MmioRegion resets, slot;
+    const auto power_on = +[](void *pins) {
+        static_cast<MmioRegion *>(pins)->wr32(turn_on, line);
+        pause_us(100000); // PCIe CEM: from stable power to the end of the reset
+    };
+    const bool back = rp1 && d.online && resets.map(platform::pcie::bridge_resets, 0x30) &&
+                      slot.map(slot_power, 0x4000) &&
+                      d.link.restore(d.rc, resets, platform::pcie::pcie1_reset, pause_us, power_on, &slot);
+    if (back) write_msix_entry(d);
+    else if (d.online) klog("[pectin:nvme] the drive did not come back after sleep\n");
+    release_requests(d, back);
+}
+
+bool behind_switch() noexcept { return g_switched; }
+
 bool is_online() noexcept {
     return g_nvme != nullptr && g_nvme->online;
 }
@@ -1594,13 +1679,6 @@ bool raw_sync_cache(const storage::RawDiskRef &ref) noexcept {
     return blk_doSynchronizeCache(nullptr) == kIOReturnSuccess;
 }
 
-bool pcie1_mdio_write(MmioRegion &rc, uint8_t regad, uint16_t wrdata) noexcept {
-    rc.wr32(kPcieMdioAddr, static_cast<uint32_t>(regad) & 0xFFFFu);
-    (void)rc.rd32(kPcieMdioAddr);
-    rc.wr32(kPcieMdioWrData, 0x80000000u | static_cast<uint32_t>(wrdata));
-    return platform::wait_us_until(1000u, 10u, [&] { return (rc.rd32(kPcieMdioWrData) & 0x80000000u) == 0u; });
-}
-
 void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uint64_t pcie_addr,
                             uint64_t size) noexcept {
     rc.wr32(kPcieMiscMemWin0Lo + win * 8u, static_cast<uint32_t>(pcie_addr));
@@ -1617,23 +1695,10 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
 /* Bring up BCM2712 PCIe1 (0x1000110000) after firmware "NVME off" / cold handoff.
  * Follows Linux drivers/pci/controller/pcie-brcmstb.c (bcm2712_cfg). */
 bool pcie1_bringup_link(MmioRegion &rc) noexcept {
-    /* 1. Pulse BCM2712 PCIe1 bridge reset (reset-controller@1504318, id=0x2b -> bank 1, bit 11). */
-    MmioRegion rst{};
-    if (rst.map(kBrcmSwInitPagePhys, 0x1000u)) {
-        const uint32_t bank_off = kBrcmSwInitBaseOff + (kPcie1BridgeResetId >> 5) * 0x18u;
-        const uint32_t bit = 1u << (kPcie1BridgeResetId & 0x1Fu);
-        rst.wr32(bank_off + 0x00u, bit); /* SW_INIT_SET (assert) */
-        platform::dsb_sy();
-        kpi_IODelay(200u);
-        rst.wr32(bank_off + 0x04u, bit); /* SW_INIT_CLEAR (deassert) */
-        platform::dsb_sy();
-        kpi_IODelay(200u);
-    }
-
-    /* 2. Power up SerDes (clear SERDES_IDDQ bit 27) and wait for stability. */
-    rc.wr32(kPcieHardDebug, rc.rd32(kPcieHardDebug) & ~(1u << 27));
-    platform::dsb_sy();
-    kpi_IODelay(200u);
+    /* 1. Pulse the bridge reset, 2. power up the SerDes and wait for stability. */
+    MmioRegion resets{};
+    if (!resets.map(platform::pcie::bridge_resets, 0x30u)) return false;
+    platform::pcie::reset_bridge(rc, resets, platform::pcie::pcie1_reset, pause_us);
 
     /* 3. Core MISC_CTRL: SCB_ACCESS_EN | CFG_READ_UR_MODE | 512B burst | RCB_MPS | RCB_64B. */
     uint32_t mc = rc.rd32(platform::kPcieMiscCtrl);
@@ -1665,13 +1730,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     rc.wr32(kPcieVendorSpec1, rc.rd32(kPcieVendorSpec1) & ~0xCu); /* Little-endian inbound */
 
     /* 7. BCM2712 post-setup: 54 MHz xosc refclk MDIO init, L1SS PM clock, UBUS/AXI quirks. */
-    static constexpr uint8_t kMdioRegs[] = {0x16u, 0x17u, 0x18u, 0x19u, 0x1Bu, 0x1Cu, 0x1Eu};
-    static constexpr uint16_t kMdioVals[] = {0x50B9u, 0xBDA1u, 0x0094u, 0x97B4u, 0x5030u, 0x5030u, 0x0007u};
-    if (pcie1_mdio_write(rc, 0x1Fu, 0x1600u)) {
-        for (size_t i = 0; i < sizeof(kMdioRegs); ++i) (void)pcie1_mdio_write(rc, kMdioRegs[i], kMdioVals[i]);
-    }
-    kpi_IODelay(200u);
-
+    platform::pcie::tune_phy(rc, pause_us);
     rc.wr32(kPciePhyCtl15, (rc.rd32(kPciePhyCtl15) & ~0xFFu) | 0x12u);
     rc.wr32(kPcieMiscUbusCtrl, rc.rd32(kPcieMiscUbusCtrl) | (1u << 13) | (1u << 19));
     rc.wr32(kPcieMiscAxiRdErr, 0xFFFFFFFFu);
@@ -1686,25 +1745,9 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     }
     rc.wr32(kPcieMiscCtrl1, rc.rd32(kPcieMiscCtrl1) & ~(1u << 5));
 
-    /* 8. Clear CLKREQ# debug/override bits before link-up, then deassert PERST# (PERSTB=1). */
-    rc.wr32(kPcieHardDebug, rc.rd32(kPcieHardDebug) & ~0x00310002u);
-    uint32_t ctrl = rc.rd32(kPcieMiscPcieCtrl);
-    ctrl = (ctrl & ~0x1u) | 0x4u; /* clear L23_REQUEST, set PERSTB (deassert PERST#) */
-    rc.wr32(kPcieMiscPcieCtrl, ctrl);
-    platform::dsb_sy();
-
-    /* 9. Wait 100 ms per PCIe CEM spec, then poll up to 250 ms for PHYLINKUP | DL_ACTIVE. */
-    kpi_IOSleep(100u);
-    bool up = false;
-    for (uint32_t ms = 0u; ms < 250u; ms += 5u) {
-        const uint32_t st = rc.rd32(platform::kPcieMiscPcieStatus);
-        if ((st & (kPcieStatusPhylinkup | kPcieStatusDlActive)) == (kPcieStatusPhylinkup | kPcieStatusDlActive)) {
-            up = true;
-            break;
-        }
-        kpi_IOSleep(5u);
-    }
-    if (!up) return false;
+    /* 8. Ignore CLKREQ# until link-up, deassert PERST#, then 9. wait 100 ms per PCIe CEM spec
+     *    and up to 250 ms for PHYLINKUP | DL_ACTIVE. */
+    if (!platform::pcie::train(rc, pause_us)) return false;
 
     /* 10. Configure RC Type-1 bridge bus numbers (0 -> 1..1) and outbound MMIO window (0x8000_0000). */
     rc.wr32(0x0018u, 0x00010100u); /* Primary=0, Secondary=1, Subordinate=1 */
@@ -1915,6 +1958,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
         klog("[pectin:nvme] PCIe1 Gen%u x%u switch %04x:%04x, %u buses, %u NVMe\n", link & 0xFu, (link >> 4) & 0x3Fu,
              id & 0xFFFFu, id >> 16, tree.last_bus, tree.count);
         drv = open_startup_drive(rc, tree.drives, tree.count);
+        g_switched = drv != nullptr;
     } else {
         klog("[pectin:nvme] PCIe1 Gen%u x%u endpoint id=0x%08x class=0x%06x is not NVMe\n", link & 0xFu,
              (link >> 4) & 0x3Fu, id, kind);

@@ -106,6 +106,26 @@ void test_panic() {
     assert(off.power().writes.empty());
 }
 
+void test_sleep() {
+    Dog dog;
+    dog.arm();
+    dog.pause();
+    const auto &writes = dog.power().writes;
+    assert(writes.back().offset == kControl && writes.back().value == 0x5a000000u && !dog.running());
+    dog.timer().values[kCompare / 4] = 0;
+    dog.resume();
+    // The full countdown first, as in arm(). The timer runs again.
+    assert(writes.size() == 5 && writes[3].offset == kCountdown && writes[3].value == 0x5a0f0000u);
+    assert(writes[4].offset == kControl && writes[4].value == 0x5a000020u);
+    assert(dog.timer().values[kCompare / 4] >= kPeriodUs);
+
+    // A watchdog that is off stays off.
+    Dog off;
+    off.pause();
+    off.resume();
+    assert(off.power().writes.empty() && off.timer().writes.empty());
+}
+
 constexpr uint64_t kSecond = 1000000;
 
 void test_already_running() {
@@ -195,6 +215,7 @@ int main() {
     test_stop_is_final();
     test_stop_is_bounded();
     test_panic();
+    test_sleep();
     test_already_running();
     test_open_timeout();
     test_no_limit_before_the_first_check_in();
