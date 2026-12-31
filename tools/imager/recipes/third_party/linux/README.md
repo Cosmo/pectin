@@ -15,6 +15,12 @@ python3 -B pectin-imager setup
 
 Ubuntu 26.04 ships newer library ABIs than the pinned tools require. The private lock includes libxml2 and ICU 74 for LLVM 18 and libsframe1 for AArch64 binutils. Setup checks the assembler, linker and object copier before starting a build. Keep the system libraries intact. If a previous setup reports a changed lock, choose an empty directory with `python3 -B pectin-imager config set toolchain "$HOME/pectin-tools-new"` and rerun setup. The package cache can be reused.
 
+## Kernel driver size
+
+On Pectin `ef493f5`, Clang 18.1.3 produced 604,444 bytes of executable driver code for a 596,016-byte region. The [Linux compiler launcher](../../../engine/native/launchers.py) applies `-Oz` when the upstream AArch64 driver build selects `-Os` as its final optimization level. The measured code size fell to 587,020 bytes. This may trade speed for space in those units. The `-O2` I/O paths retain their settings.
+
+The launcher is local to the kernel build. [Pectin's linker and size checks](../../../../../kernel/interfaces/build.py) still enforce the original limits. Review the measured sizes when changing the compiler or driver set.
+
 ## Verified inputs
 
 - [Ubuntu packages](ubuntu-24.04.json) are pinned by filename and SHA-256 from the Ubuntu Noble amd64 main and universe package indices. The download root is [archive.ubuntu.com/ubuntu](https://archive.ubuntu.com/ubuntu/). Use `apt-cache show <package>=<version>` on a machine with Ubuntu's authenticated package lists to review each Filename and SHA256. The private tools include LLVM, Clang and LLD 18, AArch64 GCC 13, binutils, DRM development headers and the LLVM performance monitoring library. Keep the package copyright files under `usr/share/doc`.

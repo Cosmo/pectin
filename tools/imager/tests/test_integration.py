@@ -109,6 +109,25 @@ class AssembledTests(unittest.TestCase):
 
         self.assertEqual(plan(upstream), plan(sources))
 
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux driver launcher")
+    def test_linux_driver_compiler_preserves_optimization_policy(self):
+        from tools.installer.native import launchers
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            recorder = folder / "record arguments"
+            recorder.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            recorder.chmod(0o755)
+            with patch.object(launchers, "executable", return_value=str(recorder)):
+                launchers.linux_driver_compiler(folder)
+            target = "--target=aarch64-none-elf"
+            for flags, extra in (([target, "-O2", "-Os"], ["-Oz"]), ([target, "-Oz"], []),
+                                 ([target, "-O2"], []), ([target, "-Os", "-O2"], []),
+                                 (["-Os"], []), (["--target=x86_64-linux-gnu", "-Os"], [])):
+                with self.subTest(flags=flags):
+                    args = [*flags, "-c", "a driver.cpp", "-o", "a driver.o"]
+                    actual = subprocess.check_output([folder / "clang++", *args], text=True)
+                    self.assertEqual(actual.splitlines(), args + extra)
+
     def test_firmware_delegates_patch_order_to_checkout(self):
         from tools.installer.toolchain import source_build
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))

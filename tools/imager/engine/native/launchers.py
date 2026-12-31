@@ -62,7 +62,29 @@ def windows(folder, kernel):
     return env
 
 
+def linux_driver_compiler(folder):
+    # Clang 18 exceeds the fixed RX region on ef493f5 with upstream -Os.
+    # Only tighten the size budget where the driver build requested it.
+    compiler = folder / "clang++"
+    compiler.write_text(f"""#!/bin/sh
+target=
+opt=
+for arg do
+    case "$arg" in
+        --target=*) target=$arg ;;
+        -O*) opt=$arg ;;
+    esac
+done
+if [ "$target" = --target=aarch64-none-elf ] && [ "$opt" = -Os ]; then
+    set -- "$@" -Oz
+fi
+exec {shlex.quote(executable("clang++"))} "$@"
+""")
+    compiler.chmod(0o755)
+
+
 def linux(folder, kernel):
+    linux_driver_compiler(folder)
     for name in ("ld", "nm", "objcopy"):
         (folder / ("aarch64-elf-" + name)).symlink_to(executable(gnu(name)))
     xcrun = folder / "xcrun"
