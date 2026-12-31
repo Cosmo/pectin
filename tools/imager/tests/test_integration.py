@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -143,6 +144,45 @@ class AssembledTests(unittest.TestCase):
                 with artifact.publish(bad, ".img", expected=sha256(data)) as staged:
                     staged.write_bytes(b"partial")
             self.assertFalse(bad.exists())
+
+    def test_llvm_uses_system_curl_and_reuses_verified_archive(self):
+        from tools.installer.toolchain import metal_build
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(sys, "platform", "win32"))
+        self.enterContext(patch.dict(os.environ, SystemRoot=str(root)))
+        self.enterContext(patch.object(metal_build, "LLVM_SHA", sha256(b"archive").hexdigest()))
+        curl = str(root / "System32/curl.exe")
+
+        def download(cmd, *, input, check):
+            self.assertEqual(cmd[0], curl)
+            self.assertIn("=https", cmd)
+            self.assertNotIn("test-token", " ".join(map(str, cmd)))
+            self.assertEqual(input, b"Authorization: Bearer test-token\n")
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"archive")
+
+        with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected urllib call")), \
+                patch.object(subprocess, "check_output", return_value=b'{"token":"test-token"}') as request, \
+                patch.object(subprocess, "run", side_effect=download) as fetch:
+            archive = metal_build.llvm_bottle(root)
+            self.assertEqual(metal_build.llvm_bottle(root), archive)
+            request.assert_called_once()
+            cmd = request.call_args.args[0]
+            self.assertEqual(cmd[:2], [curl, "-q"])
+            self.assertIn("=https", cmd)
+            self.assertIn("https://ghcr.io/token?", cmd[-1])
+            fetch.assert_called_once()
+
+    def test_llvm_stops_on_untrusted_certificate_or_invalid_token(self):
+        from tools.installer.toolchain import metal_build
+        with tempfile.TemporaryDirectory() as tmp, patch.object(metal_build.sources, "fetch") as fetch, \
+                patch("urllib.request.urlopen", side_effect=AssertionError("unexpected urllib call")), \
+                patch.object(subprocess, "check_output", side_effect=[
+                    subprocess.CalledProcessError(60, "curl"), b"<html>", b'{"token":"bad\\nheader"}'
+                ]):
+            for message in ("certificate", "token", "token"):
+                with self.assertRaisesRegex(ValueError, message):
+                    metal_build.llvm_bottle(Path(tmp))
+            fetch.assert_not_called()
 
     def test_cache_key_tracks_source_toolchain_and_recipes(self):
         from tools.installer.toolchain import metal_cache

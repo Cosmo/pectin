@@ -7,7 +7,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import urllib.request
 
 from graphics.metal.adhoc import sign_slices
 import sources
@@ -23,15 +22,32 @@ SDK_SHA = "ba3453d62b3d2babf67f3a4a44e8073d6555c85f114856f4390a1f53bd76e24a"
 LLVM_SHA = "47fb0cac14656908de024d58ea254894aef0415a15b2c3f70c6475764a029e8a"
 
 
+def llvm_token():
+    url = "https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/llvm:pull"
+    try:
+        response = subprocess.check_output([*sources.curl_command(), "--silent", "--max-time", "20",
+                                            "--max-filesize", "65536", url])
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 60:
+            raise ValueError("Cannot verify the TLS certificate for ghcr.io. "
+                             "Check the system trust store and HTTPS proxy settings.") from None
+        raise ValueError(f"Cannot request the LLVM download token from ghcr.io (curl {error.returncode}).") from None
+    try:
+        token = json.loads(response)["token"]
+    except (ValueError, KeyError, TypeError):
+        token = None
+    if not isinstance(token, str) or not token or not token.isascii() or not token.isprintable() or " " in token:
+        raise ValueError("Invalid LLVM download token from ghcr.io.")
+    return token
+
+
 def llvm_bottle(cache):
     path = cache / "llvm-arm64.tar.gz"
     if path.is_file() and sources.digest(path) == LLVM_SHA:
         return path
-    scope = "repository:homebrew/core/llvm:pull"
-    with urllib.request.urlopen("https://ghcr.io/token?service=ghcr.io&scope=" + scope, timeout=20) as response:
-        token = json.load(response)["token"]
+    print("Requesting LLVM download token from ghcr.io", flush=True)
     return sources.fetch(path, "https://ghcr.io/v2/homebrew/core/llvm/blobs/sha256:" + LLVM_SHA,
-                         LLVM_SHA, headers=["Authorization: Bearer " + token])
+                         LLVM_SHA, headers=["Authorization: Bearer " + llvm_token()])
 
 
 def sdk_payload(stream):

@@ -1,5 +1,6 @@
 """Materialize checksummed Pi and compiler inputs under build/, outside the checkout sources."""
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -31,6 +32,13 @@ def digest(path, label=None):
         return result.hexdigest()
 
 
+def curl_command():
+    # Use the same system trust store for registry tokens and archives. On
+    # Windows, select Schannel curl explicitly even when Git/MSYS is on PATH.
+    curl = str(Path(os.environ["SystemRoot"]) / "System32/curl.exe") if sys.platform == "win32" else "/usr/bin/curl"
+    return [curl, "-q", "-fS", "--proto", "=https", "--retry", "2", "--connect-timeout", "20"]
+
+
 def fetch(out, url, expected, *, headers=()):
     if out.is_file() and digest(out) == expected:
         return out
@@ -40,8 +48,7 @@ def fetch(out, url, expected, *, headers=()):
         part = Path(tmp) / out.name
         options = ["--header", "@-"] if headers else []
         data = "".join(header + "\n" for header in headers).encode() if headers else None
-        subprocess.run(["curl.exe" if sys.platform == "win32" else "/usr/bin/curl", "-q", "-fSL", "--proto", "=https", "--retry", "2",
-                        "--connect-timeout", "20", *options, "-o", part, url], input=data, check=True)
+        subprocess.run([*curl_command(), "-L", *options, "-o", part, url], input=data, check=True)
         if digest(part) != expected:
             raise ValueError(f"Checksum mismatch for {out.name}")
         part.replace(out)
