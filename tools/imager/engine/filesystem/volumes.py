@@ -9,8 +9,8 @@ import os
 import plistlib
 from uuid import UUID, uuid4
 
-import layout
-from tools.installer.core import update
+from tools.prepare import layout
+from tools.installer.core import payload
 from tools.installer.core.components import require
 from tools.installer.filesystem import file_io
 from tools.installer.filesystem.volume_inputs import VOLUMES
@@ -35,10 +35,10 @@ CRYPTEX = {"cryptex.raw": ("FizzB26B131.arm64eSystemCryptex", "OS"), "app.raw": 
 
 
 def files_to_install(runtime):
-    files = {DRIVER: runtime[update.DRIVER]}
-    for name in (update.INFO, update.NOTICES, update.RESOURCES):
+    files = {DRIVER: runtime[payload.DRIVER]}
+    for name in (payload.INFO, payload.NOTICES, payload.RESOURCES):
         files[name] = runtime[name]
-    types = update.PROJECT / "platform/PectinTypes.bundle/Contents"
+    types = payload.PROJECT / "platform/PectinTypes.bundle/Contents"
     for path in [types / "Info.plist", *sorted((types / "Resources").glob("*.icns"))]:
         content = path.read_bytes()
         if path.suffix == ".plist":
@@ -50,15 +50,15 @@ def files_to_install(runtime):
 def populate(fs, system, files):
     data = fs.TreePath(fs.load(system, system.lookup(TEMPLATE)))
     require(not (data / SETUP_DONE).exists(), "Expected first-boot Setup Assistant")
-    for name, payload in files.items():
+    for name, content in files.items():
         dest = data / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.add(fs.File(fs.IFREG | (0o755 if name == DRIVER else 0o644), payload))
+        dest.add(fs.File(fs.IFREG | (0o755 if name == DRIVER else 0o644), content))
     # Match the inline link attribute and NUL termination in Apple's Data template.
     link = fs.File(fs.IFLNK | 0o755)
     link.xattrs[SYMLINK] = (6, ("/" + DRIVER).encode() + b"\0")
-    (data / update.DRIVER).parent.mkdir(parents=True, exist_ok=True)
-    (data / update.DRIVER).add(link)
+    (data / payload.DRIVER).parent.mkdir(parents=True, exist_ok=True)
+    (data / payload.DRIVER).add(link)
     write_settings(data)
     return data.file()
 
@@ -181,7 +181,7 @@ def check_system(tool, image, size, files, group, system_id, cache, free=None, *
         return fs.load(vol, vol.lookup(path))
 
     version = read(system, "System/Library/CoreServices/SystemVersion.plist").contents()
-    require(plistlib.loads(version)["ProductBuildVersion"] == update.BUILD, "Unexpected System build")
+    require(plistlib.loads(version)["ProductBuildVersion"] == payload.BUILD, "Unexpected System build")
     for path, content in files.items():
         file = read(data, path)
         mode = 0o755 if path == DRIVER else 0o644
@@ -189,7 +189,7 @@ def check_system(tool, image, size, files, group, system_id, cache, free=None, *
                 f"Data read-back failed for {path}")
     check_settings(fs, data)
     for vol, name, target in (
-        (data, update.DRIVER, "/" + DRIVER),
+        (data, payload.DRIVER, "/" + DRIVER),
         (data, "Applications/Safari.app", "../System/Cryptexes/App/System/Applications/Safari.app"),
         (system, "System/Cryptexes/App", "../../System/Volumes/Preboot/Cryptexes/App"),
     ):
@@ -208,7 +208,7 @@ def check_system(tool, image, size, files, group, system_id, cache, free=None, *
             expected = compressed_payload(fs, read(source, path.split("/", 2)[2]))
             require(compressed_payload(fs, read(preboot, path)) == expected,
                     f"Cryptex read-back failed for {path}")
-    print(f"Verified {update.BUILD}, volume group {group}, Data files, links and Preboot", flush=True)
+    print(f"Verified {payload.BUILD}, volume group {group}, Data files, links and Preboot", flush=True)
 
 
 def copy_images(cache, image):

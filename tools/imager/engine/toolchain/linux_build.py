@@ -9,15 +9,13 @@ import platform
 import shutil
 import subprocess
 import sys
-import tempfile
 
-import sources
-from tools.installer.core import update, workspace
-from tools.installer.core.artifact import publish
+from tools.imager_prepare import sources
+from tools.installer.core import payload, workspace
 from tools.installer.core.components import require
-from tools.installer.toolchain import cross_build, metal_build, source_build
+from tools.installer.toolchain import cross_build, metal_build
 
-LOCK = update.PROJECT / "third_party/linux"
+LOCK = payload.PROJECT / "third_party/linux"
 PACKAGES = LOCK / "ubuntu-24.04.json"
 WHEELS = LOCK / "requirements.txt"
 UBUNTU = "https://archive.ubuntu.com/ubuntu/"
@@ -138,22 +136,10 @@ def check_lock(tools):
             "Incomplete Linux tools or changed lock. Choose a new toolchain directory.")
 
 
-def build(action, tools, cache, output, work_dir, *, compiled=None):
+@contextmanager
+def host(tools):
     check_host()
-    tools, cache = tools.resolve(), cache.resolve()
     check_lock(tools)
-    cache.mkdir(parents=True, exist_ok=True)
-    stub = action == "build-tfa"
-    with environment(tools), publish(output.resolve(), ".bin" if stub else ".tar.gz") as staged:
+    with environment(tools):
         verify_tools(tools)
-        with tempfile.TemporaryDirectory(dir=work_dir, prefix="pectin-") as scratch:
-            work = Path(scratch).resolve()
-            require(not any(c.isspace() or c == "," for c in str(work)), "Choose --work-dir without spaces or commas")
-            if stub:
-                source_build.firmware(cache, work, staged, PREFIX)
-            else:
-                package = source_build.assemble(cache, work, tools / "liblzfse.so", metal_build.build, compiled=compiled)
-                update.write_archive(staged, package)
-                del package
-    if not stub:
-        update.verify(output)
+        yield PREFIX, tools / "liblzfse.so", metal_build.build

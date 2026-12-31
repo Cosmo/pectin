@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 tree = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(tree), str(tree / "tools/imager_prepare"), str(tree / "tools/prepare")]
+sys.path[:0] = [str(tree), str(tree / "tools/prepare"), str(tree / "kernel")]
 
 from tools.installer.core import components, download, storage, workspace
 
@@ -15,7 +15,7 @@ from tools.installer.core import components, download, storage, workspace
 def media(args):
     if args.ipsw:
         return args.ipsw
-    if (args.cache / "boot.zip").is_file():
+    if (args.cache / components.BOOT_CACHE).is_file():
         if args.action == "build-update":
             return None
         from tools.installer.filesystem.volume_inputs import VOLUMES
@@ -38,13 +38,12 @@ def run(options):
         if args.action == "setup":
             return workspace.setup(args.toolchain, args.packages)
         if args.action == "build-update":
+            from tools.installer.core import update
             workspace.available(args.output, ".tar.gz")
+            update.preflight()
             ipsw = media(args)
-            if ipsw:
-                with components.archive_source(ipsw, 0) as archive:
-                    if not (args.cache / "boot.zip").exists():
-                        components.fetch(args.cache / "boot.zip", archive)
-            return workspace.compile_payload(args.action, args, args.output, work)
+            with (components.archive_source(ipsw, 0) if ipsw else nullcontext()) as archive:
+                return workspace.build_update(args, work, archive)
         if args.action != "build-image":
             raise ValueError("Unexpected action")
         from tools.installer.filesystem import builder

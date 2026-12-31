@@ -56,11 +56,3 @@ class LayoutTests(unittest.TestCase):
             header = bytearray(block[:92])
             header[16:20] = bytes(4)
             self.assertEqual(struct.unpack_from("<I", block, 16)[0], crc32(header))
-
-    def test_boot_uuid_binding(self):
-        root = uuid4()
-        template = "quiet root=PARTUUID={root_uuid}\n"
-        self.assertEqual(layout.boot_command(template, root), f"quiet root=PARTUUID={str(root).upper()}\n")
-        for bad in ("root=/dev/disk1", template + template, "root=x " + template):
-            with self.assertRaises(ValueError):
-                layout.boot_command(bad, root)

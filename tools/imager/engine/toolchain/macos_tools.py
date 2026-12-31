@@ -11,11 +11,11 @@ import subprocess
 import sys
 import tempfile
 
-import sources
-from tools.installer.core import update, workspace
+from tools.imager_prepare import sources
+from tools.installer.core import payload, workspace
 from tools.installer.core.components import require
 
-LOCK = update.PROJECT / "third_party/macos"
+LOCK = payload.PROJECT / "third_party/macos"
 PACKAGES = LOCK / "osx-64.json"
 WHEELS = LOCK / "requirements.txt"
 CONDA = "https://conda.anaconda.org/conda-forge/"

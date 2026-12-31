@@ -20,7 +20,7 @@ def targets(path, action):
     files = [path]
     if action == "build-image":
         base = path.name.removesuffix(".xz").removesuffix(".img")
-        files.extend(path.with_name(base + suffix) for suffix in (".update.tar.gz", ".tf-a.bin"))
+        files.append(path.with_name(base + ".tf-a.bin"))
     return [f for p in files for f in (p, p.with_name(p.name + ".sha256"))]
 
 

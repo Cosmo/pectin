@@ -12,9 +12,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 LOCK = ROOT / "third_party/windows"
 if __name__ == "__main__":
-    sys.path[:0] = [str(ROOT), str(ROOT / "tools/imager_prepare"), str(ROOT / "tools/prepare")]
+    sys.path[:0] = [str(ROOT), str(ROOT / "tools/prepare")]
 
-import sources
+from tools.imager_prepare import sources
 
 ARM = "arm-gnu-toolchain-13.3.rel1-mingw-w64-i686-aarch64-none-elf.zip"
 ARM_URL = "https://developer.arm.com/-/media/Files/downloads/gnu/13.3.rel1/binrel/" + ARM

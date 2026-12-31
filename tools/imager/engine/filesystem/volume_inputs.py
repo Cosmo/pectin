@@ -10,7 +10,7 @@ import zlib
 from tools.installer.core import components, download
 from tools.installer.core.components import MIB, require
 from tools.installer.core.artifact import regular
-import restore
+from tools.imager_prepare import restore
 from tools.installer.filesystem import file_io, volume_tools
 
 # Compressed AEA members are stored (ZIP method 0). The manifest digest

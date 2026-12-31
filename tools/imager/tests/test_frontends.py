@@ -93,6 +93,13 @@ class InterfaceTests(unittest.TestCase):
                 patch.object(drives, "read", return_value=data):
             self.assertEqual(drives.scan(), [drives.Drive("3", "SD", SD)])
 
+    def test_image_ignores_existing_update(self):
+        output = self.home / "pi.img"
+        (self.home / "pi.update.tar.gz").touch()
+        service.plan("build-image", output=output, size=SD)
+        self.assertEqual([p.name for p in service.targets(output, "build-image")],
+                         ["pi.img", "pi.img.sha256", "pi.tf-a.bin", "pi.tf-a.bin.sha256"])
+
     def test_protected_artifacts(self):
         first = service.suggest("build-image", self.home)
         for path in service.targets(first, "build-image"):

@@ -138,7 +138,7 @@ ColumnLayout {
         wrapMode: Text.Wrap
         font.pixelSize: 13
         color: "#93510c"
-        text: !options.image ? qsTr("Requires the 53baed0 kernel and Metal pair.") :
+        text: !options.image ? qsTr("Requires 53baed0 and unchanged Metal resources.") :
               options.capped ? qsTr("%1 GB will remain unallocated.").arg(((options.maximum - Number(capacity)) / 1e9).toFixed(2)) :
               Number(bytes.text) > 64e9 ? qsTr("Over 64 GB. Writing and verification may take longer.") : ""
     }

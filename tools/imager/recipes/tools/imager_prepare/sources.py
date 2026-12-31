@@ -7,11 +7,10 @@ import subprocess
 import sys
 import tempfile
 
-import progress
+from tools.prepare import sources as prepare
+from tools.prepare.sources import RADIO, RAW, TREES
 
-RAW = "https://raw.githubusercontent.com/"
-TREES = RAW + "raspberrypi/firmware/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/"
-RADIO = RAW + "RPi-Distro/firmware-nonfree/ebc0604ca8fdb9be70de35de546a665c4b150788/debian/added-firmware/"
+
 LZFSE = "https://codeload.github.com/lzfse/lzfse/tar.gz/refs/tags/lzfse-1.0"
 LZFSE_SHA = "cf85f373f09e9177c0b21dbfbb427efaedc02d035d2aade65eb58a3cbf9ad267"
 MESA_SHA = "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d"
@@ -19,17 +18,14 @@ TFA_SHA = "70d19ea79f677ea87b432b8954a3bbff8316776da927487eacde5e559e009008"
 
 
 def digest(path, label=None):
-    with path.open("rb") as f:
-        if not label and hasattr(hashlib, "file_digest"):
-            return hashlib.file_digest(f, "sha256").hexdigest()
-        result = hashlib.sha256()
-        if label:
-            progress.stream(label, f, path.stat().st_size, result.update)
-        else:
-            # macOS CLT Python 3.9 can verify downloads before setup installs Python 3.13.
-            while chunk := f.read(1 << 20):
-                result.update(chunk)
-        return result.hexdigest()
+    if hasattr(hashlib, "file_digest") or label:
+        return prepare.digest(path, label)
+    # Apple's command-line Python 3.9 bootstraps the private Python first.
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            result.update(chunk)
+    return result.hexdigest()
 
 
 def curl_command():
@@ -40,6 +36,8 @@ def curl_command():
 
 
 def fetch(out, url, expected, *, headers=()):
+    if sys.platform != "win32" and not headers and hasattr(hashlib, "file_digest"):
+        return prepare.fetch(out, url, expected)
     if out.is_file() and digest(out) == expected:
         return out
     print("Fetching", out.name, flush=True)
@@ -53,16 +51,6 @@ def fetch(out, url, expected, *, headers=()):
             raise ValueError(f"Checksum mismatch for {out.name}")
         part.replace(out)
     return out
-
-
-def helper(directory):
-    source = fetch(directory / "apfs_grow.c",
-                   RAW + "Cam396/ProjectMalum/2ef08c9931a2e3b185496e7c0b7191d1db89caf1/malum-xlate/apfs_grow.c",
-                   "6989f51e67e71be2b7c33d96a31cf086c08fccb13ab0b6dae35cfc3eefdaca13")
-    binary = directory / "apfs_grow"
-    subprocess.run(["/usr/bin/xcrun", "clang", "-arch", "arm64", "-Os", source, "-o", binary], check=True)
-    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", binary], check=True)
-    return binary
 
 
 RADIO_FILES = {
@@ -108,38 +96,8 @@ def firmware(inputs):
         fetch(fw / name, TREES + name, sha)
 
 
-def boot(inputs):
-    firmware(inputs)
-    tf_a(inputs)
-
-
 def tf_a(inputs):
     # GitHub's git archive has a top-level prefix. The runtime recipe expects the root tree.
     fetch(inputs / "tf-a-2.16.0.tar.gz",
           "https://codeload.github.com/ARM-software/arm-trusted-firmware/tar.gz/87cc230066271910096e025cf07376dba6c361d8",
           TFA_SHA)
-
-
-def runtime(inputs, *, intel):
-    graphics(inputs)
-    boot(inputs)
-    radio(inputs / "firmware")
-    # The build supports Intel apps if this package is there.
-    package = inputs / "apple/RosettaUpdateAuto.pkg"
-    if intel:
-        fetch(inputs / "llvm-project-23.1.7.src.tar.xz",
-              "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz",
-              "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c")
-        # Rosetta 2 for 26B131, listed in https://swscan.apple.com/content/catalogs/others/index-rosettaupdateauto-1.sucatalog
-        fetch(package,
-              "https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg",
-              "25f217b7682ee77d47757078a8cac78a8e4e8eb3ef3a04bddf8453cc0d914f6c")
-    else:
-        package.unlink(missing_ok=True)
-    deps = inputs / "pydeps"
-    if not (deps / ".ready").exists():
-        with tempfile.TemporaryDirectory(dir=inputs) as tmp:
-            subprocess.run([sys.executable, "-m", "pip", "install", "--target", tmp,
-                            "--only-binary=:all:", "Mako==1.4.3", "MarkupSafe==3.0.4", "packaging==26.4", "PyYAML==6.0.5"], check=True)
-            shutil.copytree(tmp, deps, dirs_exist_ok=True)
-            (deps / ".ready").touch()

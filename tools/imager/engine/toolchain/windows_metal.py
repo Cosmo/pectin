@@ -4,9 +4,9 @@ import shutil
 import subprocess
 import sys
 
-import sources
+from tools.imager_prepare import sources
 from graphics.metal.adhoc import sign_slices
-from tools.installer.core import update
+from tools.installer.core import payload
 from tools.installer.toolchain import metal_build, windows_sdk
 
 
@@ -102,7 +102,7 @@ def build(cache, work, runtime):
     subprocess.run([shutil.which("bash.exe"), "--noprofile", "--norc", "imager-native/graphics.sh"],
                    env=env, cwd=tree, check=True)
     subprocess.run([sys.executable, "-B", "imager-native/metal.py"], env=env, cwd=tree, check=True)
-    binary = runtime / update.DRIVER
+    binary = runtime / payload.DRIVER
     metal_build.verify_darwin_link(binary)
-    sign_slices(binary.read_bytes(), (runtime / update.INFO).read_bytes(),
-                (runtime / update.RESOURCES).read_bytes(), reference=True)
+    sign_slices(binary.read_bytes(), (runtime / payload.INFO).read_bytes(),
+                (runtime / payload.RESOURCES).read_bytes(), reference=True)

@@ -9,8 +9,8 @@ import subprocess
 import sys
 
 from graphics.metal.adhoc import sign_slices
-import sources
-from tools.installer.core import update
+from tools.imager_prepare import sources
+from tools.installer.core import payload
 from tools.installer.core.components import require
 
 # Apple software update catalog 082-41241, Command Line Tools 16.4.
@@ -101,9 +101,9 @@ def stage_sources(tree):
     tree.mkdir()
     shutil.copytree(Path(__file__).resolve().parents[1] / "native", tree / "imager-native",
                     ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copyfile(update.PROJECT / "LICENSE", tree / "LICENSE")
+    shutil.copyfile(payload.PROJECT / "LICENSE", tree / "LICENSE")
     for name in SOURCE_TREES:
-        shutil.copytree(update.PROJECT / name, tree / name,
+        shutil.copytree(payload.PROJECT / name, tree / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
 
@@ -153,7 +153,7 @@ def build(cache, work, runtime):
                 ["bash", "imager-native/mesa.sh"], ["bash", "imager-native/graphics.sh"],
                 [sys.executable, "-B", "imager-native/metal.py"]):
         subprocess.run(cmd, cwd=tree, env=env, check=True)
-    binary = runtime / update.DRIVER
+    binary = runtime / payload.DRIVER
     verify_darwin_link(binary, env)
-    sign_slices(binary.read_bytes(), (runtime / update.INFO).read_bytes(),
-                (runtime / update.RESOURCES).read_bytes(), reference=True)
+    sign_slices(binary.read_bytes(), (runtime / payload.INFO).read_bytes(),
+                (runtime / payload.RESOURCES).read_bytes(), reference=True)

@@ -1,17 +1,15 @@
 """Compile Pi 5 payloads with native Mac host tools and Apple's signing utilities."""
+from contextlib import contextmanager
 import os
-from pathlib import Path
 import platform
 import shutil
 import subprocess
 import sys
-import tempfile
 
-import sources
-from tools.installer.core import update
-from tools.installer.core.artifact import publish
+from tools.imager_prepare import sources
+from tools.installer.core import payload
 from tools.installer.core.components import require
-from tools.installer.toolchain import macos_tools, metal_build, source_build
+from tools.installer.toolchain import macos_tools, metal_build
 
 
 def mesa_targets(host):
@@ -21,13 +19,21 @@ def mesa_targets(host):
 
 
 def build_metal(cache, work, runtime):
-    source = work / "source"
-    metal_build.stage_sources(source)
     sources.graphics(cache)
     inputs = work / "inputs"
     for name in ("mesa-26.3.2.tar.xz", "webkit"):
         (inputs / name).symlink_to(cache / name)
 
+    if platform.machine() == "arm64":
+        # The worker already has Pectin's native compiler names, SDK and
+        # Python build environment. Let the checkout own the whole target.
+        subprocess.run(["/usr/bin/make", "graphics", f"PECTIN_INPUTS={inputs}",
+                        f"PECTIN_OUTPUT={runtime}"], cwd=payload.PROJECT, check=True)
+        metal_build.verify_darwin_link(runtime / payload.DRIVER)
+        return
+
+    source = work / "source"
+    metal_build.stage_sources(source)
     # Only headers and ARM archives are needed from the pinned target LLVM.
     # Never execute ARM tools on an Intel Mac or link Intel libraries on the Pi.
     subprocess.run(["/usr/bin/tar", "-xzf", metal_build.llvm_bottle(cache), "llvm/23.1.7/include/*",
@@ -42,26 +48,14 @@ def build_metal(cache, work, runtime):
     subprocess.run(["/bin/bash", "imager-native/graphics.sh"], cwd=source, env=env, check=True)
     # The native macOS build signs the finished bundle and checks both slices with codesign.
     subprocess.run([sys.executable, "-B", "imager-native/metal.py"], cwd=source, env=env, check=True)
-    metal_build.verify_darwin_link(runtime / update.DRIVER)
+    metal_build.verify_darwin_link(runtime / payload.DRIVER)
 
 
-def build(action, tools, cache, output, work_dir, *, compiled=None):
+@contextmanager
+def host(tools):
     macos_tools.check_host()
-    tools, cache = tools.resolve(), cache.resolve()
     require((tools / "pectin.sha256").read_text() == macos_tools.fingerprint(),
             "Changed macOS toolchain lock. Prepare a fresh toolchain.")
-    cache.mkdir(parents=True, exist_ok=True)
-    stub = action == "build-tfa"
-    with macos_tools.environment(tools), publish(output.resolve(), ".bin" if stub else ".tar.gz") as staged:
+    with macos_tools.environment(tools):
         macos_tools.verify(tools)
-        with tempfile.TemporaryDirectory(dir=work_dir, prefix="pectin-") as scratch:
-            work = Path(scratch).resolve()
-            require(not any(c.isspace() or c == "," for c in str(work)), "Choose --work-dir without spaces or commas")
-            if stub:
-                source_build.firmware(cache, work, staged, macos_tools.PREFIX)
-            else:
-                package = source_build.assemble(cache, work, None, build_metal, compiled=compiled)
-                update.write_archive(staged, package)
-                del package
-    if not stub:
-        update.verify(output)
+        yield macos_tools.PREFIX, None, build_metal

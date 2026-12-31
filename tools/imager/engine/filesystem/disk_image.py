@@ -9,7 +9,7 @@ import shutil
 import struct
 import subprocess
 
-import layout
+from tools.imager_prepare import layout
 import progress
 from tools.installer.core.artifact import publish, regular
 from tools.installer.filesystem import file_io

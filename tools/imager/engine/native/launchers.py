@@ -17,14 +17,40 @@ def executable(name):
     return str(Path(found).absolute())
 
 
-def windows(folder):
-    aliases = {"python3": sys.executable, "ld.lld": executable("ld.lld")}
+def firmware_tools(work, cache, prefix):
+    """Map the host's command names to the ones used by third_party/tf-a."""
+    env = dict(os.environ, PECTIN_INPUTS=cache.as_posix(), PECTIN_SETUP="1")
+    aliases = work / "firmware-tools"
+    aliases.mkdir()
+    if prefix != "aarch64-elf-":
+        for tool in ("gcc", "ar", "as", "ld", "nm", "objcopy", "objdump"):
+            target = executable(prefix + tool)
+            alias = aliases / ("aarch64-elf-" + tool)
+            if sys.platform == "win32":
+                alias.write_text(f'#!/bin/sh\nexec {prefix}{tool} "$@"\n', newline="\n")
+            else:
+                alias.symlink_to(target)
+    if sys.platform == "win32":
+        # Git for Windows supplies GNU patch, tar and sha256sum. The private
+        # MSYS2 Make and coreutils use different names from their Mac peers.
+        (aliases / "shasum").write_text('#!/bin/sh\n[ "$1" = -a256 ] || exit 2\nshift\nexec sha256sum "$@"\n',
+                                        newline="\n")
+        (aliases / "gmake").write_text('#!/bin/sh\nexec make "$@"\n', newline="\n")
+        # GNU tar treats a drive letter followed by a colon as a remote host.
+        env["PECTIN_INPUTS"] = subprocess.check_output(["cygpath.exe", "-u", cache], text=True).strip()
+        env.update(SHELL=executable("bash.exe"), MSYS2_ARG_CONV_EXCL="-D")
+    env["PATH"] = str(aliases) + os.pathsep + env["PATH"]
+    return env
+
+
+def windows(folder, kernel):
+    aliases = {"xcrun": executable("clang"), "python3": sys.executable, "ld.lld": executable("ld.lld")}
     for name in ("gcc", "ld", "nm", "objcopy"):
         aliases["aarch64-elf-" + name] = executable(gnu(name))
     launcher = folder / "alias.exe"
     subprocess.run(["clang", "-municode", "-O2", Path(__file__).with_name("tool_alias.c"),
                     "-o", launcher], check=True)
-    env = {}
+    env = {"PECTIN_STDIO_HEADER": str(kernel / "translation/stdio_main.h")}
     for alias, target in aliases.items():
         shutil.copyfile(launcher, folder / (alias + ".exe"))
         env["PECTIN_TOOL_" + alias + ".exe"] = target
@@ -39,6 +65,9 @@ def windows(folder):
 def linux(folder, kernel):
     for name in ("ld", "nm", "objcopy"):
         (folder / ("aarch64-elf-" + name)).symlink_to(executable(gnu(name)))
+    xcrun = folder / "xcrun"
+    xcrun.write_text('#!/bin/sh\n[ "$1" = clang ] || exit 2\nexec "$@"\n')
+    xcrun.chmod(0o755)
     gcc = folder / "aarch64-elf-gcc"
     gcc.write_text('#!/bin/sh\nexec ' + shlex.join([executable(gnu("gcc")), *FIRMWARE_FLAGS]) + ' "$@"\n')
     gcc.chmod(0o755)
@@ -65,7 +94,7 @@ def host_tools(work, kernel):
         return
     folder = work / "host-tools"
     folder.mkdir()
-    env = windows(folder) if sys.platform == "win32" else linux(folder, kernel)
+    env = windows(folder, kernel) if sys.platform == "win32" else linux(folder, kernel)
     env["PATH"] = str(folder) + os.pathsep + os.environ["PATH"]
     previous = {key: os.getenv(key) for key in env}
     os.environ.update(env)

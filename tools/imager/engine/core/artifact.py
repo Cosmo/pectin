@@ -4,7 +4,7 @@ from pathlib import Path
 import os
 import tempfile
 
-from sources import digest
+from tools.imager_prepare.sources import digest
 
 
 def regular(path):

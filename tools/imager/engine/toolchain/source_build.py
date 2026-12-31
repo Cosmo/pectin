@@ -1,25 +1,31 @@
-"""Validate new kernel and Metal pairs using only the installed profile's metadata."""
+"""Compile and verify the same Pi runtime for disk images and updates."""
 import shutil
 import subprocess
 
-import restore
-import sources
+from tools.imager_prepare import restore, sources
 from kernel.signatures import signature_table
-from tools.installer.core import components, reference, update
+from tools.installer.core import components, payload
 from tools.installer.core.components import require
+from tools.installer.native.launchers import firmware_tools
 from tools.installer.toolchain import cross_build, metal_cache
 
 
 def firmware(cache, work, staged, prefix):
-    """Run the shared POSIX TF-A recipe and verify its own ELF and boot image."""
-    from tools.installer.filesystem.builder import armstub
-
+    """Use the checkout's Makefile, archive check and ordered TF-A patch recipe."""
     sources.tf_a(cache)
-    stub = armstub(cache, work, prefix)
+    shutil.copyfile(payload.PROJECT / "Makefile", work / "Makefile")
+    shutil.copytree(payload.PROJECT / "third_party/tf-a", work / "third_party/tf-a")
+    env = firmware_tools(work, cache, prefix)
+    subprocess.run(["make", "timebase"], env=env, cwd=work, check=True)
+    stub = (work / "build/tf-a/build/rpi5/release/bl31.bin").read_bytes()
     elf = work / "build/tf-a/build/rpi5/release/bl31/bl31.elf"
     symbols = subprocess.check_output([prefix + "nm", elf], text=True)
     require("0000000000001000 T bl31_entrypoint" in symbols and " rpi5_measured_ticks" in symbols,
             "Missing Pi 5 entry point or timebase patch")
+    if (work / "third_party/tf-a/suspend.patch").exists():
+        names = {line.split()[-1] for line in symbols.splitlines() if line.split()}
+        require({"rpi5_pwr_domain_suspend", "rpi5_pwr_domain_suspend_finish"} <= names,
+                "TF-A lacks the Raspberry Pi 5 suspend handlers")
     subprocess.run([prefix + "objcopy", "-O", "binary", elf, staged], check=True)
     require(staged.read_bytes() == stub and stub[240:244] == bytes.fromhex("0b57fe5a")
             and b"rpi5: counter %u Hz" in stub, "Invalid Pi 5 TF-A boot image")
@@ -49,7 +55,7 @@ def check_records(image, slices, caches):
 
 
 def assemble(cache, work, library, build_metal, *, compiled=None):
-    archive = cache / "boot.zip"
+    archive = cache / components.BOOT_CACHE
     if not archive.exists():
         components.fetch(archive, None)
     inputs, runtime = work / "inputs", work / "runtime"
@@ -62,14 +68,11 @@ def assemble(cache, work, library, build_metal, *, compiled=None):
     if not reused:
         build_metal(cache, work, runtime)
     caches = cross_build.compile_kernel(inputs, runtime)
-    files = {name: (runtime / name).read_bytes() for name in update.FILES}
-    files["SHA256SUMS"] = update.checksums(files)
-    slices = update.check_pair(files)
+    files = {name: (runtime / name).read_bytes() for name in payload.FILES}
+    files["SHA256SUMS"] = payload.checksums(files)
+    slices = payload.check_pair(files)
     cross_build.check_image(files, runtime, inputs)
-    check_records(files[update.KERNEL], slices, caches)
-    require(not reference.matches(files[update.KERNEL]) and update.sha(files[update.DRIVER]) != reference.METAL,
-            "Expected a new 26B131 kernel and Metal driver")
-    package = update.package_files(files, reference.previous_manifest(), slices)
+    check_records(files[payload.KERNEL], slices, caches)
     if slot and not reused:
         slot.publish(files)
-    return package
+    return files, slices

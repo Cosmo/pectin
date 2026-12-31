@@ -1,4 +1,4 @@
-"""Fetch only the six Pectin boot inputs from a pinned restore archive.
+"""Fetch only the required Pectin boot inputs from a pinned restore archive.
 
 The per-member verification approach follows Cam396/ProjectMalum v0.3.6
 docs/INSTALL.md. Keep the archive pins in sync with PectinSetup/Release.swift.
@@ -15,14 +15,17 @@ import urllib.request
 import zipfile
 
 import progress
-import restore
+from tools.imager_prepare import restore
 from tools.installer.core.artifact import publish, regular, verify_file
 
 URL = ("https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
        "UniversalMac_27.2.1_26B131_Restore.ipsw")
 SIZE = 25_595_954_706
 ARCHIVE_SHA256 = "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f"
-MEMBERS = ("KernelCache", "DeviceTree", *restore.CACHES)
+# A new input set gets a new cache entry. Keep older snapshots usable offline.
+MAC_KERNEL = (Path(__file__).resolve().parents[3] / "kernel/usb_serial.py").is_file()
+BOOT_CACHE = "boot-26B131-mac17-7.zip" if MAC_KERNEL else "boot.zip"
+MEMBERS = ("KernelCache", "DeviceTree", *restore.CACHES) + (("MacKernelCache",) if MAC_KERNEL else ())
 MANIFEST = "BuildManifest.plist"
 MIB = 1 << 20
 
@@ -93,9 +96,14 @@ def read_manifest(archive):
     require(info.file_size <= 32 * MIB, "Oversized manifest")
     raw = archive.read(info)
     manifest = restore.identity(raw, "26B131")
+    require(("MacKernelCache" in manifest) == MAC_KERNEL,
+            "The selected restore recipe and kernel disagree on the Mac17,7 input")
     for key in MEMBERS:
         entry = archive.getinfo(manifest[key]["Info"]["Path"])
-        require(0 < entry.file_size <= 24 * MIB, f"Unexpected size for {key}")
+        if key == "MacKernelCache":
+            require(entry.file_size == 32_576_352, "Unexpected 26B131 Mac17,7 kernelcache size")
+        else:
+            require(0 < entry.file_size <= 24 * MIB, f"Unexpected size for {key}")
     return raw, manifest
 
 
@@ -128,7 +136,7 @@ def archive_source(ipsw, budget):
 
 def fetch(output, ipsw):
     with publish(output, ".zip") as staged:
-        with archive_source(ipsw, 32 * MIB) as archive, zipfile.ZipFile(staged, "x") as cache:
+        with archive_source(ipsw, (64 if MAC_KERNEL else 32) * MIB) as archive, zipfile.ZipFile(staged, "x") as cache:
             raw, manifest = read_manifest(archive)
             cache.writestr(MANIFEST, raw, compress_type=zipfile.ZIP_DEFLATED)
             for key in MEMBERS:

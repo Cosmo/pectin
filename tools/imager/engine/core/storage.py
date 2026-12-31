@@ -8,8 +8,8 @@ from pathlib import Path
 import stat
 import sys
 
-import sources
-from tools.installer.core import update, workspace
+from tools.imager_prepare import sources
+from tools.installer.core import payload, workspace
 from tools.installer.core.components import require
 
 DEFAULTS = {"download-dir": "downloads", "cache": "cache", "work-dir": "tmp", "toolchain": "tools",
@@ -82,7 +82,7 @@ def pins(group):
         if workspace.SOURCE:
             from tools.installer.toolchain import metal_build
             items.update({"llvm-arm64.tar.gz": metal_build.LLVM_SHA, "082-41241.pkg": metal_build.SDK_SHA})
-            for line in (update.PROJECT / "media/hevc/spi/HEADERS.sha").read_text().splitlines():
+            for line in (payload.PROJECT / "media/hevc/spi/HEADERS.sha").read_text().splitlines():
                 sha, name = line.split()
                 items["webkit/" + name] = sha
         return items
@@ -91,7 +91,7 @@ def pins(group):
         items = {"arm.zip": windows_tools.ARM_SHA, "lzfse.tar.gz": sources.LZFSE_SHA,
                  macos_tools.ARM: macos_tools.ARM_SHA, Path(macos_tools.MAMBA).name: macos_tools.MAMBA_SHA}
         for name in ("windows/msys2.json", "linux/ubuntu-24.04.json", "macos/osx-64.json"):
-            lock = update.PROJECT / "third_party" / name
+            lock = payload.PROJECT / "third_party" / name
             items.update({Path(pkg).name: sha for pkg, sha in json.loads(lock.read_bytes()).items()})
         return items
     return {}

@@ -1,5 +1,6 @@
 """Opt in with PECTIN_INTEGRATION=1. Use this checkout and temporary files."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from argparse import Namespace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from pectin_imager import settings, source
 
@@ -19,8 +21,8 @@ class AssembledTests(unittest.TestCase):
         stack = ExitStack()
         cls.addClassCleanup(stack.close)
         cls.tree = stack.enter_context(source.sandbox(settings.paths()["work-dir"], settings.HOME / "sources"))
-        cls.prepare = cls.tree / "tools/imager_prepare"
-        stack.enter_context(patch.object(sys, "path", [str(cls.tree), str(cls.prepare), str(cls.tree / "tools/prepare"), *sys.path]))
+        stack.enter_context(patch.object(sys, "path", [
+            str(cls.tree), str(cls.tree / "tools/prepare"), str(cls.tree / "kernel"), *sys.path]))
 
     def test_preserve_runtime_and_config(self):
         for name in ("kernel", "graphics", "drivers", "config", "platform", "tools/prepare"):
@@ -35,13 +37,157 @@ class AssembledTests(unittest.TestCase):
     def test_wifi_verifier(self):
         self.assertTrue((self.tree / "tests/wifi/verify_wifi_native_wcl.py").is_file())
 
+    def test_boot_uuid_binding(self):
+        from tools.prepare import layout
+        root = uuid4()
+        template = "quiet root=PARTUUID={root_uuid}\n"
+        self.assertEqual(layout.boot_command(template, root), f"quiet root=PARTUUID={str(root).upper()}\n")
+        for bad in ("root=/dev/disk1", template + template, "root=x " + template):
+            with self.assertRaises(ValueError):
+                layout.boot_command(bad, root)
+
     def test_build_profile(self):
-        import restore
+        from tools.imager_prepare import restore
         from tools.installer.toolchain import macos_build
         self.assertEqual(macos_build.mesa_targets("arm64"), ("arm64",))
         self.assertEqual(macos_build.mesa_targets("x86_64"), ("x86_64", "arm64"))
         with self.assertRaises(ValueError):
             restore.identity(b"invalid", "26B131")
+
+    def test_boot_layout_uses_prepare_and_initializes_each_new_drive(self):
+        from tools.installer.filesystem import builder
+        from tools.prepare import layout
+        from tools.imager_prepare import layout as flash
+        self.assertIs(builder.layout, layout)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            for name in builder.DEVICE_TREES:
+                path = cache / "firmware" / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(bytes.fromhex("d00dfeed"))
+            for size in (32_000_000_000, 250_059_350_016):
+                root = uuid4()
+                primary, backup, parts = layout.partition_map(size, root)
+                self.assertEqual(flash.geometry(bytes(primary).ljust(2 * layout.MIB, b"\0")), (size, backup, parts))
+                files = builder.boot_files(cache, root, b"kernel", b"stub")
+                self.assertIn(str(root).upper().encode(), files["cmdline.txt"])
+                self.assertEqual(files["nvram.bin"], layout.empty_banks())
+                self.assertIn(b"initramfs nvram.bin ", files["config.txt"])
+
+    def test_apple_release_matches_prepare_catalog(self):
+        from tools.installer.core import components, payload
+        catalog = (self.tree / "tools/prepare/Sources/PectinSetup/Release.swift").read_text()
+        release = catalog.split(f'build: "{payload.BUILD}"', 1)[1].split("archiveHash:", 1)
+        self.assertIn(f'URL(string: "{components.URL}")', release[0])
+        self.assertIn(f'downloadBytes: {components.SIZE},', release[0].replace("_", ""))
+        self.assertTrue(release[1].lstrip().startswith(f'"{components.ARCHIVE_SHA256}"'))
+
+    def test_prepare_dependency_pins_match_imager(self):
+        from tools.prepare import sources as upstream
+        from tools.imager_prepare import sources
+
+        def plan(recipe):
+            downloads = {}
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pydeps").mkdir()
+                (root / "pydeps/.ready").touch()
+
+                def record(path, url, sha):
+                    downloads[path.relative_to(root)] = url, sha
+                    return path
+
+                with patch.object(recipe, "fetch", side_effect=record):
+                    if recipe is upstream:
+                        recipe.runtime(root, intel=False)
+                    else:
+                        recipe.graphics(root)
+                        recipe.tf_a(root)
+                        recipe.firmware(root)
+                        recipe.radio(root / "firmware")
+            return downloads
+
+        self.assertEqual(plan(upstream), plan(sources))
+
+    def test_firmware_delegates_patch_order_to_checkout(self):
+        from tools.installer.toolchain import source_build
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = work / "checkout"
+        recipe = root / "third_party/tf-a"
+        recipe.mkdir(parents=True)
+        (root / "Makefile").write_text("timebase: ; bash third_party/tf-a/build.sh")
+        (recipe / "build.sh").write_text("patch -p1 < extra.patch")
+        (recipe / "extra.patch").write_bytes(b"additional patch")
+        env = {"PECTIN_INPUTS": "inputs"}
+        self.enterContext(patch.object(source_build.payload, "PROJECT", root))
+        self.enterContext(patch.object(source_build.sources, "tf_a"))
+        self.enterContext(patch.object(source_build, "firmware_tools", return_value=env))
+        # Stop at Make. The worker must stage the whole recipe and let a
+        # failure in that target abort the build before objcopy or publication.
+        with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "make")) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                source_build.firmware(work / "inputs", work, work / "result.bin", "aarch64-elf-")
+        run.assert_called_once_with(["make", "timebase"], env=env, cwd=work, check=True)
+        for name in ("Makefile", "third_party/tf-a/build.sh", "third_party/tf-a/extra.patch"):
+            self.assertEqual((work / name).read_bytes(), (root / name).read_bytes())
+        self.assertFalse((work / "result.bin").exists())
+
+    def test_native_mac_uses_checkout_graphics_target(self):
+        from tools.installer.toolchain import macos_build
+        with tempfile.TemporaryDirectory() as tmp, patch.object(macos_build.platform, "machine", return_value="arm64"), \
+                patch.object(macos_build.sources, "graphics"), patch.object(Path, "symlink_to"), \
+                patch.object(macos_build.metal_build, "llvm_bottle", side_effect=AssertionError("unexpected download")), \
+                patch.object(macos_build.metal_build, "verify_darwin_link") as verify, \
+                patch.object(subprocess, "run") as run:
+            work = Path(tmp)
+            macos_build.build_metal(work / "cache", work, work / "runtime")
+            self.assertEqual(run.call_args.args[0][:2], ["/usr/bin/make", "graphics"])
+            self.assertEqual(run.call_args.kwargs["cwd"], self.tree)
+            verify.assert_called_once()
+
+    def test_image_does_not_depend_on_update_archive(self):
+        from tools.installer.core import reference, update, workspace
+        from tools.installer.toolchain import source_build
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = Namespace(cache=root, output=root / "pi.img", ipsw=None)
+        (root / "pi.update.tar.gz").write_bytes(b"existing update")
+        self.enterContext(patch.object(workspace, "compiler", return_value=nullcontext(("prefix", None, None))))
+        self.enterContext(patch.object(reference, "previous_manifest", side_effect=AssertionError("baseline read")))
+        self.enterContext(patch.object(update, "write_archive", side_effect=AssertionError("update written")))
+        self.enterContext(patch.object(update, "verify", side_effect=AssertionError("update read")))
+        self.enterContext(patch.object(source_build, "firmware",
+                                       side_effect=lambda c, w, p, prefix: p.write_bytes(b"firmware")))
+        self.enterContext(patch.object(source_build, "assemble", return_value=({"kernel": b"new"}, {})))
+        files, stub = workspace.image_inputs(args, root)
+        self.assertEqual(files, {"kernel": b"new"})
+        self.assertEqual(stub.read_bytes(), b"firmware")
+        self.assertEqual((root / "pi.update.tar.gz").read_bytes(), b"existing update")
+
+    def test_update_rejects_changed_resources_before_build(self):
+        from tools.installer import worker
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "media", side_effect=AssertionError("IPSW")):
+            with self.assertRaisesRegex(ValueError, "Metal resources"):
+                worker.run(dict(action="build-update", cache=tmp, work_dir=tmp, output=str(Path(tmp) / "pi.tar.gz")))
+
+    def test_boot_cache_distinguishes_the_additional_mac_input(self):
+        from tools.installer.core import components
+        from tools.imager_prepare import restore
+        from unittest.mock import Mock
+        self.assertIn("MacKernelCache", components.MEMBERS)
+        self.assertNotEqual(components.BOOT_CACHE, "boot.zip")
+        archive = Mock()
+        manifest = {key: {"Info": {"Path": key}} for key in components.MEMBERS}
+        sizes = {components.MANIFEST: 1, "MacKernelCache": 32_576_352}
+        archive.getinfo.side_effect = lambda name: Namespace(file_size=sizes.get(name, 1))
+        archive.namelist.return_value = list(sizes)
+        with patch.object(restore, "identity", return_value=manifest):
+            self.assertEqual(components.read_manifest(archive)[1], manifest)
+            sizes["MacKernelCache"] += 1
+            with self.assertRaisesRegex(ValueError, "Mac17,7"):
+                components.read_manifest(archive)
+            del manifest["MacKernelCache"]
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                components.read_manifest(archive)
 
     def test_publish_exclusive_and_verify(self):
         from tools.installer.core import artifact
@@ -58,7 +204,6 @@ class AssembledTests(unittest.TestCase):
                 artifact.verify_file(out)
 
     def test_cleanup_rechecks_hash_and_protects_unrelated_files(self):
-        from argparse import Namespace
         from tools.installer.core import storage
         with tempfile.TemporaryDirectory() as tmp:
             folders = {k.replace("-", "_"): Path(tmp) / v for k, v in settings.FOLDERS.items()}
@@ -82,6 +227,38 @@ class AssembledTests(unittest.TestCase):
         with patch.object(update, "read_archive", return_value={"PREVIOUS.sha256": b"unreviewed"}), \
                 self.assertRaisesRegex(ValueError, "53baed0"):
             update.verify(None)
+
+    def test_archive_uses_reviewed_notices_even_if_checkout_changed(self):
+        from tools.installer.core import payload, reference, update
+        previous = reference.previous_manifest()
+        files = {"PREVIOUS.sha256": previous}
+        with patch.object(update, "read_archive", return_value=files), \
+                patch.object(update, "check_pair", side_effect=ValueError("stop here")) as check, \
+                self.assertRaisesRegex(ValueError, "stop here"):
+            update.verify(None)
+        check.assert_called_once_with(files, notices_sha256=payload.parse_checksums(previous)[payload.NOTICES])
+
+    def test_apfs_installs_metal_and_links_bundle_executable(self):
+        from tools.installer.core import payload
+        from tools.installer.filesystem import volume_tools, volumes
+        cache = settings.paths()["cache"]
+        if not volume_tools.cached(cache):
+            self.skipTest("no local filesystem modules")
+        with tempfile.TemporaryDirectory() as tmp:
+            fs = volume_tools.filesystem(cache, Path(tmp).resolve(), offline=True).files
+            system = Namespace(lookup=lambda path: path)
+            template = fs.File(fs.IFDIR | 0o755)
+            for name in volumes.SETTINGS:
+                (fs.TreePath(template) / name).parent.mkdir(parents=True, exist_ok=True)
+            files = volumes.files_to_install({name: name.encode() for name in payload.FILES})
+            with patch.object(fs, "load", return_value=template):
+                data = fs.TreePath(volumes.populate(fs, system, files))
+            self.assertEqual((data / volumes.DRIVER).read_bytes(), payload.DRIVER.encode())
+            link = (data / payload.DRIVER).file()
+            self.assertEqual(link.mode & fs.IFMT, fs.IFLNK)
+            self.assertEqual(link.xattrs[volumes.SYMLINK], (6, ("/" + volumes.DRIVER).encode() + b"\0"))
+            for name in (payload.INFO, payload.NOTICES, payload.RESOURCES):
+                self.assertEqual((data / name).read_bytes(), name.encode())
 
     def test_fat32_overlay_directory_offline(self):
         from tools.installer.filesystem import boot, file_io, volume_tools
@@ -188,9 +365,9 @@ class AssembledTests(unittest.TestCase):
         from tools.installer.toolchain import metal_cache
         with tempfile.TemporaryDirectory() as tmp, patch.object(metal_cache, "tool_identity", return_value=["a"]) as tools:
             root = Path(tmp)
-            with patch.object(metal_cache.update, "PROJECT", root):
+            with patch.object(metal_cache.payload, "PROJECT", root):
                 before = metal_cache.cache_key()
-                for name in ("graphics/shader.m", "drivers/gpu/jobs.h", "third_party/windows/msys2.json",
+                for name in ("Makefile", "tools/prepare/sources.py", "graphics/shader.m", "drivers/gpu/jobs.h", "third_party/windows/msys2.json",
                              "tools/installer/native/metal.py", "media/hevc/spi/HEADERS.sha",
                              "tools/imager_prepare/sources.py", "third_party/licenses/mesa.txt"):
                     file = root / name
@@ -208,13 +385,13 @@ class AssembledTests(unittest.TestCase):
                 patch.object(metal_cache, "verify") as verify:
             folder = Path(tmp).resolve()
             slot = metal_cache.Slot(folder)
-            files = {name: name.encode() for name in metal_cache.update.FILES}
+            files = {name: name.encode() for name in metal_cache.payload.FILES}
             self.assertFalse(slot.restore(folder / "first"))
             slot.publish(files)
             runtime = folder / "restored"
             self.assertTrue(slot.restore(runtime))
             verify.assert_called_once_with(runtime)
-            self.assertFalse((runtime / metal_cache.update.KERNEL).exists())
+            self.assertFalse((runtime / metal_cache.payload.KERNEL).exists())
             for name in metal_cache.MEMBERS:
                 self.assertEqual((runtime / name).read_bytes(), files[name])
             key.return_value = "b"
@@ -228,8 +405,7 @@ class AssembledTests(unittest.TestCase):
                 slot.restore(folder / "bad-archive")
 
     def test_metal_hit_still_compiles_and_checks_kernel(self):
-        from argparse import Namespace
-        from tools.installer.core import storage, update
+        from tools.installer.core import payload, storage
         from tools.installer.toolchain import metal_cache, source_build as compiler
 
         def metal(cache, work, runtime):
@@ -239,7 +415,7 @@ class AssembledTests(unittest.TestCase):
                 path.write_bytes(name.encode())
 
         def kernel(inputs, runtime):
-            path = runtime / update.KERNEL
+            path = runtime / payload.KERNEL
             path.parent.mkdir()
             path.write_bytes(b"test kernel")
             return []
@@ -247,16 +423,14 @@ class AssembledTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         args = Namespace(cache=root / "downloads", compiled=root / "compiled")
         self.enterContext(storage.using(args))
-        (args.cache / "boot.zip").touch()
+        (args.cache / compiler.components.BOOT_CACHE).touch()
         self.enterContext(patch.object(compiler.components, "unpack", side_effect=lambda a, b, p: p.mkdir(parents=True)))
         self.enterContext(patch.object(compiler.sources, "radio", return_value=[]))
         self.enterContext(patch.object(metal_cache, "cache_key", return_value="fixture"))
         verifier = self.enterContext(patch.object(metal_cache, "verify"))
         kernels = self.enterContext(patch.object(compiler.cross_build, "compile_kernel", side_effect=kernel))
         self.enterContext(patch.object(compiler.cross_build, "check_image"))
-        self.enterContext(patch.object(compiler.reference, "matches", return_value=False))
-        self.enterContext(patch.object(update, "check_pair"))
-        self.enterContext(patch.object(update, "package_files"))
+        self.enterContext(patch.object(payload, "check_pair", return_value={}))
         records = self.enterContext(patch.object(compiler, "check_records"))
         with patch.object(compiler, "check_records", side_effect=ValueError("bad records")), \
                 self.assertRaisesRegex(ValueError, "bad records"):
@@ -269,11 +443,10 @@ class AssembledTests(unittest.TestCase):
         self.assertEqual(records.call_count, 2)
 
     def test_validate_local_artifacts(self):
-        from tools.installer.core import update
-        from tools.installer.filesystem import builder
+        from tools.installer.core import update, payload
         packages = sorted(settings.HOME.glob("*/*.update.tar.gz"))
         if not packages:
             self.skipTest("no local builds")
         for path in packages:
             with self.subTest(file=path.name):
-                self.assertEqual(set(builder.payload(path)), set(update.FILES))
+                self.assertTrue(set(payload.FILES).issubset(update.verify(path)))

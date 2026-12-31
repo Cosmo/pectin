@@ -23,6 +23,15 @@ int wmain(void) {
     } else {
         tail += wcscspn(tail, L" \t");
     }
+    if (wcscmp(name, L"xcrun.exe") == 0) {
+        // kernel/build.py calls xcrun clang to build the binary stream converter.
+        if (wcsncmp(tail, L" clang ", 7) != 0) return 2;
+        tail += 6;
+        static wchar_t header[32768], include[32768];
+        n = GetEnvironmentVariableW(L"PECTIN_STDIO_HEADER", header, 32768);
+        if (!n || n >= 32768 || swprintf(include, 32768, L" -include \"%ls\"", header) < 0) return 1;
+        flags = include;
+    }
     if (swprintf(command, 32768, L"\"%ls\"%ls%ls", tool, flags, tail) < 0) return 1;
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION child = {0};

@@ -6,7 +6,7 @@ import tarfile
 from types import SimpleNamespace
 import zipfile
 
-import sources
+from tools.imager_prepare import sources
 from tools.installer.core.artifact import regular
 from tools.installer.filesystem import file_io
 
