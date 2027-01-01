@@ -97,8 +97,6 @@ def compiler(args, work):
         raise ValueError("Source builds require a full Pectin checkout")
     check_space((work, 6 * GIB))
     tools = args.toolchain.resolve()
-    if not tools.exists():
-        setup(tools, args.packages)
     if sys.platform == "win32":
         from tools.installer.toolchain import windows_build as backend
     elif sys.platform == "linux":
@@ -107,6 +105,8 @@ def compiler(args, work):
         from tools.installer.toolchain import macos_build as backend
     else:
         raise ValueError("Unsupported source build host")
+    if not tools.exists() or (sys.platform == "linux" and not backend.driver_root(tools).exists()):
+        setup(tools, args.packages)
     args.cache = args.cache.resolve()
     args.cache.mkdir(parents=True, exist_ok=True)
     with backend.host(tools) as environment:

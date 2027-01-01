@@ -153,6 +153,56 @@ class AssembledTests(unittest.TestCase):
             self.assertEqual(env["PECTIN_MESA_ARCHIVE"], name)
             self.assertEqual(env["PECTIN_MESA_SHA256"], pin[1])
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux executable lookup")
+    def test_linux_existing_tools_add_only_the_driver_linker(self):
+        from tools.installer.core import workspace
+        from tools.installer.toolchain import linux_build as linux
+
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = work / "tools"
+        args = Namespace(toolchain=tools, packages=work / "packages", cache=work / "cache")
+        old = tools / "usr/lib/llvm-18/bin"
+        old.mkdir(parents=True)
+        (tools / "pectin.sha256").write_text(linux.fingerprint())
+        (tools / "liblzfse.so").touch()
+        for name in ("ld.lld", "ld64.lld"):
+            (old / name).write_text("#!/bin/sh\nexit 1\n")
+            (old / name).chmod(0o755)
+
+        def extract(lock, stage, cache):
+            self.assertEqual((lock, cache), (linux.DRIVER_PACKAGES, args.packages))
+            elf = stage / "usr/lib/llvm-20/bin/ld.lld"
+            elf.parent.mkdir(parents=True)
+            elf.write_text('#!/bin/sh\ntest "$*" = "-m aarch64elf --enable-non-contiguous-regions --version"\n')
+            elf.chmod(0o755)
+
+        with linux.environment(tools), self.assertRaisesRegex(ValueError, "driver linker"):
+            linux.verify_driver_linker(tools)
+        with patch.object(linux, "check_host"), patch.object(workspace, "check_space"), \
+             patch.object(linux, "verify_tools", side_effect=linux.verify_driver_linker), \
+             patch.object(linux, "extract_packages", side_effect=extract) as install:
+            for _ in range(2):
+                with workspace.compiler(args, work):
+                    self.assertEqual(linux.shutil.which("ld64.lld"), str(old / "ld64.lld"))
+            install.assert_called_once()
+        linux.check_lock(tools)
+
+    def test_linux_interrupted_linker_upgrade_preserves_tools(self):
+        from tools.installer.toolchain import linux_build as linux
+
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = work / "tools"
+        tools.mkdir()
+        marker = tools / "pectin.sha256"
+        marker.write_text(linux.fingerprint())
+        (tools / "liblzfse.so").touch()
+        with patch.object(linux, "check_host"), patch.object(linux.workspace, "check_space"), \
+             patch.object(linux, "extract_packages", side_effect=ValueError("Checksum mismatch")), \
+             self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            linux.setup(tools, work / "packages")
+        linux.check_lock(tools)
+        self.assertFalse(linux.driver_root(tools).exists())
+
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux driver launcher")
     def test_linux_driver_compiler_preserves_optimization_policy(self):
         from tools.installer.native import launchers

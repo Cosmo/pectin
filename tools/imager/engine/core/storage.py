@@ -88,7 +88,7 @@ def pins(group):
         from tools.installer.toolchain import macos_tools, windows_tools
         items = {"arm.zip": windows_tools.ARM_SHA, "lzfse.tar.gz": sources.LZFSE_SHA,
                  macos_tools.ARM: macos_tools.ARM_SHA, Path(macos_tools.MAMBA).name: macos_tools.MAMBA_SHA}
-        for name in ("windows/msys2.json", "linux/ubuntu-24.04.json", "macos/osx-64.json"):
+        for name in ("windows/msys2.json", "linux/ubuntu-24.04.json", "linux/driver-lld.json", "macos/osx-64.json"):
             lock = payload.PROJECT / "third_party" / name
             items.update({Path(pkg).name: sha for pkg, sha in json.loads(lock.read_bytes()).items()})
         return items
