@@ -14,7 +14,7 @@ TextField {
     id: root
 
     font.family: Style.fontFamily
-    font.pointSize: Style.fontSizeInput
+    font.pixelSize: Style.fontSizeInput
 
     // Whether surrounding whitespace is meaningful for this field. Fields where it
     // never is (URLs, hostnames, usernames, SSIDs, tokens) set this to true and

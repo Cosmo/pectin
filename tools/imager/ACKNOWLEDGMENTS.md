@@ -23,6 +23,7 @@ The [upstream Qt interface](https://github.com/raspberrypi/rpi-imager/tree/59702
 
 - [ImButton, ImButtonRed and ImTextField](https://github.com/raspberrypi/rpi-imager/tree/59702384339f6096b9b84c98935384564a705fd1/src/qmlcomponents) live in [ui/controls](ui/controls/). The adaptations use local imports, new styling and sizes, Qt's native editing operations, keyboard navigation and accessibility signals. Unused C++-specific dependencies and OS catalogue helpers were removed.
 - [CommonStrings.qml](ui/controls/CommonStrings.qml) retains the upstream accessibility name helper. [Style.qml](ui/controls/Style.qml) adapts the color and metric interface to Pectin. The wizard pages and Python backend are local implementations.
+- The [setup sidebar](ui/Steps.qml) and [account and SSH pages](ui/Customisation.qml) follow the layout and navigation in [WizardContainer](https://github.com/raspberrypi/rpi-imager/blob/59702384339f6096b9b84c98935384564a705fd1/src/wizard/WizardContainer.qml), [UserCustomizationStep](https://github.com/raspberrypi/rpi-imager/blob/59702384339f6096b9b84c98935384564a705fd1/src/wizard/UserCustomizationStep.qml) and [RemoteAccessStep](https://github.com/raspberrypi/rpi-imager/blob/59702384339f6096b9b84c98935384564a705fd1/src/wizard/RemoteAccessStep.qml). Pectin uses macOS Setup Assistant, Prepare account rules and Remote Login.
 
 ## Catalogue artwork
 

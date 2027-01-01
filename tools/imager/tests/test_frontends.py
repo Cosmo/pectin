@@ -25,7 +25,7 @@ class InterfaceTests(unittest.TestCase):
         return cli.options(cli.parser().parse_args(argv))
 
     def test_only_one_pinned_build(self):
-        self.assertEqual(set(service.SUFFIX), {"build-image", "build-update"})
+        self.assertEqual(set(service.SUFFIX), {"build-image", "build-update", "build-boot"})
         self.assertEqual(self.command("build-update"), service.plan("build-update"))
         self.assertEqual(self.command("build-image"), service.plan("build-image"))
 

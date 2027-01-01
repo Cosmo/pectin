@@ -9,6 +9,7 @@ ColumnLayout {
     objectName: "progress"
     required property var backend
     required property bool image
+    required property bool boot
     required property bool busy
     property string action: ""
     property bool success: false
@@ -29,6 +30,7 @@ ColumnLayout {
         if (action === "cache") return qsTr("The cache inventory is shown below. No files were removed.")
         if (action === "setup") return qsTr("The build tools are ready.")
         if (action === "download") return qsTr("The restore archive is ready in your downloads folder.")
+        if (boot) return qsTr("BOOT package ready.")
         if (!image) return qsTr("The update requires the exact 53baed0 baseline. Check the package on the Pi before installing.")
         return ""
     }

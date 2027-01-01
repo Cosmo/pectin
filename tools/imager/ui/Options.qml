@@ -11,6 +11,7 @@ ColumnLayout {
     readonly property bool ready: destination.text.trim().length > 0
     readonly property string outputName: destination.text.trim()
     property alias archive: ipsw.text
+    property string managerZip: ""
     property string folder
     spacing: 12
 
@@ -22,7 +23,7 @@ ColumnLayout {
         }
     }
     LabelText {
-        text: options.image ? qsTr("Save disk image") : qsTr("Save Pi update")
+        text: options.image ? qsTr("Save disk image") : options.action === "build-boot" ? qsTr("Build BOOT update") : qsTr("Save Pi update")
         font.pixelSize: 23
         font.weight: Font.Bold
         Layout.bottomMargin: 12
@@ -33,7 +34,8 @@ ColumnLayout {
         objectName: "destination"
         Layout.fillWidth: true
         Accessible.name: qsTr("File name")
-        placeholderText: options.image ? "Pectin-26B131.img.xz" : "Pectin-26B131.update.tar.gz"
+        placeholderText: options.image ? "Pectin-26B131.img.xz" :
+                             options.action === "build-boot" ? "Pectin-26B131.boot.zip" : "Pectin-26B131.update.tar.gz"
     }
     RowLayout {
         Layout.fillWidth: true
@@ -70,6 +72,23 @@ ColumnLayout {
                 const file = options.backend.browse("ipsw", ipsw.text)
                 if (file) ipsw.text = file
             }
+        }
+    }
+    RowLayout {
+        visible: options.image
+        Layout.fillWidth: true
+        LabelText { text: qsTr("Pectin Manager"); font.weight: Font.DemiBold }
+        LabelText {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            color: Style.muted
+            elide: Text.ElideMiddle
+            text: options.managerZip ? options.managerZip.split(/[\\/]/).pop() : qsTr("Optional")
+        }
+        ImButton {
+            objectName: "chooseManager"
+            text: options.managerZip ? qsTr("REMOVE") : qsTr("ADD APP")
+            onClicked: options.managerZip = options.managerZip ? "" : options.backend.browse("manager", "")
         }
     }
     Item { Layout.fillHeight: true }

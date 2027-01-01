@@ -19,10 +19,13 @@ ColumnLayout {
     }
     Repeater {
         model: [
-            [qsTr("Build type"), review.plan.image ? qsTr("Disk image") : qsTr("Pi update")],
+            [qsTr("Build type"), review.plan.image ? qsTr("Disk image") : review.plan.boot ? qsTr("BOOT update") : qsTr("Pi update")],
             [qsTr("Source"), review.plan.source || qsTr("Local checkout")],
             ["macOS", "27.2.1   ·   " + review.info.build],
-            ...(review.plan.image ? [] : [[qsTr("Required build"), "53baed0"]]),
+            ...(review.plan.image || review.plan.boot ? [] : [[qsTr("Required build"), "53baed0"]]),
+            ...(review.plan.username || review.plan.ssh ? [[qsTr("Login"),
+                (review.plan.username || qsTr("Setup Assistant")) + (review.plan.ssh ? "   ·   SSH" : "")]] : []),
+            ...(review.plan.manager ? [[qsTr("Application"), review.plan.manager]] : []),
             ["IPSW", review.plan.ipsw || ""],
             [qsTr("File name"), review.plan.file || ""],
             [qsTr("Folder"), review.plan.folder || ""]
@@ -40,7 +43,8 @@ ColumnLayout {
                     Layout.minimumWidth: 1
                     spacing: 4
                     LabelText {
-                        objectName: index === 1 ? "reviewSource" : ""
+                        objectName: index === 1 ? "reviewSource" : modelData[0] === qsTr("Login") ? "reviewUser" :
+                                    modelData[0] === qsTr("Application") ? "reviewManager" : ""
                         text: modelData[1]
                         font.weight: Font.DemiBold
                         Layout.fillWidth: true

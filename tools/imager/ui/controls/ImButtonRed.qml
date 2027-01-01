@@ -14,11 +14,11 @@ import "."
 Button {
     id: control
     font.family: Style.fontFamily
-    font.pointSize: Style.fontSizeSm
+    font.pixelSize: 14
     font.weight: Font.Normal
-    implicitHeight: 31
-    leftPadding: 12
-    rightPadding: 12
+    implicitHeight: 29
+    leftPadding: 10
+    rightPadding: 10
     HoverHandler { cursorShape: Qt.PointingHandCursor }
 
     // Allow instances to provide a custom accessibility description

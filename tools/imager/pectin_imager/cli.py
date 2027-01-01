@@ -48,11 +48,15 @@ def parser():
             source_args(cmd, build=True)
             cmd.add_argument("-o", "--output", type=Path,
                              help="Replace this .img.xz after verification" if action == "build-image"
-                             else "Choose an unused .tar.gz file")
+                             else "Choose an unused " + service.SUFFIX[action] + " file")
             cmd.add_argument("--no-build-cache", action="store_true",
                              help="Compile Metal from scratch without reading or updating local build products")
             cmd.add_argument("--ipsw", type=Path, help="Complete local 26B131 IPSW")
         if action == "build-image":
+            cmd.add_argument("--manager", type=Path, help="Install a trusted Pectin Manager ARM64 ZIP in Applications")
+            cmd.add_argument("--account", help="Create the first macOS administrator")
+            cmd.add_argument("--ssh", action="store_true", help="Enable Remote Login")
+            cmd.add_argument("--ssh-key", type=Path, help="Public key for the new account")
             cmd.add_argument("--threads", type=int, choices=range(1, 9))
         for key, label in settings.LABELS.items():
             if action == "download" and key != "download-dir":
@@ -60,6 +64,8 @@ def parser():
             if action == "setup" and key not in ("packages", "toolchain", "work-dir"):
                 continue
             cmd.add_argument("--" + key, type=Path, help=label)
+    from .boot import client
+    client.arguments(sub.add_parser("boot", allow_abbrev=False, help="Check, update or restore attached BOOT"))
     cfg = sub.add_parser("config", help="Inspect or change directory defaults")
     actions = cfg.add_subparsers(dest="op", required=True)
     actions.add_parser("show")
@@ -111,9 +117,16 @@ def options(args):
         return service.plan("cache", operation=args.operation, group=args.group, apply=args.apply, verbose=args.verbose)
     folders = {key: getattr(args, key.replace("-", "_"), None) for key in settings.FOLDERS}
     revision = selection(args) if args.action in service.SUFFIX else None
-    return service.plan(args.action, revision=revision, output=getattr(args, "output", None), folders=folders,
+    task = service.plan(args.action, revision=revision, output=getattr(args, "output", None), folders=folders,
+                        **({"manager": args.manager} if getattr(args, "manager", None) else {}),
                         no_build_cache=getattr(args, "no_build_cache", False),
                         ipsw=getattr(args, "ipsw", None), threads=getattr(args, "threads", None))
+    if args.action == "build-image":
+        from . import account
+        private = account.from_cli(args, revision is not None)
+        if private:
+            task["private"] = private
+    return task
 
 
 def config(args):
@@ -214,6 +227,9 @@ def dispatch(p, argv):
         return doctor()
     if args.action == "config":
         return config(args)
+    if args.action == "boot":
+        from .boot.client import command
+        return command(args)
     if args.action == "drives":
         print("\n".join(map(str, drives.scan())) or "No eligible external drives.")
         return

@@ -8,6 +8,7 @@ The current profile targets **macOS 27.2.1 (26B131)**. The Windows build with au
 
 | Environment | Evidence |
 | --- | --- |
+| Paired update on Windows x64, [Pectin `e12103d`](https://github.com/Cosmo/pectin/commit/e12103df630a6e206aa1a3dc1a688718a229582d) | Built a v2 package for 26B131. A Lexar E6 passed host backup and staged file read-back. The installed kernel, Metal and BOOT settings stayed unchanged. The Pi installation, macOS signature check, restart and rollback on hardware remain untested. |
 | Windows x64, native · [Pectin `3d76001`](https://github.com/Cosmo/pectin/commit/3d760019509dc95bfc78ca8c2fe704bd1e426c2c) | The 32 GB raw image passed SHA-256 readback. A separate check verified both GPTs, the APFS volume group, kernel and signed Metal bundle. All eight device trees and overlays on BOOT matched Prepare, including `vc4-kms-dsi-generic.dtbo`. Flash and boot testing are pending for this revision. |
 | Ubuntu x86-64, Hyper-V | The CLI produced `pi5.img.xz` and `pi5.tf-a.bin`. Writing indexed XZ blocks took **202.7 s** and reading back the compressed image took **104.6 s**. These are two stages of the build. |
 | Single XZ image on Windows x64 | A 250,059,350,016-byte installer was converted to a 31,000,000,000-byte template and compressed to 15,948,912,852 bytes. The archive was decoded and checked against its raw SHA-256. [Capacity tests](flashing.md#capacity-tests) covered both GPTs, BOOT, both APFS containers, 287,310 extents and the kernel and Metal pair. |
@@ -42,7 +43,9 @@ An earlier Windows prototype built and flashed an image based on `623e4d1`.
 2. A [worker](../engine/worker.py) selects host tools and verifies Apple inputs. [Runtime assembly](../engine/toolchain/source_build.py) builds or rechecks Metal, compiles the kernel and drivers, and checks that the kernel trusts both signed Metal slices.
 3. For a new image, [the builder](../engine/filesystem/builder.py) uses Pectin Prepare's partition map and boot settings. It creates BOOT, APFS and iBoot offline with [Project Malum modules](../engine/filesystem/volume_tools.py), then [exports and reads back](../engine/filesystem/disk_image.py) the image. Flashing needs [separate confirmation](flashing.md).
 
-[Pi updates](../engine/core/update.py) use the same runtime checks and a separate installed baseline. The current updater can replace two files. A change to signed resources can block an update while a fresh image remains valid.
+[Attached BOOT updates](boot-updates.md) compare a versioned package with the installed system. The [paired installer](../pectin_imager/boot/install-pair.sh) assumes a single APFS store on partition 3, FAT32 BOOT on partition 2 and the current CoreTypes executable link. Recheck these against [Prepare](../../prepare/install.sh) and [Pectin's BOOT utility](../../storage/boot/pectin-boot) before supporting another layout. The older [Pi-side updater](../engine/core/update.py) requires an exact 53baed0 baseline. Neither baseline is required to build a fresh image.
+
+[Personalisation](../engine/filesystem/account.py) applies the local [Prepare account and public-key recipe](../../prepare/layout.py) and the group, home directory and Remote Login settings from [install.sh](../../prepare/install.sh) to new Data volumes. Recheck these paths and permissions whenever the macOS template changes.
 
 ## What can break when Pectin changes
 

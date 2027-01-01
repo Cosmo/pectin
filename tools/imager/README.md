@@ -4,7 +4,9 @@ Build **macOS 27.2.1 (26B131)** for the **Raspberry Pi 5 family** on Windows x64
 
 **Experimental.** Images built on Windows and Ubuntu both booted successfully on a physical Raspberry Pi after flashing. See [test results and limitations](docs/compatibility.md#test-results).
 
-[Install](#install) · [Build](#build-a-disk-image) · [Flash](#flash-and-verify) · [CLI](#command-line) · [Storage](#downloads-and-storage)
+[Install](#install) · [Build](#build-a-disk-image) · [Flash](#flash-and-verify) · [Update](#update-a-drive) · [CLI](#command-line) · [Storage](#downloads-and-storage)
+
+<p align="center"><img src="docs/images/welcome.png" width="540" alt="Create an image, flash an existing image or update a drive"></p>
 
 ## Before you start
 
@@ -74,11 +76,14 @@ Check **Workspace** and **Free** in the `doctor` output. [Choose another workspa
 
 ## Build a disk image
 
-1. Select **Raspberry Pi 5** and **macOS 27.2.1**. The default **Local checkout** includes saved edits. Only build code you trust. [Use a fork, commit or PR](docs/custom-source.md).
-2. In **Output**, keep `Pectin-26B131.img.xz` or enter a different name. Optionally change the folder or supply a local IPSW.
-3. Choose **Next**, then **Build**. Leave the drive disconnected until you are ready to flash.
+1. Choose **Create a disk image**, then **Raspberry Pi 5** and **macOS 27.2.1**. The default **Local checkout** includes saved edits. Only build code you trust. [Use a fork, commit or PR](docs/custom-source.md).
+2. In **Output**, keep `Pectin-26B131.img.xz` or enter a different name. Optionally change the folder or supply a local IPSW. To include [Pectin Manager](../manager/README.md), choose **Add App** and select a trusted `PectinManager-dev4-arm64.zip` with its matching `.zip.sha256` beside it.
+3. For a local build, choose **Skip customisation** to use Setup Assistant with SSH off. To personalise the image, enter a username and password in [**User**](docs/images/user-ssh.png), then choose **Next**. In [**Remote access**](docs/images/remote-access.png), you can enable SSH and choose a public key. Keep personalised images private.
+4. Review your settings and choose **Build**. Leave the drive disconnected until you are ready to flash.
 
 <p align="center"><img src="docs/images/output.png" width="620" alt="Choosing a file name and output folder"></p>
+
+**Add App** is optional. Check the application on the review screen. Imager checks the ZIP digest, ARM64 executable and bundle layout, then verifies the app files and executable permissions on the new APFS Data volume. Use only a trusted local build. The macOS packaging step verifies the signature. On first boot, open Pectin Manager from Applications. To add it to an existing installation, copy the app there on the Pi without flashing.
 
 [Device picker](docs/images/device.png) · [App options](docs/images/options.png) · [Review screen](docs/images/review.png)
 
@@ -92,7 +97,7 @@ One image fits multiple drive sizes. **Sparse Flash** sizes APFS to the drive be
 > Flashing replaces **all partitions**. Back up the drive first. Data in skipped space may remain recoverable. Only flash images you trust. Imager verifies builds and written ranges but skips a full source checksum before flashing.
 
 1. Connect an external drive with at least **31,000,000,000 bytes** and 512-byte logical sectors. Keep the verified filesystem tools in the build cache.
-2. Choose **Flash and verify** or **App Options → Flash existing image → Open**. Select the drive and choose **Next**.
+2. Choose **Flash and verify** or **Flash existing image**. Select the drive and choose **Next**.
 3. Check the device name and capacity. Type `ERASE`, choose **Erase and flash** and approve the system prompt.
 4. Wait for **Drive verified**, eject safely and connect the drive to the powered-off Pi. Turn it on and complete [first startup](../prepare/README.md#first-startup).
 
@@ -100,11 +105,17 @@ One image fits multiple drive sizes. **Sparse Flash** sizes APFS to the drive be
 
 ## Command line
 
-Run from `tools/imager`. Use `python3` on Ubuntu or `python3.13` on macOS. The CLI builds files only. Run `python -B pectin-imager menu` for a guided build or choose one command below.
+Run from `tools/imager`. Use `python3` on Ubuntu or `python3.13` on macOS. Run `python -B pectin-imager menu` for a guided build or choose one command below.
 
 ```sh
 # Reuse the default name
 python -B pectin-imager build-image
+
+# Include Pectin Manager in a new image
+python -B pectin-imager build-image --manager ../manager/build/arm64/PectinManager-dev4-arm64.zip
+
+# Optional new administrator and Remote Login. Enter the password at the prompt.
+python -B pectin-imager build-image --account piuser --ssh --ssh-key PATH_TO_KEY.pub
 
 # Keep a separate copy
 python -B pectin-imager build-image -o build/output/pi5.img.xz
@@ -122,9 +133,15 @@ The default workspace is `tools/imager/build/`. Set `PECTIN_HOME` before launch 
 
 If a build stops, choose **Open log** or check `logs/` in the workspace. [Cache and cleanup](docs/build-cache.md) · [Report a problem](docs/compatibility.md#reporting-a-problem)
 
-## Build a Pi update
+## Update a drive
 
-**Use a disk image for Pectin `ef493f5`.** The signed Metal resources changed. `build-update` creates a package that can replace only the kernel and Metal executable on an exact [53baed0 baseline](engine/core/reference.py). For a [compatible earlier source](docs/custom-source.md#command-line), extract the package on the Pi and run `bash update.sh check` before installing. Stop if the check fails.
+On **Windows or Ubuntu**, choose **Update a drive**, select the disk, pick a trusted `.boot.zip` or **Build new**, then **Check**. Imager backs up the current files on this computer.
+
+- **Apply** updates BOOT directly when Metal matches.
+- **Stage** copies both kernel and Metal versions to BOOT. Save the comparison code and computer backup. Use [Pectin Manager or Terminal on the Pi](docs/boot-updates.md#finish-a-staged-update-on-the-pi) to check, install or restore the pair.
+- **View files** lists BOOT even when Explorer denies access. **Edit** opens a temporary copy of `config.txt` or `cmdline.txt`. [Saving in the editor writes the change to BOOT](docs/boot-updates.md#edit-boot-settings).
+
+[Instructions, CLI and recovery](docs/boot-updates.md)
 
 ## How it works
 

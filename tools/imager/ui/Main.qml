@@ -9,20 +9,24 @@ ApplicationWindow {
     required property var backend
     required property var flasher
     readonly property var info: backend.info()
-    property int step: 0
+    property string page: "home"
+    property bool bootBuild: false
+    property int step: Steps.Device
+    readonly property bool canCustomise: action === "build-image" && !revision.commit
+    readonly property bool customising: step === Steps.Customise
     property bool busy: false
     property string issue: ""
     property var plan: ({})
     property bool update: false
-    readonly property string action: update ? "build-update" : "build-image"
+    readonly property string action: bootBuild ? "build-boot" : update ? "build-update" : "build-image"
     property string previousAction: ""
     property var revision: ({})
     title: "Pectin Imager"
     visible: true
-    width: 800
-    height: 570
-    minimumWidth: 720
-    minimumHeight: 536
+    width: 720
+    height: 496
+    minimumWidth: 680
+    minimumHeight: 480
     color: "white"
     palette.window: "white"
     palette.base: "white"
@@ -36,6 +40,16 @@ ApplicationWindow {
     palette.highlight: Style.raspberryRed
     palette.highlightedText: "white"
 
+    function home() {
+        if (busy || maintenance.busy) return
+        page = "home"
+        step = Steps.Device
+        bootBuild = false
+        update = false
+        devicePage.chosen = false
+        osPage.chosen = false
+        resetPlan()
+    }
     function changeSource(value) {
         if (!backend.selectSource(value.commit || "")) return false
         revision = value
@@ -46,63 +60,109 @@ ApplicationWindow {
         issue = ""
         previousAction = ""
         plan = ({})
-        if (step === 2 || step === 3) {
+        customPage.clearPrivate()
+        backend.discardReview()
+        if (step >= Steps.Output && step <= Steps.Confirm) {
             options.prepare(true)
             previousAction = action
-            step = 2
+            step = Steps.Output
         }
     }
     function jump(target) {
-        if (busy || target > step || step >= 4) return
+        if (busy || target > step || step >= Steps.Building) return
+        if (target < 0 || (bootBuild && target < Steps.Output)) {
+            if (bootBuild) { home(); page = "drive" }
+            else home()
+            return
+        }
         issue = ""
-        step = target
+        plan = ({})
+        backend.discardReview()
+        step = target === Steps.Customise && !canCustomise ? Steps.Output : target
+    }
+    function back() {
+        if (customising && customPage.remote) {
+            issue = ""
+            customPage.remote = false
+        } else jump(step - 1)
+    }
+    function reviewOutput() {
+        plan = backend.review(action, options.folder, options.outputName, options.archive.trim(),
+                              options.image ? options.managerZip : "")
+        if (plan.error) {
+            issue = plan.error
+            step = Steps.Output
+            return false
+        }
+        return true
+    }
+    function toReview(skip) {
+        if (skip) customPage.clearPrivate()
+        issue = ""
+        if (!reviewOutput()) return
+        if (!skip) {
+            issue = customPage.personalise()
+            if (issue) return
+            plan = Object.assign({}, plan, {username: customPage.loginName, ssh: customPage.remoteLogin})
+        }
+        step = Steps.Confirm
     }
     function advance() {
         if (busy) return
         issue = ""
-        if (step === 0 && devicePage.chosen) {
+        if (step === Steps.Device && devicePage.chosen) {
             backend.loadArtwork()
-            step = 1
-        }
-        else if (step === 1 && osPage.chosen) {
+            step = Steps.System
+        } else if (step === Steps.System && osPage.chosen) {
             options.prepare(previousAction !== action)
             previousAction = action
-            step = 2
-        } else if (step === 2) {
-            plan = backend.review(action, options.folder, options.outputName, options.archive.trim())
-            if (plan.error) issue = plan.error
-            else step = 3
-        } else if (step === 3) begin("")
-        else if (step >= 4) {
-            if (!progress.success && !progress.action) step = 2
+            step = Steps.Output
+        } else if (step === Steps.Output) {
+            if (canCustomise) {
+                if (!reviewOutput()) return
+                customPage.remote = false
+                step = Steps.Customise
+            } else toReview(true)
+        } else if (customising && customPage.ready) {
+            if (!customPage.remote) customPage.remote = true
+            else toReview(false)
+        } else if (step === Steps.Confirm) begin("")
+        else if (step >= Steps.Building) {
+            if (!progress.success && !progress.action) step = Steps.Output
             else {
+                const built = bootBuild && progress.success && !progress.action
                 changeSource({})
-                devicePage.chosen = false
-                osPage.chosen = false
-                step = 0
+                home()
+                if (built) {
+                    page = "drive"
+                    maintenance.setPackage(progress.result)
+                }
             }
         }
     }
     function begin(tool) {
         if (busy) return
+        page = "build"
         progress.reset(tool)
         issue = backend.run(tool)
         if (!issue) {
+            customPage.clearPrivate()
             busy = true
-            step = 4
+            step = Steps.Building
         }
     }
     function flash(existing) {
         if (backend.openFlash(existing)) flashDialog.open()
     }
     onClosing: close => {
-        if (flasher.view.busy || sourceDialog.busy || busy) close.accepted = false
+        if (flasher.view.busy || sourceDialog.busy || busy || maintenance.busy) close.accepted = false
+        else if (!window.backend.editor.finish(false)) close.accepted = false
         else flasher.dismiss()
     }
     Shortcut {
         sequence: "Escape"
-        enabled: window.step > 0 && window.step < 4 && !tools.opened && !flashDialog.opened && !sourceDialog.opened && !settings.opened
-        onActivated: window.jump(window.step - 1)
+        enabled: window.page === "build" && window.step < Steps.Building && !tools.opened && !flashDialog.opened && !sourceDialog.opened && !settings.opened
+        onActivated: window.back()
     }
     Connections {
         target: window.backend
@@ -112,75 +172,77 @@ ApplicationWindow {
             window.issue = ""
             progress.success = ok
             progress.result = value
-            window.step = ok ? 5 : 4
+            window.step = ok ? Steps.Done : Steps.Building
         }
     }
 
-    ColumnLayout {
+    Welcome {
         anchors.fill: parent
-        anchors.margins: 22
-        spacing: 16
+        visible: window.page === "home"
+        onCreate: { window.home(); window.page = "build" }
+        onUpdateDrive: { window.page = "drive"; maintenance.start() }
+        onFlash: window.flash(true)
+        onSettings: settings.open()
+    }
+    BootPage {
+        id: maintenance
+        anchors.fill: parent
+        anchors.margins: 26
+        visible: window.page === "drive"
+        backend: window.backend
+        onBack: window.home()
+        onBuild: {
+            window.bootBuild = true
+            window.page = "build"
+            window.step = Steps.Output
+            window.resetPlan()
+        }
+        onSettings: settings.open()
+    }
+    ColumnLayout {
+        visible: window.page === "build"
+        anchors.fill: parent
+        anchors.margins: 20
+        anchors.bottomMargin: 16
+        spacing: 14
         RowLayout {
             Layout.fillHeight: true
             Layout.fillWidth: true
             spacing: 23
-            ColumnLayout {
-                Layout.preferredWidth: 164
-                Layout.maximumWidth: 164
-                Layout.fillHeight: true
-                spacing: 5
-                LabelText {
-                    text: qsTr("Setup steps")
-                    color: Style.raspberryRed
-                    font.weight: Font.Bold
-                    font.pixelSize: 16
-                    Layout.bottomMargin: 10
+            Steps {
+                step: window.step
+                bootBuild: window.bootBuild
+                canCustomise: window.canCustomise
+                tool: !!progress.action
+                custom: customPage
+                onRequested: (target, remote) => {
+                    window.jump(target)
+                    if (target === Steps.Customise) customPage.remote = remote
                 }
-                Repeater {
-                    model: [qsTr("Device"), qsTr("OS"), qsTr("Output"),
-                            qsTr("Review"), qsTr("Build"), qsTr("Done")]
-                    delegate: AbstractButton {
-                        id: nav
-                        required property int index
-                        required property string modelData
-                        readonly property bool active: index === window.step
-                        readonly property bool past: index < window.step && (!progress.action || window.step < 4)
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 40
-                        enabled: past && window.step < 4
-                        Accessible.name: modelData
-                        Accessible.selected: active
-                        leftPadding: 10
-                        background: Rectangle {
-                            radius: 4
-                            color: nav.active ? Style.raspberryRed : nav.enabled && (nav.hovered || nav.activeFocus) ? Style.tint : "transparent"
-                        }
-                        contentItem: LabelText {
-                            text: nav.modelData
-                            color: nav.active ? "white" : nav.past ? Style.raspberryRed : "#707785"
-                            font.pixelSize: 15
-                        }
-                        onClicked: window.jump(index)
-                    }
-                }
-                Item { Layout.fillHeight: true }
             }
-            Rectangle { implicitWidth: 1; Layout.fillHeight: true; Layout.topMargin: 32; color: "#b3b6bc" }
+            Rectangle { implicitWidth: 1; Layout.fillHeight: true; Layout.topMargin: 32; color: "#aeaeae" }
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumWidth: 0
+                Layout.leftMargin: 5
                 spacing: 8
                 StackLayout {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
                     Layout.fillHeight: true
-                    currentIndex: Math.min(window.step, 4)
+                    currentIndex: Math.min(window.step, Steps.Building)
                     Catalog { id: devicePage; devices: true; onNext: window.advance() }
                     Catalog { id: osPage; devices: false; onNext: window.advance() }
                     Options { id: options; backend: window.backend; action: window.action }
+                    Customisation {
+                        id: customPage
+                        backend: window.backend
+                        onProceed: window.advance()
+                        onEdited: if (window.customising) window.issue = ""
+                    }
                     Review { plan: window.plan; info: window.info }
-                    Progress { id: progress; backend: window.backend; busy: window.busy; image: !window.update }
+                    Progress { id: progress; backend: window.backend; busy: window.busy; image: window.action === "build-image"; boot: window.bootBuild }
                 }
                 LabelText {
                     objectName: "issue"
@@ -199,37 +261,44 @@ ApplicationWindow {
             spacing: 10
             ImButton {
                 objectName: "settingsButton"
-                Layout.preferredWidth: 164
+                Layout.preferredWidth: 160
                 text: qsTr("APP OPTIONS")
-                enabled: !window.busy && window.step < 4
+                enabled: !window.busy && window.step < Steps.Building
                 onClicked: settings.open()
+            }
+            ImButton {
+                objectName: "skipCustomisation"
+                Layout.leftMargin: 42
+                visible: window.customising
+                text: qsTr("SKIP CUSTOMISATION")
+                onClicked: window.toReview(true)
             }
             Item { Layout.fillWidth: true }
             ImButton {
                 objectName: "back"
-                visible: window.step >= 1 && window.step <= 3
+                visible: window.step <= Steps.Confirm
                 text: qsTr("BACK")
-                onClicked: window.jump(window.step - 1)
+                onClicked: window.back()
             }
             ImButton {
                 objectName: visible ? "next" : "otherNext"
-                visible: window.step === 5 && progress.image && !progress.action
+                visible: window.step === Steps.Done && progress.image && !progress.action
                 text: qsTr("NEW BUILD")
                 onClicked: window.advance()
             }
             ImButtonRed {
                 objectName: visible ? "next" : "hiddenNext"
-                visible: !(window.step === 5 && progress.image && !progress.action)
-                enabled: !window.busy && (window.step === 0 ? devicePage.chosen :
-                         window.step === 1 ? osPage.chosen : window.step === 2 ? options.ready : true)
-                text: [qsTr("NEXT"), qsTr("NEXT"), qsTr("NEXT"), qsTr("BUILD"),
-                       window.busy ? qsTr("BUILDING") : progress.action ? qsTr("DONE") : qsTr("BACK"),
-                       qsTr("DONE")][window.step]
+                visible: !(window.step === Steps.Done && progress.image && !progress.action)
+                enabled: !window.busy && (window.step === Steps.Device ? devicePage.chosen :
+                         window.step === Steps.System ? osPage.chosen : window.step === Steps.Output ? options.ready :
+                         window.customising ? customPage.ready : true)
+                text: window.step < Steps.Confirm ? qsTr("NEXT") : window.step === Steps.Confirm ? qsTr("BUILD") :
+                      window.busy ? qsTr("BUILDING") : window.step === Steps.Done || progress.action ? qsTr("DONE") : qsTr("BACK")
                 onClicked: window.advance()
             }
             ImButtonRed {
                 objectName: "flashBuilt"
-                visible: window.step === 5 && progress.success && !progress.action && progress.image
+                visible: window.step === Steps.Done && progress.success && !progress.action && progress.image
                 text: qsTr("FLASH AND VERIFY")
                 onClicked: window.flash(false)
             }
@@ -248,12 +317,13 @@ ApplicationWindow {
             spacing: 18
             LabelText { Layout.alignment: Qt.AlignHCenter; text: qsTr("App Options"); font.pixelSize: 17; font.weight: Font.Bold; Layout.bottomMargin: 12 }
             RowLayout {
+                visible: window.page === "build" && !window.bootBuild
                 LabelText { text: qsTr("Build"); font.weight: Font.DemiBold; Layout.fillWidth: true }
                 ImComboBox {
                     id: choices
                     objectName: "choices"
-                    model: [qsTr("Disk image"), qsTr("Pi update")]
-                    Layout.preferredWidth: 152
+                    model: [qsTr("Disk image"), qsTr("Legacy Pi update")]
+                    Layout.preferredWidth: 182
                     Layout.preferredHeight: 34
                     font.pixelSize: 14
                     Accessible.name: qsTr("Build type")
@@ -288,9 +358,12 @@ ApplicationWindow {
                     objectName: "saveOptions"
                     text: qsTr("SAVE")
                     onClicked: {
-                        window.update = choices.currentIndex === 1
+                        const update = choices.currentIndex === 1
+                        if (window.page === "build" && !window.bootBuild && window.update !== update) {
+                            window.update = update
+                            window.resetPlan()
+                        }
                         settings.close()
-                        window.resetPlan()
                     }
                 }
             }

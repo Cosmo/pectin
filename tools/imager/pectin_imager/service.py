@@ -11,9 +11,10 @@ import tempfile
 
 from . import __version__, drives, output as artifacts, settings, source
 
-TITLES = {"build-image": "Build a disk image", "build-update": "Build a Pi update",
+TITLES = {"build-boot": "Build a BOOT update", "build-image": "Build a disk image",
+          "build-update": "Build a Pi update",
           "download": "Download macOS", "setup": "Set up build tools", "cache": "Manage the cache"}
-SUFFIX = {"build-image": ".img.xz", "build-update": ".update.tar.gz"}
+SUFFIX = {"build-boot": ".boot.zip", "build-image": ".img.xz", "build-update": ".update.tar.gz"}
 HOST = f"{platform.system()} {platform.machine()}"
 
 
@@ -49,6 +50,11 @@ def plan(action, *, output=None, ipsw=None, threads=None, folders=None, revision
             raise ValueError(f"Choose a directory for {settings.LABELS[key]}.")
     result = {k.replace("-", "_"): str(p) for k, p in paths.items()}
     result.update(action=action, **extra)
+    if result.get("manager"):
+        if action != "build-image":
+            raise ValueError("Pectin Manager requires an image build.")
+        from engine.filesystem import manager
+        result["manager"], _ = manager.read(result["manager"])
     if revision is not None:
         if action not in SUFFIX:
             raise ValueError("A custom revision is only available for image and update builds.")
@@ -74,8 +80,9 @@ def plan(action, *, output=None, ipsw=None, threads=None, folders=None, revision
             if not file.name.endswith(".img.xz") or file.name == ".img.xz":
                 raise ValueError("Choose a file ending in .img.xz.")
             result["previous"] = artifacts.previous(file)
-        elif not file.name.endswith(".tar.gz") or any(os.path.lexists(p) for p in targets(file)):
-            raise ValueError("Choose a new .tar.gz file for the update.")
+        elif not file.name.endswith(".boot.zip" if action == "build-boot" else ".tar.gz") or any(
+                os.path.lexists(p) for p in targets(file)):
+            raise ValueError(f"Choose a new {SUFFIX[action]} file for the update.")
         if file.resolve().is_relative_to(settings.HOME / "sources"):
             raise ValueError("Keep output files outside the source cache.")
         result["output"] = str(file)
@@ -174,6 +181,8 @@ def execute(options, emit=print):
             report(f"Created  {output}")
             if action == "build-image":
                 report("To write this image, choose Flash and verify in Pectin Imager.")
+            elif action == "build-boot":
+                report("Verified kernel and Metal package. No device was modified.")
             else:
                 report("This update requires the exact 53baed0 baseline. No device was modified.")
         report(TITLES[action] + " completed.")
