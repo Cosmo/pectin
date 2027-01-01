@@ -9,9 +9,10 @@ printf '%s\n' '#!/bin/sh' 'exec ld64.lld-20 "$@"' > "$x/bin/ld.tmp"
 chmod +x "$x/bin/ld.tmp"
 mv -f "$x/bin/ld.tmp" "$x/bin/ld"
 deps="$root/third_party/mesa"
-revision=$(cat "$deps"/patches/{render,register-pressure,byte-dot,snorm8,rgb9e5,unread-attributes}.patch | sha256sum | cut -d' ' -f1)
+pectin_patches mesa
+revision=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
 src="$work/mesa-$revision/src"
-b="$x/mesa-build"
+b="$x/mesa-$revision"
 cat > "$x/darwin.ini" <<EOF
 [binaries]
 c = ['clang', '--target=arm64-apple-macos15.0', '-isysroot', '$sdk', '-B$x/bin', '-mlinker-version=711']
@@ -42,3 +43,4 @@ libs=(src/broadcom/libbroadcom_v3d.a src/broadcom/libv3d_neon.a src/compiler/nir
       src/c11/impl/libmesa_util_c11.a)
 ninja -C "$b" -j8 "${libs[@]}"
 printf "%s\n" "${libs[@]/#/$b/}" > "$x/mesa.libs"
+printf "%s\n" "$src/src" "$b" > "$x/mesa.paths"

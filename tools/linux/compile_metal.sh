@@ -8,9 +8,10 @@ SDK="$x/MacOSX15.5.sdk"
 OUT="$x"
 ARCH=arm64
 deps="$root/third_party/mesa"
-revision=$(cat "$deps"/patches/{render,register-pressure,byte-dot,snorm8,rgb9e5,unread-attributes}.patch | sha256sum | cut -d' ' -f1)
+pectin_patches mesa
+revision=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
 m="$work/mesa-$revision/src"
-b="$x/mesa-build"
+b="$x/mesa-$revision"
 mkdir -p "$x/obj" "$x/host/mach-o"
 cp "$SDK/usr/include/mach-o/fixup-chains.h" "$x/host/mach-o/"
 clang++ -std=c++20 -isystem "$(llvm-config --includedir)" -Icross-include -I"$x/host" \

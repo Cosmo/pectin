@@ -8,7 +8,7 @@ import sources
 sources.fetch(WORK/'mesa-26.3.2.tar.xz', 'https://archive.mesa3d.org/mesa-26.3.2.tar.xz',
               'a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d')
 PY
-patches=("$root"/third_party/mesa/patches/{render,register-pressure,byte-dot,snorm8,rgb9e5,unread-attributes}.patch)
+pectin_patches mesa
 revision=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
 base="$work/mesa-$revision"
 mkdir -p "$base"
@@ -32,7 +32,7 @@ fi
 libs=(src/broadcom/libbroadcom_v3d.a src/compiler/nir/libnir.a src/compiler/libcompiler.a
       src/compiler/spirv/libvtn.a src/util/libmesa_util.a src/util/blake3/libblake3.a
       src/c11/impl/libmesa_util_c11.a)
-cp $root/third_party/mesa/compat/include/pectin_packed_dot.h "$base/src/src/broadcom/compiler/"
+cp "$root"/third_party/mesa/compat/include/pectin_*.h "$base/src/src/broadcom/compiler/"
 ninja -C "$build" -j8 "${libs[@]}"
 shaders="$root/graphics/metal/shaders"
 out="$work"

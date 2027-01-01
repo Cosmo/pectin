@@ -73,7 +73,7 @@ size_t strlen(const char *);
 """)
     for name, body in recipe.TBDS.items():
         (T / name).write_text(body)
-    (mesa,) = WORK.glob("mesa-*/src/src")
+    mesa, mesa_build = map(Path, (X / "mesa.paths").read_text().splitlines())
     res = Path(subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip())
     # The LLVM 22+ selector-stub flags don't exist in Ubuntu's clang 21.
     run(
@@ -93,7 +93,7 @@ size_t strlen(const char *);
         "-I",
         WORK,
         "-I",
-        X / "mesa-build/src/broadcom/cle",
+        mesa_build / "src/broadcom/cle",
         "-I",
         mesa,
         "-fno-builtin",
