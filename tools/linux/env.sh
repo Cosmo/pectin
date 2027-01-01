@@ -10,6 +10,7 @@ mkdir -p "$work"
 # Pectin's own build scripts say which patches there are and in which order.
 pectin_patches() {
     local line PROJECT=$root project=$root DEPS=$root/third_party/mesa
-    line=$(grep -E '^patches=\(.*\)$' "$root/third_party/$1/build.sh") || { echo "No patch list for $1" >&2; return 1; }
+    line=$(grep -E '^[[:space:]]*patches\+?=' "$root/third_party/$1/build.sh") || true
+    if [[ ! $line =~ ^patches=\([^$'\n']*\)$ ]]; then echo "Expected one line with all patches in third_party/$1/build.sh" >&2; return 1; fi
     eval "$line"
 }
