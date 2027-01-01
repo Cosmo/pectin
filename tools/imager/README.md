@@ -1,22 +1,29 @@
 # Pectin Imager
 
-Build **macOS 27.2.1 (26B131)** for the **Raspberry Pi 5 family** on Windows x64, Ubuntu x86-64 or macOS. The desktop app can also flash and verify a drive. Windows runs natively without WSL.
+Build **macOS 27.2.1 (26B131)** images for the **Raspberry Pi 5 family**, write and verify a drive, or maintain a Pectin installation. The Windows app runs natively. See [supported hosts and hardware results](docs/compatibility.md#test-results) for the limits of this experimental release.
 
-**Experimental.** Images built on Windows and Ubuntu both booted successfully on a physical Raspberry Pi after flashing. See [test results and limitations](docs/compatibility.md#test-results).
+| I want to… | Start here |
+| --- | --- |
+| Prepare a new installation | [Install](#install) → [Create a disk image](#build-a-disk-image) → [Flash and verify](#flash-and-verify) |
+| Write a previously built image to a spare drive | [Flash existing image](#flash-and-verify) |
+| Keep my current installation and update BOOT on a computer | [Update a drive](#update-a-drive) on Windows or Ubuntu |
+| Update from the Pi without removing the drive | [Pectin Manager](../manager/README.md#update-over-the-network) |
+| Put Manager on an existing Desktop | [Create a Finder alias](../manager/README.md#try-it-on-an-existing-pi) |
 
-[Install](#install) · [Build](#build-a-disk-image) · [Flash](#flash-and-verify) · [Update](#update-a-drive) · [CLI](#command-line) · [Storage](#downloads-and-storage)
+> [!WARNING]
+> Flashing replaces **all partitions** on the selected drive. Back up important data first. To update an existing Pi, choose **Update a drive** or open Manager on the Pi.
 
-<p align="center"><img src="docs/images/welcome.png" width="540" alt="Create an image, flash an existing image or update a drive"></p>
+<p align="center"><img src="docs/images/welcome.png" width="540" alt="Pectin Imager start screen"></p>
 
 ## Before you start
 
-- Use a spare microSD card, USB SSD or external NVMe drive with 512-byte logical sectors. **64 GB** is a good starting point. See [tested boards](../../README.md#tested-boards).
-- Budget **100 GB free on the build computer** for the first build. Allow another 26 GB if you keep a full IPSW. Use a workspace on NTFS, ext4 or APFS for sparse temporary files.
-- Use a regular account, an internet connection and a short project path without spaces or commas. Keep the project, workspace and image on a different drive from the flash target.
+- Use a spare microSD card, USB SSD or external NVMe drive with 512-byte logical sectors. The minimum capacity is **31,000,000,000 bytes**. A 64 GB drive gives macOS more room. Check [tested boards](../../README.md#tested-boards).
+- Allow **100 GB free on the build computer** for the first build and another 26 GB if keeping the full IPSW. Use NTFS, ext4 or APFS for sparse files. Keep the project, workspace and image off the destination drive.
+- Use a regular account, a short checkout path without spaces or commas, and internet access for the first build. Only build sources and flash files you trust.
 
 ## Install
 
-Choose your build computer. For terminal-only use, stop after `doctor` and follow the [CLI examples](#command-line).
+Use this checkout if you already have it. Otherwise clone the branch in the instructions for your computer. For terminal-only use, stop after `doctor` and follow the [CLI examples](#command-line).
 
 <details>
 <summary><strong>Windows x64</strong> · PowerShell</summary>
@@ -76,81 +83,101 @@ Check **Workspace** and **Free** in the `doctor` output. [Choose another workspa
 
 ## Build a disk image
 
-1. Choose **Create a disk image**, then **Raspberry Pi 5** and **macOS 27.2.1**. The default **Local checkout** includes saved edits. Only build code you trust. [Use a fork, commit or PR](docs/custom-source.md).
-2. In **Output**, keep `Pectin-26B131.img.xz` or enter a different name. Optionally change the folder or supply a local IPSW. The image includes [Pectin Manager](../manager/README.md) by default. Keep **Latest from GitHub**, select **Local ZIP** with its matching `.zip.sha256` beside it, or choose **Skip**.
-3. For a local build, choose **Skip customisation** to use Setup Assistant with SSH off. To personalise the image, enter a username and password in [**User**](docs/images/user-ssh.png), then choose **Next**. In [**Remote access**](docs/images/remote-access.png), you can enable SSH and choose a public key. Keep personalised images private.
-4. Review your settings and choose **Build**. Leave the drive disconnected until you are ready to flash.
+1. Choose **Create a disk image → Raspberry Pi 5 → macOS 27.2.1**. **Local checkout** includes your saved edits. You can also [select a fork, commit or PR](docs/custom-source.md).
+2. In **Output**, choose a folder and filename, then review **Pectin Manager**. Use a new name to retain an earlier image. Optionally select an existing IPSW.
+3. For a local build, choose **Skip customisation** for Setup Assistant with SSH off, or set up an administrator in [User](docs/images/user-ssh.png) and optionally add an SSH public key in [Remote access](docs/images/remote-access.png). Keep personalized images private.
+4. Review the source, output name and app selection. Choose **Build**. Wait for the compressed image to pass read-back verification.
 
-<p align="center"><img src="docs/images/output.png" width="620" alt="Choosing a file name and output folder"></p>
+<p align="center"><img src="docs/images/output.png" width="620" alt="Selecting the image name and output folder"></p>
 
-Check the application on the review screen. The build worker selects the highest stable `manager-vX.Y.Z` release with both ARM64 assets from [the fork](https://github.com/vietnhatthai/pectin/releases). It verifies the GitHub asset digests, ZIP checksum and version. A failed download stops the build. Use a local ZIP for offline or reproducible builds, or explicitly skip Manager. Imager checks the ZIP digest, ARM64 executable and bundle layout, then verifies the app files and executable permissions on the new APFS Data volume. The macOS packaging step verifies the signature. Imager saves a private paired ZIP in `build/baselines/<kernel SHA-256>.boot.zip` under the Imager home for future OTA signing. Preserve the file matching the kernel hash in the build log. A fresh kernel includes a new device-tree seed, even when rebuilding the same commit. Never redistribute these archives. On first boot, open Pectin Manager from Applications. To add it to an existing installation, copy the app there on the Pi without flashing.
+### Include Pectin Manager
+
+| Selection | What happens during the build |
+| --- | --- |
+| **Latest from GitHub** (default) | Selects the highest stable `manager-vX.Y.Z` release with both ARM64 assets from [the fork](https://github.com/vietnhatthai/pectin/releases). Checks the release digests, ZIP checksum and version. A failed download stops the build. |
+| **Local ZIP** | Uses the ARM64 ZIP and adjacent `.zip.sha256` from the same release. Useful for pinning the app version or reusing a download offline. |
+| **Skip** | Omits the app and Desktop shortcut. |
+
+With Manager selected, Imager checks the executable and bundle layout, writes `/Applications/PectinManager.app` to APFS Data and adds a Desktop link in the macOS user template. A preconfigured user's Desktop also gets the link. Imager reads back the files, permissions and link target. The macOS packaging step checks the app signature.
+
+Keep the image, its checksum and the **private OTA baseline** recorded in the build log. Rebuilding the same commit produces a different kernel because the device-tree seed changes. To [prepare a signed private feed](../manager/README.md#prepare-a-private-feed) you need the exact baseline for the image you flashed.
 
 [Device picker](docs/images/device.png) · [App options](docs/images/options.png) · [Review screen](docs/images/review.png)
 
-Keep the image and its `.sha256` together in `build/output/`. TF-A is included in the image. Rebuilding with the same name replaces the previous pair after verification. Choose another name to keep both builds.
-
 ## Flash and verify
 
-One image fits multiple drive sizes. **Sparse Flash** sizes APFS to the drive before writing. Use Pectin Imager for this step. A generic XZ writer cannot expand the installation.
+Use **Flash and verify** after building or **Flash existing image** for an existing `.img.xz` or `.img`. Flashing an older file preserves its original contents, including its original app selection. Selecting an image never downloads a newer Manager.
 
-> [!WARNING]
-> Flashing replaces **all partitions**. Back up the drive first. Data in skipped space may remain recoverable. Only flash images you trust. Imager verifies builds and written ranges but skips a full source checksum before flashing.
+1. Keep the verified filesystem tools in the build cache. For an image copied from elsewhere, check its SHA-256 against a trusted digest first. Imager skips a separate full source hash before flashing.
+2. Connect the destination. Check the device name and capacity, select it and choose **Next**. Disconnect unrelated drives if identification is uncertain.
+3. To replace all partitions, type `ERASE`, choose **Erase and flash** and authorize the system prompt. Sparse Flash expands the installation to the drive size, writes the selected ranges and reads them back. Skipped space can retain old data.
+4. Wait for **Drive verified**. Eject safely, connect the drive to the powered-off Pi, then [start the Pi](../prepare/README.md#first-startup). Complete setup or sign in. Open **Pectin Manager** on the Desktop or in Applications.
 
-1. Connect an external drive with at least **31,000,000,000 bytes** and 512-byte logical sectors. Keep the verified filesystem tools in the build cache.
-2. Choose **Flash and verify** or **Flash existing image**. Select the drive and choose **Next**.
-3. Check the device name and capacity. Type `ERASE`, choose **Erase and flash** and approve the system prompt.
-4. Wait for **Drive verified**, eject safely and connect the drive to the powered-off Pi. Turn it on and complete [first startup](../prepare/README.md#first-startup).
+A generic XZ writer cannot expand APFS for you. WSL can build images and run file-based tests. Use native Windows for a drive managed by Windows.
 
 [Flash dialog](docs/images/flash.png) · [Platform requirements and checks](docs/flashing.md)
 
+## Update a drive
+
+For a working Pi, [Manager OTA](../manager/README.md#update-over-the-network) keeps the drive connected. For offline maintenance, shut down the Pi and connect its drive to a Windows or Ubuntu computer.
+
+Choose **Update a drive → Update Pectin**, select a verified `.boot.zip` or **Build new**, and choose **Check**. Imager reads the installed APFS volume and saves a local recovery archive before writing BOOT.
+
+- **Apply** writes and selects a new kernel when the installed Metal driver matches.
+- **Stage** keeps the original pair active and copies both versions to BOOT. Save the comparison code. [Install or restore on the Pi](docs/boot-updates.md#finish-a-staged-update-on-the-pi).
+- **View files** lists BOOT. **Edit** opens a temporary copy of a startup file. [Saving in the editor writes to BOOT](docs/boot-updates.md#edit-boot-settings).
+- **Restore backup** checks a host recovery ZIP against the current installation. [Read the recovery steps](docs/boot-updates.md#recovery) before changing a mixed pair.
+
+This mode cannot add an app or shortcut to an existing account. [Install or link Manager in Finder](../manager/README.md#try-it-on-an-existing-pi) for that task.
+
 ## Command line
 
-Run from `tools/imager`. Use `python3` on Ubuntu or `python3.13` on macOS. Run `python -B pectin-imager menu` for a guided build or choose one command below.
+Run from `tools/imager`. Use `python3` on Ubuntu or `python3.13` on macOS. Run `python -B pectin-imager menu` for a guided build. Each image command below is an independent example.
 
 ```sh
-# Reuse the default name
-python -B pectin-imager build-image
+# Include the latest stable Manager and keep a separate output file
+python -B pectin-imager build-image --manager latest -o build/output/pi5.img.xz
 
-# Latest from GitHub (default), a pinned local release, or a build without the app
-python -B pectin-imager build-image --manager latest
+# Pin the Manager archive or omit the app
 python -B pectin-imager build-image --manager ../manager/build/arm64/PectinManager-0.2.0-arm64.zip
 python -B pectin-imager build-image --no-manager
 
-# Optional new administrator and Remote Login. Enter the password at the prompt.
+# Configure an administrator and Remote Login. Enter the password at the prompt.
 python -B pectin-imager build-image --account piuser --ssh --ssh-key PATH_TO_KEY.pub
 
-# Keep a separate copy
-python -B pectin-imager build-image -o build/output/pi5.img.xz
+# Build a BOOT package and list drives for review
+python -B pectin-imager build-boot
+python -B pectin-imager drives
 ```
+
+See the [BOOT CLI](docs/boot-updates.md#cli) for inspection, review, confirmation and restore commands.
 
 ## Downloads and storage
 
-Imager reuses verified inputs and downloads missing IPSW components. Use `--ipsw /path/to/file.ipsw` for a local archive or `python -B pectin-imager download` to keep the full IPSW.
+Imager reuses verified inputs and downloads missing IPSW components. Supply `--ipsw /path/to/file.ipsw` to use a local archive or run `python -B pectin-imager download` to keep a full IPSW. The default workspace is `tools/imager/build/`.
 
-The default workspace is `tools/imager/build/`. Set `PECTIN_HOME` before launch to choose a different folder, or change individual paths in **App Options → Tools and storage → Edit**.
+| Location in the workspace | What to keep |
+| --- | --- |
+| `output/` | Verified `.img.xz` and `.boot.zip` files with their adjacent `.sha256` files. TF-A is included in the image. |
+| `baselines/` | Private `<kernel SHA-256>.boot.zip` and checksum for each image built with Manager. |
+| `recovery/` | Original `.recovery.zip` filenames for attached-drive recovery. |
+| `logs/` | Build records, source revision and verification results. Use **Open log** after a failed build. |
+| `cache/` | Verified inputs and filesystem tools needed for flash and drive inspection. |
+
+Set `PECTIN_HOME` before launch or choose **App Options → Tools and storage → Edit** to change individual paths.
 
 | PowerShell | Linux or macOS |
 | --- | --- |
 | `$env:PECTIN_HOME = 'D:\Pectin\build'` | `export PECTIN_HOME="$HOME/pectin-build"` |
 
-If a build stops, choose **Open log** or check `logs/` in the workspace. [Cache and cleanup](docs/build-cache.md) · [Report a problem](docs/compatibility.md#reporting-a-problem)
-
-## Update a drive
-
-On **Windows or Ubuntu**, choose **Update a drive**, select the disk, pick a trusted `.boot.zip` or **Build new**, then **Check**. Imager backs up the current files on this computer.
-
-- **Apply** updates BOOT directly when Metal matches.
-- **Stage** copies both kernel and Metal versions to BOOT. Save the comparison code and computer backup. Use [Pectin Manager or Terminal on the Pi](docs/boot-updates.md#finish-a-staged-update-on-the-pi) to check, install or restore the pair.
-- **View files** lists BOOT even when Explorer denies access. **Edit** opens a temporary copy of `config.txt` or `cmdline.txt`. [Saving in the editor writes the change to BOOT](docs/boot-updates.md#edit-boot-settings).
-
-[Instructions, CLI and recovery](docs/boot-updates.md)
+[Cache and cleanup](docs/build-cache.md) · [Report a problem](docs/compatibility.md#reporting-a-problem)
 
 ## How it works
 
-The desktop and CLI build from a temporary copy of your checkout. Imager reuses Pectin Prepare’s restore and layout code, runs `make timebase` for firmware and calls Pectin’s kernel builder. [Architecture and compatibility](docs/compatibility.md#how-imager-builds-an-image)
+The desktop and CLI use a temporary source copy. Imager reuses Pectin Prepare's restore and layout code, runs `make timebase` for firmware and calls Pectin's kernel builder. [Architecture and compatibility](docs/compatibility.md#how-imager-builds-an-image)
 
 ## Testing
 
-[Build and hardware results](docs/compatibility.md#test-results) · [Run the tests](docs/compatibility.md#run-the-tests)
+See [how to run the tests](docs/compatibility.md#run-the-tests) and [hardware results](docs/compatibility.md#test-results). Verify first login, Desktop launch and restart on a physical Pi after changing the image.
 
 Thanks to Cam396 for [Project Malum](https://github.com/Cam396/ProjectMalum) and Raspberry Pi Ltd for [Raspberry Pi Imager](https://github.com/raspberrypi/rpi-imager). Review [credits and licenses](ACKNOWLEDGMENTS.md) and [distribution notes](../../docs/runtime.md#runtime-distribution) before sharing generated files.

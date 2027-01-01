@@ -1,30 +1,92 @@
 # Pectin Manager
 
-A SwiftUI utility for a Raspberry Pi running Pectin. It finds the EFI FAT32 BOOT partition on the physical drive backing the running macOS installation. Mounting, unmounting, saving and applying an update request administrator authorization. There is no background service or change to `sudoers`.
+Pectin Manager runs on the Raspberry Pi. Use it to inspect the running Mac, mount BOOT, edit startup settings and install or restore a kernel and Metal pair. The current update profile targets **macOS 27.2.1 (26B131)**.
+
+[Install](#try-it-on-an-existing-pi) · [Update](#update-over-the-network) · [Restore](#boot-configuration-and-backups) · [Private feed](#prepare-a-private-feed) · [Development](#build-and-test-on-macos)
+
+## First launch
+
+New [Pectin Imager builds](../imager/README.md#build-a-disk-image) include Manager by default. Open **Pectin Manager** on the Desktop or **PectinManager.app** in Applications. The Desktop item points to `/Applications/PectinManager.app`. Keeping the app at this path lets the shortcut follow a replacement.
+
+1. Compare **Overview** and **Hardware** with your board. **Diagnostics → Copy Summary** captures the model, OS build and BOOT status.
+2. Open **Boot Manager**. Check the drive and partition identifiers before making changes. Manager follows the EFI FAT32 partition on the physical drive backing the running macOS installation. Stop if the identity looks wrong.
+3. Use **Mount BOOT** and **Show in Finder** when you need to inspect files. Manager follows the actual mount point, including names like `/Volumes/BOOT 1`. Close open files before **Unmount**.
+
+macOS requests administrator approval for mounting, unmounting and writing changes. Manager installs no privileged service and leaves `sudoers` unchanged.
 
 ## Try it on an existing Pi
 
-1. Download `PectinManager-0.2.0-arm64.zip` and its `.sha256` file from the [Manager release](https://github.com/vietnhatthai/pectin/releases/tag/manager-v0.2.0) on the Pi. In that folder, run `shasum -a 256 -c PectinManager-0.2.0-arm64.zip.sha256`.
-2. Extract the ZIP with Archive Utility. Quit any older copy, move `PectinManager.app` to Applications and open it. This build is ad hoc signed and has no notarization. Keep system protections enabled.
-3. Check **Overview** and **Hardware** against the board. Open **Boot Manager** and check the partition identifiers. Stop if the identity is unexpected.
-4. Choose **Mount BOOT** and use **Show in Finder**. The app follows the actual mount point, including names like `/Volumes/BOOT 1`. Close open files before **Unmount**. **Diagnostics → Copy Summary** captures the board and BOOT status.
+**Already have the app?** In Finder, open Applications. Hold **Option + Command** while dragging **PectinManager.app** to the Desktop to [create an alias](https://support.apple.com/guide/mac-help/create-and-remove-aliases-on-mac-mchlp1046/mac). Removing the alias leaves the app in Applications. Older home folders do not inherit changes to the new image template.
 
-A fresh image can include this same ZIP using [Pectin Imager](../imager/README.md#build-a-disk-image) by selecting **Latest from GitHub** or **Local ZIP**. This writes the app to Applications on the new APFS Data volume during image creation. Existing installations can use the ZIP directly without flashing.
+To install or replace the app without reflashing, download the latest stable `manager-vX.Y.Z` ARM64 ZIP and the matching `.sha256` file from [GitHub Releases](https://github.com/vietnhatthai/pectin/releases). Verify them in the download folder. For example, for [version 0.2.0](https://github.com/vietnhatthai/pectin/releases/tag/manager-v0.2.0) run
+
+```sh
+cd "$HOME/Downloads"
+shasum -a 256 -c PectinManager-0.2.0-arm64.zip.sha256
+```
+
+Require an `OK` result. Quit Manager, unpack the ZIP with Archive Utility and move `PectinManager.app` to Applications. Open it and check **Software Update → Pectin Manager** for the installed version. The app is ad hoc signed and has no notarization. Keep macOS protections enabled.
 
 ## Update over the network
 
-Manager checks the [fork's stable releases](https://github.com/vietnhatthai/pectin/releases) when opened and every six hours while running. A badge and an in-app notice lead to **Software Update**. Use **Settings** to turn off automatic checks. Only versioned `manager-vX.Y.Z` releases with both ARM64 assets qualify. Download the ZIP and review the release notes there. Replacing the running ad hoc signed app automatically would need an additional trusted updater. Manager leaves the replacement to the user and macOS.
+**Software Update** separates the app version from the kernel and graphics driver. Automatic checks run on launch and every six hours while Manager is open. A badge and an in-app notice announce an available update. Change automatic checks in **Settings**, or select **Check for Updates** manually. Checks never mount BOOT, install files or restart the Pi.
 
-1. On the Pi, open **Settings → Kernel & Metal server**, paste the address of your [private feed](#prepare-a-private-feed) and choose **Save & Check**. This is separate from the public app release. The address contains no credentials. Use only a trusted network.
-2. Open **Software Update → Mount BOOT**. Compare both hashes. **Last verified** uses a previous read until the volume is mounted. **Up to date** requires a match of both files on disk. The OS build, firmware and signed source pair must be compatible. Unknown pairs cannot be installed.
-3. Choose **Download & Review**. Manager backs up the installed pair on APFS and verifies both downloads before showing **Install**. Keep BOOT files closed, confirm and authorize the write. Keep power connected until unmount finishes. Restart to use the new pair.
-4. **Backups → Review** rechecks a saved pair offline and offers **Restore** when the target or a known mixed pair is installed. After a restore, restart again. Do not restart with mismatched files. The folders under `~/Library/Application Support/Pectin Manager/Updates/<BOOT partition UUID>/` contain both versions and the signed manifest. Keep them for rollback. Allow about 320 MB per transition plus temporary space on both volumes. Keep independent backups in case the Pi will not boot.
+| Section | Source | What to do |
+| --- | --- | --- |
+| **Pectin Manager** | Stable `manager-vX.Y.Z` GitHub releases with both ARM64 assets | Review **Release Notes** and choose **Download for ARM64 ↗**. [Replace the app](#try-it-on-an-existing-pi) in Finder. |
+| **Kernel & Metal** | A [private signed feed](#prepare-a-private-feed) for this installation | Download and install both files on the Pi. Keep the drive connected. |
+| **Package on BOOT** | A pair staged by Pectin Imager | [Compare the six groups](#install-or-restore-an-imager-package-on-boot) and install or restore offline. |
 
-Manager never runs downloaded shell code. It uses its own pinned installer, checks the current boot disk and verifies the installed Metal link and both complete bundle signatures. A normal settings edit remains compatible with offline recovery. A change of boot layout can require a different package. Automatic checks never mount a disk or authorize writes. Restart reminders use the current macOS boot session and only track changes made by this account in Manager.
+App replacement stays in Finder so the running ad hoc signed app needs no separate privileged updater. **Pectin Manager is up to date** refers to the app alone.
+
+### Install a kernel and Metal update
+
+1. In **Settings → Kernel & Metal server**, enter your private server's base address, including the scheme and port. Choose **Save & Check**. Use a trusted network and a URL without credentials.
+2. In **Software Update**, mount BOOT to compare both files. **Last verified** is a cached reading. **Up to date** means the on-disk hashes match the feed's target. An unknown source pair, changed firmware or an unsupported OS build blocks installation.
+3. At **Update available**, select **Download & Review…**. Allow about 320 MB for each saved transition plus working space on Data and BOOT. Manager backs up the installed pair on APFS and verifies the downloads before offering installation.
+4. Close files on BOOT, confirm **Install** and approve the macOS prompt. Keep power connected. Wait for verification and unmount, then restart manually. Reopen Manager and mount BOOT to check the pair again.
+
+Manager uses its bundled installer, checks the active physical store and Metal link, and validates the signed bundles. A verified write changes the files on disk. The running kernel changes at the next boot. Restart reminders track this account's changes during the current boot session.
+
+> [!IMPORTANT]
+> If the kernel and driver do not match, keep the Pi running and restore the pair before restarting. Save the error if recovery fails. Keep a separate backup of personal data. Power loss between writes to FAT32 and APFS can require recovery from another machine.
+
+## Boot Configuration and Backups
+
+In **Boot Configuration**, edit `config.txt` or `cmdline.txt` with BOOT mounted. Keep the command line on one line. Preserve the selected kernel, load address, NVRAM mapping and root PARTUUID. Choose **Save…** to check for concurrent edits, back up the previous file, write the change and read it back. Restart after a verified save or restore. The editor cannot predict whether every firmware option will boot.
+
+| What changed | How to undo it | What to keep |
+| --- | --- | --- |
+| Manager configuration | **Backups → Restore…** loads a draft. Review it in the editor and choose **Save…**. | `Backups/<BOOT partition UUID>/` |
+| Manager network update | **Backups → Kernel & Metal → Review…** rechecks the saved pair offline. Choose **Restore** for a known target or mixed pair. | `Updates/<BOOT partition UUID>/` with both versions and the signed manifest |
+| Imager stage | **Software Update → Check Imager Package… → Restore…** | Original BOOT folder, launcher and host backup |
+| Imager direct edit or **Apply** | [Restore the matching backup on the computer](../imager/docs/boot-updates.md#recovery). | Host `.recovery.zip` |
+
+Manager's local folders are under `~/Library/Application Support/Pectin Manager/`. Keep the entire update folder for offline recovery. An ordinary settings edit preserves OTA recovery. A boot layout change can require a different package.
+
+## Install or restore an Imager package on BOOT
+
+1. [Stage a paired package](../imager/docs/boot-updates.md#desktop) on Windows or Ubuntu. Record all six groups of the code and retain the backup. **Apply** already handles a matching Metal driver on the computer.
+2. Boot the same drive. Choose **Software Update → Mount BOOT → Check Imager Package…**. Compare all six groups with the staging computer. The code identifies the staged installer. Stop if any group differs.
+3. At **Ready to install**, confirm the match and choose **Install…**. Approve the prompt. Wait until Manager verifies the pair and unmounts BOOT, then restart.
+4. To undo, mount BOOT again, check the package and compare the code. At **New pair installed**, choose **Restore…**. A known mixed pair only permits recovery. Restart after verification.
+
+Manager validates the disk identity, settings, known templates and file hashes before using its bundled installer. Keep the original staged files and BOOT settings intact. See [Terminal and interrupted update recovery](../imager/docs/boot-updates.md#finish-a-staged-update-on-the-pi).
 
 ## Prepare a private feed
 
-Use Pectin Imager on the build host to produce a paired BOOT ZIP for the same macOS build (26B131). Keep the previous paired ZIP, the Imager recovery archive for the original pair or the update runtime saved by Pectin Installer. For images with Manager, Imager writes the exact pair to `build/baselines/<kernel SHA-256>.boot.zip`. Use that archive as `--previous` on the next release. Keep the adjacent `.sha256` file with each paired ZIP and Installer runtime. Retain the original name of a recovery ZIP because it carries the checksum. A new build generates a different device-tree seed and cannot substitute for the installed bytes. Use a separate feed directory per transition when supporting more than one baseline. Use Python 3.11+ and OpenSSL 3 with Ed25519 support for publishing. The four Metal bundle files in the compiled ZIP must use the Imager paths. The signing key remains outside the checkout and server directory. The distribution builds pin the matching public key in `Catalog.signingKey`. An independent publisher must provision its own key and build Manager with that public key.
+This step runs on the build computer. Each feed describes **one exact source pair and one target pair**. A fresh build generates a new device-tree seed, even for the same commit. Keep the original files from the image you actually flashed.
+
+| Input | Required artifact |
+| --- | --- |
+| `--previous` | Imager `build/baselines/<kernel SHA-256>.boot.zip`, a prior paired ZIP, a paired Imager recovery ZIP for the source, or the matching Pectin Installer `.update.tar.gz` |
+| `--update` | A new Imager `build-boot` paired ZIP for 26B131 |
+| `--resources` | The compiled Metal ZIP with the four bundle files in Imager layout |
+| `--key` | The private Ed25519 key matching the public key pinned in `Catalog.signingKey` |
+
+Keep the adjacent `.sha256` for each paired ZIP and Installer runtime. A recovery archive carries the checksum in its filename. Use Python 3.11+ and OpenSSL 3 with Ed25519 support. Keep the signing key outside the checkout and feed directory. Independent publishers must build Manager with their own public key. Never distribute the signing key or publish Apple-derived boot images in public releases.
+
+Run from `tools/manager` with paths for your actual build host. Supply `--openssl` if necessary.
 
 ```sh
 python3 -B publish_ota.py --previous previous-pair.boot.zip --update new-pair.boot.zip \
@@ -33,38 +95,22 @@ python3 -B publish_ota.py --previous previous-pair.boot.zip --update new-pair.bo
 python3 -B serve_ota.py build/private-feed --bind 192.168.1.20
 ```
 
-Use the actual LAN interface. Supply `--openssl` with a path to the binary if necessary. The publisher validates the kernel and Metal transition and unchanged resources, signs the source and target hashes, and replaces the manifest last. No filesystem paths or installation identifiers from a recovery ZIP are served. Reuse the same address for subsequent transitions. The example server exposes the feed to other LAN clients until stopped. Use a trusted, isolated LAN or private HTTPS hosting. HTTP with literal private IPv4 addresses provides no confidentiality. Manager always verifies the Ed25519 signature, including on HTTPS, and only accepts the signed transition. A server can withhold updates or replay a valid offer for a matching baseline. Each install requires approval. Do not distribute Apple-derived boot images through public releases.
+Choose the computer's actual private LAN address and enter the printed base URL on the Pi. Keep the server running through download. The publisher checks the transition and unchanged resources, signs the source and target hashes, and replaces the manifest last. Use separate directories and URLs for different source pairs.
 
-## Install or restore an Imager package on BOOT
-
-1. Shut down the Pi. On Windows or Ubuntu, [stage a paired update](../imager/docs/boot-updates.md#desktop) against this exact installation. Keep the computer's backup and record all six groups of the comparison code. **Stage** leaves the original pair active. If Imager offered **Apply**, Metal already matched and Imager handles the kernel update itself.
-2. Boot from the same drive. Open **Software Update**, choose **Mount BOOT** if needed, then **Check Imager Package…**. If there is no staged update, check the selected disk in Imager. Never copy a staged folder from another installation.
-3. Compare the displayed code with Imager's code on the trusted computer. It shows the first 24 hexadecimal digits of the staged installer's SHA-256. Only confirm a match if all six groups agree. Close files on BOOT and choose **Install…**. Confirm and approve the macOS prompt.
-4. Keep power connected. Wait for confirmation that both files were verified and BOOT was unmounted. Restart manually. To verify again, mount BOOT and check the update. **New pair installed** reports the files on disk.
-5. To roll back the pair, repeat the check and code comparison and choose **Restore…**. A known mix of old and new files allows only recovery. If verification or rollback fails, keep the Pi running and save the error. Unexpected files or another disk identity block the operation.
-
-Keep the staged folder, launcher and original BOOT settings intact for recovery. The installer makes backup copies and attempts to undo a failed replacement while both volumes remain accessible. FAT32 and APFS do not share an atomic transaction. Power loss or an unbootable Pi may require another computer. Keep separate backups of user data.
-
-Manager validates the staged files against recognized templates, the current drive and the selected kernel. It runs its bundled installer with validated fields, never arbitrary shell code read from BOOT. It checks both pairs and the installed Metal bundle before writing. This path also works without a network connection.
-
-## Boot Configuration and Backups
-
-Before editing, copy `config.txt` and `cmdline.txt` to another device. Keep the command line on one line. **Save…** checks both files for concurrent edits, verifies a local backup, stages the replacement on BOOT and reads it back. A verified save or restore requires a restart to take effect. The editor protects the kernel selector, load address, NVRAM directive and system PARTUUID. It cannot establish whether arbitrary firmware settings will boot.
-
-With BOOT mounted, choose **Backups → Restore…** to load a copy into the editor. Review the draft and choose **Save…** to write it. Copies live in `~/Library/Application Support/Pectin Manager/Backups/<BOOT partition UUID>/`. These backups cover configuration files. For an OTA backup use **Backups → Kernel & Metal → Review…**. For a package staged on BOOT use **Software Update → Check Imager Package…**.
+The example server exposes files to other LAN clients until stopped. Use an isolated LAN or private HTTPS hosting. HTTP to a literal private IPv4 address provides no confidentiality. Manager checks the signature even over HTTPS. A server can withhold a release or replay a valid offer for a matching baseline. Installation always requires approval.
 
 ## Build and test on macOS
 
-Use Xcode or the macOS Command Line Tools with Swift 5.9 or later. From this directory in a Pectin checkout, run
+Use Xcode or the macOS Command Line Tools with Swift 5.9 or later. Open `Package.swift` for development. Run the following commands from `tools/manager`.
 
 ```sh
 bash build.sh arm64
-python3 -B -m unittest discover -s Tests  # Publisher checks on any build host with Python 3.11+
-bash test.sh        # Intel macOS desktop, including WSM, with Python 3
+python3 -B -m unittest discover -s Tests  # Publisher tests also run on Linux and Windows
+bash test.sh                             # Intel macOS desktop with Python 3
 ```
 
-Open `Package.swift` in Xcode for development. Use `build.sh` to package the app with the reviewed [BOOT utility](../storage/boot/), update templates, artwork and notices. The script signs the app, verifies the unpacked ZIP and writes the archive and SHA-256 file under `build/<arch>/`. Changes to bundled scripts require interface and digest review in `NativeBoot.swift` or `PairKit.swift`.
+`build.sh` packages the app, [BOOT utility](../storage/boot/), installer templates, artwork and notices. It signs the app, verifies the unpacked archive and writes the ZIP and checksum under `build/<arch>/`. Review the interface and pinned digests in `NativeBoot.swift` or `PairKit.swift` when changing bundled scripts.
 
-The Intel app uses a simulated BOOT folder in `~/Library/Application Support/Pectin Manager/Simulation`. The test harness uses temporary folders for SwiftUI navigation, edit conflicts, backup restoration, a staged Imager package and a loopback OTA download with signed test executables. The server shuts down before offline install and recovery. Screenshots go to `build/preview/`. Real administrator prompts, disk mounting and subsequent boot require a Pi.
+The Intel app uses `~/Library/Application Support/Pectin Manager/Simulation`. The harness uses disposable folders for navigation, edit conflicts, restore, staged updates and a loopback feed with signed test executables. It stops the server before offline installation and recovery. Screenshots go to `build/preview/`. Real mount prompts, Desktop behavior and reboot require hardware.
 
-The wordmark comes from [Pectin artwork](../../assets/) and the app icon uses the [Imager mark](../imager/ui/assets/pectin.svg). Board illustrations come from [PectinTypes.bundle](../../platform/PectinTypes.bundle/). See the [credits](../../ACKNOWLEDGMENTS.md#board-pictures) and [Raspberry Pi license](../../third_party/licenses/raspberry-pi.txt).
+The [wordmark](../../assets/), [Imager icon](../imager/ui/assets/pectin.svg) and [board illustrations](../../platform/PectinTypes.bundle/) ship with the app. See the [credits](../../ACKNOWLEDGMENTS.md#board-pictures) and [Raspberry Pi license](../../third_party/licenses/raspberry-pi.txt).

@@ -1,76 +1,88 @@
-# Update an attached Pectin drive
+# Update a Pectin drive without reflashing
 
-Use Windows x64 or Ubuntu x86-64. Shut down the Pi, unplug the drive and connect it to the computer. Keep a separate copy of important data. Imager backs up the active kernel and BOOT settings. Paired updates also save the installed Metal executable. These backups do not cover your documents or the whole disk.
+For macOS 27.2.1 (26B131) on Raspberry Pi 5. Start with the task you want to complete.
+
+| Goal | Where to start | When the change takes effect |
+| --- | --- | --- |
+| Keep the drive in the Pi | [Pectin Manager → Software Update](../../manager/README.md#update-over-the-network) with a signed private feed | After installation and restart |
+| Update a drive connected to a computer | [Imager → Update a drive](#desktop) on Windows x64 or Ubuntu x86-64 | At next boot for **Apply**, after installation on the Pi and restart for **Stage** |
+| Change firmware or startup options | [Edit BOOT settings](#edit-boot-settings) or [Manager → Boot Configuration](../../manager/README.md#boot-configuration-and-backups) | At next boot |
+| Undo a change | [Recovery](#recovery) | After restoring and restarting |
+| Install Manager or add its Desktop shortcut to an existing account | [Use Finder on the Pi](../../manager/README.md#try-it-on-an-existing-pi) | Immediately |
+
+> [!WARNING]
+> **Flash** replaces every partition. Use it only for a [new installation](../README.md#flash-and-verify). Updating BOOT preserves the installed macOS volume and does not install applications. Keep a separate backup of personal data.
 
 ## Desktop
 
-<p align="center"><img src="images/update-drive.png" width="560" alt="Choose a BOOT package for an attached drive"></p>
+Shut down the Pi completely, move the drive to the build computer and open [Pectin Imager](../README.md#install) as a regular user. Keep the computer and drive powered throughout the operation.
 
-1. Choose **Update a drive**. Check the disk name and capacity. Selecting a disk reads BOOT and macOS automatically. If only one external disk is connected, Imager selects it. On Ubuntu, choose **Mount** if prompted.
-2. Choose **View files** for a read-only list of names and sizes in BOOT and its overlays folder. Use **Refresh** after reconnecting a disk or changing it outside Imager.
-3. Choose **Update Pectin**. Use the latest `.boot.zip`, **Browse** for another package or **Build new**. Keep its matching `.sha256` beside it.
-4. Choose **Check**. Review the selected drive and the proposed change. The next button depends on the installed Metal driver.
+<p align="center"><img src="images/update-drive.png" width="560" alt="Selecting a BOOT package for the attached drive"></p>
 
-| Button | What happens |
+1. Choose **Update a drive**. Confirm the device name and capacity even if the only external drive was selected automatically. On Ubuntu, choose **Mount** when prompted. Use **Refresh** after reconnecting.
+2. Check the detected macOS installation. **View files** lists BOOT and its overlays without editing anything.
+3. Select **Update Pectin** and choose a trusted `.boot.zip` with its matching `.sha256` file. Use **Browse** to select a specific build or **Build new** to generate one.
+4. Choose **Check**. Review the drive, current kernel and proposed change. Continue only if they match the intended installation.
+
+| Result | What to do |
 | --- | --- |
-| **Apply** | Metal matches. Imager saves a backup on this computer, writes a separate kernel and switches the BOOT selector last. |
-| **Stage** | Metal changes. Imager saves a backup on this computer and copies both pairs to a verified `Pectin-...` folder on BOOT. The original pair stays active. Finish on the Pi. |
+| **Already installed** | The kernel and Metal match the package. No write is needed. |
+| **Apply** | Metal matches. Imager backs up BOOT, verifies a separate kernel and switches the selector in `config.txt` last. Wait for verification, eject and boot the Pi. |
+| **Stage** | Metal changes. Imager saves a paired backup and verifies both versions in a `Pectin-…` folder on BOOT. Record the comparison code. [Finish on the Pi](#finish-a-staged-update-on-the-pi). |
+| **Already staged** | The original pair is still active. Use the existing verified folder and comparison code. |
+| Incompatible package | Stop and check the build, firmware, signed resources and drive identity. Keep the current installation intact. |
 
-Wait for verification, close open files, unmount BOOT if you mounted it and safely eject the drive.
+Keep the computer's recovery ZIP. Close open files, unmount BOOT if mounted and safely eject the drive. Reconnect it to the powered-off Pi.
 
 ### Finish a staged update on the Pi
 
-Record the six groups of the comparison code on the staging computer. They represent the first 24 hexadecimal digits of the installer SHA-256. Keep the staged files and BOOT settings unchanged. Never reuse a staged folder from another installation. Boot the Pi from the same drive.
+Boot from the same drive with the original settings. **Stage** leaves the current kernel and Metal active. The six groups on **Finish on your Pi** represent the first 24 hexadecimal digits of the staged installer's SHA-256. Compare all six groups with the trusted computer. Stop on a mismatch.
 
 #### Pectin Manager
 
-1. Open [Pectin Manager dev4](../../manager/README.md) and select **Software Update**. Choose **Mount BOOT** if necessary. The app follows the actual mount point automatically.
-2. Choose **Check Update**. Verify the code against the one on the staging computer. Stop if it differs. If no update appears, check that **Stage** finished on this drive.
-3. Close open files on BOOT. Confirm the match, choose **Install…** and authorize the change. Wait for verification and unmount before restarting manually.
-4. To undo the change, mount BOOT, check the package and compare the code again. Choose **Restore…**. If the installed files are a mixture of the two known pairs, restore before restarting.
+1. Open **Software Update** in [Pectin Manager](../../manager/README.md). Choose **Mount BOOT** if necessary, then **Check Imager Package…**.
+2. At **Ready to install**, compare the code, confirm the match and close any files open on BOOT. Choose **Install…** and approve the administrator prompt.
+3. Wait for verification of both files and unmount. Restart manually. A later check showing **New pair installed** confirms the files on disk.
+4. For rollback, remount BOOT, check the same package, compare the code again and choose **Restore…**. A known mixed pair requires recovery before restart.
+
+Keep the staged folder, launcher and settings intact. Never copy a staged folder between installations. If the package is missing, confirm that staging completed on this drive.
 
 #### Terminal
 
-[Mount BOOT](../../../docs/runtime.md#maintaining-the-boot-volume). Open Terminal as your usual user. Leave Terminal in your home folder so that it does not hold BOOT open. If macOS uses another mount point, quote the actual path in all commands, for example `bash "/Volumes/BOOT 1/update.sh" check`.
-
-Check the files first. This leaves BOOT mounted.
+[Mount BOOT](../../../docs/runtime.md#maintaining-the-boot-volume) and leave your shell in your home directory. Substitute the actual mount path, including any suffix such as `/Volumes/BOOT 1`. Check first as your normal user.
 
 ```sh
-bash /Volumes/BOOT/update.sh check
+bash "/Volumes/BOOT/update.sh" check
 ```
 
-After a successful check, install the new pair. Approve the administrator prompt when asked.
+If the check succeeds, choose **one** action. Approve the administrator prompt. Wait for verification and unmount before restarting.
 
 ```sh
-bash /Volumes/BOOT/update.sh install
+# Install the staged pair
+bash "/Volumes/BOOT/update.sh" install
 ```
-
-Restart manually only after the installer confirms the requested pair and unmounts BOOT. To undo the update later, mount BOOT again and run the following command.
 
 ```sh
-bash /Volumes/BOOT/update.sh restore
+# Roll back later, after mounting BOOT again
+bash "/Volumes/BOOT/update.sh" restore
 ```
 
-Keep the staged folder and PC backup. If verification or rollback fails, keep the Pi running and retain the error message.
+The host CLI prints a separate launcher digest. Compare it with `shasum -a 256 "/Volumes/BOOT/update.sh"` before using Terminal. Imager publishes the [launcher](../pectin_imager/boot/launch-pair.sh) last. It checks the selected [installer](../pectin_imager/boot/install-pair.sh) against its embedded digest. For an older staged folder, check and stage the same package again to add the launcher. Imager refuses an unrelated or edited launcher. The last selected pair controls the root command.
 
-Imager publishes [the launcher](../pectin_imager/boot/launch-pair.sh) at `BOOT/update.sh` last. It checks the selected folder's installer against its embedded SHA-256 and runs it from memory. No manual copy is needed. Use only drives you trust. To check the launcher itself, compare `shasum -a 256 /Volumes/BOOT/update.sh` with the launcher digest printed by the host CLI.
+## Edit BOOT settings
 
-For an older staged pair, select the same package and choose **Check** and **Stage**. Imager verifies the existing folder before adding the launcher. It refuses to overwrite an unrelated or edited `update.sh`. The root command always refers to the last pair selected for staging.
+On a running Pi use **Boot Configuration** in Manager. For an attached drive, choose **Edit** beside `config.txt` or `cmdline.txt`. Imager opens a temporary copy in Notepad on Windows or the default editor on Ubuntu.
 
-The [Pi installer](../pectin_imager/boot/install-pair.sh) verifies the running system and physical store, settings, firmware, both kernels and both signed bundles. It checks ordinary copies with `codesign` because the [installed bundle](../../prepare/install.sh) links to its executable on Data. It keeps the link and unchanged resources intact. It backs up both active files locally before switching the executable and then the kernel. It reads the pair back after remounting BOOT. A failure during replacement triggers an attempt to undo both changes while the volumes are accessible.
+- **Saving in the editor writes to BOOT.** Autosave counts. Keep the filename and wait for **Saved and verified** after each change. Imager validates the change, saves a local recovery copy and reads the file back. Each save can request administrator approval.
+- Keep `cmdline.txt` on one line with the original root PARTUUID. Preserve the selected kernel and NVRAM mapping. The checks cannot predict the effect of every firmware option.
+- Close the editor and choose **Done** to remove the temporary file. **Discard** drops a failed edit. Earlier verified saves remain active for the next boot. Undo them through **Restore backup**.
+- If the drive, settings, firmware or kernel changed, refresh and reopen the file. Manual edits outside Imager bypass its checks.
 
-### Edit BOOT settings
-
-- Choose **Edit** next to `config.txt` or `cmdline.txt`. Imager opens a temporary copy in Notepad on Windows or the default text editor on Ubuntu. Run Imager as a regular user.
-- **Save in the editor to write to BOOT.** Keep the original filename. A changed save, including editor autosave, triggers validation, a local recovery copy and read-back verification. Wait for **Saved and verified**. Each change can prompt for administrator approval. Close the editor and choose **Done** to remove the temporary copy.
-- Closing without saving leaves BOOT unchanged. **Discard** drops a failed edit and keeps any earlier verified saves. To undo a saved change, use **Restore backup**. Keep the command line on one line with the original root PARTUUID. Leave the kernel selector and NVRAM mapping intact.
-- A changed disk, kernel, firmware or BOOT setting invalidates the editing session. Reconnect the original drive, refresh and reopen the file. Imager checks the boot requirements but cannot validate every firmware option.
-
-Windows may deny Explorer access to an EFI partition even with a drive letter. Imager reads BOOT through a dedicated administrator helper. **View files** and **Edit** work without assigning a letter. **Mount** assigns a letter and **Unmount** removes it. Neither operation changes the partition type or Windows permissions. On Ubuntu, UDisks mounts BOOT and polkit authorises the helper. Manual edits outside Imager bypass its checks and backups.
+Windows can restrict Explorer access to an EFI partition. The Imager helper can list and edit BOOT without a drive letter. **Mount** assigns a letter and **Unmount** removes it. On Ubuntu the app uses UDisks and polkit.
 
 ## CLI
 
-From `tools/imager`, use `python3` on Ubuntu. Replace `3` with the current external drive ID, such as `sdb`. Use a trusted checkout and packages you built or reviewed. An adjacent checksum detects corruption but cannot authenticate the publisher.
+From `tools/imager`, use `python3` on Ubuntu. Run `setup` once if the APFS reader is missing. Replace `3` with the current external drive ID from `drives` (for example `sdb` on Ubuntu).
 
 ```sh
 python -B pectin-imager build-boot
@@ -79,7 +91,7 @@ python -B pectin-imager boot 3
 python -B pectin-imager boot 3 --package build/output/Pectin-26B131.boot.zip
 ```
 
-Review the result. To write, repeat the last command with `--confirm CODE` using the displayed code. Changing the drive, installation, input file or settings invalidates the review. The same check and confirm sequence applies to text changes and restores.
+Review the proposed change. To authorize it, repeat the last command with `--confirm CODE` using the host review token. The six-group comparison code appears separately when staging. A change to the drive, settings or input invalidates the review. The same review and confirmation sequence applies to edits and restores.
 
 ```sh
 python -B pectin-imager boot 3 --show config.txt
@@ -88,22 +100,26 @@ python -B pectin-imager boot 3 --cmdline edited-cmdline.txt
 python -B pectin-imager boot 3 --restore PATH_TO_BACKUP.recovery.zip
 ```
 
-Use `boot 3 --mount` and `boot 3 --unmount` for filesystem access. Run `setup` once if the verified APFS reader is missing from the cache.
+Use `boot 3 --mount` and `boot 3 --unmount` for filesystem access.
 
 ## Recovery
 
-If a write fails while the original volume is accessible, Imager attempts to undo its own selector change. After a disconnect or power loss, reconnect the same drive and choose **Refresh**, then **Restore backup**. Select the matching copy in `build/recovery/`, choose **Check**, then **Restore**. Backup names start with the local date, time and first eight characters of the system partition UUID. Keep the filename intact. A pending marker indicates an interrupted operation. Restore checks the system partition UUID, Metal and firmware and refuses to overwrite unrelated later edits.
+**If verification or rollback fails on a running Pi, keep it powered on and save the error.** The installer checks the physical store, firmware, settings, kernels and signed bundles. It saves both active files and attempts to undo a failed replacement while both volumes remain accessible. FAT32 and APFS cannot commit together. A failed boot has no automatic rollback.
 
-For a **paired backup**, Imager reads the driver on APFS Data. If a switch stopped halfway, **Repair BOOT** installs the saved kernel matching that driver. When Metal is already new, this can select the new kernel to get a matching pair. Finish the rollback on the Pi using the displayed `restore` command. Unknown files or changed settings stop recovery.
+| Last operation | Recovery path |
+| --- | --- |
+| OTA in Manager | Use **Backups → Kernel & Metal → Review…** on the Pi. The saved pair works offline. |
+| Manager settings edit | Restore a configuration backup into the editor, review it and save. |
+| Imager **Apply** or settings edit | Reconnect the same drive, choose **Refresh → Restore backup**, select the matching `.recovery.zip`, then **Check → Restore**. |
+| Imager **Stage** | Use the staged package's **Restore…** on the Pi. For an interrupted switch, check the paired recovery ZIP in Imager. |
 
-Windows and Ubuntu never write to the installed APFS container. The FAT and APFS switches cannot form one atomic transaction. If a matched new pair cannot boot, Windows alone cannot undo a Metal replacement. Recovery then requires access to Data from a working macOS environment or an independent backup.
+Imager keeps backups in `recovery/` under the [workspace](../README.md#downloads-and-storage). Keep the complete filename with its timestamp, partition ID prefix and checksum. A pending marker can mean an interrupted operation. Imager checks the system partition identity, firmware, Metal and other settings before restoring. It refuses unrelated edits.
 
-The Pi does not automatically roll back a failed boot. FAT32 has no transaction journal. Power loss can damage the filesystem itself. If BOOT cannot be read, stop and recover the drive from a separate backup. Do not reflash over data you need to keep.
+**Repair BOOT** matches the saved kernel to the driver currently on Data. If that driver is new, repair can select the new kernel first. Boot the repaired pair and finish rollback on the Pi. Windows and Ubuntu only read installed APFS. If a matching pair still cannot boot, recover Data from a working macOS environment or use an independent backup. Stop if the filesystem is unreadable.
 
 ## Compatibility
 
-[Pectin BOOT v2](../engine/core/boot_package.py) carries a kernel, its signed Metal executable and a manifest. The installer comes from the local Imager checkout. Older v1 packages contain only the kernel and manifest and require an exact Metal match. Rebuild a v1 package from the same source to include the driver. The [reader](../pectin_imager/boot/media.py) checks both GPTs, the BOOT partition and the 26B131 System/Data volume group. The [transaction](../pectin_imager/boot/transaction.py) compares the Metal bundle, signed slices, kernel trust records, device trees, TF-A and NVRAM layout. TF-A embeds its build time. The comparison substitutes the target timestamp in memory and checks the entire resulting binary against the manifest. The on-drive firmware stays untouched.
-
-A [paired update](../pectin_imager/boot/paired.py) requires unchanged bundle resources and allows only the expected Metal signature record replacements. Changes to the layout, firmware, NVRAM mapping or signed resources require a separate migration. BOOT needs room for both pairs, two temporary kernel copies and a safety margin. Staging preserves Pectin Store, APFS, iBoot, NVRAM and all active BOOT files.
-
-The older `build-update` command produces a different archive for the original Pi-side installer. It cannot be applied with the attached-drive workflow.
+- [BOOT v2](../engine/core/boot_package.py) contains a manifest, kernel and signed Metal executable. A v1 archive requires an exact Metal match. The legacy `build-update` tarball belongs to a separate Pi-side installer.
+- The [reader](../pectin_imager/boot/media.py) checks both GPTs, FAT32 BOOT and the 26B131 APFS volume group. The [transaction](../pectin_imager/boot/transaction.py) checks the driver, kernel trust records, device trees, TF-A and NVRAM. It accounts for the TF-A timestamp in memory and leaves installed firmware intact.
+- [Paired updates](../pectin_imager/boot/paired.py) require unchanged signed resources. Reserve BOOT space for both pairs, two temporary kernels and a safety margin. Layout, firmware or signed resource changes need a separate migration.
+- Use packages from a trusted source. A checksum beside an archive detects corruption. Anyone able to replace both files can also replace the checksum.
