@@ -120,27 +120,41 @@ static void flush_code_page(uint64_t kva_page, uint64_t uva_page) {
     (void)uva_page;
 }
 
+/* Writes instruction to over from at pc (direct map kva), for every process that maps the page. Returns 0 if that is
+ * not possible or EL0 can write to the page, because its code can change. An evicted page comes back from its file with
+ * the original instruction. */
+static int replace_instruction(uint64_t pc, uint64_t kva, uint32_t from, uint32_t to) {
+    uint64_t par = 1;
+    if ((at_el0(pc, 1) & 1ULL) != 0ULL) AT_PAR("s1e1w", par, kva);
+    if (par & 1ULL) return 0;
+    /* Only while the word is still the one that was analyzed. */
+    uint32_t old = from;
+    __asm__ volatile("cas %w0, %w2, [%1]" : "+r"(old) : "r"(kva), "r"(to) : "memory");
+    if (old == from) __asm__ volatile("dc cvau, %0\ndsb ish\nic ialluis\ndsb ish\nisb" :: "r"(kva) : "memory");
+    return 1;
+}
+
+/* LDRAA or LDRAB w as LDR or LDUR, or 0 if the offset doesn't fit. Nothing signs pointers on this CPU, because the
+ * signing instructions become NOPs (a76.h). */
+static inline uint32_t plain_load(uint32_t w) {
+    const uint32_t registers = w & 0x3ffu, negative = w >> 22 & 1u, words = w >> 12 & 0x1ffu;
+    const uint32_t bytes = words << 3 & 0x1ffu;   /* imm9, for offsets from -256 to 255 */
+    const int near = negative ? words >= 0x1e0u : words < 0x20u;
+    if (w & 1u << 11) return near ? 0xf8400c00u | bytes << 12 | registers : 0u;
+    if (!negative) return 0xf9400000u | words << 10 | registers;
+    return near ? 0xf8400000u | bytes << 12 | registers : 0u;
+}
+
 /* Replaces the FlagM instruction w at pc (physical pa, direct map kva) by a NOP if nothing reads its
- * result, and remembers it as kept otherwise. The NOP belongs to the page, so it also serves other
- * processes that map it. An evicted page comes back from its file with the original instruction. Pages
- * EL0 can write stay as they are, because their code can change after the analysis. */
+ * result, and remembers it as kept otherwise. */
 extern uint64_t *volatile pectin_kept_sites;   /* first word of the driver's data, null until it starts */
 
 static void drop_unused_flagm(uint64_t pc, uint64_t pa, uint64_t kva, uint32_t w) {
     volatile uint64_t *kept = pectin_kept_sites;
     if (kept == 0 || kept[kept_slot(pa)] == pa) return;
-    uint64_t par = 1;
-    if ((at_el0(pc, 1) & 1ULL) != 0ULL &&
-        is_unused_flagm((const volatile uint32_t *)(kva & ~0x3fffULL), 4096u, (uint32_t)(kva & 0x3fffULL) >> 2))
-        AT_PAR("s1e1w", par, kva);
-    if (par & 1ULL) {
+    if (!is_unused_flagm((const volatile uint32_t *)(kva & ~0x3fffULL), 4096u, (uint32_t)(kva & 0x3fffULL) >> 2) ||
+        !replace_instruction(pc, kva, w, INSN_NOP))
         kept[kept_slot(pa)] = pa;
-        return;
-    }
-    /* Only while the word is still the one that was analyzed. */
-    uint32_t old = w;
-    __asm__ volatile("cas %w0, %w2, [%1]" : "+r"(old) : "r"(kva), "r"(INSN_NOP) : "memory");
-    if (old == w) __asm__ volatile("dc cvau, %0\ndsb ish\nic ialluis\ndsb ish\nisb" :: "r"(kva) : "memory");
 }
 
 /* All x86_64 threads (Rosetta 2) run on one CPU.
@@ -272,8 +286,12 @@ int pectin_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
 
     /* 1. LDRAA / LDRAB: 1111_1000_0M1S_iiii_iiii_iW10_nnnn_tttt
      *    mask = 0xff200400, match = 0xf8200400. Pointer authentication is not checked
-     *    (Cortex-A76 has no FEAT_PAuth); the PAC field is stripped and the load is done. */
+     *    (Cortex-A76 has no FEAT_PAuth); the PAC field is stripped and the load is done. C++ uses it for
+     *    dynamic_cast and exceptions, so it becomes a plain load where possible. Only this one: other words of
+     *    the page that look like it can be data. */
     if ((w & 0xff200400u) == 0xf8200400u) {
+        const uint32_t plain = plain_load(w);
+        if (plain && replace_instruction(pc, kva, w, plain)) return SHIM_HANDLED;
         uint32_t rt = w & 31u;
         uint32_t rn = (w >> 5) & 31u;
         uint32_t wb = (w >> 11) & 1u;

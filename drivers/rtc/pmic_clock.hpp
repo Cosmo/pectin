@@ -22,6 +22,13 @@ struct PowerDate {
 };
 static_assert(sizeof(PowerDate) == 12);
 
+// When the alarm has to end a deep sleep. An alarm that goes off while the board still falls
+// asleep might not wake it, so it is never nearer than a few seconds.
+constexpr uint32_t wake_alarm(uint32_t wanted, uint32_t now) noexcept {
+    constexpr uint32_t falling_asleep = 5;
+    return wanted > now + falling_asleep ? wanted : now + falling_asleep;
+}
+
 // The clock's start while an alarm has its register, and the alarm it made room for.
 struct Parked {
     uint32_t alarm{};
@@ -108,11 +115,12 @@ class Clock {
         return value >= kMinValidEpoch && value < 0u - kMinValidEpoch;
     }
 
+public:
+    // The clock's start that belongs to an offset.
     static constexpr int64_t start_of(int64_t offset_usecs) noexcept {
         return (offset_usecs + 500000) / static_cast<int64_t>(offset::kUsecPerSec);
     }
 
-public:
     static Sample sample() noexcept {
         Sample value{};
         value.readable = Firmware::get(kRegTime, value.raw);
@@ -166,7 +174,7 @@ public:
         return Firmware::set(kRegAlarm, distance) && Firmware::get(kRegAlarm, saved) && saved == distance;
     }
 
-    // Has the board turn on at a time. The alarm takes the register from the
+    // Has the board turn on or wake from a deep sleep at a time. The alarm takes the register from the
     // clock's start, so without a copy of that start no alarm is set.
     template<class Park>
     static Alarm set_alarm(uint32_t when, int64_t offset_usecs, Park park) noexcept {
@@ -182,6 +190,13 @@ public:
                        Firmware::get(kRegAlarm, held) && held == when &&
                        Firmware::get(kRegAlarmEnable, enabled) && (enabled & 1)
                    ? Alarm::set : Alarm::failed;
+    }
+
+    // Whether the alarm went off. The bootloader clears the mark of the DA9091 before it wakes the system,
+    // so the time has to tell. Until the alarm, only the power button can have woken the board.
+    static bool alarm_rang(const Sample &now) noexcept {
+        uint32_t held = 0;
+        return now.valid() && Firmware::get(kRegAlarm, held) && is_alarm_time(held) && now.raw >= held;
     }
 
     static bool holds_alarm() noexcept {

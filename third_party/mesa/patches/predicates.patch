@@ -1,0 +1,113 @@
+Let instructions write under a condition themselves (pectin_opt_predicate.h), and set the flags once for
+selects with the same comparison, in compute shaders, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -1429,16 +1429,22 @@ ntq_emit_bool_to_cond(struct v3d_compile *c, nir_src s
+         /* skip if we already have src in the flags */
+         if (qsrc.file == QFILE_TEMP && c->flags_temp == qsrc.index)
+                 return c->flags_cond;
++        if (c->flags_bool == src.ssa)
++                return c->flags_bool_cond;
+ 
+         nir_alu_instr *compare = ntq_get_alu_parent(src);
+         if (!compare)
+                 goto out;
+ 
+         enum v3d_qpu_cond cond;
+-        if (ntq_emit_comparisons(c, compare, &cond))
+-                return cond;
+-        if (ntq_emit_comparison(c, compare, &cond))
++        if (ntq_emit_comparisons(c, compare, &cond) ||
++            ntq_emit_comparison(c, compare, &cond)) {
++                /* Set after the flags were written, which clears it */
++                if (c->s->info.stage == MESA_SHADER_COMPUTE)
++                        c->flags_bool = src.ssa;
++                c->flags_bool_cond = cond;
+                 return cond;
++        }
+ 
+ out:
+ 
+@@ -5360,6 +5366,7 @@ ntq_emit_loop(struct v3d_compile *c, nir_loop *loop)
+          * any conditionals.
+          */
+         c->flags_temp = -1;
++        c->flags_bool = NULL;
+ 
+         bool was_in_control_flow = c->in_control_flow;
+         c->in_control_flow = true;
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -902,6 +902,10 @@ struct v3d_compile {
+         int32_t flags_temp;
+         enum v3d_qpu_cond flags_cond;
+ 
++        /* The bool whose comparison is in the flags, which may have no temp, and how to test for it */
++        const nir_def *flags_bool;
++        enum v3d_qpu_cond flags_bool_cond;
++
+         uint64_t *qpu_insts;
+         uint32_t qpu_inst_count;
+         uint32_t qpu_inst_size;
+@@ -1219,6 +1223,7 @@ bool vir_opt_redundant_setnnmode(struct v3d_compile *c
+ bool vir_opt_constant_alu(struct v3d_compile *c);
+ bool vir_opt_alu(struct v3d_compile *c);
+ bool vir_opt_redundant_setnnmode(struct v3d_compile *c);
++bool vir_opt_predicate(struct v3d_compile *c);
+ bool v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_line_smooth(nir_shader *shader);
+ bool v3d_nir_lower_logic_ops(nir_shader *s, struct v3d_compile *c);
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -28,6 +28,7 @@
+ #include "compiler/nir/nir_builtin_builder.h"
+ #include "compiler/nir/nir_format_convert.h"
+ #include "pectin_pack_bytes.h"
++#include "pectin_opt_predicate.h"
+ #include "util/perf/cpu_trace.h"
+ 
+ int
+@@ -276,6 +277,7 @@ vir_set_pf(struct v3d_compile *c, struct qinst *inst, 
+ vir_set_pf(struct v3d_compile *c, struct qinst *inst, enum v3d_qpu_pf pf)
+ {
+         c->flags_temp = -1;
++        c->flags_bool = NULL;
+         if (vir_is_add(inst)) {
+                 inst->qpu.flags.apf = pf;
+         } else {
+@@ -288,6 +290,7 @@ vir_set_uf(struct v3d_compile *c, struct qinst *inst, 
+ vir_set_uf(struct v3d_compile *c, struct qinst *inst, enum v3d_qpu_uf uf)
+ {
+         c->flags_temp = -1;
++        c->flags_bool = NULL;
+         if (vir_is_add(inst)) {
+                 inst->qpu.flags.auf = uf;
+         } else {
+@@ -503,6 +506,8 @@ vir_set_emit_block(struct v3d_compile *c, struct qbloc
+ void
+ vir_set_emit_block(struct v3d_compile *c, struct qblock *block)
+ {
++        /* other ways may lead here, with other flags */
++        c->flags_bool = NULL;
+         c->cur_block = block;
+         c->cursor = vir_after_block(block);
+         list_addtail(&block->link, &c->blocks);
+@@ -620,6 +625,7 @@ vir_compile_init(const struct v3d_compiler *compiler,
+ 
+         c->tmu.outstanding_regs = _mesa_pointer_set_create(c);
+         c->flags_temp = -1;
++        c->flags_bool = NULL;
+ 
+         return c;
+ }
+@@ -2982,6 +2988,9 @@ vir_optimize(struct v3d_compile *c)
+                 OPTPASS(vir_opt_constant_alu);
+                 OPTPASS(vir_opt_alu);
+                 OPTPASS(vir_opt_redundant_setnnmode);
++                if (c->s->info.stage == MESA_SHADER_COMPUTE &&
++                    c->devinfo->ver >= 71)
++                        OPTPASS(vir_opt_predicate);
+ 
+                 if (!progress)
+                         break;

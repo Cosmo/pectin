@@ -3,11 +3,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from struct import Struct
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 
 
 # Paths on BOOT. The firmware applies bcm2712d0 to the other trees on boards with a D0 chip, and dwc2 when
-# config.txt turns on the USB-C port.
+# config.txt turns on the USB-C port. The rest is for displays and sound cards that config.txt names.
 DEVICE_TREES = (
     "bcm2712-rpi-5-b.dtb",
     "bcm2712d0-rpi-5-b.dtb",
@@ -17,7 +18,17 @@ DEVICE_TREES = (
     "overlays/bcm2712d0.dtbo",
     "overlays/dwc2.dtbo",
     "overlays/vc4-kms-dsi-generic.dtbo",
+    "overlays/hifiberry-dac.dtbo",
+    "overlays/i2s-dac.dtbo",
+    "overlays/max98357a.dtbo",
+    "overlays/googlevoicehat-soundcard.dtbo",
 )
+
+
+def check_device_trees(firmware):
+    missing = [name for name in DEVICE_TREES if not (firmware / name).is_file() or not (firmware / name).stat().st_size]
+    if missing:
+        raise SystemExit(f"Missing in {firmware}: {', '.join(missing)}\nRun \"make device-trees\" to download them.")
 
 
 def verify_boot_files(boot):
@@ -205,3 +216,7 @@ class ImageLayout:
             if stream.tell() > self.size:
                 raise ValueError("Image grew after layout")
             stream.truncate(self.size)
+
+
+if __name__ == "__main__":
+    check_device_trees(Path(sys.argv[1]))

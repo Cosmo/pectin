@@ -8,7 +8,7 @@ stamp=$(gzip -dc "$archive" | (git get-tar-commit-id; cat >/dev/null))
 test "$stamp" = "$revision" || { echo "Expected TF-A v2.16.0 git archive" >&2; exit 1; }
 work="$project/build/tf-a"
 mkdir -p "$work"
-patches=("$project/third_party/tf-a/timebase.patch" "$project/third_party/tf-a/suspend.patch")
+patches=("$project/third_party/tf-a/timebase.patch" "$project/third_party/tf-a/suspend.patch" "$project/third_party/tf-a/write-streaming.patch")
 key=$(cat "$archive" "${patches[@]}" | shasum -a256 | cut -d' ' -f1)
 if [[ ! -f "$work/.revision" || "$(cat "$work/.revision")" != "$key" ]]; then
     tmp=$(mktemp -d "$project/build/.tfa.XXXXXX")

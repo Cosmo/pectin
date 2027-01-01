@@ -1,0 +1,31 @@
+Skip atomic operations that change nothing (pectin_skip_atomics.h), in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1124,6 +1124,7 @@ bool v3d_flatten_reads(struct nir_shader *s);
+ void v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s);
+ bool v3d_unroll_reads(struct nir_shader *s);
+ bool v3d_flatten_reads(struct nir_shader *s);
++bool v3d_skip_empty_atomics(struct nir_shader *s);
+ 
+ /* The QPU prefetches the instruction after the one it executes, so the
+  * buffer holding the shader code needs this much space after the last
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -29,6 +29,7 @@
+ #include "compiler/nir/nir_format_convert.h"
+ #include "pectin_pack_bytes.h"
+ #include "pectin_opt_predicate.h"
++#include "pectin_skip_atomics.h"
+ #include "util/perf/cpu_trace.h"
+ 
+ int
+@@ -2120,6 +2121,8 @@ v3d_attempt_compile(struct v3d_compile *c)
+         NIR_PASS(_, c->s, nir_lower_bit_size, lower_bit_size_cb, c);
+ 
+         v3d_optimize_nir(c, c->s);
++        if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 && v3d_skip_empty_atomics(c->s))
++                v3d_optimize_nir(c, c->s);
+         if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 && v3d_flatten_reads(c->s))
+                 v3d_optimize_nir(c, c->s);
+         if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 &&

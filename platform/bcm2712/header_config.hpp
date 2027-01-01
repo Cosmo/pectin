@@ -2,6 +2,7 @@
 #include "firmware_tree.hpp"
 #include "rp1_targets.hpp"
 #include "rp1_interrupts.hpp"
+#include "i2s_tree.hpp"
 
 namespace pectin::header {
 constexpr char gpio[] = "/axi/pcie@1000120000/rp1/gpio@d0000";
@@ -17,6 +18,7 @@ struct Config {
     uint32_t reserved, conflict, busClock, i2cHz, spiHz[2];
     uint8_t uarts, flow;
     bool valid, interruptMap;
+    i2s::Card sound;
     Target *targets;
     void reserve(uint32_t pins) {
         conflict |= reserved & pins;
@@ -25,6 +27,7 @@ struct Config {
     void resolve() {
         if (conflict & spiPins) spiHz[0]=spiHz[1]=0;
         if (conflict & i2cPins) i2cHz=0;
+        if (conflict & sound.pins()) sound={};
         for (unsigned i=0; i<5; ++i)
             if (conflict & uartPins(i,flow & (1u<<i))) uarts &= ~(1u<<i);
     }
@@ -131,6 +134,8 @@ inline Config discover(firmware::Tree t, bool headerConsole,Target *targets=null
             }
         }
     }
+    c.sound=i2s::discover(t,g,clk);
+    c.reserve(c.sound.pins());
     c.resolve();
     return c;
 }

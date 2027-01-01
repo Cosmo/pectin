@@ -38,6 +38,7 @@ inline constexpr IOReturn kIOReturnNotOpen         = static_cast<IOReturn>(0xe00
 inline constexpr IOReturn kIOReturnBusy            = static_cast<IOReturn>(0xe00002d5U);
 inline constexpr IOReturn kIOReturnAborted         = static_cast<IOReturn>(0xe00002ebU);
 inline constexpr IOReturn kIOReturnNotFound        = static_cast<IOReturn>(0xe00002f0U);
+inline constexpr IOReturn kIOReturnNotPermitted   = static_cast<IOReturn>(0xe00002e2U);
 
 /* IOMemoryDescriptor / IOBufferMemoryDescriptor flags (Darwin IOMemoryDescriptor.h):
  *   kIODirectionIn  = 0x1 (device -> host RAM, i.e. READ)
@@ -178,6 +179,7 @@ struct ifnet_model_params {
 };
 static_assert(sizeof(ifnet_model_params) == 16);
 struct OSObject;
+struct OSSymbol;
 struct OSMetaClass;
 struct OSDictionary;
 struct OSArray;
@@ -322,6 +324,9 @@ void kpi_sysctl_register_oid(pectin::SysctlOid *oid);
 void kpi_sysctl_unregister_oid(pectin::SysctlOid *oid);
 int kpi_sysctl_handle_quad(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
 int kpi_sysctl_handle_opaque(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+int kpi_sysctl_handle_string(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
+// Apple's handler of hw.model and other hw values. It has no symbol, so kernel/interfaces/build.py names it.
+int kpi_sysctl_hw_generic(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req);
 extern char kpi_sysctl__kern_children[];
 /* Apple's PL031 clock driver: kern.monotonicclock and kern.monotonicclock_usecs. */
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock;
@@ -392,6 +397,7 @@ int kpi_OSMetaClass_postModLoad(void *loadHandle);
 void kpi_OSMetaClass_ctor(pectin::OSMetaClass *self, const char *className,
                           const pectin::OSMetaClass *superClass, unsigned int classSize);
 void kpi_OSMetaClass_instanceConstructed(const pectin::OSMetaClass *self);
+const pectin::OSSymbol *kpi_OSSymbol_withCString(const char *name);
 void kpi_OSObject_retain(const pectin::OSObject *self);
 void kpi_OSObject_release(const pectin::OSObject *self);
 pectin::OSData *kpi_OSData_withBytes(const void *bytes, unsigned int numBytes);
@@ -532,6 +538,8 @@ pectin::IOReturn kpi_AppleVirtualPlatformPCIEInterruptResolver_setDeviceInterrup
 /* IOMemoryDescriptor / IOBufferMemoryDescriptor / IOMemoryMap */
 pectin::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withPhysicalAddress(
     pectin::addr64_t address, pectin::IOByteCount withLength, pectin::IODirection withDirection);
+pectin::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withAddressRange(
+    uint64_t address, uint64_t length, pectin::IOOptionBits options, pectin::task_t task);
 pectin::IOMemoryMap *kpi_IOMemoryDescriptor_map(pectin::IOMemoryDescriptor *self, pectin::IOOptionBits options);
 uintptr_t kpi_IOMemoryMap_getVirtualAddress(pectin::IOMemoryMap *self);
 pectin::OSObject *kpi_IOUserClient_copyClientEntitlement(pectin::task_t task, const char *name);

@@ -27,3 +27,15 @@ extern "C" int pectin_hv_vmm_present_hook(void *oidp, void *, int, void *req) {
     }
     return kpi_sysctl_handle_int(oidp, &present, 0, req);
 }
+
+/* Takes the place of Apple's handler for hw.model alone, which also answers other hw values. */
+extern "C" int pectin_hw_model_hook(pectin::SysctlOid *oid, void *arg1, int arg2, pectin::SysctlReq *req) {
+    using namespace pectin;
+    char process[32];
+    mem_zero(process, sizeof(process));
+    kpi_proc_selfname(process, static_cast<int>(sizeof(process)));
+    if (!vmm_identity::offers_low_power(process)) return kpi_sysctl_hw_generic(oid, arg1, arg2, req);
+    char model[sizeof(vmm_identity::kLowPowerModel)];
+    mem_copy(model, vmm_identity::kLowPowerModel, sizeof(model));
+    return kpi_sysctl_handle_string(oid, model, 0, req);
+}

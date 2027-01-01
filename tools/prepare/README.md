@@ -12,13 +12,13 @@ On an Apple silicon Mac, install Xcode and [Homebrew](https://brew.sh/). Use a c
 
 1. Review the required tools. The command offers to install missing Homebrew packages with your permission. It downloads the compiler inputs and installs Python build modules inside the project's ignored build directory.
 2. Select a macOS release. Choose a local IPSW or a download directory. The default is Downloads. The command checks the entire archive against Apple's SHA-256 digest. It preserves the IPSW and resumes interrupted downloads using a separate partial file.
-3. Choose the external drive or SD card to erase. It needs 512-byte logical sectors and at least 32 GB, or 64 GB to run Intel apps. The Mac’s built-in SD reader is supported. Internal SSDs, the Mac’s startup drive and drives holding the source files are excluded.
+3. Choose the external drive or SD card to erase. It needs 512-byte logical sectors and at least 32 GB, or 64 GB to run Intel apps. The Mac’s built-in SD reader is supported. Internal SSDs, the Mac’s startup drive and drives holding the source files are excluded. The source files can be on a drive of any format, but not in a mounted disk image.
 4. On drives of at least 64 GB, choose whether to run [Intel apps](../../docs/rosetta.md). They need about 6 GB and use Apple’s Rosetta 2. Then choose Apple's Setup Assistant or create an administrator now. For a pre-created account, choose whether to sign in automatically. You can also enable Remote Login (SSH) on the Pi (and optionally install an SSH public key from `~/.ssh/*.pub` into `authorized_keys`), choose the HDMI startup display (`pectin` logo or verbose `-v` text), choose UART logging (`brief`, `verbose`/`firmware`, or `off`, and the UART connector when debugging is enabled), and optionally select a quieter fan curve. All extra options start off. For a pre-created account, enter its password twice. If the two differ, the command asks again.
 5. Approve the Mac administrator prompt to install system-owned files into temporary disk images. The Mac creates a macOS volume group and a separate iBoot container, installs the graphics bundle on Data and copies the system libraries, Safari and related services into Preboot. If you chose Intel apps, it also prepares [Rosetta 2](../../docs/rosetta.md) for the Pi. It verifies both containers before offering to erase the destination.
 6. Check the drive name, size and partitions. **The entire selected drive will be erased.** Type `ERASE` and press Return, then approve the disk writer. You can retry a typo or press Return on an empty line to cancel. If writing fails, for example because Finder is using the drive, the prepared images are kept and the command offers to try again. Wait for the ejection message before unplugging the drive.
 7. Connect the drive to the Pi and power it on. The firmware loads `kernel_2712.img` directly. New drives have four partitions in order — Pectin Store, BOOT, Pectin System and iBootSystemContainer. There is no installer reboot or setup partition.
 
-Use an APFS checkout for sparse disk images and copy-on-write cloning. Allow roughly 100 GB of free space on the Mac for a new download, extraction and build. Internet access is needed for dependencies and Apple image keys even with a local IPSW. If preparation is interrupted, run the same command again. It checks cached downloads and runtime files and starts drive preparation from scratch.
+The checkout must be on an APFS drive, for sparse disk images and copy-on-write cloning. Allow roughly 100 GB of free space on the Mac for a new download, extraction and build. Internet access is needed for dependencies and Apple image keys even with a local IPSW. If preparation is interrupted, run the same command again. It checks cached downloads and runtime files and starts drive preparation from scratch.
 
 ## First startup
 
@@ -36,11 +36,9 @@ One Raspberry Pi 500+ took about **13 minutes** to reach the desktop on a fresh 
 | 11 min | Name and password screen |
 | 13 min | Desktop |
 
-This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault. It did not test Apple Account sign-in or disk encryption.
+Leave FileVault off and don’t install macOS updates, because the Pi may not start afterwards. See [what doesn’t work](../../README.md#what-doesnt-work).
 
-## Faster memory
-
-macOS runs faster with a [different memory setting in the bootloader](../../docs/memory.md). You set it once per Pi.
+This test used **Other Sign-In Options → Sign In Later in Settings → Skip** for the Apple Account and **Not Now → Confirm** for FileVault.
 
 ## Sign-in and SSH
 

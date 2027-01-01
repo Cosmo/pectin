@@ -3,6 +3,7 @@
 //   FEAT_FlagM and FlagM2, which Rosetta 2 puts after most flag-setting x86 instructions (flagm.h)
 //   FJCVTZS and FRINT32/64, which JavaScript engines use to convert numbers (rounding.h)
 //   scalar SSE instructions of x86_64 programs (x86_float.h)
+//   LDAPUR and STLUR, which compilers use for atomic variables inside of structures
 // Everything else continues in XNU with all registers and SP_EL1 as they were. The C shim emulates the
 // same instructions when this path leaves them to it. From Project Malum (Cam396).
 //
@@ -14,6 +15,33 @@
 .equ KEPT_SITE_MASK, 0x3fff             // KEPT_SITES - 1 (kept_sites.h)
 .equ ROUNDED_TO_WREG, 2                 // rounding.h
 .equ FP_FRAME, 144                      // struct float_operands, x8 to x17, x30, instruction
+
+// \out = phystokv(x3): eight {physical, virtual, length} ranges, then the main one. Changes x0, x5, x6 and x7.
+.macro physical_to_virtual out
+    adrp    x0, ptov_table
+    add     x0, x0, #:lo12:ptov_table
+    add     x5, x0, #(8 * 24)
+2:  ldr     x6, [x0, #16]
+    cbz     x6, 4f
+    ldp     x7, \out, [x0]
+    sub     x7, x3, x7
+    cmp     x7, x6
+    b.lo    5f
+    add     x0, x0, #24
+    cmp     x0, x5
+    b.lo    2b
+4:  adrp    x0, gphys_base
+    ldr     x7, [x0, #:lo12:gphys_base]
+    adrp    x0, real_phys_size
+    ldr     x6, [x0, #:lo12:real_phys_size]
+    sub     x7, x3, x7
+    cmp     x7, x6
+    b.hs    .Lxnu
+    adrp    x0, gvirt_base
+    ldr     \out, [x0, #:lo12:gvirt_base]
+    cbz     \out, .Lxnu
+5:  add     \out, \out, x7
+.endm
 
 .text
 .balign 64
@@ -46,34 +74,8 @@ platform_el0_sync:
     and     x3, x3, #0x0000fffffffff000
     bfxil   x3, x2, #0, #12             // physical address of the instruction
 
-    // x4 = phystokv(x3): eight {physical, virtual, length} ranges, then the main one.
-    adrp    x0, ptov_table
-    add     x0, x0, #:lo12:ptov_table
-    add     x5, x0, #(8 * 24)
-2:  ldr     x6, [x0, #16]
-    cbz     x6, 4f
-    ldp     x7, x4, [x0]
-    sub     x7, x3, x7
-    cmp     x7, x6
-    b.lo    3f
-    add     x0, x0, #24
-    cmp     x0, x5
-    b.lo    2b
-    b       4f
-3:  add     x4, x4, x7
-    b       5f
-4:  adrp    x0, gphys_base
-    ldr     x7, [x0, #:lo12:gphys_base]
-    adrp    x0, real_phys_size
-    ldr     x6, [x0, #:lo12:real_phys_size]
-    sub     x7, x3, x7
-    cmp     x7, x6
-    b.hs    .Lxnu
-    adrp    x0, gvirt_base
-    ldr     x4, [x0, #:lo12:gvirt_base]
-    cbz     x4, .Lxnu
-    add     x4, x4, x7
-5:  ldr     w4, [x4]
+    physical_to_virtual x4
+    ldr     w4, [x4]
 
     // From here on: x1 = SPSR_EL1, x2 = ELR_EL1, x3 = physical address, w4 = instruction.
     ldr     w6, =0x3f200000             // scalar FP, rounding or changed by tools/rosetta
@@ -86,6 +88,12 @@ platform_el0_sync:
     and     w5, w4, w6
     cmp     w5, w7
     b.eq    .Lfloat
+
+    ldr     w6, =0x3f200c00             // LDAPUR, STLUR
+    ldr     w7, =0x19000000
+    and     w5, w4, w6
+    cmp     w5, w7
+    b.eq    .Lordered
 
     // Flag instructions the C shim has not seen yet go there, because it can turn many of them into a NOP.
     adrp    x0, pectin_kept_sites
@@ -196,6 +204,78 @@ platform_el0_sync:
     ldp     x0, x1, [sp], #64
     b       xnu_el0_sync
 
+// The access goes through the kernel's mapping. With exceptions masked, this CPU is done with it long before
+// another one can unmap the page and give it away.
+.Lordered:
+    ubfx    w5, w4, #5, #5
+    cmp     w5, #31
+    b.eq    18f
+    adr     x0, 19f
+    b       .Lread_register
+18: mrs     x5, sp_el0
+19: sbfx    x6, x4, #12, #9
+    add     x5, x5, x6                  // address
+    ubfx    w0, w4, #30, #2             // log2 of the size
+    ubfx    w7, w4, #22, #2             // 0 store, 1 load, 2 and 3 with sign to 64 and 32 bits
+    add     w6, w7, w0
+    cmp     w6, #5
+    b.hs    .Lxnu                       // reserved
+    mov     x6, #-1
+    lsl     x6, x6, x0
+    bics    xzr, x5, x6
+    b.ne    .Lxnu                       // unaligned.h
+    cbz     w7, 20f
+    at      s1e0r, x5
+    b       21f
+20: at      s1e0w, x5
+21: isb
+    mrs     x3, par_el1
+    tbnz    x3, #0, .Lxnu
+    lsr     x6, x3, #56
+    cmp     x6, #0xff
+    b.ne    .Lxnu                       // not normal write-back memory
+    and     x3, x3, #0x0000fffffffff000
+    bfxil   x3, x5, #0, #12
+    physical_to_virtual x1
+    ubfx    w0, w4, #30, #2
+    ubfx    w7, w4, #22, #2
+    adr     x6, 22f
+    add     x6, x6, x0, lsl #3
+    cbnz    w7, 24f
+    and     w5, w4, #31
+    adr     x0, 23f
+    mov     x3, x6
+    b       .Lread_register
+23: br      x3
+22: stlrb   w5, [x1]
+    b       26f
+    stlrh   w5, [x1]
+    b       26f
+    stlr    w5, [x1]
+    b       26f
+    stlr    x5, [x1]
+26: mrs     x1, spsr_el1
+    b       .Ldone
+24: add     x6, x6, #(25f - 22b)
+    br      x6
+25: ldaprb  w5, [x1]
+    b       27f
+    ldaprh  w5, [x1]
+    b       27f
+    ldapr   w5, [x1]
+    b       27f
+    ldapr   x5, [x1]
+27: mrs     x1, spsr_el1
+    tbz     w7, #1, 28f
+    mov     w6, #-8
+    lsl     w6, w6, w0                  // shifts use it modulo 64: 64 minus the bits of the size
+    lsl     x5, x5, x6
+    asr     x5, x5, x6
+    tbz     w7, #0, 28f
+    mov     w5, w5
+28: and     w6, w4, #31
+    b       .Lwrite_xd
+
 .Lfloat:
     mrs     x0, cpacr_el1
     ubfx    x0, x0, #20, #2
@@ -263,6 +343,7 @@ platform_el0_sync:
 // x5 = Xn of the instruction in w4, with 31 as zero. Returns to x0. Changes x6.
 .Lread_xn:
     ubfx    w5, w4, #5, #5
+.Lread_register:                        // the same for the register in x5
     adr     x6, 13f
     add     x6, x6, x5, lsl #3
     br      x6

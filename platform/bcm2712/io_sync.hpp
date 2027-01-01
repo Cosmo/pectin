@@ -5,6 +5,8 @@
 namespace pectin::platform {
 
 inline void dsb_sy() noexcept { asm volatile("dsb sy" ::: "memory"); }
+inline void dsb_ld() noexcept { asm volatile("dsb ld" ::: "memory"); }
+inline void dsb_st() noexcept { asm volatile("dsb st" ::: "memory"); }
 
 class ScopedIoLock final {
     IOLock *const held;

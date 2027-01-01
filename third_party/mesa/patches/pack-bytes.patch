@@ -1,0 +1,34 @@
+Pack four bytes with V3D 7.1's pack instructions (pectin_pack_bytes.h), in compute shaders, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -27,6 +27,7 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_builtin_builder.h"
+ #include "compiler/nir/nir_format_convert.h"
++#include "pectin_pack_bytes.h"
+ #include "util/perf/cpu_trace.h"
+ 
+ int
+@@ -2083,6 +2084,8 @@ v3d_attempt_compile(struct v3d_compile *c)
+         NIR_PASS(_, c->s, v3d_nir_lower_load_store_bitsize);
+         NIR_PASS(_, c->s, v3d_nir_lower_scratch);
+ 
++        if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71)
++                NIR_PASS(_, c->s, v3d_pack_bytes);
+         /* needs to run after load_store_bitsize */
+         NIR_PASS(_, c->s, nir_lower_pack);
+ 
+@@ -2140,6 +2143,12 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 NIR_PASS(_, c->s, nir_opt_cse);
+         }
+ 
++        if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71) {
++                NIR_PASS(_, c->s, v3d_pack_bytes);
++                NIR_PASS(_, c->s, nir_opt_copy_prop);
++                NIR_PASS(_, c->s, nir_opt_dce);
++        }
++
+         NIR_PASS(_, c->s, nir_opt_uadd_carry, 32);
+ 
+         NIR_PASS(_, c->s, nir_lower_bool_to_int32);

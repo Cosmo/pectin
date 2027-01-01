@@ -18,6 +18,20 @@
 #include <string.h>
 
 #include "air2nir.h"
+#include "mfcs_conv2d_air.h"
+#include "mfcs_conv2d_weights_air.h"
+#include "mfcs_conv2d_source_air.h"
+#include "mfcs_depthwise_air.h"
+#include "mfcs_depthwise_fours_air.h"
+#include "mfcs_filter_across_air.h"
+#include "mfcs_filter_down_air.h"
+#include "mfcs_matmul_air.h"
+#include "mfcs_matmul_half_air.h"
+#include "mfcs_matmul_pack_air.h"
+#include "mfcs_matmul_pack_half_air.h"
+#include "mfcs_matmul_pad_air.h"
+#include "mfcs_matmul_pad_half_air.h"
+#include "mfcs_matmul_padded_half_air.h"
 #include "mfv3d.h"
 #include "mfv3d_iokit.h"
 
@@ -340,6 +354,7 @@ struct variant_key {
    uint32_t whole[3];             /* of a whole group; local is smaller for a partial one (cs_boxes) */
    uint8_t bounded;               /* dispatchThreads: guard against the thread count */
    uint8_t coarsened;             /* virtual threadgroup > 256 coarsened onto 256x1x1 HW WG */
+   uint8_t in_place;              /* a buffer it only reads overlaps one it writes (reads_in_place) */
    uint16_t ib_w, ib_h;           /* explicit compute imageblock dimensions (0 = none) */
    uint16_t tg_len[MFCS_MAX_TG_BUFFERS]; /* [[threadgroup(n)]] buffer bytes (16-aligned, 0 = unused) */
    uint8_t tex_fmt[MFCS_MAX_TEXTURES];   /* index into k_formats + 1, 0 = unused */
@@ -379,7 +394,49 @@ struct mfcs_pipeline {
    uint32_t users;
    uint8_t digest[32];
    struct mfcs_pipeline *share_next;
+   struct conv2d *conv2d;          /* MetalPerformanceShaders' convolution: what runs in its place */
+   struct depthwise *depthwise;    /* and its depthwise convolution */
+   unsigned matmul;                /* its matrix product: 1 of floats, 2 of halves (matmul_dispatch) */
 };
+
+/* Loads from a device buffer that the kernel never writes can move past its stores, so that reads of neighbours
+ * join, and where all threads read one address the uniform stream can deliver the value as it does for constant
+ * buffers. Both rely on the compiler's promise that no other argument overlaps the buffer. */
+static uint32_t
+read_only_buffers(const struct mfcs_pipeline *p)
+{
+   return p->info.writes_addresses ? 0 : p->info.buffer_alone_mask & ~p->buf_write_mask;
+}
+
+/* Metal doesn't allow an app to break that promise, but some bind one buffer twice to work in place. */
+static bool
+reads_in_place(const struct mfcs_pipeline *p, const struct mfcs_buffer *buffers)
+{
+   u_foreach_bit(r, read_only_buffers(p) & p->buf_used_mask) {
+      u_foreach_bit(w, p->buf_write_mask & p->info.buffer_mask) {
+         const struct mfcs_buffer *in = &buffers[r], *out = &buffers[w];
+         if (!in->handle || in->bytes || in->handle != out->handle)
+            continue;
+         /* size 0: up to the end */
+         if ((!in->size || (uint64_t)in->offset + in->size > out->offset) &&
+             (!out->size || (uint64_t)out->offset + out->size > in->offset))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+mark_read_only_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   (void)b;
+   const uint32_t read_only = *(const uint32_t *)data;
+   if (in->intrinsic != nir_intrinsic_load_ssbo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) > 30 ||
+       !(read_only & (1u << nir_src_as_uint(in->src[0]))))
+      return false;
+   nir_intrinsic_set_access(in, nir_intrinsic_access(in) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   return true;
+}
 
 static bool
 is_ib_flush(const nir_instr *instr)
@@ -599,12 +656,27 @@ pipeline_create(const void *bitcode, size_t size, const char *name, const struct
    return p;
 }
 
+static struct conv2d *conv2d_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count);
+static void conv2d_free(struct conv2d *c);
+static struct depthwise *depthwise_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked,
+                                          unsigned linked_count);
+static void depthwise_free(struct depthwise *c);
+static int depthwise_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3],
+                              const uint32_t tpg[3], char *err, size_t err_size);
+static int conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3],
+                           char *err, size_t err_size);
+
 struct mfcs_pipeline *
 mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
                             const struct mf_air_constants *constants, const struct mfrp_linked_function *linked,
                             unsigned linked_count, char *err, size_t err_size)
 {
-   return pipeline_create(bitcode, size, name, constants, linked, linked_count, false, err, err_size);
+   struct mfcs_pipeline *p = pipeline_create(bitcode, size, name, constants, linked, linked_count, false, err, err_size);
+   if (p && linked_count && !strcmp(name, "ndArrayConvolution2D"))
+      p->conv2d = conv2d_create(p, linked, linked_count);
+   else if (p && linked_count && (!strcmp(name, "depthwiseConv_3x3") || !strncmp(name, "depthwiseConv3d_cFirst", 22)))
+      p->depthwise = depthwise_create(p, linked, linked_count);
+   return p;
 }
 
 struct mfcs_pipeline *
@@ -641,6 +713,8 @@ mfcs_pipeline_create_raw(const void *bitcode, size_t size, const char *name,
 static void
 pipeline_free(struct mfcs_pipeline *p)
 {
+   conv2d_free(p->conv2d);
+   depthwise_free(p->depthwise);
    pthread_mutex_lock(&g_lock);
    for (struct variant *v = p->variants, *n; v; v = n) {
       n = v->next;
@@ -653,6 +727,9 @@ pipeline_free(struct mfcs_pipeline *p)
    ralloc_free(p->tmpl);
    free(p);
 }
+
+static unsigned is_matmul(const struct mfcs_pipeline *p);
+static int matmul_dispatch(const struct mfcs_bindings *bind, bool half, char *err, size_t err_size);
 
 /* Shared pipelines, the last one used first, with at most CS_KEEP that nobody uses. Never held with g_lock. */
 #define CS_KEEP 16
@@ -696,6 +773,21 @@ cs_share_trim(unsigned keep)
    }
 }
 
+/* MetalPerformanceShaders' separable filters with many weights need more registers than V3D has. mfcs_filter.metal
+ * takes the same arguments for the same grid, so it can simply be the pipeline: NULL for any other kernel. */
+static struct mfcs_pipeline *
+filter_create(const struct mfcs_pipeline *p, char *err, size_t err_size)
+{
+   const bool across = !strcmp(p->name, "kNx1RGBA6X1Yf"), down = !strcmp(p->name, "k1xNRGBA1X6Yf");
+   if ((!across && !down) || p->info.buffer_mask != 3 || p->buf_write_mask || p->tex_read_mask != 1 ||
+       p->tex_write_mask != 2 || p->smp_mask != 1 || p->info.buffer_size[0] != 20)
+      return NULL;
+   return across ? pipeline_create(kMfcsFilterAcrossAir, sizeof(kMfcsFilterAcrossAir), MFCS_FILTER_ACROSS_KERNEL, NULL, NULL, 0,
+                                   false, err, err_size)
+                 : pipeline_create(kMfcsFilterDownAir, sizeof(kMfcsFilterDownAir), MFCS_FILTER_DOWN_KERNEL, NULL, NULL, 0,
+                                   false, err, err_size);
+}
+
 struct mfcs_pipeline *
 mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, int opencl, char *err, size_t err_size)
 {
@@ -716,6 +808,13 @@ mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, 
    struct mfcs_pipeline *made = pipeline_create(bitcode, size, name, NULL, NULL, 0, opencl, err, err_size);
    if (!made)
       return NULL;
+   made->matmul = opencl ? 0 : is_matmul(made);
+   struct mfcs_pipeline *filter = opencl ? NULL : filter_create(made, err, err_size);
+   if (filter) {
+      pipeline_free(made);
+      made = filter;
+   }
+   err[0] = 0;   /* without the filter, Apple's kernel runs */
    /* another thread may have made the same one meanwhile */
    pthread_mutex_lock(&g_cs_share_lock);
    p = cs_share_take_locked(digest);
@@ -4505,6 +4604,9 @@ get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, s
    p->nvariants++;
 
    nir_shader *s = nir_shader_clone(NULL, p->tmpl);
+   uint32_t read_only = key->in_place ? 0 : read_only_buffers(p);
+   if (read_only)
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, mark_read_only_load, nir_metadata_all, &read_only);
    NIR_PASS(_, s, nir_lower_returns);
    uint32_t tex32 = 0, exact_mem = 0;
    for (unsigned t = 0; t < MFCS_MAX_TEXTURES && t < 32; t++)
@@ -4613,6 +4715,7 @@ get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, s
       logf_("mfcs: %s", err);
       return NULL;
    }
+   v->cp.uneven = v->uneven;
    logf_("mfcs: %s variant #%u: local %ux%ux%u%s%s (ib %ux%u, shared %u B, tmu %u) -> %u QPU instructions%s",
          p->name, p->nvariants, key->local[0], key->local[1], key->local[2],
          key->bounded ? " bounded" : "", key->coarsened ? " coarsened" : "",
@@ -4693,18 +4796,45 @@ struct cs_box {
  * one whose 16 threads are all past the grid would skip it behind guard_grid(): the others wait until the
  * GPU is reset. So these run without the guard: along each axis the whole groups, then the partial one at
  * its own size. All variants are compiled before the first box runs. Groups of more than 256 threads too,
- * with a barrier or without: coarsen_workgroup() does not leave out the threads past the grid. */
+ * with a barrier or without: coarsen_workgroup() does not leave out the threads past the grid.
+ *
+ * Without a barrier the guard is correct but slow: everything behind it is code that only some of 16
+ * threads may run, so each turn of a loop updates a mask of them, which doubles a small loop. Only the
+ * groups the grid cuts get it, and a dispatch too small to be worth a second variant. */
+#define CS_BOX_THREADS 4096u
 static unsigned
 cs_boxes(struct mfcs_pipeline *p, const struct variant_key *key, const uint32_t wg[3], const uint32_t *grid,
          struct cs_box box[8], char *err, size_t err_size)
 {
    const uint32_t *tpg = key->whole;
-   if (!grid || !(p->has_barrier || key->coarsened) ||
-       !(grid[0] % tpg[0] || grid[1] % tpg[1] || grid[2] % tpg[2])) {
-      box[0] = (struct cs_box){ .groups = { wg[0], wg[1], wg[2] }, .v = get_variant(p, key, err, err_size) };
+   const bool cut = grid && (grid[0] % tpg[0] || grid[1] % tpg[1] || grid[2] % tpg[2]);
+   const bool guard = !(p->has_barrier || key->coarsened);
+   const uint32_t inner[3] = { grid ? grid[0] / tpg[0] : 0, grid ? grid[1] / tpg[1] : 0, grid ? grid[2] / tpg[2] : 0 };
+   if (!cut || (guard && (uint64_t)inner[0] * inner[1] * inner[2] * tpg[0] * tpg[1] * tpg[2] < CS_BOX_THREADS)) {
+      struct variant_key k = *key;
+      k.bounded = cut;
+      box[0] = (struct cs_box){ .groups = { wg[0], wg[1], wg[2] }, .v = get_variant(p, &k, err, err_size) };
       return box[0].v ? 1 : 0;
    }
    unsigned n = 0;
+   if (guard) {
+      struct variant_key k = *key;
+      k.bounded = 0;
+      box[n++] = (struct cs_box){ .groups = { inner[0], inner[1], inner[2] }, .v = get_variant(p, &k, err, err_size) };
+      struct variant *const at_edge = box[0].v ? get_variant(p, key, err, err_size) : NULL;
+      if (!at_edge)
+         return 0;
+      /* the last groups along x, of the others those along y, and of the rest those along z */
+      for (unsigned i = 0; i < 3; i++) {
+         if (!(grid[i] % tpg[i]))
+            continue;
+         struct cs_box b = { .groups = { i > 0 ? inner[0] : wg[0], i > 1 ? inner[1] : wg[1], wg[2] }, .v = at_edge };
+         b.first[i] = inner[i];
+         b.groups[i] = 1;
+         box[n++] = b;
+      }
+      return n;
+   }
    for (unsigned partial = 0; partial < 8; partial++) {   /* bit i: the last group along axis i */
       struct variant_key k = *key;
       struct cs_box *b = &box[n];
@@ -4790,7 +4920,7 @@ wrap_bo(struct mf_bo *bo, uint32_t handle, uint32_t va)
 #define CS_SAFE_US 200000.0f
 #define CS_UNEVEN_THREADS (256u * 1024u)
 static bool
-cs_run_sliced(const struct cs_box *box, struct mf_compute_dispatch *d, uint64_t *us, unsigned *slices)
+cs_run_sliced(const struct cs_box *box, bool first, bool final, struct mf_compute_dispatch *d, uint64_t *us, unsigned *slices)
 {
    struct variant *v = box->v;
    const uint32_t nx = box->groups[0], ny = box->groups[1], nz = box->groups[2];
@@ -4837,8 +4967,8 @@ cs_run_sliced(const struct cs_box *box, struct mf_compute_dispatch *d, uint64_t 
             d->wg_z = 65535;
       }
       const uint64_t n = (uint64_t)d->wg_x * d->wg_y * d->wg_z;
-      d->not_first = done != 0;
-      d->not_last = done + n < all;
+      d->not_first = !first || done != 0;
+      d->not_last = !final || done + n < all;
       ++*slices;
       if (!mf_compute_run(&g_dev, d)) {
          v->us_per_wg = v->us_per_wg > 0 ? v->us_per_wg * 8 : CS_SLICE_US;
@@ -4879,6 +5009,21 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    }
    if (!tgs[0] || !tgs[1] || !tgs[2])
       return 1;
+   if (p->conv2d && !grid) {
+      const int ran = conv2d_dispatch(p, bind, tgs, err, err_size);
+      if (ran >= 0)
+         return ran;
+   }
+   if (p->depthwise && !grid) {
+      const int ran = depthwise_dispatch(p, bind, tgs, tpg, err, err_size);
+      if (ran >= 0)
+         return ran;
+   }
+   if (p->matmul) {
+      const int ran = matmul_dispatch(bind, p->matmul == 2, err, err_size);
+      if (ran >= 0)
+         return ran;
+   }
    struct variant_key key;
    memset(&key, 0, sizeof(key));
    if (!choose_local(p, tpg, key.local, &key.coarsened)) {
@@ -4889,6 +5034,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    }
    memcpy(key.whole, key.local, sizeof(key.whole));
    key.bounded = grid != NULL;
+   key.in_place = reads_in_place(p, bind->buffers);
    if (p->info.tile_rt_mask && (!bind->imageblock_width || !bind->imageblock_height)) {
       snprintf(err, err_size, "%s: a tile function needs the tile size (imageblock_width/height)", p->name);
       return 0;
@@ -5220,9 +5366,12 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    unsigned slices = 0;
    if (ok) {
       const uint64_t t0 = mf_perf_now_ns();
+      /* Boxes with groups of one size use the same buffers and share one cache sync. At another size the
+       * compiler may have dropped a buffer, so the others can't sync it. */
+      const bool same = !(p->has_barrier || key.coarsened);
       for (unsigned i = 0; i < nboxes && ok; i++) {
          v = box[i].v;
-         ok = cs_run_sliced(&box[i], &d, &job_us, &slices);
+         ok = cs_run_sliced(&box[i], !same || i == 0, !same || i + 1 == nboxes, &d, &job_us, &slices);
       }
       if (!ok) {
          snprintf(err, err_size, "%s: CSD submit failed (kr 0x%x) in slice %u, %ux%ux%u x local %ux%ux%u, %.0f us per group",
@@ -5252,6 +5401,619 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    else
       logf_("mfcs: %s", err);
    pthread_mutex_unlock(&g_lock);
+   return ok;
+}
+
+/* ---- MetalPerformanceShaders' 2D convolution ----------------------------- *
+ *
+ * ndArrayConvolution2D does much of the work of MPSGraph and Core ML networks. Apple's kernel
+ * passes pixels and weights through threadgroup memory, slow on V3D. mfcs_conv2d.metal does the same
+ * sums in a shape V3D is good at, several times faster, and links the same functions of Apple's for
+ * reading and writing the arrays. The buffers and parameters are those of Apple's kernel; where they
+ * aren't what the replacement expects, Apple's kernel runs. */
+#define CONV2D_PIXELS 8       /* and ACROSS in mfcs_conv2d.metal */
+#define CONV2D_ACROSS 65535
+#define CONV2D_LAYOUT 20      /* buffer slots: struct Layout, struct Variant, packed weights (or what is packed now), */
+#define CONV2D_VARIANT 21
+#define CONV2D_PACKED 22
+#define CONV2D_ARRAYS 23      /* Apple's array parameters, packed source, Apple's convolution parameters */
+#define CONV2D_SOURCE 24
+#define CONV2D_TAPS 25
+#define CONV2D_MAX_TAPS 256
+#define CONV2D_PARAMS 29
+
+struct conv2d_array {         /* MPSNDArrayKernelParameters */
+   uint32_t offset[4], sizes[4], strides[4];   /* in elements; channel, x, y, image */
+   uint64_t strides64[4];
+};
+struct conv2d_params {        /* the start of MPSNDArrayConvolution2DParams */
+   uint32_t divide[32];
+   uint32_t input_channels, output_channels, kernel_width, kernel_height, groups, images;
+   uint32_t source[2], destination[2], gradient[2];
+   int32_t offsets[2];
+   uint32_t strides[2], dilations[2];
+};
+_Static_assert(sizeof(struct conv2d_array) == 80 && sizeof(struct conv2d_params) == 200, "MetalPerformanceShaders' layout");
+
+struct conv2d_layout {        /* struct Layout */
+   uint32_t source[2], destination[2];
+   int32_t first[2];
+   uint32_t width, rows, fours, across, places, threads, taps, channels, block, down, image;
+};
+enum conv2d_kernel { CONV2D_WEIGHTS, CONV2D_PACK_SOURCE, CONV2D_SUM, CONV2D_KERNELS };
+struct conv2d {
+   struct mfcs_pipeline *any[CONV2D_KERNELS];         /* before the variant's values are put in */
+   struct mfcs_pipeline *made[CONV2D_KERNELS][8];     /* by read4 | write4 << 1 | axis << 1 */
+   uint32_t buffers;
+};
+struct conv2d_values {
+   uint32_t variant[12];    /* struct Variant */
+   bool read4, write4;
+   uint32_t result;
+   uint32_t dense;          /* other arrays whose channels are neighbours in memory */
+};
+/* packed weights and sources, and the dispatches that share them. A dispatch returns when the GPU is done with it, so
+ * holding the lock over all of them keeps other queues away. */
+static pthread_mutex_t g_packed_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mf_bo *g_packed;
+
+static bool
+packed_reserve(uint64_t size, struct mfcs_buffer *b)
+{
+   if (!g_packed || g_packed->size < size) {
+      pthread_mutex_lock(&g_lock);
+      if (g_packed)
+         mf_bo_destroy(&g_dev, g_packed);
+      g_packed = mf_bo_create_ex(&g_dev, ALIGN_POT((uint32_t)size, 1u << 20), "mfcs_packed", false);
+      pthread_mutex_unlock(&g_lock);
+   }
+   if (!g_packed)
+      return false;
+   *b = (struct mfcs_buffer){ .handle = g_packed->handle, .va = g_packed->offset, .size = (uint32_t)size, .owned_bo = 1 };
+   return true;
+}
+
+/* A large one isn't kept. */
+static void
+packed_done(void)
+{
+   if (g_packed && g_packed->size > 64u << 20) {
+      pthread_mutex_lock(&g_lock);
+      mf_bo_destroy(&g_dev, g_packed);
+      g_packed = NULL;
+      pthread_mutex_unlock(&g_lock);
+   }
+}
+
+static bool
+conv2d_put_values(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct conv2d_values *v = data;
+   if (in->intrinsic != nir_intrinsic_load_ubo || in->def.bit_size != 32 || !nir_src_is_const(in->src[0]) ||
+       !nir_src_is_const(in->src[1]))
+      return false;
+   const uint32_t slot = nir_src_as_uint(in->src[0]), at = nir_src_as_uint(in->src[1]);
+   if (slot != CONV2D_VARIANT && slot != CONV2D_ARRAYS)
+      return false;
+   b->cursor = nir_after_instr(&in->instr);
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   bool any = false;
+   for (unsigned i = 0; i < in->def.num_components; i++) {
+      const uint32_t byte = at + 4 * i, stride = offsetof(struct conv2d_array, strides);
+      const uint32_t array = byte / sizeof(struct conv2d_array);
+      c[i] = NULL;
+      if (slot == CONV2D_VARIANT)
+         c[i] = nir_imm_int(b, v->variant[MIN2(byte / 4, ARRAY_SIZE(v->variant) - 1)]);
+      else if (byte % sizeof(struct conv2d_array) == stride && ((v->read4 && array == 0) || (v->write4 && array == v->result) ||
+                                                                             (array < 32 && v->dense >> array & 1)))
+         c[i] = nir_imm_int(b, 1);   /* conv2d_dispatch checks it */
+      any |= c[i] != NULL;
+      if (!c[i])
+         c[i] = nir_channel(b, &in->def, i);
+   }
+   if (!any)
+      return false;
+   nir_def_rewrite_uses_after(&in->def, nir_vec(b, c, in->def.num_components));
+   return true;
+}
+
+static struct mfcs_pipeline *
+conv2d_variant(const struct mfcs_pipeline *any, struct conv2d_values *v)
+{
+   struct mfcs_pipeline *p = calloc(1, sizeof(*p));
+   if (!p)
+      return NULL;
+   p->tmpl = nir_shader_clone(NULL, any->tmpl);
+   p->info = any->info;
+   snprintf(p->name, sizeof(p->name), "%s", any->name);
+   NIR_PASS(_, p->tmpl, nir_opt_constant_folding);
+   NIR_PASS(_, p->tmpl, nir_shader_intrinsics_pass, conv2d_put_values, nir_metadata_control_flow, v);
+   NIR_PASS(_, p->tmpl, nir_opt_constant_folding);
+   /* Apple's functions copy four values in a loop. */
+   for (bool progress = true; progress;) {
+      progress = false;
+      NIR_PASS(progress, p->tmpl, nir_opt_copy_prop);
+      NIR_PASS(progress, p->tmpl, nir_opt_constant_folding);
+      NIR_PASS(progress, p->tmpl, nir_opt_dce);
+      NIR_PASS(progress, p->tmpl, nir_opt_dead_cf);
+      NIR_PASS(progress, p->tmpl, nir_opt_remove_phis);
+      NIR_PASS(progress, p->tmpl, nir_opt_loop_unroll);
+   }
+   pthread_mutex_init(&p->compile_lock, NULL);
+   scan_template(p);
+   return p;
+}
+
+static void
+conv2d_free(struct conv2d *c)
+{
+   if (!c)
+      return;
+   for (unsigned k = 0; k < CONV2D_KERNELS; k++) {
+      if (c->any[k])
+         pipeline_free(c->any[k]);
+      for (unsigned i = 0; i < ARRAY_SIZE(c->made[k]); i++)
+         if (c->made[k][i])
+            pipeline_free(c->made[k][i]);
+   }
+   free(c);
+}
+
+/* The number of arrays, with the linked functions named needs in fns; 0: Apple's kernel has to run */
+static uint32_t
+conv_arrays(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count,
+            const char *const *needs, unsigned count, struct mfrp_linked_function *fns)
+{
+   for (unsigned n = 0; n < count; n++) {
+      unsigned i = 0;
+      while (i < linked_count && strcmp(linked[i].name, needs[n]))
+         i++;
+      if (i == linked_count)
+         return 0;
+      fns[n] = linked[i];
+   }
+   /* source, weights, what fused operations read, result: from 0 on, then the parameters */
+   const uint32_t arrays = p->info.buffer_mask & ~(1u << CONV2D_ARRAYS | 1u << CONV2D_PARAMS);
+   const uint32_t buffers = util_bitcount(arrays);
+   if (buffers < 3 || buffers > 8 || arrays != BITFIELD_MASK(buffers) || p->buf_write_mask != 1u << (buffers - 1) ||
+       p->tex_read_mask || p->tex_write_mask || p->tex_query_mask) {
+      logf_("mfcs: %s stays Apple's: buffers 0x%x, written 0x%x", p->name, p->info.buffer_mask, p->buf_write_mask);
+      return 0;
+   }
+   return buffers;
+}
+
+static struct conv2d *
+conv2d_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count)
+{
+   static const char *const needs[] = { "prefixPrimary_f", "prefixPrimary_4xf", "prefixSecondary_f", "postfixPrimary_f",
+                                        "postfixPrimary_4xf" };
+   struct mfrp_linked_function fns[ARRAY_SIZE(needs)];
+   const uint32_t buffers = conv_arrays(p, linked, linked_count, needs, ARRAY_SIZE(needs), fns);
+   if (!buffers)
+      return NULL;
+   struct conv2d *c = calloc(1, sizeof(*c));
+   if (!c)
+      return NULL;
+   c->buffers = buffers;
+   static const struct { const void *air; size_t size; const char *name; } kernels[CONV2D_KERNELS] = {
+      [CONV2D_WEIGHTS] = { kMfcsConv2DWeightsAir, sizeof(kMfcsConv2DWeightsAir), MFCS_CONV2D_WEIGHTS_KERNEL },
+      [CONV2D_PACK_SOURCE] = { kMfcsConv2DSourceAir, sizeof(kMfcsConv2DSourceAir), MFCS_CONV2D_SOURCE_KERNEL },
+      [CONV2D_SUM] = { kMfcsConv2DAir, sizeof(kMfcsConv2DAir), MFCS_CONV2D_KERNEL },
+   };
+   char err[320];
+   for (unsigned k = 0; k < CONV2D_KERNELS; k++) {
+      c->any[k] = pipeline_create(kernels[k].air, kernels[k].size, kernels[k].name, NULL, fns, ARRAY_SIZE(fns), false, err, sizeof(err));
+      if (!c->any[k]) {
+         logf_("mfcs: %s stays Apple's: %s", p->name, err);
+         conv2d_free(c);
+         return NULL;
+      }
+   }
+   return c;
+}
+
+/* Four values of array i can be read or written at once wherever Apple's functions do that. */
+static bool
+conv2d_by_four(const struct mfcs_bindings *bind, const struct conv2d_array *a, unsigned i)
+{
+   return a[i].strides[0] != 1 ||
+          !(a[i].offset[0] % 4 || a[i].strides[1] % 4 || a[i].strides[2] % 4 || a[i].strides[3] % 4 || bind->buffers[i].offset % 16);
+}
+
+/* The component of positions that holds the channels, which Apple's kernel has in its code. 0: channel, x, y, image,
+ * 2: x, y, channel, image. -1: not known. The sizes of both arrays tell it, unless MPSGraph fused an operation into the
+ * functions that gives an array another shape (a pixel shuffle, a transposition). Then the code has to (channels_at), and
+ * one of the arrays has to agree. fits: the source and the result are arrays as positions describe them. */
+static int
+conv2d_axis(const struct mfcs_pipeline *p, const struct conv2d_array *a, const struct conv2d_params *q, unsigned result, bool fits[2])
+{
+   bool source[2], destination[2];
+   for (unsigned i = 0; i < 2; i++) {
+      const unsigned c = i ? 2 : 0, x = i ? 0 : 1;
+      source[i] = a[0].sizes[c] == q->input_channels && a[0].sizes[x] == q->source[0] && a[0].sizes[x + 1] == q->source[1];
+      destination[i] = a[result].sizes[c] == q->output_channels && a[result].sizes[x] == q->destination[0] &&
+                       a[result].sizes[x + 1] == q->destination[1];
+   }
+   const uint32_t *w = a[1].sizes;
+   if (w[0] != q->output_channels || w[1] != q->input_channels || w[2] != q->kernel_width || w[3] != q->kernel_height)
+      return -1;
+   int axis = -1;
+   if ((source[0] && destination[0]) != (source[1] && destination[1]))
+      axis = source[0] && destination[0] ? 0 : 2;
+   const uint8_t *at = p->info.channels_at;
+   if (axis < 0 && at[0] == at[1] && (at[0] == 1 || at[0] == 3) && (source[at[0] >> 1] || destination[at[0] >> 1]))
+      axis = at[0] - 1;
+   if (axis < 0)
+      return -1;
+   fits[0] = source[axis >> 1];
+   fits[1] = destination[axis >> 1];
+   return axis;
+}
+
+/* 1 or 0 as mfcs_dispatch, -1: Apple's kernel has to run */
+static int
+conv2d_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3], char *err, size_t err_size)
+{
+   struct conv2d *c = p->conv2d;
+   const struct mfcs_buffer *ab = &bind->buffers[CONV2D_ARRAYS], *pb = &bind->buffers[CONV2D_PARAMS];
+   struct conv2d_params q;
+   struct conv2d_array a[8];
+   if (!ab->bytes || !pb->bytes || ab->bytes_len < c->buffers * sizeof(a[0]) || pb->bytes_len < sizeof(q))
+      return -1;
+   memcpy(&q, pb->bytes, sizeof(q));
+   memcpy(a, ab->bytes, c->buffers * sizeof(a[0]));
+   const uint64_t pixels = (uint64_t)q.destination[0] * q.destination[1], taps = (uint64_t)q.kernel_width * q.kernel_height;
+   bool fits[2] = { false, false };
+   const int axis = conv2d_axis(p, a, &q, c->buffers - 1, fits);
+   logf_("mfcs: convolution %ux%ux%u, %ux%u taps, groups %u, step %ux%u, to %ux%ux%u, images %u, axis %d (%u %u), groups %ux%ux%u",
+         q.source[0], q.source[1], q.input_channels, q.kernel_width, q.kernel_height, q.groups, q.strides[0], q.strides[1],
+         q.destination[0], q.destination[1], q.output_channels, q.images, axis, p->info.channels_at[0], p->info.channels_at[1], tgs[0], tgs[1], tgs[2]);
+   if (axis < 0 || q.groups != 1 || tgs[2] != q.images || !q.images || !q.strides[0] || !q.strides[1])
+      return -1;
+   /* The weights are read once more to put them in order. With few pixels that doesn't pay. */
+   if (pixels < 16 || pixels > 1u << 24 || !taps || taps > CONV2D_MAX_TAPS || q.input_channels > 65535 || q.output_channels > 65535)
+      return -1;
+
+   /* struct Layout. With 1 x 1 taps rows don't matter: one long row wastes no threads at its end. */
+   struct conv2d_layout l = { .source = { q.source[0], q.source[1] }, .destination = { q.destination[0], q.destination[1] } };
+   if (taps == 1 && q.strides[0] == 1 && q.strides[1] == 1 && !q.offsets[0] && !q.offsets[1] && q.source[0] == q.destination[0] &&
+       q.source[1] == q.destination[1]) {
+      l.source[0] = l.destination[0] = (uint32_t)pixels;
+      l.source[1] = l.destination[1] = 1;
+   }
+   const int64_t step = q.strides[0], from = q.offsets[0], to = from + (int64_t)(q.kernel_width - 1) * q.dilations[0];
+   if (llabs(from) > 65535 || to > 65535 || step > 65535 || q.strides[1] > 65535 || llabs((int64_t)q.offsets[1]) > 65535 ||
+       (q.kernel_height - 1) * (uint64_t)q.dilations[1] > 65535)
+      return -1;
+#define STEPS(x) ((int32_t)((x) >= 0 ? (x) / step : -((-(x) + step - 1) / step)))
+   l.across = DIV_ROUND_UP(l.destination[0], CONV2D_PIXELS);
+   l.first[0] = STEPS(from);
+   l.first[1] = q.offsets[1];
+   l.width = ALIGN_POT(l.across * CONV2D_PIXELS + (uint32_t)(STEPS(to) - l.first[0]), 4);
+   const uint64_t rows = (uint64_t)(l.destination[1] - 1) * q.strides[1] + (q.kernel_height - 1) * (uint64_t)q.dilations[1] + 1;
+   l.fours = DIV_ROUND_UP(q.output_channels, 4);
+   l.block = MIN2(l.fours, 16);
+   const uint32_t lanes = l.fours > 16 ? ALIGN_POT(l.fours, 16) : l.fours;
+   const uint64_t threads = (uint64_t)lanes * l.across * l.destination[1], weights = taps * q.input_channels * lanes;
+   if (rows * step > 65535 || threads > 1u << 30 || weights > 1u << 24)
+      return -1;
+   l.rows = (uint32_t)(rows * step);
+   l.threads = (uint32_t)threads;
+   l.taps = (uint32_t)taps;
+   l.channels = q.input_channels;
+   l.places = l.across * l.destination[1];
+   l.image = l.rows * l.channels * l.width;
+   l.down = q.strides[1] * (uint32_t)step * l.channels * l.width;
+   uint32_t starts[CONV2D_MAX_TAPS];
+   for (unsigned i = 0; i < taps; i++) {
+      const int64_t x = from + (int64_t)(i % q.kernel_width) * q.dilations[0], column = STEPS(x);
+      const int64_t row = (int64_t)(i / q.kernel_width) * q.dilations[1] * step + x - column * step;
+      starts[i] = (uint32_t)(row * l.channels * l.width + column - l.first[0]);
+   }
+#undef STEPS
+   const uint64_t weight_bytes = ALIGN_POT(weights * 16, 256), source_bytes = (uint64_t)q.images * l.rows * q.input_channels * l.width * 4;
+   if (weight_bytes + source_bytes > 256u << 20)
+      return -1;
+
+   for (unsigned i = 0; i < c->buffers; i++)
+      logf_("mfcs:   array %u: %u %u %u %u from %u %u %u %u, strides %u %u %u %u, at 0x%x", i, a[i].sizes[0], a[i].sizes[1], a[i].sizes[2],
+            a[i].sizes[3], a[i].offset[0], a[i].offset[1], a[i].offset[2], a[i].offset[3], a[i].strides[0], a[i].strides[1],
+            a[i].strides[2], a[i].strides[3], bind->buffers[i].offset);
+   struct conv2d_values v = { .result = c->buffers - 1 };
+   v.read4 = axis == 0 && fits[0] && a[0].strides[0] == 1 && q.input_channels % 4 == 0 && conv2d_by_four(bind, a, 0);
+   v.write4 = axis == 0 && fits[1] && a[v.result].strides[0] == 1 && q.output_channels % 4 == 0;
+   for (unsigned i = 2; i < c->buffers; i++)
+      v.write4 &= conv2d_by_four(bind, a, i);
+   v.variant[0] = c->buffers;
+   v.variant[1] = v.read4;
+   v.variant[2] = v.write4;
+   v.variant[3] = axis;
+   struct mfcs_bindings b = *bind;
+   b.buffers[CONV2D_LAYOUT] = (struct mfcs_buffer){ .bytes = (const void *)&l, .bytes_len = sizeof(l) };
+   b.buffers[CONV2D_TAPS] = (struct mfcs_buffer){ .bytes = (const void *)starts, .bytes_len = l.taps * 4 };
+   int ok = -1;
+   pthread_mutex_lock(&g_packed_lock);
+   const unsigned variant = v.read4 | v.write4 << 1 | axis << 1;
+   bool all = true;
+   for (unsigned k = 0; k < CONV2D_KERNELS; k++) {
+      if (!c->made[k][variant])
+         c->made[k][variant] = conv2d_variant(c->any[k], &v);
+      all &= c->made[k][variant] != NULL;
+   }
+   if (all && packed_reserve(weight_bytes + source_bytes, &b.buffers[CONV2D_PACKED])) {
+      const uint32_t simd[3] = { 16, 1, 1 };
+#define GROUPS(n) { MIN2(DIV_ROUND_UP(n, 16), CONV2D_ACROSS), DIV_ROUND_UP(DIV_ROUND_UP(n, 16), CONV2D_ACROSS), 1 }
+      const uint32_t order_weights[3] = GROUPS((uint32_t)weights);
+      const uint32_t order_source[3] = { DIV_ROUND_UP(l.width / 4 * DIV_ROUND_UP(q.input_channels, 4), 16), l.rows, q.images };
+      uint32_t sum[3] = GROUPS(l.threads);
+#undef GROUPS
+      sum[2] = q.images;
+      struct mfcs_bindings s = b;
+      s.buffers[CONV2D_PACKED].offset += (uint32_t)weight_bytes;
+      s.buffers[CONV2D_PACKED].size -= (uint32_t)weight_bytes;
+      b.buffers[CONV2D_SOURCE] = s.buffers[CONV2D_PACKED];
+      ok = order_source[0] > 65535 ? -1 :
+           mfcs_dispatch(c->made[CONV2D_WEIGHTS][variant], &b, order_weights, simd, NULL, err, err_size) &&
+           mfcs_dispatch(c->made[CONV2D_PACK_SOURCE][variant], &s, order_source, simd, NULL, err, err_size) &&
+           mfcs_dispatch(c->made[CONV2D_SUM][variant], &b, sum, simd, NULL, err, err_size);
+      packed_done();
+   }
+   pthread_mutex_unlock(&g_packed_lock);
+   return ok;
+}
+
+/* ---- its depthwise convolution -------------------------------------------- *
+ *
+ * mfcs_depthwise.metal, in the same way. */
+struct depthwise_params {     /* the start of MPSNDDWConvParameters; x, y, z, channel */
+   int32_t source[4], destination[4], offsets[4];
+   uint32_t kernel[4], strides[4], dilations[4];
+};
+struct depthwise {
+   struct mfcs_pipeline *any, *fours, *made[8];
+   struct conv2d_values values[8];
+   uint32_t buffers;
+};
+
+static void
+depthwise_free(struct depthwise *c)
+{
+   if (!c)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(c->made); i++)
+      if (c->made[i])
+         pipeline_free(c->made[i]);
+   if (c->any)
+      pipeline_free(c->any);
+   if (c->fours)
+      pipeline_free(c->fours);
+   free(c);
+}
+
+static struct depthwise *
+depthwise_create(const struct mfcs_pipeline *p, const struct mfrp_linked_function *linked, unsigned linked_count)
+{
+   static const char *const needs[] = { "prefixPrimary_f", "prefixSecondary_f", "postfixPrimary_f", "prefixPrimary_4xf",
+                                        "prefixSecondary_4xf", "postfixPrimary_4xf" };
+   enum { ONES = 3 };
+   struct mfrp_linked_function fns[ARRAY_SIZE(needs)];
+   const uint32_t buffers = conv_arrays(p, linked, linked_count, needs, ONES, fns);
+   const bool fours = buffers && conv_arrays(p, linked, linked_count, needs, ARRAY_SIZE(needs), fns);
+   struct depthwise *c = buffers ? calloc(1, sizeof(*c)) : NULL;
+   if (!c)
+      return NULL;
+   char err[320];
+   c->buffers = buffers;
+   c->any = pipeline_create(kMfcsDepthwiseAir, sizeof(kMfcsDepthwiseAir), MFCS_DEPTHWISE_KERNEL, NULL, fns, ONES,
+                            false, err, sizeof(err));
+   if (!c->any) {
+      logf_("mfcs: %s stays Apple's: %s", p->name, err);
+      depthwise_free(c);
+      return NULL;
+   }
+   if (fours) {
+      c->fours = pipeline_create(kMfcsDepthwiseFoursAir, sizeof(kMfcsDepthwiseFoursAir), MFCS_DEPTHWISE_FOURS_KERNEL, NULL, fns,
+                                 ARRAY_SIZE(fns), false, err, sizeof(err));
+      if (!c->fours)
+         logf_("mfcs: %s without four channels at once: %s", p->name, err);
+   }
+   return c;
+}
+
+/* The arrays' dimension with the channels, which Apple's kernel has in its code: 0-3, the others are x, y, z
+ * in order. -1: not known. As in conv2d_axis the sizes tell it, or else the code and the weights' sizes: a layer
+ * between two matrix products reads and writes arrays with all pixels in one dimension. */
+static int
+depthwise_axis(const struct mfcs_pipeline *p, const struct conv2d_array *a, const struct depthwise_params *q, unsigned result)
+{
+   int axis = -1, weights = -1;
+   for (unsigned i = 0; i < 4; i++) {
+      bool fits = true, others = false;
+      for (unsigned d = 0, k = 0; d < 4; d++) {
+         const unsigned from = d == i ? 3 : k++;
+         fits &= a[0].sizes[d] == (uint32_t)q->source[from] && a[result].sizes[d] == (uint32_t)q->destination[from];
+      }
+      /* What is fused into the function that reads the source, such as the bias of the layer before, can come first. */
+      for (unsigned w = 1; w < result; w++) {
+         bool same = a[w].sizes[i] == (uint32_t)q->destination[3];
+         for (unsigned d = 0, k = 0; d < 4; d++)
+            same &= d == i || a[w].sizes[d] == q->kernel[k++];
+         others |= same;
+      }
+      fits &= others;
+      if (others)
+         weights = weights == -1 ? (int)i : -2;
+      if (fits && axis >= 0)
+         return -1;
+      if (fits)
+         axis = i;
+   }
+   /* depthwiseConv_3x3 shuffles x, y, z, channel into the arrays' order. */
+   const uint8_t *at = p->info.fourth_at;
+   const int code = !strncmp(p->name, "depthwiseConv3d_cFirst", 22) ? 0 : !strcmp(p->name, "depthwiseConv_3x3") && at[0] == at[1] ? at[0] - 1 : -1;
+   if (axis < 0 && weights >= 0 && code == weights)
+      axis = weights;
+   else if (axis >= 0 && code >= 0 && axis != code)
+      logf_("mfcs: %s: channels in dimension %d by the sizes, %d by the code", p->name, axis, code);
+   return axis;
+}
+
+/* as conv2d_dispatch */
+static int
+depthwise_dispatch(const struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3], const uint32_t tpg[3],
+                   char *err, size_t err_size)
+{
+   struct depthwise *c = p->depthwise;
+   const struct mfcs_buffer *ab = &bind->buffers[CONV2D_ARRAYS], *pb = &bind->buffers[CONV2D_PARAMS];
+   struct depthwise_params q;
+   struct conv2d_array a[8];
+   if (!ab->bytes || !pb->bytes || ab->bytes_len < c->buffers * sizeof(a[0]) || pb->bytes_len < sizeof(q))
+      return -1;
+   memcpy(&q, pb->bytes, sizeof(q));
+   memcpy(a, ab->bytes, c->buffers * sizeof(a[0]));
+   const int axis = depthwise_axis(p, a, &q, c->buffers - 1);
+   logf_("mfcs: depthwise %dx%dx%dx%d to %dx%dx%dx%d, offsets %d %d %d, %ux%ux%u taps, step %ux%ux%u, apart %ux%ux%u, axis %d (%u %u), "
+         "groups %ux%ux%u of %ux%ux%u", q.source[0], q.source[1], q.source[2], q.source[3], q.destination[0], q.destination[1],
+         q.destination[2], q.destination[3], q.offsets[0], q.offsets[1], q.offsets[2], q.kernel[0], q.kernel[1], q.kernel[2],
+         q.strides[0], q.strides[1], q.strides[2], q.dilations[0], q.dilations[1], q.dilations[2], axis, p->info.fourth_at[0], p->info.fourth_at[1], tgs[0], tgs[1], tgs[2],
+         tpg[0], tpg[1], tpg[2]);
+   for (unsigned i = 0; i < c->buffers; i++)
+      logf_("mfcs:   array %u: %u %u %u %u from %u %u %u %u, strides %u %u %u %u, at 0x%x", i, a[i].sizes[0], a[i].sizes[1], a[i].sizes[2],
+            a[i].sizes[3], a[i].offset[0], a[i].offset[1], a[i].offset[2], a[i].offset[3], a[i].strides[0], a[i].strides[1],
+            a[i].strides[2], a[i].strides[3], bind->buffers[i].offset);
+   const uint32_t rows = 4, kernel = 5, span = 11;    /* mfcs_depthwise.metal ROWS, KERNEL, SPAN */
+   if (axis < 0 || q.source[2] != q.destination[2] || q.source[3] != q.destination[3] || q.kernel[2] != 1 || q.strides[2] != 1 ||
+       q.offsets[2] || !q.kernel[0] || !q.kernel[1] || q.kernel[0] > kernel || q.kernel[1] > kernel || !q.strides[0] ||
+       !q.strides[1] || !q.dilations[0] || !q.dilations[1] || MAX2(q.strides[0], q.strides[1]) > 255 ||
+       MAX2(q.dilations[0], q.dilations[1]) > 255)
+      return -1;
+   const uint32_t result = c->buffers - 1, columns = 4, across = 12;         /* COLUMNS, ACROSS */
+   bool fours = c->fours && axis == 0 && q.kernel[0] == 3 && q.kernel[1] == 3 && q.destination[3] % 4 == 0 && a[0].strides[0] == 1 &&
+                a[result].strides[0] == 1 && q.destination[2] == 1 && (columns - 1) * q.strides[0] + 2 * q.dilations[0] < across;
+   for (unsigned i = 0; i < c->buffers; i++)
+      fours &= conv2d_by_four(bind, a, i);
+   if (!fours && (q.kernel[1] - 1) * q.dilations[1] + (rows - 1) * q.strides[1] >= span)
+      return -1;
+   /* the 16 threads of a SIMD-group are neighbours in memory */
+   const bool channels = axis == 0;
+   const uint32_t simd[3] = { 16, 1, 1 };
+   uint32_t groups[3] = { DIV_ROUND_UP((uint32_t)q.destination[channels ? 3 : 0], 16),
+                                DIV_ROUND_UP((uint32_t)q.destination[1], rows),
+                                (uint32_t)(q.destination[channels ? 0 : 3] * q.destination[2]) };
+   if (fours) {
+      groups[0] = DIV_ROUND_UP((uint32_t)q.destination[3], 64);
+      groups[1] = DIV_ROUND_UP((uint32_t)q.destination[0], columns);
+      groups[2] = (uint32_t)q.destination[1];
+   }
+   if (groups[0] > 65535 || groups[1] > 65535 || groups[2] > 65535)
+      return -1;
+   struct conv2d_values v = { .variant = { c->buffers, axis, channels + fours, q.kernel[0], q.kernel[1], q.strides[0], q.strides[1],
+                                           q.dilations[0], q.dilations[1] } };
+   for (unsigned i = 0; fours && i < c->buffers; i++)
+      v.dense |= (uint32_t)(a[i].strides[0] == 1) << i;
+   v.variant[9] = v.dense;
+   pthread_mutex_lock(&g_packed_lock);
+   unsigned i = 0;
+   while (i < ARRAY_SIZE(c->made) && c->made[i] && memcmp(c->values[i].variant, v.variant, sizeof(v.variant)))
+      i++;
+   if (i < ARRAY_SIZE(c->made) && !c->made[i]) {
+      c->made[i] = conv2d_variant(fours ? c->fours : c->any, &v);
+      c->values[i] = v;
+   }
+   struct mfcs_pipeline *const made = i < ARRAY_SIZE(c->made) ? c->made[i] : NULL;
+   pthread_mutex_unlock(&g_packed_lock);
+   return made ? mfcs_dispatch(made, bind, groups, simd, NULL, err, err_size) : -1;
+}
+
+/* ---- and its matrix product, MatrixMultiplyNN ---------------------------- */
+struct matmul_params {        /* MPSMatrixMulParameters */
+   uint32_t columns, rows, sum, stride_a, stride_b, stride_c, stride_d;
+   float alpha, beta;
+};
+#define MATMUL_PARAMS 4
+#define MATMUL_PACKED 5
+#define MATMUL_ROWS 8            /* ROWS in mfcs_matmul.metal */
+enum matmul_kernel { MATMUL_PACK, MATMUL_PAD, MATMUL_MULTIPLY, MATMUL_PADDED_HALF, MATMUL_KERNELS };
+static struct mfcs_pipeline *g_matmul[2][MATMUL_KERNELS];       /* of floats, of halves */
+
+static unsigned
+is_matmul(const struct mfcs_pipeline *p)
+{
+   if (p->info.buffer_mask != 0x1f || p->buf_write_mask != 1u << 3 || p->tex_read_mask || p->tex_write_mask ||
+       p->info.buffer_size[MATMUL_PARAMS] != sizeof(struct matmul_params))
+      return 0;
+   if (!strcmp(p->name, "MatrixMultiplyNN") || !strcmp(p->name, "MatrixMultiplyNN_unaligned"))
+      return 1;
+   return !strcmp(p->name, "f16MatrixMultiplyNN_aligned") || !strcmp(p->name, "f16MatrixMultiplyNN_unaligned") ? 2 : 0;
+}
+
+static struct mfcs_pipeline *
+matmul_kernel(bool half, enum matmul_kernel which, char *err, size_t err_size)
+{
+#define MATMUL_AIR(air, name) { air, sizeof(air), name }
+   static const struct { const void *air; size_t size; const char *name; } kernels[2][MATMUL_KERNELS] = {
+      { MATMUL_AIR(kMfcsMatmulPackAir, MFCS_MATMUL_PACK_KERNEL), MATMUL_AIR(kMfcsMatmulPadAir, MFCS_MATMUL_PAD_KERNEL),
+        MATMUL_AIR(kMfcsMatmulAir, MFCS_MATMUL_KERNEL) },
+      { MATMUL_AIR(kMfcsMatmulPackHalfAir, MFCS_MATMUL_PACK_HALF_KERNEL), MATMUL_AIR(kMfcsMatmulPadHalfAir, MFCS_MATMUL_PAD_HALF_KERNEL),
+        MATMUL_AIR(kMfcsMatmulHalfAir, MFCS_MATMUL_HALF_KERNEL), MATMUL_AIR(kMfcsMatmulPaddedHalfAir, MFCS_MATMUL_PADDED_HALF_KERNEL) },
+   };
+#undef MATMUL_AIR
+   struct mfcs_pipeline **p = &g_matmul[half][which];
+   if (!*p)
+      *p = mfcs_pipeline_create(kernels[half][which].air, kernels[half][which].size, kernels[half][which].name, NULL, err, err_size);
+   return *p;
+}
+
+/* as conv2d_dispatch */
+static int
+matmul_dispatch(const struct mfcs_bindings *bind, bool half, char *err, size_t err_size)
+{
+   const struct mfcs_buffer *pb = &bind->buffers[MATMUL_PARAMS];
+   struct matmul_params q;
+   if (!pb->bytes || pb->bytes_len < sizeof(q))
+      return -1;
+   memcpy(&q, pb->bytes, sizeof(q));
+   logf_("mfcs: matrix product %u x %u x %u of %s, strides %u %u %u %u, alpha %g beta %g", q.rows, q.sum, q.columns,
+         half ? "halves" : "floats", q.stride_a, q.stride_b, q.stride_c, q.stride_d, q.alpha, q.beta);
+   /* floats may start anywhere; rows of halves are read and written four at once */
+   const uint32_t unit = half ? 2 : 4, four = half ? 8 : 4;
+   uint32_t uneven = (q.stride_a | q.stride_b) % unit | (q.stride_d | bind->buffers[3].offset) % four;
+   if (q.beta != 0)
+      uneven |= (q.stride_c | bind->buffers[2].offset) % four;
+   if (uneven || q.rows < 4 || q.rows > 65535 * MATMUL_ROWS || q.columns > 65535 * 64 || q.sum > 65535 || (uint64_t)q.rows * q.columns > 1u << 30 || !q.columns || !q.sum)
+      return -1;
+   const uint32_t blocks = DIV_ROUND_UP(q.rows, MATMUL_ROWS), fours = DIV_ROUND_UP(q.columns, 4);
+   const bool pad = q.columns % 4 || (q.stride_a | bind->buffers[0].offset) % four;
+   const uint64_t packed = ALIGN_POT((uint64_t)blocks * MATMUL_ROWS * 4 * q.sum, 256), padded = pad ? (uint64_t)fours * 16 * q.sum : 0;
+   if (packed + padded > 256u << 20)
+      return -1;
+   int ok = -1;
+   pthread_mutex_lock(&g_packed_lock);
+   struct mfcs_pipeline *pack = matmul_kernel(half, MATMUL_PACK, err, err_size);
+   struct mfcs_pipeline *fill = pad ? matmul_kernel(half, MATMUL_PAD, err, err_size) : NULL;
+   struct mfcs_pipeline *product = matmul_kernel(half, half && pad ? MATMUL_PADDED_HALF : MATMUL_MULTIPLY, err, err_size);
+   struct mfcs_bindings b = *bind;
+   if (pack && product && (fill || !pad) && packed_reserve(packed + padded, &b.buffers[MATMUL_PACKED])) {
+      const uint32_t simd[3] = { 16, 1, 1 };
+      const uint32_t packs[3] = { DIV_ROUND_UP(q.sum * 2, 16), blocks, 1 }, fills[3] = { DIV_ROUND_UP(fours, 16), q.sum, 1 };
+      const uint32_t groups = DIV_ROUND_UP((fours > 16 ? ALIGN_POT(fours, 16) : fours) * blocks, 16);
+      const uint32_t products[3] = { MIN2(groups, 65535), DIV_ROUND_UP(groups, 65535), 1 };
+      ok = mfcs_dispatch(pack, &b, packs, simd, NULL, err, err_size);
+      if (ok && pad) {
+         struct mfcs_bindings f = b;
+         f.buffers[MATMUL_PACKED].offset += (uint32_t)packed;
+         f.buffers[MATMUL_PACKED].size -= (uint32_t)packed;
+         ok = mfcs_dispatch(fill, &f, fills, simd, NULL, err, err_size);
+         b.buffers[0] = f.buffers[MATMUL_PACKED];
+         q.stride_a = fours * 16;
+         b.buffers[MATMUL_PARAMS].bytes = (const void *)&q;
+         b.buffers[MATMUL_PARAMS].bytes_len = sizeof(q);
+      }
+      ok = ok && mfcs_dispatch(product, &b, products, simd, NULL, err, err_size);
+      packed_done();
+   }
+   pthread_mutex_unlock(&g_packed_lock);
    return ok;
 }
 

@@ -85,6 +85,7 @@ struct Controller {
     Point lower{}, upper{};
     uint32_t floor{}, boost{}, missed{}, zero_ticks{}, stable{};
     bool hot{}, chosen{}; // chosen: an app has set a speed, which can be zero
+    bool high_power{};    // every step of the curve starts 10 °C sooner
 
     void automatic() noexcept {
         state.manual = chosen = false;
@@ -155,7 +156,7 @@ struct Controller {
         hot = mbox::clock_policy::Policy::throttled(hot,temp);
         if (!c.valid || hot || temp >= c.critical) return emergency(Condition::Emergency);
         const auto least = guard.update(temp,Measurement::slowest(c));
-        floor = policy.update(c,temp);
+        floor = policy.update(c,high_power ? temp + 10000u : temp);
         if (chosen) floor = least;
         if (!old || state.tach_rpm) zero_ticks = 0;
         else if (state.measured && ++zero_ticks >= 3) {

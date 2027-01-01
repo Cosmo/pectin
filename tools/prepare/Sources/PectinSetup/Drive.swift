@@ -52,9 +52,11 @@ public struct Drive: Equatable {
             && (disk["TotalSize"] as? Int64 ?? 0) >= minimumBytes(intelApps: false)
     }
 
-    static func backing(_ volume: Report) throws -> Set<String> {
+    // The physical drives that hold a volume, or nil if macOS doesn't name them, as for disk images.
+    static func backing(_ volume: Report, physical: Set<String>) throws -> Set<String>? {
+        var disks: Set<String> = []
         if let stores = volume["APFSPhysicalStores"] as? [Report], !stores.isEmpty {
-            return try Set(stores.map { store in
+            disks = try Set(stores.map { store in
                 guard let part = store["APFSPhysicalStore"] as? String,
                       part.range(of: #"\Adisk[0-9]+s[0-9]+\z"#, options: .regularExpression) != nil,
                       let separator = part.lastIndex(of: "s") else {
@@ -62,25 +64,32 @@ public struct Drive: Equatable {
                 }
                 return String(part[..<separator])
             })
+        } else if let disk = volume["ParentWholeDisk"] as? String {
+            disks = [disk]
         }
-        guard volume["VirtualOrPhysical"] as? String == "Physical",
-              let disk = volume["ParentWholeDisk"] as? String else {
-            throw SetupError("Could not exclude a source drive. Use a local file on the preparation Mac.")
-        }
-        return [disk]
+        // diskutil calls a Mac's internal SSD "Unknown" instead of "Physical" and says nothing for partitions,
+        // so its list of physical drives is what counts.
+        return disks.isEmpty || !disks.isSubset(of: physical) ? nil : disks
     }
 
     public static func list(protecting sources: [URL] = []) throws -> [Drive] {
-        var excluded = try backing(report("info", "-plist", "/"))
-        for path in sources {
-            let url = path.resolvingSymlinksInPath()
-            guard let volume = try url.resourceValues(forKeys: [.volumeURLKey]).volume else {
-                throw SetupError("Cannot identify the source volume for \(path.path).")
-            }
-            excluded.formUnion(try backing(report("info", "-plist", volume.path)))
-        }
         guard let disks = try report("list", "-plist", "physical")["AllDisksAndPartitions"] as? [Report]
         else { throw SetupError("Cannot list physical drives.") }
+        let physical = Set(disks.compactMap { $0["DeviceIdentifier"] as? String })
+        var excluded: Set<String> = []
+        for path in [URL(fileURLWithPath: "/")] + sources {
+            let url = path.resolvingSymlinksInPath()
+            let values = try url.resourceValues(forKeys: [.volumeURLKey, .isDirectoryKey])
+            guard let volume = values.volume else {
+                throw SetupError("Cannot identify the source volume for \(path.path).")
+            }
+            guard let drives = try backing(report("info", "-plist", volume.path), physical: physical) else {
+                let kind = values.isDirectory == true ? "folder" : "file"
+                throw SetupError("Can't tell which drive holds \"\(url.lastPathComponent)\", so it can't be protected from erasing. "
+                                 + "Copy the \(kind) to this Mac's internal drive and try again.")
+            }
+            excluded.formUnion(drives)
+        }
         return try disks.compactMap { item in
             guard let name = item["DeviceIdentifier"] as? String else { return nil }
             let disk = try report("info", "-plist", name)

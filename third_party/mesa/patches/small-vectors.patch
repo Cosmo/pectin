@@ -1,0 +1,46 @@
+Access vectors of 8 and 16-bit values as 32-bit words where they are aligned, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/v3d_nir_lower_load_store_bitsize.c
++++ b/src/broadcom/compiler/v3d_nir_lower_load_store_bitsize.c
+@@ -146,11 +146,30 @@
+         align = nir_combined_align(align, align_offset);
+         assert(util_is_power_of_two_nonzero(align));
+ 
+-        /* TODO: we could update the bit_size to 32 if possible, but that might
+-         * cause suboptimal pack/unpack operations.
+-         */
+         unsigned bit_size = MIN2(32, input_bit_size);
+ 
++        /* Vectors of 8 and 16-bit values (the four bytes of a pixel, half4) at
++         * an address that is a multiple of 4: one access with 32 bits instead of
++         * one for each value. The shifts that take a word apart or put it together
++         * are cheaper than three more trips to the TMU. A load may read the rest
++         * of its last word, a store may not touch it. Compute only: for vertex
++         * shaders v3d_optimize_nir has already replaced the alignment with that
++         * of the offset in the buffer, and the buffer may start anywhere.
++         */
++        const bool load = nir_intrinsic_infos[intrin].has_dest;
++        const nir_shader *s = cb_data;
++        if (s->info.stage == MESA_SHADER_COMPUTE && bit_size < 32 && align >= 4 && bytes > (load ? 2 : 3) &&
++            !(access & (ACCESS_VOLATILE | ACCESS_ATOMIC))) {
++                unsigned words = load ? DIV_ROUND_UP(bytes, 4) : bytes / 4;
++                words = MIN3(words, align / 4, 4);
++                return (nir_mem_access_size_align){
++                        .num_components = words,
++                        .bit_size = 32,
++                        .align = 4 * (words == 3 ? 4 : words),
++                        .shift = nir_mem_access_shift_method_scalar,
++                };
++        }
++
+         /* But if we're only aligned to 1 byte, use 8-bit loads. If we're only
+          * aligned to 2 bytes, use 16-bit loads, unless we needed 8-bit loads due to
+          * the size.
+@@ -223,6 +242,7 @@
+                          nir_var_mem_ubo | nir_var_mem_constant |
+                          nir_var_mem_shared | nir_var_function_temp,
+                 .callback = v3d_size_align_cb,
++                .cb_data = s,
+         };
+ 
+         bool res = nir_shader_intrinsics_pass(s, lower_load_store_bitsize,

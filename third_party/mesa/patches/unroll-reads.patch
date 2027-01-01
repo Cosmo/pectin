@@ -1,0 +1,36 @@
+Make four turns at once of loops that walk through a buffer (pectin_unroll_reads.h), in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2397,6 +2403,7 @@
+ }
+ 
+ #include "pectin_packed_dot.h"
++#include "pectin_unroll_reads.h"
+ 
+ void
+ v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s)
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1118,6 +1118,7 @@
+                                              uint32_t max_inline_uniform_buffers);
+ void v3d_compiler_free(const struct v3d_compiler *compiler);
+ void v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s);
++bool v3d_unroll_reads(struct nir_shader *s);
+ 
+ /* The QPU prefetches the instruction after the one it executes, so the
+  * buffer holding the shader code needs this much space after the last
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2111,6 +2111,11 @@
+         NIR_PASS(_, c->s, nir_lower_bit_size, lower_bit_size_cb, c);
+ 
+         v3d_optimize_nir(c, c->s);
++        if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 &&
++            !c->disable_loop_unrolling && v3d_unroll_reads(c->s)) {
++                c->unrolled_any_loops = true;
++                v3d_optimize_nir(c, c->s);
++        }
+ 
+         const unsigned lower_flrp =
+                 (c->s->options->lower_flrp16 ? 16 : 0) |

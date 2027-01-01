@@ -2,6 +2,7 @@
 #include "header_config.hpp"
 #include "dwc3_tree.hpp"
 #include "rp1_interrupts.hpp"
+#include "rp1_qos.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -62,6 +63,7 @@ int main(int argc,char **argv) {
         firmware::Tree t(bytes.data(),len);
         assert(rp1::usbInterrupts(t)==3);
         assert(rp1::ethInterrupt(t) && rp1::pcie1Msi(t));
+        assert(rp1::priorities(t)==0xbbaa9888);
         for (auto *node : rp1::usbNodes) {
             const auto u=xhci::tuning(t,node);
             assert(u.pipe_limit==8 && u.tx_burst==8 && u.tx_packets==2);
@@ -80,6 +82,11 @@ int main(int argc,char **argv) {
             vectors=32;
             assert(!rp1::usbInterrupts(t) && !rp1::ethInterrupt(t));
             vectors=64;
+            const auto qos=t.get("/axi/pcie@1000120000","brcm,vdm-qos-map");
+            auto &last=bytes[qos.bytes-bytes.data()+7];
+            last=16;
+            assert(!rp1::priorities(t));
+            last=11;
         }
         const auto route=console::select(t);
         if (i==6) {

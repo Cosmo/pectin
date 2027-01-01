@@ -10,7 +10,7 @@ import sys
 
 from interfaces.bindings import PROFILE as DRIVER_ABI, load_symbols
 from fileset import check_translation, map_instructions
-from image import DEVICE_TREES, output_file
+from image import DEVICE_TREES, check_device_trees, output_file
 from translation import compatibility_26b131, el1
 import patch
 import usb_serial
@@ -67,10 +67,7 @@ def main():
     profile = json.loads((INPUT / "reference.json").read_text())
     if "pectin_pi5=1" not in profile["arguments"].split():
         raise ValueError("Board discovery requires pectin_pi5=1 in reference.json arguments")
-    for name in DEVICE_TREES:
-        path = FIRMWARE / name
-        if not path.is_file() or not path.stat().st_size:
-            raise ValueError(f"Missing device tree for universal boot: {path}")
+    check_device_trees(FIRMWARE)
     source = (APPLE / "vma2_raw.img").read_bytes()
     if hashlib.sha256(source).hexdigest() != "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142":
         raise ValueError("Expected the unpacked 26B131 vma2 kernelcache")

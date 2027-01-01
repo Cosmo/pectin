@@ -11,12 +11,26 @@ import progress
 RAW = "https://raw.githubusercontent.com/"
 TREES = RAW + "raspberrypi/firmware/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/"
 RADIO = RAW + "RPi-Distro/firmware-nonfree/ebc0604ca8fdb9be70de35de546a665c4b150788/debian/added-firmware/"
+DEVICE_TREES = {
+    "bcm2712-rpi-500.dtb": "8854aa3bd4d56803df588d7164ef9dace390e2e0f7222c40c45a7adc321090fb",
+    "bcm2712-rpi-5-b.dtb": "5dc2627ac581eb9f82366bc28011e1e70a7da41a63a10ecca908ab2719766945",
+    "bcm2712d0-rpi-5-b.dtb": "5a44e1041339a04a037f4ee60213a586c6105cf23153b20398f880ec7e535d11",
+    "bcm2712-rpi-cm5-cm5io.dtb": "a60798b1cbf0ba8ef206d499f10eacb004b63e9f5f181a64681349dd1e36ce83",
+    "bcm2712-rpi-cm5l-cm5io.dtb": "ff79a7889a5ede71d177e09caa0b5a0665dfc552eed83a3e93fec179f398874c",
+    "overlays/bcm2712d0.dtbo": "b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec",
+    "overlays/dwc2.dtbo": "3e6f8e33e5749bcb2a5c7808b48123e65e88fc465d64ec16b74d50ffe5037e34",
+    "overlays/vc4-kms-dsi-generic.dtbo": "e77e9db5988705d6a08e64a4943d07d5da36d502ff1bab4840af16671719cd64",
+    "overlays/hifiberry-dac.dtbo": "a8d754ab27835a6af86bd3f38946e73a95b828fa5f1d393e6a21abcd093ec094",
+    "overlays/i2s-dac.dtbo": "4f5625af2c88472217448cdc3e04a408535a171e2d987607da02bb824832c43e",
+    "overlays/max98357a.dtbo": "b8b1dc5ae8dadd162959fc9d784ea2120a264613d035c02cc3d4d5db9286287c",
+    "overlays/googlevoicehat-soundcard.dtbo": "2e62f2fc07c000b6496cd8eb12a37157d72216d5e2bac8063f0e005341a6b891",
+}
 
 
 def digest(path, label=None):
+    if not label:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
     with path.open("rb") as f:
-        if not label:
-            return hashlib.file_digest(f, "sha256").hexdigest()
         result = hashlib.sha256()
         progress.stream(label, f, path.stat().st_size, result.update)
         return result.hexdigest()
@@ -37,6 +51,16 @@ def fetch(out, url, expected):
     return out
 
 
+def device_trees(firmware, *, keep=False):
+    """Download what is missing. With keep, a file that someone changed stays as it is."""
+    for name, sha in DEVICE_TREES.items():
+        out = firmware / name
+        if keep and out.is_file() and out.stat().st_size and digest(out) != sha:
+            print("Keeping", out, "although it differs from the original", flush=True)
+        else:
+            fetch(out, TREES + name, sha)
+
+
 def helper(directory):
     source = fetch(directory / "apfs_grow.c",
                    RAW + "Cam396/ProjectMalum/2ef08c9931a2e3b185496e7c0b7191d1db89caf1/malum-xlate/apfs_grow.c",
@@ -55,17 +79,7 @@ def runtime(inputs, *, intel):
         expected, name = line.split()
         fetch(inputs / "webkit" / name, webkit + name, expected)
     fw = inputs / "firmware"
-    for name, sha in {
-        "bcm2712-rpi-500.dtb": "8854aa3bd4d56803df588d7164ef9dace390e2e0f7222c40c45a7adc321090fb",
-        "bcm2712-rpi-5-b.dtb": "5dc2627ac581eb9f82366bc28011e1e70a7da41a63a10ecca908ab2719766945",
-        "bcm2712d0-rpi-5-b.dtb": "5a44e1041339a04a037f4ee60213a586c6105cf23153b20398f880ec7e535d11",
-        "bcm2712-rpi-cm5-cm5io.dtb": "a60798b1cbf0ba8ef206d499f10eacb004b63e9f5f181a64681349dd1e36ce83",
-        "bcm2712-rpi-cm5l-cm5io.dtb": "ff79a7889a5ede71d177e09caa0b5a0665dfc552eed83a3e93fec179f398874c",
-        "overlays/bcm2712d0.dtbo": "b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec",
-        "overlays/dwc2.dtbo": "3e6f8e33e5749bcb2a5c7808b48123e65e88fc465d64ec16b74d50ffe5037e34",
-        "overlays/vc4-kms-dsi-generic.dtbo": "e77e9db5988705d6a08e64a4943d07d5da36d502ff1bab4840af16671719cd64"
-    }.items():
-        fetch(fw / name, TREES + name, sha)
+    device_trees(fw)
     fetch(fw / "brcmfmac43455-sdio.bin", RADIO + "cypress/cyfmac43455-sdio-standard.bin",
           "d608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3")
     fetch(fw / "brcmfmac43455-sdio.txt", RADIO + "brcm/brcmfmac43455-sdio.txt",
@@ -100,3 +114,11 @@ def runtime(inputs, *, intel):
                             "--only-binary=:all:", "Mako==1.4.3", "MarkupSafe==3.0.4", "packaging==26.4", "PyYAML==6.0.5"], check=True)
             shutil.copytree(tmp, deps, dirs_exist_ok=True)
             (deps / ".ready").touch()
+
+
+if __name__ == "__main__":
+    try:
+        device_trees(Path(sys.argv[1]), keep=True)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Download failed: {error}")
+    print("All device trees are in", sys.argv[1])

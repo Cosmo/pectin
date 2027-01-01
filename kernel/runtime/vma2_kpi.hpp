@@ -206,6 +206,17 @@ struct alignas(8) CustomMetaClass {
         install_vptr(storage, methods);
         return true;
     }
+
+    // Changes only what getClassName() returns, and only after postModLoad. The kernel still finds
+    // the class by its first name, and casts compare classes, so it isn't taken for one that
+    // already has the new name.
+    bool rename(const char *name) noexcept {
+        constexpr unsigned kClassName = 0x18; // read by OSMetaClass::getClassName
+        const auto *symbol = kpi_OSSymbol_withCString(name);
+        if (!symbol) return false;
+        mem_copy(storage + kClassName, &symbol, sizeof symbol);
+        return true;
+    }
 };
 static_assert(sizeof(CustomMetaClass) == 72);
 

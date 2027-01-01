@@ -1,6 +1,6 @@
 # The Raspberry Pi 5 header on macOS
 
-Use the 40-pin header for GPIO, UART, I²C and SPI. The [shared configuration](../config/config.txt) enables UART0, I²C1 and SPI0 on the standard Pi 5. For startup logs, see [UART debugging](uart.md).
+Use the 40-pin header for GPIO, UART, I²C, SPI and [sound](#sound). The [shared configuration](../config/config.txt) enables UART0, I²C1 and SPI0 on the standard Pi 5. For startup logs, see [UART debugging](uart.md).
 
 **GPIO uses 3.3 V logic.** Power down before changing wiring. Match physical positions against the [Raspberry Pi pinout](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#gpio). Software uses GPIO numbers.
 
@@ -15,6 +15,7 @@ Use the 40-pin header for GPIO, UART, I²C and SPI. The [shared configuration](.
 | Clock output | 4, 5, 6, 18, 20, 21 | 7, 29, 31, 12, 38, 40 |
 | I²C on other pins, SDA and SCL | 4 and 5, 6 and 7, 12 and 13, 22 and 23 | 7 and 29, 31 and 26, 32 and 33, 15 and 16 |
 | Second SPI: MISO, MOSI, SCLK | 19, 20, 21 | 35, 38, 40 |
+| Sound (I²S): bit clock, word select, data in, data out | 18, 19, 20, 21 | 12, 35, 38, 40 |
 
 ## Controller discovery
 
@@ -43,9 +44,26 @@ A controller entry confirms availability of the bus. A `PectinRP1Peripheral` ent
 
 ## UART0 for apps
 
-Open `/dev/cu.uart0` in your serial app for outgoing connections. The corresponding terminal device is `/dev/tty.uart0`. Match the settings on both ends. We tested 115200 baud, 8 data bits, no parity and 1 stop bit.
+Open `/dev/cu.uart0` in your serial app for outgoing connections. The corresponding terminal device is `/dev/tty.uart0`. Match the settings on both ends. For example, use 115200 baud, 8 data bits, no parity and 1 stop bit.
 
 If you [route debug output to GPIO14/15](uart.md#use-the-40-pin-header), the console reserves both pins. To use UART0 for apps again, comment out `enable_rp1_uart=1` and `dtparam=uart0_console=on`, enable `dtparam=uart0=on` in your board’s section and restart after unmounting BOOT.
+
+## Sound
+
+Sound cards on the I²S pins become ordinary sound devices of macOS, in stereo. Playing and recording work at 48 kHz. **Real sound cards, amplifiers, microphones and the other sample rates are in testing.** Add the line of your card to `BOOT/config.txt`, as on Raspberry Pi OS, and restart:
+
+| Line in `config.txt` | For | Sample rates in kHz |
+| --- | --- | --- |
+| `dtoverlay=hifiberry-dac` | HiFiBerry DAC and other boards with a PCM5102A | 44.1, 48, 96, 192 |
+| `dtoverlay=i2s-dac` | Boards with a PCM1794A | 44.1, 48, 88.2, 96, 176.4, 192 |
+| `dtoverlay=max98357a` | MAX98357A amplifier. GPIO4 switches it. For another pin add `,sdmode-pin=` with its number, or `,no-sdmode` if none is connected. | 44.1, 48, 88.2, 96 |
+| `dtoverlay=googlevoicehat-soundcard` | Google voiceHAT, with microphones as an input. GPIO16 switches the amplifier. | 48 |
+
+New installations already have these overlays. When you update an older one, copy them from the [new build](runtime.md#build-and-verify) to `BOOT/overlays/`.
+
+The card has GPIO18 to 21 and the pin of its amplifier from startup on. If another interface in `config.txt` uses one of them, the card is left out, and `ConflictGPIO` shows the pin.
+
+Cards that need settings over I²C, make the clock themselves or have more than two channels don’t work.
 
 ## GPIO, I²C and SPI
 
@@ -75,7 +93,7 @@ A claimed pin can do more than switch:
 
 Some pins share a PWM channel, a clock or a bus. Only one of them can use it at a time. The other gets `kIOReturnExclusiveAccess`.
 
-**No `dtoverlay` lines are needed.** On Raspberry Pi OS, overlays such as `pwm`, `i2c2-pi5` and `spi1-1cs` give pins to a function at startup. Here a program does that when it needs the function, without a restart, and other programs can use the pins afterwards.
+**No `dtoverlay` lines are needed, except for [sound](#sound).** On Raspberry Pi OS, overlays such as `pwm`, `i2c2-pi5` and `spi1-1cs` give pins to a function at startup. Here a program does that when it needs the function, without a restart, and other programs can use the pins afterwards. A sound card belongs to macOS instead of one program. It can’t be detected, so `config.txt` has to name it, and its pins are reserved before a program can claim them.
 
 ### See who uses which pin
 

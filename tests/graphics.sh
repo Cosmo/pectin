@@ -89,7 +89,7 @@ for check in thread address,undefined; do
     ASAN_OPTIONS=detect_container_overflow=0 TSAN_OPTIONS=halt_on_error=1 ./compile_lock
 done
 
-for name in prepared register_intervals byte_dot v3d71_cl mfws; do
+for name in prepared register_intervals byte_dot shared_memory v3d71_cl mfws; do
     xcrun clang $CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=all "$root/tests/graphics/test_$name.c" -o "$name" \
         "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" "${libs[@]}" -framework IOKit
     if [[ "$name" == mfws ]]; then

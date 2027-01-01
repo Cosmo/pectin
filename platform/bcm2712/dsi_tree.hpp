@@ -11,7 +11,7 @@ struct Config {
     bool reserved[2];   // the connector belongs to a display, not to a camera
     bool connected;     // to `panel`
     Panel panel;
-    uint32_t vdm_qos, pll_sys;
+    uint32_t pll_sys;
 };
 
 // Does a list of strings contain this one?
@@ -74,7 +74,7 @@ inline bool read_panel(firmware::Tree tree, const char *node, const char *timing
 
 inline Config discover(firmware::Tree tree, const header::Config &ports) noexcept {
     using namespace firmware;
-    constexpr auto root = "/axi/pcie@1000120000", rp1 = "/axi/pcie@1000120000/rp1";
+    constexpr auto rp1 = "/axi/pcie@1000120000/rp1";
 #define PECTIN_DSI(at) "/axi/pcie@1000120000/rp1/dsi@" at
 #define PECTIN_PANEL(at) PECTIN_DSI(at) "/panel-dsi-generic@0"
     constexpr struct {
@@ -110,17 +110,6 @@ inline Config discover(firmware::Tree tree, const header::Config &ports) noexcep
             !read_panel(tree, w.panel, w.timing, w.endpoint, panel)) continue;
         c.connected = true;
         c.panel = panel;
-    }
-    // The root complex of RP1. Do not replace another policy or guess priorities that the tree does not give.
-    const auto qos = tree.get(root, "brcm,vdm-qos-map");
-    if (c.connected && qos.size == 8 && !tree.get(root, "brcm,fifo-qos-map").bytes) {
-        for (unsigned i = 0; i < 8; ++i) {
-            if (qos.bytes[i] > 15) {
-                c.vdm_qos = 0;
-                break;
-            }
-            c.vdm_qos |= uint32_t(qos.bytes[i]) << (4 * i);
-        }
     }
     return c;
 }

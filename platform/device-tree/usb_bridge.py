@@ -35,7 +35,8 @@ def add_usb_bridge(tree, frame_pa):
     tree.put_u32(bridge, "#address-cells", 3)
     tree.put_u32(bridge, "#size-cells", 2)
     tree.put(bridge, "reg", frame)
-    tree.put(bridge, "ranges", struct.pack("<I3Q", 0x02000000, 0x40000000, 0xc00200000, 0x200000))
+    # Stage 1 fills in the parent address and size from the live RP1 BAR.
+    tree.put(bridge, "ranges", struct.pack("<I3Q", 0x02000000, 0x40000000, 0, 0))
     tree.put(bridge, "bus-range", struct.pack("<II", 0, 8))
     tree.put(bridge, "dev-range", struct.pack("<II", 0, 255))
     tree.put_u32(bridge, "interrupt-base", 0x40)

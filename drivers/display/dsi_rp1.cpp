@@ -7,7 +7,6 @@
 #include "rp1.hpp"
 #include "rp1_endpoint.hpp"
 #include "rp1_msi.hpp"
-#include "rp1_qos.hpp"
 
 namespace pectin::dsi {
 namespace {
@@ -86,14 +85,6 @@ void set_clock(unsigned offset, unsigned parent, uint32_t divider, bool fraction
 unsigned cfg_clock() { return 0xc4 + 0x10 * panel().port; }
 unsigned pixel_clock() { return 0x4020 + 0x10 * panel().port; }
 
-bool configure_priorities(uint32_t priorities) {
-    auto *lock = rp1::configuration_lock();
-    if (!lock) return false;
-    platform::ScopedIoLock held(lock);
-    MmioRegion host;
-    return host.map(platform::kPcie2RcBase, 0x10000) && rp1::enable_priorities(host, priorities);
-}
-
 bool connect() {
     const uint64_t rp = rp1::base(), base = rp + (panel().port ? 0x130000 : 0x118000);
     if (!rp || !rp1::msi::prepare(rp) || !s.clocks.map(rp + 0x18000, 0x5000) || !s.host.map(base + 0x4000, 0x1000) ||
@@ -137,8 +128,7 @@ bool run() {
         s.cfg.wr32(0x2c, 0);
         s.cfg.wr32(4, 0);   // DSI, not CSI
         s.dma.wr32(4, 0);
-        if (port.vdm_qos && !configure_priorities(port.vdm_qos))
-            klog("[pectin:dsi] cannot confirm RP1's PCIe priorities\n");
+        rp1::prioritize();
         stage = "PHY lock";
         if (start_host(s.host, port.panel, s.link, udelay)) {
             set_clock(pixel_clock(), s.link.from_link ? 3 : 0, s.link.pixel_divider, true);

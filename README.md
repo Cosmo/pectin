@@ -29,12 +29,10 @@ Pectin is experimental. The results below cover **macOS 27.2.1 (26B131)**. [Get 
   <img src="assets/readme/io.webp" alt="The ports of a Raspberry Pi 5: 40 pins with GPIO, UART, I2C and SPI, PCIe for NVMe SSDs, two HDMI ports, four USB ports, Ethernet, camera, Wi-Fi with Bluetooth, and microSD">
 </picture>
 
-The results on this page apply to the Pi 5 unless a row names another board.
-
 | Feature | Status | Notes |
 | --- | --- | --- |
 | USB | Works | Runs on [Apple’s own USB driver](docs/apple-usb.md). |
-| USB-C | Works | [Network connection](docs/usb-c.md) to a Mac over the cable that powers the Pi. Tested on the Pi 500+. [USB devices](docs/usb-c.md#usb-devices) are in testing. |
+| USB-C | Works | [Network connection](docs/usb-c.md) to a Mac over the cable that powers the Pi. [USB devices](docs/usb-c.md#usb-devices) are in testing. |
 | GPIO | Works | Inputs, outputs, pull resistors, edge interrupts, PWM and clock outputs. |
 | UART, I²C and SPI | Ongoing | UART0, I²C1 and SPI0 are available in macOS, and more I²C and SPI buses on free pins. |
 | Camera | Works¹ | Camera Module 1 (OV5647) on both ports at 720p and 30 fps, with natural colors from the Pi’s image processor. Camera Module 2 (IMX219) is in testing. |
@@ -51,7 +49,7 @@ The results on this page apply to the Pi 5 unless a row names another board.
 | Two displays | Works | For example **4K at 60 Hz and 1440p at 144 Hz**. |
 | Display settings | Works | Resolution, refresh rate and scaling in System Settings, including ultrawide at 120 Hz. |
 | Hot-plugging | Works | Without a display, macOS uses a virtual 1080p desktop. |
-| HDMI audio | Partial | With volume keys and mute. 5.1 and 7.1 are untested. |
+| HDMI audio | Partial | With volume keys and mute. 5.1 and 7.1 are in testing. |
 
 ## Graphics
 
@@ -65,7 +63,7 @@ Up to [120 fps](https://github.com/Cosmo/pectin/commit/890c130) on a high refres
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Desktop graphics | Works | GPU-accelerated, with a hardware cursor on both displays. Moving large windows can still stutter. |
-| Metal apps | Partial | Rendering and compute on the Pi 5 and CM5. App compatibility varies, and compiling new shaders can cause pauses. |
+| Metal apps | Partial | Rendering and compute work. App compatibility varies, and compiling new shaders can cause pauses. |
 | Safari | Partial | Some icons can be missing. [Issue 29](https://github.com/Cosmo/pectin/issues/29) has a workaround. |
 | HEVC playback | Works | Decoded in hardware. |
 
@@ -133,6 +131,9 @@ System Information on a Pi 5 with 8 GB:
 
 ## What doesn’t work
 
+- macOS updates. Each Pectin kernel fits one macOS release, so the Pi may not start after an update.
+- FileVault. Leave it off, or the Pi won’t start again.
+- iCloud, the App Store and other services that need an Apple Account.
 - Apple Pay, FairPlay-protected media and other features that need Apple’s [Secure Enclave](docs/keystore.md#security-model-and-tradeoffs)
 - The Neural Engine, which the Pi doesn’t have
 

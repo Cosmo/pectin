@@ -178,18 +178,23 @@ bool untouched() noexcept {
     return true;
 }
 bool start() noexcept {
-    auto *entry=kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/pisp");
-    if (!entry || !untouched()) return false;
-    line.nub=static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry,"IOService"));
-    line.lock=kpi_IOSimpleLockAlloc();
+    if (!untouched()) return false;
+    const bool bound=line.nub;      // before a sleep
+    if (!bound) {
+        auto *entry=kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/pisp");
+        if (!entry) return false;
+        line.nub=static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry,"IOService"));
+        line.lock=kpi_IOSimpleLockAlloc();
+    }
     if (!line.nub || !line.lock) return false;
     regs.wr32(irq_enable,0);
     regs.wr32(irq_status,3u);
     regs.wr32(axi,bus);
     if (regs.rd32(irq_enable) || regs.rd32(irq_status)) return false;
     // The handler and its state are static and stay registered until reboot.
-    if (kpi_IOService_registerInterrupt(line.nub,0,reinterpret_cast<OSObject *>(line.nub),isr,nullptr)!=kIOReturnSuccess ||
-        kpi_IOService_enableInterrupt(line.nub,0)!=kIOReturnSuccess || !hw::irqbus::relay(intid,true)) return false;
+    if (!bound &&
+        (kpi_IOService_registerInterrupt(line.nub,0,reinterpret_cast<OSObject *>(line.nub),isr,nullptr)!=kIOReturnSuccess ||
+         kpi_IOService_enableInterrupt(line.nub,0)!=kIOReturnSuccess || !hw::irqbus::relay(intid,true))) return false;
     regs.wr32(irq_enable,batch_done);
     return regs.rd32(irq_enable)==batch_done;
 }

@@ -9,7 +9,8 @@
  *   4: SUBMIT_TFU -> structIn (TfuJobReq) -> scalarOut[0]=elapsedUs
  *   5: SUBMIT_CL  -> structIn (ClJobReq)  -> scalarOut[0]=elapsedUs
  *   6: SUBMIT_CSD -> structIn (CsdJobReq) -> scalarOut[0]=elapsedUs
- *   7: CACHE_SYNC -> scalarIn[0]=handle
+ *   7: CACHE_SYNC -> scalarIn[0]=handle[, [1]=part, [2]=parts] [-> scalarOut[0]=size of the buffer, 0: not mapped]
+ *  24: IMPORT_MEMORY -> scalarIn[0]=address, [1]=length -> scalarOut as CREATE_BO
  *  32..36, 38: HEVC decoder, see hevc_uapi.h
  *  16: SCANOUT_ACQUIRE -> scalarIn[0]=timeout_us -> scalarOut[0]=back index, [1]=back gpuVa,
  *                         [2]=size, [3]=front index  (kIOReturnUnsupported: single buffer only)
@@ -300,9 +301,22 @@ uint32_t requested_display(const IOExternalMethodArguments &args) noexcept {
         case PECTIN_SUBMIT_TFU2:  return submit(*args, uc_owner(self), v3d::submit_tfu_v2);
         case PECTIN_SYNC_BUFFER: {  /* CACHE_SYNC */
             if (args->scalarInputCount < 1u || !args->scalarInput) return kIOReturnBadArgument;
-            return v3d::cache_sync_bo(static_cast<uint32_t>(args->scalarInput[0]), uc_owner(self))
-                       ? kIOReturnSuccess
-                       : kIOReturnNotFound;
+            uint64_t part = 0u, parts = 1u, bytes = 0u;
+            if (args->scalarInputCount > 1u) {
+                if (args->scalarInputCount < 3u) return kIOReturnBadArgument;
+                part = args->scalarInput[1];
+                parts = args->scalarInput[2];
+                if (parts > PECTIN_SYNC_PARTS || part >= parts) return kIOReturnBadArgument;
+            }
+            if (!v3d::cache_sync_bo(static_cast<uint32_t>(args->scalarInput[0]), uc_owner(self),
+                                    static_cast<uint32_t>(part), static_cast<uint32_t>(parts), bytes)) {
+                return kIOReturnNotFound;
+            }
+            if (args->scalarOutput && args->scalarOutputCount) {
+                args->scalarOutput[0] = bytes;
+                args->scalarOutputCount = 1u;
+            }
+            return kIOReturnSuccess;
         }
         case PECTIN_IMPORT_SURFACE:
             if (!args->scalarInput || !args->scalarInputCount) return kIOReturnBadArgument;
@@ -310,6 +324,12 @@ uint32_t requested_display(const IOExternalMethodArguments &args) noexcept {
                 const auto task = client_task(self);
                 return v3d::import_iosurface(static_cast<uint32_t>(args->scalarInput[0]), task,
                                              uc_owner(self), buffer);
+            });
+        case PECTIN_IMPORT_MEMORY:
+            if (!args->scalarInput || args->scalarInputCount < 2u) return kIOReturnBadArgument;
+            return publish_buffer(*args, kIOReturnNotPermitted, [&](auto &buffer) {
+                return v3d::import_memory(args->scalarInput[0], args->scalarInput[1], client_task(self),
+                                          uc_owner(self), buffer);
             });
         case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO([display]) -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size[, [5]=nits of white in HDR10, 0 in SDR] */
             if (!args->scalarOutput || args->scalarOutputCount < 5u) return kIOReturnBadArgument;

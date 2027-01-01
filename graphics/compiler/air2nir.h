@@ -99,6 +99,11 @@ struct mf_air_info {
    uint8_t vertex_input_components[16];
    uint32_t buffer_mask;           /* constant buffers, by [[buffer(n)]] */
    uint32_t buffer_size[31];
+   uint32_t buffer_alone_mask;     /* device buffers that no other argument overlaps ("air-buffer-no-alias") and
+                                    * that have no volatile or atomic loads */
+   uint8_t channels_at[2];         /* MetalPerformanceShaders' array kernels: which component of the position they pass to
+                                    * prefixPrimary_f and postfixPrimary_f is the channel, plus 1. 0: not known */
+   uint8_t fourth_at[2];           /* and where the last shuffle of that position puts its component 3, plus 1. 0: no shuffle */
    uint32_t texture_mask;
    uint32_t sampler_mask;
    uint32_t render_target_mask;

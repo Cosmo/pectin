@@ -27,6 +27,12 @@ VA_BZERO_PHYS_UNMAP       = 0xFFFFFE000A0A3604
 VA_TLB_REGION_FULL        = 0xFFFFFE000A0825CC
 VA_TLB_REGION_PAGES       = 0xFFFFFE000A0825F0
 
+VA_VM_COLORS              = 0xFFFFFE00078A2ED0  # number of page colors. XNU only writes it.
+VA_VM_COLOR_MASK          = 0xFFFFFE00078A2310
+VA_VM_COLORS_STORE        = 0xFFFFFE000A8464A0  # vm_page_bootstrap
+VA_COLOR_OF_RELEASED      = 0xFFFFFE000A03D9C0  # where a page goes back to its free queue
+VA_COLOR_OF_REMOVED       = 0xFFFFFE000A045BC4  # where the search for contiguous pages takes one out
+
 VA_WLUPDATE_NO_GUESS      = 0xFFFFFE000A49EFB0  # filt_wlupdate: a static function of the kernel, so by address
 VA_WLUPDATE_NO_SERVICER   = 0xFFFFFE000A49F0A4  # where "no servicer" went before
 
@@ -215,6 +221,56 @@ pectin_clean_managed_pa_range_x16:
 """
 
 
+# XNU takes free pages from its page colors in turn, so that a program gets them spread over the L3 cache: 2 MB,
+# 16 ways, so the 8 colors are the lowest 3 bits of the page number. But the bootloader of the Pi 5 puts three of
+# the four bank bits of the SDRAM at the top of the address (SDRAM_BANKLOW=1: bank[3:1], row, bank[0], column).
+# Pages from the same eighth of the memory therefore compete for two banks. Linux takes pages from all eighths in
+# turn, with emulated NUMA nodes. Here the eighth becomes three more bits of the color.
+# Color: bits 2:0 = L3 color, bits 5:3 = eighth, with its top bit inverted for L3 colors 4 to 7. So the eighth
+# changes with every fourth page: up to four pages in a row can still be neighbors, which keeps the transfers of
+# drives in few pieces.
+ASM_MEMORY_COLORS = r"""
+.text
+// In: x10 = page of vm_colors and vm_color_mask. Out: w9 = L3 colors. x0 and x11 are free here.
+.global pectin_memory_colors
+pectin_memory_colors:
+    adrp    x0, va_gPhysBase
+    ldr     x0, [x0, #:lo12:va_gPhysBase]
+    adrp    x11, va_real_phys_size
+    ldr     x11, [x11, #:lo12:va_real_phys_size]
+    add     x0, x0, x11
+    sub     x0, x0, #1                          // the last address. The installed memory is a power of two
+    clz     x0, x0
+    mov     w11, #(64 - 14 - 3)                 // 16 KiB pages, eight regions
+    sub     w0, w11, w0
+    str     w0, [x10, #:lo12:va_vm_colors]      // page number >> this = eighth
+    mov     w0, #63
+    str     w0, [x10, #:lo12:va_vm_color_mask]
+    mov     w9, #8                              // a CPU still fetches 32 pages at a time
+    b       va_resume
+
+// Color of a page that goes back to its free queue. In: w16 = page number, w19 = shift. Out: w16.
+.global pectin_color_of_released
+pectin_color_of_released:
+    lsr     w19, w16, w19
+    and     w16, w16, #7
+    bfi     w16, w19, #3, #3
+    and     w19, w16, #4
+    eor     w16, w16, w19, lsl #3
+    b       va_released
+
+// Color of a page that the search for contiguous pages takes out. In: w10 = page number, w9 = shift. Out: w9.
+.global pectin_color_of_removed
+pectin_color_of_removed:
+    lsr     w9, w10, w9
+    and     w10, w10, #7
+    bfi     w10, w9, #3, #3
+    and     w9, w10, #4
+    eor     w9, w10, w9, lsl #3
+    b       va_removed
+"""
+
+
 def linked_text(assembly, architecture, address, capacity, **bindings):
     """Relocate exactly one block of instructions inside a fixed kernel allocation."""
     if capacity <= 0 or address % 4:
@@ -355,6 +411,7 @@ def apply_cache_support(img, coh_va):
     coh_bytes, coh_syms = assemble_coherency_fix(coh_va)
     img[va_to_fo(coh_va) : va_to_fo(coh_va) + len(coh_bytes)] = coh_bytes
     print(f"[pectin:cache] Injected coherency trampolines @ {coh_va:#x} ({len(coh_bytes)} bytes)")
+    end = coh_va + len(coh_bytes)
 
     # 6a. CleanPoC_DcacheRegion_internal & nobarrier -> dynamic CTR_EL0.DminLine dc civac
     fo_cp1 = va_to_fo(VA_CLEANPOC_INTERNAL)
@@ -426,6 +483,32 @@ def apply_cache_support(img, coh_va):
     assert orig_bz_b == 0x34FFE2B9, f"Unexpected _bzero_phys_internal post B: {orig_bz_b:#x}"
     struct.pack_into("<I", img, fo_bz_b, branch(VA_BZERO_PHYS_POST_B, coh_syms["pectin_bzero_phys_post"]))
     print(f"[pectin:cache] Patched _bzero_phys_internal @ {VA_BZERO_PHYS_POST_A:#x} & {VA_BZERO_PHYS_POST_B:#x} -> {coh_syms['pectin_bzero_phys_post']:#x}")
+    return end
+
+
+def apply_memory_colors(img, free_va):
+    text, symbols = linked_text(
+        ASM_MEMORY_COLORS, "armv8.2-a", free_va, SHIM_VA + SHIM_REGION - free_va,
+        va_gPhysBase=GPHYS_BASE, va_real_phys_size=REAL_PHYS_SIZE,
+        va_vm_colors=VA_VM_COLORS, va_vm_color_mask=VA_VM_COLOR_MASK,
+        va_resume=VA_VM_COLORS_STORE + 16, va_released=VA_COLOR_OF_RELEASED + 8, va_removed=VA_COLOR_OF_REMOVED + 8,
+    )
+    for address, original, replacement in (
+        (VA_COLOR_OF_RELEASED, 0xB94311B3, 0xB94ED1B3),      # ldr w19, [vm_color_mask] -> [vm_colors]
+        (VA_COLOR_OF_RELEASED + 4, 0x0A100270,               # and w16, w19, w16
+         branch(VA_COLOR_OF_RELEASED + 4, symbols["pectin_color_of_released"])),
+        (VA_COLOR_OF_REMOVED, 0xB9431129, 0xB94ED129),       # ldr w9, [vm_color_mask] -> [vm_colors]
+        (VA_COLOR_OF_REMOVED + 4, 0x0A0A0129,                # and w9, w9, w10
+         branch(VA_COLOR_OF_REMOVED + 4, symbols["pectin_color_of_removed"])),
+        (VA_VM_COLORS_STORE, 0xB90ED149,                     # str w9, [vm_colors]
+         branch(VA_VM_COLORS_STORE, symbols["pectin_memory_colors"])),
+        (VA_VM_COLORS_STORE + 16, 0x531E7529, 0x531E7529),   # where it goes on: lsl w9, w9, #2
+    ):
+        found = struct.unpack_from("<I", img, va_to_fo(address))[0]
+        assert found == original, f"Unexpected page color code @ {address:#x}: {found:#x}"
+        struct.pack_into("<I", img, va_to_fo(address), replacement)
+    img[va_to_fo(free_va) : va_to_fo(free_va) + len(text)] = text
+    print("[pectin:memory] Page colors follow the L3 cache and the banks of the SDRAM")
 
 
 def apply_tlb_support(img):
@@ -467,7 +550,8 @@ def finish(drivers, destination, platform):
     image = bytearray(drivers.read_bytes())
     platform.verify(image)
     apply_platform_services(image)
-    apply_cache_support(image, platform.cache_start)
+    free = apply_cache_support(image, platform.cache_start)
+    apply_memory_colors(image, free)
     apply_tlb_support(image)
     apply_workloop_guess(image)
     platform.verify(image)

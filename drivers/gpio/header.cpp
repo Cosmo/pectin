@@ -537,7 +537,7 @@ void start() noexcept {
     for (unsigned i=0;i<pinCount;++i) {
         if (pins.available(i)) continue;
         if (i<2 && !(c.uarts&bit(1))) continue;
-        if ((uartPins(0,false)&bit(i)) && uartlog::g_uart.physical==uartlog::headerPA) continue;
+        if ((uartPins(0,false)&bit(i)) && uartlog::g_uart.physical==base+uartlog::headerOffset) continue;
         c.reserve(bit(i));
     }
     c.resolve();
@@ -553,6 +553,10 @@ void start() noexcept {
             for (unsigned i=9;i<=11;++i) pins.mux(i,0,RP1NoPull,false,false,true);
         }
     }
+    if (c.sound.kind!=i2s::Kind::none) {
+        for (unsigned i=i2s::Card::firstPin;i<=i2s::Card::lastPin;++i) pins.mux(i,i2s::Card::function,RP1NoPull);
+        if (c.sound.switched) pins.mux(c.sound.amplifier,5,RP1NoPull,true,false);
+    }
     b.edgeLock=kpi_IOSimpleLockAlloc();
     if (c.interruptMap && b.edgeLock && !pins.control.rd32(0x11c) &&
         !pins.control.rd32(0x120) && b.irq.prepare(base)) {
@@ -563,5 +567,10 @@ void start() noexcept {
     } else c.uarts=0;
     publishControllers(b);
     publishTargets(b);
+}
+
+i2s::Card sound_card() noexcept { return board ? board->config.sound : i2s::Card{}; }
+void switch_amplifier(bool on) noexcept {
+    if (board->config.sound.switched) board->bank.set(board->config.sound.amplifier,on);
 }
 } // namespace pectin::header

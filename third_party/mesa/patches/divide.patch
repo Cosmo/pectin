@@ -1,0 +1,33 @@
+Divide 32-bit integers with fewer instructions (pectin_divide.h), in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2412,6 +2412,7 @@
+ #include "pectin_unroll_reads.h"
+ #include "pectin_share_reads.h"
+ #include "pectin_batch_reads.h"
++#include "pectin_divide.h"
+ 
+ void
+ v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s)
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1126,6 +1126,7 @@
+ bool v3d_unroll_reads(struct nir_shader *s);
+ bool v3d_share_reads(struct nir_shader *s);
+ bool v3d_batch_reads(struct nir_shader *s, unsigned most_values);
++bool v3d_divide(struct nir_shader *s);
+ bool v3d_flatten_reads(struct nir_shader *s);
+ bool v3d_skip_empty_atomics(struct nir_shader *s);
+ 
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2062,6 +2062,8 @@
+                 NIR_PASS(_, c->s, v3d_nir_lower_null_descriptors);
+ 
+         NIR_PASS(_, c->s, nir_opt_idiv_const, 8);
++        if (c->devinfo->ver >= 71)
++                NIR_PASS(_, c->s, v3d_divide);
+         nir_lower_idiv_options idiv_options = {
+                 .allow_fp16 = true,
+         };

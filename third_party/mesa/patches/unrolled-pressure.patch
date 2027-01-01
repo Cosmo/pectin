@@ -1,0 +1,170 @@
+Try four threads once more with the loops of pectin_unroll_reads.h unrolled, and their turns in order, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -679,6 +679,10 @@ struct v3d_compile {
+          * register allocation has failed once.
+          */
+         bool fallback_scheduler;
++        bool keep_order;        /* no nir_schedule */
++
++        /* v3d_unroll_reads found a loop */
++        bool unrolled_reads;
+ 
+         /* Disable TMU pipelining. This may increase the chances of being able
+          * to compile shaders with high register pressure that require to emit
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -574,6 +574,8 @@ struct v3d_compiler_strategy {
+         bool move_buffer_loads;
+         bool disable_tmu_pipelining;
+         uint32_t max_tmu_spills;
++        bool fallback_scheduler;
++        bool keep_order;
+ };
+ 
+ static struct v3d_compile *
+@@ -585,8 +587,7 @@ vir_compile_init(const struct v3d_compiler *compiler,
+                  void *debug_output_data,
+                  int program_id, int variant_id,
+                  uint32_t compile_strategy_idx,
+-                 const struct v3d_compiler_strategy *strategy,
+-                 bool fallback_scheduler)
++                 const struct v3d_compiler_strategy *strategy)
+ {
+         struct v3d_compile *c = rzalloc(NULL, struct v3d_compile);
+ 
+@@ -602,7 +603,8 @@ vir_compile_init(const struct v3d_compiler *compiler,
+         c->compilation_result = V3D_COMPILATION_SUCCEEDED;
+         c->min_threads_for_reg_alloc = strategy->min_threads;
+         c->max_tmu_spills = strategy->max_tmu_spills;
+-        c->fallback_scheduler = fallback_scheduler;
++        c->fallback_scheduler = strategy->fallback_scheduler;
++        c->keep_order = strategy->keep_order;
+         c->disable_general_tmu_sched = strategy->disable_general_tmu_sched;
+         c->disable_tmu_pipelining = strategy->disable_tmu_pipelining;
+         c->disable_constant_ubo_load_sorting = strategy->disable_ubo_load_sorting;
+@@ -2127,7 +2129,7 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 v3d_optimize_nir(c, c->s);
+         if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 &&
+             !c->disable_loop_unrolling && v3d_unroll_reads(c->s)) {
+-                c->unrolled_any_loops = true;
++                c->unrolled_any_loops = c->unrolled_reads = true;
+                 v3d_optimize_nir(c, c->s);
+         }
+ 
+@@ -2198,7 +2200,8 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 .instr_delay_cb = v3d_instr_delay_cb,
+                 .instr_delay_cb_data = c,
+         };
+-        NIR_PASS(_, c->s, nir_schedule, &schedule_options);
++        if (!c->keep_order)
++                NIR_PASS(_, c->s, nir_schedule, &schedule_options);
+ 
+         if (!c->disable_constant_ubo_load_sorting)
+                 NIR_PASS(_, c->s, v3d_nir_sort_constant_ubo_loads, c);
+@@ -2262,11 +2265,15 @@ int v3d_shaderdb_dump(struct v3d_compile *c,
+  * to contribute to register pressure in order to be able to compile the
+  * shader successfully while meeting thread count requirements.
+  *
+- * Note that strategies 4 ("disable TMU pipelining") and 5 ("fallback
+- * scheduler") are kept as separate entries: 4 uses the normal scheduler and
+- * is the best result for a number of shaders, while 5 (the last entry, which
+- * vir_compile_init flags as the fallback scheduler) is the last resort.
++ * Note that strategies 5 ("disable TMU pipelining") and 6 ("fallback
++ * scheduler") are kept as separate entries: 5 uses the normal scheduler and
++ * is the best result for a number of shaders, while 6 is the last resort.
+  *
++ * Strategy 1 is for loops that v3d_unroll_reads made four turns of: one turn
++ * after the other, as they were written, needs the fewest registers, while
++ * nir_schedule mixes the turns. Four threads with the unrolled loop are worth
++ * more than what the other optimizations gain.
++ *
+  * V3D 4.1+ has a min thread count of 2, but we can use 1 here to also
+  * cover previous hardware as well (meaning that we are not limiting
+  * register allocation to any particular thread count). This is fine
+@@ -2274,11 +2281,12 @@ static const struct v3d_compiler_strategy strategies[]
+  */
+ static const struct v3d_compiler_strategy strategies[] = {
+         /*0*/ { "default",                        4, 4, false, false, false, false, false, false,  0 },
+-        /*1*/ { "disable 4t pressure opts",       4, 4, true,  true,  true,  true,  false, false,  0 },
+-        /*2*/ { "lower thread count",             2, 1, false, false, false, false, false, false, -1 },
+-        /*3*/ { "disable 2t pressure opts",       2, 1, true,  true,  true,  true,  true,  false, -1 },
+-        /*4*/ { "disable TMU pipelining (2t)",    2, 1, true,  true,  true,  true,  true,  true,  -1 },
+-        /*5*/ { "fallback scheduler",             2, 1, true,  true,  true,  true,  true,  true,  -1 }
++        /*1*/ { "unrolled reads, low pressure",   4, 4, true,  true,  false, true,  false, false,  0, false, true },
++        /*2*/ { "disable 4t pressure opts",       4, 4, true,  true,  true,  true,  false, false,  0 },
++        /*3*/ { "lower thread count",             2, 1, false, false, false, false, false, false, -1 },
++        /*4*/ { "disable 2t pressure opts",       2, 1, true,  true,  true,  true,  true,  false, -1 },
++        /*5*/ { "disable TMU pipelining (2t)",    2, 1, true,  true,  true,  true,  true,  true,  -1 },
++        /*6*/ { "fallback scheduler",             2, 1, true,  true,  true,  true,  true,  true,  -1, true }
+ };
+ 
+ /**
+@@ -2305,27 +2313,30 @@ skip_compile_strategy(struct v3d_compile *c, uint32_t 
+    }
+ 
+    switch (idx) {
++   /* Only differs from strategy 2 in those loops */
++   case 1:
++           return !c->unrolled_reads;
+    /* "disable 4t pressure opts": disables general TMU scheduling, GCM,
+     * loop unrolling and UBO load sorting at once. Only worth trying if at
+     * least one of those optimizations actually did something; otherwise the
+     * result would be identical to the previous attempt.
+     */
+-   case 1:
++   case 2:
+            return !c->has_general_tmu_load && !c->gcm_progress &&
+                   !c->unrolled_any_loops && !c->sorted_any_ubo_loads;
+    /* "disable 2t pressure opts": disables the same four optimizations as
+-    * strategy 1 and additionally moves buffer loads, all at 2 threads. We
++    * strategy 2 and additionally moves buffer loads, all at 2 threads. We
+     * assume any shader with difficult RA most likely has UBO / SSBO loads so
+     * we never try to skip it.
+     */
+-   case 3:
++   case 4:
+           assert(c->threads < 4);
+           return false;
+    /* TMU pipelining: skip if we didn't pipeline any TMU ops */
+-   case 4:
++   case 5:
+            return !c->pipelined_any_tmu;
+-   /* Strategy 2 ("lower thread count") changes spilling behaviour and is
+-    * handled by the max_tmu_spills guard above; strategy 5 (fallback
++   /* Strategy 3 ("lower thread count") changes spilling behaviour and is
++    * handled by the max_tmu_spills guard above; strategy 6 (fallback
+     * scheduler) is the last resort and is never skipped.
+     */
+    default:
+@@ -2416,8 +2427,7 @@ probe_strategy(const struct v3d_compiler *compiler, st
+         struct v3d_compile *p =
+                 vir_compile_init(compiler, key, s, debug_output,
+                                  debug_output_data, program_id, variant_id,
+-                                 strategy, &strategies[strategy],
+-                                 strategy == ARRAY_SIZE(strategies) - 1);
++                                 strategy, &strategies[strategy]);
+         p->probe_only = true;
+         v3d_attempt_compile(p);
+         return p;
+@@ -2504,8 +2514,7 @@ compile_2t_strategies(const struct v3d_compiler *compi
+                                                      debug_output,
+                                                      debug_output_data,
+                                                      program_id, variant_id,
+-                                                     strat, &strategies[strat],
+-                                                     strat == nstrat - 1);
++                                                     strat, &strategies[strat]);
+                                 /* Cap the spill budget at the best result so
+                                  * far so a strictly-worse spill loop aborts
+                                  * early. best_spill_fill_count is UINT32_MAX
+@@ -2727,8 +2736,7 @@ uint64_t *v3d_compile(const struct v3d_compiler *compi
+                 c = vir_compile_init(compiler, key, s,
+                                      debug_output, debug_output_data,
+                                      program_id, variant_id,
+-                                     strat, &strategies[strat],
+-                                     strat == ARRAY_SIZE(strategies) - 1);
++                                     strat, &strategies[strat]);
+ 
+                 if (strat > 0)
+                         log_strategy_fallback(c);

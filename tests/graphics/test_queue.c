@@ -18,6 +18,12 @@ static uint64_t fault_word;   /* PECTIN_QUEUE_FAULT */
 static int busy;                     /* submissions the kernel still refuses */
 static PectinQueuedCl job;          /* the last render job */
 
+/* the syncs of a compute job: the sizes of buffers 30 to 39, and which parts were synced with how many in all */
+static uint64_t sizes[10];
+static _Atomic uint64_t synced[10];
+static _Atomic uint32_t sync_parts[10], sync_calls;
+static uint32_t sync_fails;         /* the buffer whose sync fails */
+
 static void call(char c) { const size_t n = strlen(calls); calls[n] = c; calls[n + 1] = 0; }
 
 static kern_return_t
@@ -43,6 +49,16 @@ fake_method(mach_port_t conn, uint32_t method, const uint64_t *in, uint32_t nin,
 static kern_return_t
 fake_scalar(mach_port_t conn, uint32_t method, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout)
 {
+   if (method == PECTIN_SYNC_BUFFER && nin == 3) {   /* from several threads */
+      const uint32_t b = (uint32_t)in[0] - 30;
+      CHECK(b < 10 && in[2] && in[2] <= PECTIN_SYNC_PARTS && in[1] < in[2] && out && *nout == 1);
+      const uint32_t before = atomic_exchange(&sync_parts[b], (uint32_t)in[2]);
+      CHECK(!before || before == in[2]);
+      CHECK(!(atomic_fetch_or(&synced[b], 1ull << in[1]) >> in[1] & 1));
+      atomic_fetch_add(&sync_calls, 1);
+      out[0] = sizes[b];
+      return in[0] == sync_fails ? kIOReturnNotFound : KERN_SUCCESS;
+   }
    call(method == PECTIN_WAIT_SEQNO ? 'W' : method == PECTIN_SYNC_BUFFER ? 'S' : method == PECTIN_QUERY_QUEUE ? 'Q' : '?');
    if (method == PECTIN_QUERY_QUEUE) {
       out[0] = completed;
@@ -75,8 +91,44 @@ static uint64_t render(uint32_t handle, bool clean)
    return seq;
 }
 
+/* every part of each of n buffers once, except of those in skip; returns the calls */
+static uint32_t spread(uint32_t n, uint64_t skip, bool ok)
+{
+   uint32_t handles[10];
+   memset((void *)synced, 0, sizeof(synced));
+   memset((void *)sync_parts, 0, sizeof(sync_parts));
+   sync_calls = 0;
+   for (uint32_t i = 0; i < n; i++)
+      handles[i] = 30 + i;
+   CHECK(sync_handles_spread(&io, handles, n, skip) == ok);
+   for (uint32_t i = 0; i < n; i++) {
+      const uint32_t parts = sync_parts[i];
+      CHECK(skip >> i & 1 ? !parts : parts && synced[i] == (parts == 64 ? ~0ull : (1ull << parts) - 1));
+   }
+   return sync_calls;
+}
+
+static void large_buffers(void)
+{
+   static const uint64_t some[10] = { 16u << 20, 4096, 5u << 20, 0, 1ull << 30, 300u << 20, 64u << 20, 64u << 20, 64u << 20, 3u << 20 };
+   memcpy(sizes, some, sizeof(sizes));
+   CHECK(spread(4, 0, true) == 4);                 /* the sizes are not known yet */
+   CHECK(spread(4, 0, true) == 16 + 1 + 5 + 1);
+   CHECK(spread(4, 1, true) == 1 + 5 + 1);
+   CHECK(spread(2, 1, true) == 1);                 /* too little to share */
+   CHECK(!spread(4, 15, true));
+   spread(10, 0, true);
+   CHECK(spread(10, 0, true) == 256);              /* as many as there is room for, and no buffer left out */
+   sync_fails = 32;
+   CHECK(spread(4, 0, false) == 23 && io.last_kr == (uint32_t)kIOReturnNotFound);
+   sync_fails = 0;
+   sizes[0] = 1u << 20;                            /* another buffer with that number: still all of it */
+   CHECK(spread(1, 0, true) == 16 && spread(1, 0, true) == 1);
+}
+
 int main(void)
 {
+   large_buffers();
    const struct mf_submit_tfu copy = { .iia = 0x1000, .ioa = 0x2000, .bo_handles = { 8, 7 },
                                        .bo_pre_nosync_mask = 3, .bo_post_nosync_mask = 3 };
    /* GPU work that follows GPU work */

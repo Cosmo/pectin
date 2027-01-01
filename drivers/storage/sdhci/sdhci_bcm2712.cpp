@@ -158,6 +158,8 @@ struct Controller {
 
     IOBufferMemoryDescriptor *dma_md;
     uint8_t *bounce;
+    uint8_t *check;       /* one page behind it, for testing the card while a write waits in `bounce` */
+    Segment check_segment;
     card::Capacity capacity;
     Segment dma_segs[kMaxAdmaDescs];
     uint32_t dma_seg_count;
@@ -785,10 +787,11 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
 }
 
 bool transfer_attempts(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
-    const bool can_adma = g_ctl.use_adma2 && (buf == g_ctl.bounce);
+    const Segment *piece = buf == g_ctl.check ? &g_ctl.check_segment : nullptr;
+    const bool can_adma = g_ctl.use_adma2 && (piece || buf == g_ctl.bounce);
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (can_adma && attempt < 2) {
-            if (transfer_adma2_once(lba, count, is_read)) return true;
+            if (transfer_adma2_once(lba, count, is_read, piece, 1u, buf)) return true;
         } else {
             if (transfer_pio_once(lba, count, is_read, buf)) return true;
         }
@@ -881,12 +884,12 @@ bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept
 bool verify_lba0_gpt() noexcept {
     const uint32_t nsec = (g_ctl.block_count >= 4ULL) ? 4u : 1u;
     const size_t nbytes = static_cast<size_t>(nsec) * 512u;
-    if (!transfer(0ULL, nsec, true, g_ctl.bounce)) return false;
-    uint8_t *snap = g_ctl.bounce + 4096u;
-    mem_copy(snap, g_ctl.bounce, nbytes);
-    if (!transfer(0ULL, nsec, true, g_ctl.bounce)) return false;
+    uint8_t *data = g_ctl.check, *snap = data + 4096u;
+    if (!transfer(0ULL, nsec, true, data)) return false;
+    mem_copy(snap, data, nbytes);
+    if (!transfer(0ULL, nsec, true, data)) return false;
     for (size_t i = 0; i < nbytes; ++i) {
-        if (g_ctl.bounce[i] != snap[i]) return false;
+        if (data[i] != snap[i]) return false;
     }
     return true;
 }
@@ -1916,7 +1919,7 @@ bool setup_dma_buffers() noexcept {
     kpi_PE_parse_boot_argn("pectin_sdhci_no_dma", &no_dma, sizeof(no_dma));
 
     g_ctl.dma_md = kpi_IOBufferMemoryDescriptor_withOptions(
-        kIODirectionInOut, kDmaBufBytes, kHostPageSize);
+        kIODirectionInOut, kDmaBufBytes + kHostPageSize, kHostPageSize);
     g_ctl.desc_md = kpi_IOBufferMemoryDescriptor_withOptions(
         kIODirectionInOut, kHostPageSize, kHostPageSize);
 
@@ -1926,7 +1929,10 @@ bool setup_dma_buffers() noexcept {
         if (kpi_IOGeneralMemoryDescriptor_prepare(dmd, kIODirectionInOut) == kIOReturnSuccess &&
             kpi_IOGeneralMemoryDescriptor_prepare(tmd, kIODirectionInOut) == kIOReturnSuccess) {
             g_ctl.bounce = static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(g_ctl.dma_md));
-            if (g_ctl.bounce) g_ctl.capacity = {card::dmaBytes};
+            if (g_ctl.bounce) {
+                g_ctl.capacity = {card::dmaBytes};
+                g_ctl.check = g_ctl.bounce + kDmaBufBytes;
+            }
             g_ctl.desc_va = static_cast<Descriptor *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(g_ctl.desc_md));
             IOByteCount tlen = 0;
             g_ctl.desc_pa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(tmd, 0u, &tlen, 0u);
@@ -1941,7 +1947,10 @@ bool setup_dma_buffers() noexcept {
                 g_ctl.dma_segs[g_ctl.dma_seg_count++] = {spa, static_cast<uint32_t>(slen)};
                 off += slen;
             }
-            if (!no_dma && g_ctl.bounce && g_ctl.desc_va && g_ctl.desc_pa &&
+            IOByteCount check_len = 0;
+            const uint64_t check_pa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(dmd, kDmaBufBytes, &check_len, 0u);
+            g_ctl.check_segment = {check_pa, kHostPageSize};
+            if (!no_dma && g_ctl.bounce && g_ctl.desc_va && g_ctl.desc_pa && check_pa && check_len >= kHostPageSize &&
                 tlen >= sizeof(Descriptor) * kMaxAdmaDescs && off == kDmaBufBytes) {
                 g_ctl.use_adma2 = true;
                 klog("[pectin:sd] ADMA2-64 DMA ready: 512KiB (%u phys segs), desc_pa=0x%llx\n",
@@ -1953,8 +1962,11 @@ bool setup_dma_buffers() noexcept {
 
     /* Fallback to plain PIO bounce buffer if DMA buffer allocation failed */
     if (!g_ctl.bounce) {
-        g_ctl.bounce = static_cast<uint8_t *>(kpi_IOMallocData(card::programmedBytes));
-        if (g_ctl.bounce) g_ctl.capacity = {card::programmedBytes};
+        g_ctl.bounce = static_cast<uint8_t *>(kpi_IOMallocData(card::programmedBytes + kHostPageSize));
+        if (g_ctl.bounce) {
+            g_ctl.capacity = {card::programmedBytes};
+            g_ctl.check = g_ctl.bounce + card::programmedBytes;
+        }
     }
     g_ctl.use_adma2 = false;
     return (g_ctl.bounce != nullptr);

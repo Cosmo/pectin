@@ -31,16 +31,17 @@ Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.j
 
 ### Device trees
 
-Every build uses all five device trees and both overlays. For a manual build, place them in `firmware/` under `PECTIN_INPUTS`, with the overlays in `firmware/overlays/`.
+Every build uses these files from [Raspberry Pi’s firmware](https://github.com/raspberrypi/firmware). They belong in `firmware/` under `PECTIN_INPUTS`. **`make device-trees` downloads the missing ones** in the [version that Pectin uses](../tools/prepare/sources.py) and keeps files that you changed.
 
 - `bcm2712-rpi-5-b.dtb`
 - `bcm2712d0-rpi-5-b.dtb`
 - `bcm2712-rpi-500.dtb`
 - `bcm2712-rpi-cm5-cm5io.dtb`
 - `bcm2712-rpi-cm5l-cm5io.dtb`
-- [`overlays/bcm2712d0.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/bcm2712d0.dtbo)
-- [`overlays/dwc2.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/dwc2.dtbo) for the [USB-C port](usb-c.md)
-- [`overlays/vc4-kms-dsi-generic.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/vc4-kms-dsi-generic.dtbo) for [displays on CAM/DISP](displays.md#displays-on-camdisp)
+- `overlays/bcm2712d0.dtbo`
+- `overlays/dwc2.dtbo` for the [USB-C port](usb-c.md)
+- `overlays/vc4-kms-dsi-generic.dtbo` for [displays on CAM/DISP](displays.md#displays-on-camdisp)
+- `overlays/hifiberry-dac.dtbo`, `overlays/i2s-dac.dtbo`, `overlays/max98357a.dtbo` and `overlays/googlevoicehat-soundcard.dtbo` for [sound cards on the header](header.md#sound)
 
 Newer boards have the D0 revision of the BCM2712. Their firmware can load the same tree as on older boards, such as `bcm2712-rpi-5-b.dtb`, and then [applies `bcm2712d0.dtbo`](https://github.com/raspberrypi/rpi-eeprom/blob/master/firmware-2712/release-notes.md) from `BOOT/overlays/`. It corrects what differs on D0: the DMA requests of HDMI audio and SPI10, the pin controllers and the UART10 interrupt. Without the file, macOS gets the values of the older chip.
 
@@ -254,7 +255,7 @@ Update the kernel and `PectinMetal.bundle` together, as for every build. The old
 
 The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes them without help from the [EL2 code](../kernel/shim/el2.c). EL2 only configures the interrupt controller and routes peripheral interrupts when a driver registers one.
 
-- **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Without the relay, the Pi 5 and Pi 500+ stayed up with all four cores and the disk busy. The CM5 is untested. A board that loses interrupts has no fallback.
+- **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Without the relay, the Pi units stayed up with all four cores and the disk busy. A board that loses interrupts has no fallback.
 - **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
 
 ### Dispatch queues
@@ -293,7 +294,7 @@ macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with
 
 `sudo pmset schedule wake "12/31/2026 08:00:00"`, `sudo pmset repeat wake MTWRF 08:00:00` and apps can wake a sleeping Pi, as on a Mac. The screen turns on for a wake set with `pmset`.
 
-macOS also wakes the Pi for its own upkeep, such as renewing its network address, with the screen off. A Mac does the same. macOS passes only the earliest of all these wakes to the [clock driver](../drivers/rtc/rtc_bcm2712.cpp), so a driver that ignored the upkeep would miss later wakes set by the user. The [EL2 code](../kernel/shim/el2.c) compares the time with the timer’s counter while the Pi sleeps and needs no alarm of the clock chip. A [deep sleep](sleep.md#requirements-and-limits) doesn’t end that way.
+macOS also wakes the Pi for its own upkeep, such as renewing its network address, with the screen off. A Mac does the same. macOS passes only the earliest of all these wakes to the [clock driver](../drivers/rtc/rtc_bcm2712.cpp), so a driver that ignored the upkeep would miss later wakes set by the user. The [EL2 code](../kernel/shim/el2.c) compares the time with the timer’s counter while the Pi sleeps and needs no alarm of the clock chip. In a [deep sleep](sleep.md#how-it-works) no core runs, so there the alarm of the clock chip ends it.
 
 #### Wake on LAN
 
@@ -301,7 +302,6 @@ A magic packet wakes a sleeping Pi through its network cable. It follows **Wake 
 
 - **What wakes it.** Only a magic packet with the Pi’s own address. Ordinary traffic, such as an SSH connection, doesn’t. In sleep, the [driver](../drivers/ethernet/wake.hpp) leaves only the receiver of the network chip on, and it writes nothing to memory.
 - **The screen stays off**, as on a Mac. macOS goes back to sleep after a while unless someone uses the Pi. An active SSH session keeps it awake.
-- **Limits.** It works neither over Wi-Fi nor after shutting down. macOS can ask a Bonjour sleep proxy, such as an Apple TV, to send the packet for it. That is untested.
 
 ### Add-on drivers
 
@@ -322,7 +322,6 @@ Loading a driver from a separate file on BOOT was the alternative. It needs memo
 
 | Symptom | Check |
 | --- | --- |
-| Missing device tree | Check that `PECTIN_INPUTS/firmware/` contains [all device trees and overlays](#device-trees). |
 | Kernel or archive rejected | Confirm the macOS build and original archive versions. The build checks their identities before proceeding. |
 | Signature or plug-in mismatch | Use the kernel and signed plug-in from the same build. Rebuild the pair if either component changed. |
 | Unexpected hardware name | `VirtualMac2,1` is the macOS model identifier. System Information also shows the Raspberry Pi product name. A model change can reset the [computer name](https://support.apple.com/guide/mac-help/mchlp2322/mac) and network preferences. |

@@ -11,6 +11,13 @@ public struct Preparation {
         self.runtime = runtime
     }
 
+    // Preparing a drive clones the system image, which only APFS can do.
+    public static func requireCloning(in folder: URL) throws {
+        guard try folder.resourceValues(forKeys: [.volumeSupportsFileCloningKey]).volumeSupportsFileCloning == true else {
+            throw SetupError("The Pectin folder must be on a drive formatted as APFS. Copy it to this Mac's internal drive and try again.")
+        }
+    }
+
     public func assemble(for drive: Drive?, account: String?, autoLogin: Bool = false,
                          ssh: Bool = false, sshKey: URL? = nil, hdmiBoot: String = "logo",
                          uartLog: String = "brief", uartConsole: String = "debug",

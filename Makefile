@@ -18,9 +18,17 @@ INTEL_TESTS := $(if $(wildcard /Library/Apple/usr/libexec/oah/libRosettaRuntime)
 BUNDLE := $(PECTIN_OUTPUT)/Library/GPUBundles/PectinMetal.bundle
 .PHONY: all runtime graphics mesa llvm timebase verify test test-drivers test-metal test-wifi
 all: runtime
-runtime: graphics timebase
+runtime: check-device-trees graphics timebase
 	python3 -B kernel/build.py
 	python3 -B tests/runtime.py
+
+.PHONY: device-trees check-device-trees
+device-trees:
+	python3 -B tools/prepare/sources.py "$(PECTIN_INPUTS)/firmware"
+
+# Before the graphics, which take minutes
+check-device-trees:
+	python3 -B kernel/image.py "$(PECTIN_INPUTS)/firmware"
 
 graphics: mesa llvm
 	# Only pectin-prepare can certify a matching installer build.

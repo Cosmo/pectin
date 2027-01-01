@@ -5,7 +5,7 @@
 //
 // Light: the memory, USB and Ethernet stay on, and a key press ends it.
 // Deep: the board keeps the memory and RP1's own state. Everything else loses
-// power, and only the power button ends it.
+// power. The power button ends it, and so does the clock's alarm for a scheduled wake.
 //
 // Every sleep starts light. With pmset's standby setting on it turns deep after
 // standbydelay seconds. macOS leaves that to a Mac's power controller. Scheduled
@@ -78,7 +78,18 @@ constexpr uint64_t sooner(uint64_t a, uint64_t b) noexcept { return !a || (b && 
 
 void start() noexcept;
 
+// The start of IOPMSystemCapabilityChangeParameters in IOPM.h
+struct CapabilityChange {
+    uint32_t reference, longest_wait, when, reserved, from, to;
+    static constexpr uint32_t will_change = 1, cpu = 1;
+    constexpr bool falls_asleep() const noexcept { return (when & will_change) && (from & cpu) && !(to & cpu); }
+    constexpr bool wakes() const noexcept { return (when & will_change) && !(from & cpu) && (to & cpu); }
+};
+
 // Whether the next sleep is deep, or the one that just ended was. Settled before macOS turns off the first device.
 bool is_deep() noexcept;
+
+// Whether pmset's standby setting lets a sleep become deep.
+bool can_turn_deep() noexcept;
 
 } // namespace pectin::sleep

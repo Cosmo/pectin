@@ -23,6 +23,7 @@ enum : uint32_t {
     kSlotDtorD0, kSlotGetMetaClass, kSlotFree, kSlotStop, kSlotAudioDeviceInitHardware, kSlotAudioEngineInitHardware,
     kSlotAudioCurrentFrame, kSlotAudioHiRes, kSlotAudioStartEngine, kSlotAudioStartClient, kSlotAudioIncrementClients,
     kSlotAudioStopEngine, kSlotAudioFormat, kSlotAudioFormatExtended, kSlotAudioClip, kSlotAudioErase,
+    kSlotAudioConvertInput,
     kVtableSlotsIOAudioDevice, kVtableSlotsIOAudioEngine = kVtableSlotsIOAudioDevice
 };
 }

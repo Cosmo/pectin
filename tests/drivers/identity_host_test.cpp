@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 static const char *process;
 static unsigned defaults;
@@ -20,6 +21,20 @@ extern "C" int kpi_sysctl_handle_int(void *, void *value, int, void *) {
 }
 extern "C" int pectin_hv_vmm_present_hook(void *, void *, int, void *);
 
+extern "C" int kpi_sysctl_handle_string(pectin::SysctlOid *, void *value, int, pectin::SysctlReq *) {
+    return !strcmp(static_cast<char *>(value), "Mac16,10") ? 1 : -1;
+}
+extern "C" int kpi_sysctl_hw_generic(pectin::SysctlOid *, void *arg1, int arg2, pectin::SysctlReq *) {
+    assert(!arg1 && arg2 == 2);
+    return 0;
+}
+extern "C" int pectin_hw_model_hook(pectin::SysctlOid *, void *, int, pectin::SysctlReq *);
+
+static int mac_model(const char *name) {
+    process = name;
+    return pectin_hw_model_hook(nullptr, nullptr, 2, nullptr);
+}
+
 static int present(const char *name) {
     process = name;
     return pectin_hv_vmm_present_hook(nullptr, nullptr, 0, nullptr);
@@ -36,5 +51,8 @@ int main() {
     assert(!present("bluetoothd") && !present("WindowServer") && present("bluetoothuserd"));
     defaults = 0;
     assert(!present("Finder"));
+    for (auto *name : {"PowerPreferences", "ControlCenter", "powerd", "pmset"}) assert(mac_model(name) == 1);
+    for (auto *name : {"", "power", "powerd2", "usbpowerd", "PowerPreference", "WindowServer", "sysctl"})
+        assert(!mac_model(name));
     puts("PASS virtual machine identity by process");
 }

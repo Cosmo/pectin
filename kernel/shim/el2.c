@@ -9,7 +9,6 @@
 #include "frame.h"
 
 #ifdef TARGET_PI5
-#define UART_BASE 0x1c00030000ULL
 #define UART10_BASE 0x107d001000ULL
 #ifndef GICD_BASE // tests/cpu/sleep.c runs this file on QEMU's virt machine
 #define GICD_BASE 0x107fff9000ULL
@@ -718,7 +717,9 @@ void el2_secondary_main(uint64_t cpu_id) {
 
 void el2_main(uintptr_t port) {
 #ifdef TARGET_PI5
-    if (port == UART_BASE || port == UART10_BASE) console_base = port;
+    // Stage 1 passes the tested PL011 selected from the live PCIe2 window.
+    if (port == UART10_BASE || (port >> 36 == 1 && (port & 0x3fffff) == 0x30000))
+        console_base = port;
     verbose_uart = console_base && el2_cmdline_has(" serial=3");
 #else
     (void)port;

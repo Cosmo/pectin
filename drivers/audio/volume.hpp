@@ -47,4 +47,13 @@ constexpr int32_t to_pcm(uint32_t word, uint32_t gain, unsigned bits) noexcept {
     return static_cast<int32_t>(negative ? -magnitude : magnitude);
 }
 
+// The other way, for a sample of up to 24 bits, which binary32 holds exactly.
+constexpr uint32_t to_float(int32_t sample, unsigned bits) noexcept {
+    if (sample == 0) return 0;
+    const uint32_t magnitude = sample < 0 ? -static_cast<uint32_t>(sample) : static_cast<uint32_t>(sample);
+    const uint32_t top = 31 - static_cast<uint32_t>(__builtin_clz(magnitude));
+    const uint32_t exponent = 127 + top - (bits - 1);
+    return (sample < 0 ? 1u << 31 : 0) | exponent << 23 | ((magnitude << (23 - top)) & 0x7fffff);
+}
+
 } // namespace pectin::volume

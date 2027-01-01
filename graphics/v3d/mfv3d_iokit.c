@@ -1,7 +1,9 @@
 /* mfv3d_iokit.c - libmfv3d backend over IOAccelV3DUserClient (see mfv3d_iokit.h). */
 #include "mfv3d_iokit.h"
 
+#include <dispatch/dispatch.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -307,6 +309,86 @@ sync_handles(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t n
    return ok;
 }
 
+/* What the kernel said about a buffer's size, by handle. Only a hint for splitting the work: a handle that now belongs to
+ * another buffer still gets that buffer synced whole. */
+static _Atomic uint64_t g_sync_sizes[4096];
+
+enum { SYNC_PART_BYTES = 1u << 20, SYNC_SPREAD_BYTES = 2u << 20 };
+
+static uint64_t
+sync_size_hint(uint32_t handle)
+{
+   const uint64_t e = atomic_load_explicit(&g_sync_sizes[handle & 4095], memory_order_relaxed);
+   return (uint32_t)(e >> 32) == handle ? (e & 0xffffffffu) << 12 : 0;
+}
+
+/* A compute job waits for the sync of every buffer it uses, before it starts and after it ends, and one core cleans
+ * about 60 MB per millisecond. Large buffers are therefore divided among the cores. */
+static bool
+sync_handles_spread(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uint64_t nosync_mask)
+{
+   struct { uint32_t handle; uint16_t part, parts; } work[256];
+   uint32_t count = 0;
+   uint64_t total = 0;
+   for (uint32_t i = 0; i < n; i++)
+      if (handles[i] && !mf_skip_pre_sync(nosync_mask, i))
+         total += sync_size_hint(handles[i]);
+   const bool spread = total >= SYNC_SPREAD_BYTES;
+   uint32_t skipped = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      if (!handles[i])
+         continue;
+      if (mf_skip_pre_sync(nosync_mask, i)) {
+         skipped++;
+         continue;
+      }
+      uint64_t parts = spread ? sync_size_hint(handles[i]) / SYNC_PART_BYTES : 1;
+      parts = parts < 1 ? 1 : parts > PECTIN_SYNC_PARTS ? PECTIN_SYNC_PARTS : parts;
+      const uint32_t room = (uint32_t)(sizeof(work) / sizeof(work[0])) - count, others = n - i - 1;
+      if (room <= others)
+         return sync_handles(k, handles, n, nosync_mask);
+      if (parts > room - others)
+         parts = room - others;
+      for (uint32_t p = 0; p < parts; p++) {
+         work[count].handle = handles[i];
+         work[count].part = (uint16_t)p;
+         work[count++].parts = (uint16_t)parts;
+      }
+   }
+   if (!count) {
+      if (skipped)
+         mf_perf_record_sync(0, 0, 0, 0, skipped);
+      return true;
+   }
+   _Atomic kern_return_t failed = KERN_SUCCESS;
+   _Atomic kern_return_t *const failure = &failed;
+   const __typeof__(work[0]) *const w = work;
+   const io_connect_t conn = k->conn;
+   void (^sync)(size_t) = ^(size_t i) {
+      const uint64_t in[3] = { w[i].handle, w[i].part, w[i].parts };
+      uint64_t size = 0;
+      uint32_t outputs = 1;
+      const kern_return_t kr = IOConnectCallScalarMethod(conn, PECTIN_SYNC_BUFFER, in, 3, &size, &outputs);
+      if (kr != KERN_SUCCESS)
+         atomic_store(failure, kr);
+      else if (w[i].part == 0)
+         atomic_store_explicit(&g_sync_sizes[w[i].handle & 4095], (uint64_t)w[i].handle << 32 | (size >> 12 & 0xffffffffu),
+                               memory_order_relaxed);
+   };
+   const uint64_t t0 = mf_perf_now_ns();
+   if (spread)
+      dispatch_apply(count, DISPATCH_APPLY_AUTO, sync);
+   else
+      for (uint32_t i = 0; i < count; i++)
+         sync(i);
+   mf_perf_record_sync(mf_perf_now_ns() - t0, 0, 0, count, skipped);
+   if (failed != KERN_SUCCESS) {
+      k->last_kr = failed;
+      return false;
+   }
+   return true;
+}
+
 /* Waits until half of the queued jobs are done, so that the GPU still has work when the next one arrives. They can
  * all belong to other clients, whose failures do not matter here. False: the queue does not move. */
 static bool
@@ -514,7 +596,7 @@ static bool
 io_submit_csd(void *ctx, const struct mf_submit_csd *s)
 {
    struct mf_iokit *k = ctx;
-   if (!sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_pre_nosync_mask))
+   if (!sync_handles_spread(k, s->bo_handles, s->bo_handle_count, s->bo_pre_nosync_mask))
       return false;
    PectinCsdJob req;
    memcpy(req.cfg, s->cfg, sizeof(req.cfg));
@@ -545,7 +627,7 @@ io_submit_csd(void *ctx, const struct mf_submit_csd *s)
       k->last_kr = kr;
       return false;
    }
-   return sync_handles(k, s->bo_handles, s->bo_handle_count, s->bo_post_nosync_mask);
+   return sync_handles_spread(k, s->bo_handles, s->bo_handle_count, s->bo_post_nosync_mask);
 }
 
 static bool

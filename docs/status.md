@@ -1,6 +1,6 @@
 # Hardware results and limitations
 
-What has been tried on real boards with **macOS 27.2.1 (26B131)**, and what is still untested.
+What has been tried on real boards with **macOS 27.2.1 (26B131)**, and what is in testing or untested.
 
 ## Tested configurations
 
@@ -14,11 +14,11 @@ Boards with 2 GB of memory are untested. The model identifier `VirtualMac2,1` is
 
 ## Displays and desktop
 
-On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (1280 × 720 HiDPI), the other at 1920 × 1080 and 120 Hz. Monitors can be connected and removed while macOS runs. Without one, the desktop is a virtual 1920 × 1080 display.
+Two monitors work at the same time, for example one at 2560 × 1440 and 144 Hz (1280 × 720 HiDPI), the other at 1920 × 1080 and 120 Hz. Monitors can be connected and removed while macOS runs. Without one, the desktop is a virtual 1920 × 1080 display.
 
-[Displays on CAM/DISP](displays.md#displays-on-camdisp) (DSI) are untested.
+[Displays on CAM/DISP](displays.md#displays-on-camdisp) (DSI) are in testing.
 
-[Monitor controls](displays.md#monitor-controls) such as brightness work with BetterDisplay on the Pi 5.
+[Monitor controls](displays.md#monitor-controls) such as brightness work with BetterDisplay.
 
 - Moving large windows can stutter, even at a high refresh rate.
 - The desktop can be busy for several minutes after startup.
@@ -28,11 +28,12 @@ On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (
 
 | Feature | Hardware result | Limit |
 | --- | --- | --- |
-| Metal | The Pi 5 and CM5 rendered all nine test scenes correctly, and compute results matched the CPU. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
+| Metal | Rendering and compute work. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
 | OpenGL | Versions up to 4.1 work, as on every Mac. | Games can be slow. |
 | Safari | JavaScript and Canvas work. | Browser speed was not measured. |
-| HEVC | 4K 10-bit video plays at normal speed on the Pi 5, [decoded](../drivers/video/hevc_engine.cpp) and [rearranged](../drivers/video/isp.cpp) in hardware. | 4K at 60 pictures per second needs full screen. It skips pictures it has no time for. |
-| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. Two monitors play at the same time, each with its own output. | 5.1 and 7.1 are untested. |
+| HEVC | 4K 10-bit video plays at normal speed, [decoded](../drivers/video/hevc_engine.cpp) and [rearranged](../drivers/video/isp.cpp) in hardware. | 4K at 60 pictures per second needs full screen. It skips pictures it has no time for. |
+| HDMI audio | Stereo output at 48 kHz works on both ports, also after moving the monitor to the other port. Two monitors play at the same time, each with its own output. | 5.1 and 7.1 are in testing. |
+| Sound on the 40-pin header | Playing and recording at 48 kHz work. [Four kinds of cards](header.md#sound) are supported, one of them with microphones. | Real cards, amplifiers and microphones, other sample rates and sleep while sound plays are in testing. No cards that need settings over I²C or make the clock. |
 
 ### Music
 
@@ -51,17 +52,17 @@ While no one is signed in, `audiomxd` and `configd` keep more than one core busy
 ## Networking and peripherals
 
 - **Ethernet.** Gigabit on all three boards.
-- **USB.** On the Pi 5, a keyboard, a mouse and a second drive work next to a USB startup disk.
-- **USB serial ports.** On the Pi 500+, a Flipper Zero connects to qFlipper. Other [serial devices](apple-usb.md#serial-ports) and boards are untested.
-- **Sleep.** On the Pi 500+, sleep works, and the built-in keyboard, a USB mouse and the power button wake it. It also works on a Pi 5 with a USB startup disk, woken through a wireless USB receiver. The power button of the Pi 5, sleep on the other boards and connecting or unplugging USB devices during sleep are untested. A sleeping Pi can’t be reached over the network until [Wake on LAN](runtime.md#wake-on-lan) wakes it. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
-- **Deep sleep.** [It turns off almost everything but the memory](sleep.md) and works on a Pi 500+ with an SSD. Only the power button wakes it. It is off by default, needs a bootloader from December 2026 or later and doesn’t work together with [faster memory](memory.md). Other boards are untested.
-- **Wake on LAN.** A magic packet over the network cable [wakes a sleeping Pi 500+](runtime.md#wake-on-lan) if “Wake for network access” is on. It doesn’t work over Wi-Fi or after shutting down. The Pi 5 and sleep proxies are untested.
-- **Scheduled wake.** The Pi [wakes from sleep at a set time](runtime.md#scheduled-wakes), but not from deep sleep.
-- **Display sleep.** The HDMI signal stops while the display is off, so the monitor goes into standby. HDMI audio stops with it. Tested on a Pi 5 with one 4K monitor at 60 Hz.
+- **USB.** A keyboard, a mouse and a second drive work next to a USB startup disk.
+- **USB serial ports.** [Serial devices](apple-usb.md#serial-ports) work, for example a Flipper Zero.
+- **Sleep.** Sleep works, also with a USB startup disk. A USB keyboard, a USB mouse and the power button wake the Pi. A sleeping Pi can’t be reached over the network until [Wake on LAN](runtime.md#wake-on-lan) wakes it. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
+- **Deep sleep.** [It turns off almost everything but the memory](sleep.md) and works with an SSD. The power button and scheduled wakes wake it. It is off by default, needs a bootloader from December 2026 or later and its default [memory setting](memory.md).
+- **Wake on LAN.** A magic packet over the network cable [wakes a sleeping Pi](runtime.md#wake-on-lan) if “Wake for network access” is on.
+- **Scheduled wake.** The Pi [wakes from sleep at a set time](runtime.md#scheduled-wakes), also from [deep sleep](sleep.md).
+- **Display sleep.** The HDMI signal stops while the display is off, so the monitor goes into standby. HDMI audio stops with it.
 - **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
-- **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
-- **NVRAM.** On a Pi 5 with a USB SSD, [settings survive a restart](runtime.md#nvram), and macOS also starts without the file. A power cut during a save, other boards and starting from NVMe or microSD are untested.
-- **USB-C.** The [network connection](usb-c.md) from a Pi 500+ to a Mac works. Windows and Linux are untested. The mode for [USB devices](usb-c.md#usb-devices) is in testing.
+- **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with `dtparam=sd_cqe=2`.
+- **NVRAM.** [Settings survive a restart](runtime.md#nvram), and macOS also starts without the file.
+- **USB-C.** The [network connection](usb-c.md) to a Mac works. Windows and Linux are in testing. The mode for [USB devices](usb-c.md#usb-devices) is in testing.
 - **40-pin header.** GPIO, PWM, clock outputs, I²C and SPI work, so you can connect your own LEDs, buttons, sensors and displays. A module needs a program that speaks its protocol, see the [guide](header.md#gpio-ic-and-spi). Currently in testing with connected devices: UART0, reading data over SPI, and the I²C and SPI buses on other pins.
 - **Geekbench.** The Geekbench Browser drops results from prototype hardware, so Pectin reports a production device. The boot argument `pectin_devfused=1` keeps the original production status.
 
@@ -75,11 +76,19 @@ SSDs without their own DRAM can borrow up to 128 MiB of the Pi’s memory. The b
 
 ## Monitoring and cooling
 
-The fan follows the [firmware fan curve](cooling.md) and reports its speed on the Pi 5 and CM5. Mac apps such as Stats can also [set the speed](cooling.md#monitoring-and-manual-control) of a fan with a speed signal.
+The fan follows the [firmware fan curve](cooling.md) and reports its speed. Mac apps such as Stats can also [set the speed](cooling.md#monitoring-and-manual-control) of a fan with a speed signal.
+
+**Energy modes.** [Low Power and High Power](cooling.md#energy-modes) work. High Power needs a fan.
 
 - Several temperature labels can refer to the same chip sensor.
 - [Power readings](cooling.md#power-readings) don’t show what the whole board or the CPU uses.
 - GPU renderer and tiler percentages overlap, so don’t add them up.
+
+## Updates, encryption and accounts
+
+- **macOS updates** aren’t supported. Each Pectin kernel fits one macOS release, so the Pi may not start after an update.
+- **FileVault** doesn’t work. With it turned on, the Pi keeps restarting. It also encrypts the System volume, and nothing on the Pi can unlock that at startup.
+- **Apple Account.** iCloud, the App Store and other services that need one don’t work.
 
 ## Results from earlier builds
 

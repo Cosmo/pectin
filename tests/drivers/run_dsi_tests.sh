@@ -42,8 +42,7 @@ END
 panel "$work/first" 110000
 panel "$work/second" 128000
 timing=932x516@30000000
-qos=bbaa9888
-set -- "$firmware:00-" "$work/first:10/0/1/24/00000/$timing/0x0/$qos" "$work/second:01/1/1/24/00000/$timing/0x0/$qos"
+set -- "$firmware:00-" "$work/first:10/0/1/24/00000/$timing/0x0" "$work/second:01/1/1/24/00000/$timing/0x0"
 change() {   # name expected fdtput-arguments...
     file=$work/$1
     cp "$work/second" "$file"
@@ -55,15 +54,15 @@ at=$root/rp1/dsi@128000
 node=/panel-dsi-generic@0
 add() { change "$@"; cases="$cases $work/$case"; }
 cases=
-add lanes "01/1/4/24/00000/$timing/0x0/$qos" -t i $node/port/endpoint data-lanes "1 2 3 4"
+add lanes "01/1/4/24/00000/$timing/0x0" -t i $node/port/endpoint data-lanes "1 2 3 4"
 add swapped 01- -t i $node/port/endpoint data-lanes "2 1"
 add five 01- -t i $node/port/endpoint data-lanes "1 2 3 4 5"
-add packed "01/1/1/18/00000/$timing/0x0/$qos" -t s $node dsi-color-format RGB666_PACKED
+add packed "01/1/1/18/00000/$timing/0x0" -t s $node dsi-color-format RGB666_PACKED
 add format 01- -t s $node dsi-color-format RGB101010
-add modes "01/1/1/24/10111/$timing/0x0/$qos" -t s $node mode "MODE_VIDEO MODE_VIDEO_SYNC_PULSE MODE_LPM MODE_NO_EOT_PACKET CLOCK_NON_CONTINUOUS"
-add burst "01/1/1/24/01000/$timing/0x0/$qos" -t s $node mode "MODE_VIDEO MODE_VIDEO_BURST MODE_VIDEO_SYNC_PULSE"
+add modes "01/1/1/24/10111/$timing/0x0" -t s $node mode "MODE_VIDEO MODE_VIDEO_SYNC_PULSE MODE_LPM MODE_NO_EOT_PACKET CLOCK_NON_CONTINUOUS"
+add burst "01/1/1/24/01000/$timing/0x0" -t s $node mode "MODE_VIDEO MODE_VIDEO_BURST MODE_VIDEO_SYNC_PULSE"
 add command 01- -t s $node mode "MODE_LPM"
-add size "01/1/1/24/00000/$timing/154x0/$qos" -t i $node width-mm 154
+add size "01/1/1/24/00000/$timing/154x0" -t i $node width-mm 154
 add supply 01- -t i $node power-supply 5
 add backlight 01- -t i $node backlight 5
 add other 01- -t s $node compatible "raspberrypi,7inch-dsi simple-panel"
@@ -73,8 +72,7 @@ add clock 01- -t i $node/panel-timing clock-frequency 0
 add wiring 01- -t i "" interrupts "49 4"
 add off 00- -t s "" status disabled
 at=
-add priority "01/1/1/24/00000/$timing/0x0/0" -t bu $root brcm,vdm-qos-map "8 8 8 9 10 10 11 16"
 cp "$work/first" "$work/both"
 fdtput -t s "$work/both" $root/rp1/dsi@128000 status okay
-"$work/tree" "$@" "$work/both:11/0/1/24/00000/$timing/0x0/$qos" $cases
-echo "PASS displays on CAM/DISP 0 and 1 and PCIe priorities"
+"$work/tree" "$@" "$work/both:11/0/1/24/00000/$timing/0x0" $cases
+echo "PASS displays on CAM/DISP 0 and 1"

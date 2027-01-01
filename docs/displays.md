@@ -29,7 +29,7 @@ Apps such as BetterDisplay can change the brightness, contrast, volume and input
 
 ## Displays on CAM/DISP
 
-**Not tested with a display yet.** The CAM/DISP connectors of a Pi can drive a DSI panel. Describe it in `BOOT/config.txt` with Raspberry Pi's [`vc4-kms-dsi-generic` overlay](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/README), using the numbers from the panel's data sheet. For example, for a panel with two lanes on CAM/DISP 0:
+**DSI panels are in testing.** The CAM/DISP connectors of a Pi can drive a DSI panel. Describe it in `BOOT/config.txt` with Raspberry Pi's [`vc4-kms-dsi-generic` overlay](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/README), using the numbers from the panel's data sheet. For example, for a panel with two lanes on CAM/DISP 0:
 
 ```ini
 display_auto_detect=0

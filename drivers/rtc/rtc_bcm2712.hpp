@@ -287,7 +287,12 @@ void resume_start() noexcept;
 // When macOS wants to wake from the sleep that begins now, as a value of the timer's counter, or zero.
 uint64_t wake_ticks() noexcept;
 
+// Around a deep sleep, in which the timer doesn't run and the clock's alarm ends it instead. Both need the
+// mailbox. The second returns whether the alarm went off.
+void set_wake_alarm() noexcept;
+bool end_wake_alarm() noexcept;
+
 // After each sleep, before the kernel has left it. Tells macOS if it was the clock that ended it.
-void slept(bool time_was_up) noexcept;
+void slept(bool time_was_up, bool deep) noexcept;
 
 } // namespace pectin::rtc

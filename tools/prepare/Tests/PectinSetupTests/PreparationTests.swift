@@ -39,9 +39,19 @@ final class PreparationTests: XCTestCase {
 
     func testAPFSProtection() throws {
         let root = ["APFSPhysicalStores": [["APFSPhysicalStore": "disk0s2"], ["APFSPhysicalStore": "disk12s4"]]]
-        XCTAssertEqual(try Drive.backing(root), ["disk0", "disk12"])
-        XCTAssertThrowsError(try Drive.backing(["APFSPhysicalStores": [["APFSPhysicalStore": "disk0"]]]))
-        XCTAssertThrowsError(try Drive.backing([:]))
+        let physical: Set = ["disk0", "disk12"]
+        XCTAssertEqual(try Drive.backing(root, physical: physical), ["disk0", "disk12"])
+        XCTAssertThrowsError(try Drive.backing(["APFSPhysicalStores": [["APFSPhysicalStore": "disk0"]]], physical: physical))
+        XCTAssertNil(try Drive.backing([:], physical: physical))
+    }
+
+    func testProtectsOtherFormatsAndRefusesDiskImages() {
+        let exfat: Report = ["DeviceIdentifier": "disk5s1", "ParentWholeDisk": "disk5", "FilesystemType": "exfat"]
+        let apfs: Report = ["ParentWholeDisk": "disk9", "APFSPhysicalStores": [["APFSPhysicalStore": "disk5s2"]]]
+        for volume in [exfat, apfs] {
+            XCTAssertEqual(try Drive.backing(volume, physical: ["disk0", "disk5"]), ["disk5"])
+            XCTAssertNil(try Drive.backing(volume, physical: ["disk0"]))
+        }
     }
 
     func testBuiltInReaderRequiresRemovableSDMedia() {
