@@ -24,7 +24,7 @@ Manager never runs downloaded shell code. It uses its own pinned installer, chec
 
 ## Prepare a private feed
 
-Use Pectin Imager on the build host to produce a paired BOOT ZIP for the same macOS build (26B131). Keep the previous paired ZIP or the Imager recovery archive for the original pair. Use Python 3.11+ and OpenSSL 3 with Ed25519 support for publishing. The four Metal bundle files in the compiled ZIP must use the Imager paths. The signing key remains outside the checkout and server directory. The distribution builds pin the matching public key in `Catalog.signingKey`. An independent publisher must provision its own key and build Manager with that public key.
+Use Pectin Imager on the build host to produce a paired BOOT ZIP for the same macOS build (26B131). Keep the previous paired ZIP, the Imager recovery archive for the original pair or the update runtime saved by Pectin Installer. For images with Manager, Imager writes the exact pair to `build/baselines/<kernel SHA-256>.boot.zip`. Use that archive as `--previous` on the next release. Keep the adjacent `.sha256` file with each paired ZIP and Installer runtime. Retain the original name of a recovery ZIP because it carries the checksum. A new build generates a different device-tree seed and cannot substitute for the installed bytes. Use a separate feed directory per transition when supporting more than one baseline. Use Python 3.11+ and OpenSSL 3 with Ed25519 support for publishing. The four Metal bundle files in the compiled ZIP must use the Imager paths. The signing key remains outside the checkout and server directory. The distribution builds pin the matching public key in `Catalog.signingKey`. An independent publisher must provision its own key and build Manager with that public key.
 
 ```sh
 python3 -B publish_ota.py --previous previous-pair.boot.zip --update new-pair.boot.zip \
@@ -38,7 +38,7 @@ Use the actual LAN interface. Supply `--openssl` with a path to the binary if ne
 ## Install or restore an Imager package on BOOT
 
 1. Shut down the Pi. On Windows or Ubuntu, [stage a paired update](../imager/docs/boot-updates.md#desktop) against this exact installation. Keep the computer's backup and record all six groups of the comparison code. **Stage** leaves the original pair active. If Imager offered **Apply**, Metal already matched and Imager handles the kernel update itself.
-2. Boot from the same drive. Open **Software Update**, choose **Mount BOOT** if needed, then **Check Update**. If there is no staged update, check the selected disk in Imager. Never copy a staged folder from another installation.
+2. Boot from the same drive. Open **Software Update**, choose **Mount BOOT** if needed, then **Check Imager Package…**. If there is no staged update, check the selected disk in Imager. Never copy a staged folder from another installation.
 3. Compare the displayed code with Imager's code on the trusted computer. It shows the first 24 hexadecimal digits of the staged installer's SHA-256. Only confirm a match if all six groups agree. Close files on BOOT and choose **Install…**. Confirm and approve the macOS prompt.
 4. Keep power connected. Wait for confirmation that both files were verified and BOOT was unmounted. Restart manually. To verify again, mount BOOT and check the update. **New pair installed** reports the files on disk.
 5. To roll back the pair, repeat the check and code comparison and choose **Restore…**. A known mix of old and new files allows only recovery. If verification or rollback fails, keep the Pi running and save the error. Unexpected files or another disk identity block the operation.
@@ -51,7 +51,7 @@ Manager validates the staged files against recognized templates, the current dri
 
 Before editing, copy `config.txt` and `cmdline.txt` to another device. Keep the command line on one line. **Save…** checks both files for concurrent edits, verifies a local backup, stages the replacement on BOOT and reads it back. A verified save or restore requires a restart to take effect. The editor protects the kernel selector, load address, NVRAM directive and system PARTUUID. It cannot establish whether arbitrary firmware settings will boot.
 
-With BOOT mounted, choose **Backups → Restore…** to load a copy into the editor. Review the draft and choose **Save…** to write it. Copies live in `~/Library/Application Support/Pectin Manager/Backups/<BOOT partition UUID>/`. These backups cover configuration files. Use **Software Update** for kernel and Metal recovery.
+With BOOT mounted, choose **Backups → Restore…** to load a copy into the editor. Review the draft and choose **Save…** to write it. Copies live in `~/Library/Application Support/Pectin Manager/Backups/<BOOT partition UUID>/`. These backups cover configuration files. For an OTA backup use **Backups → Kernel & Metal → Review…**. For a package staged on BOOT use **Software Update → Check Imager Package…**.
 
 ## Build and test on macOS
 
@@ -59,11 +59,12 @@ Use Xcode or the macOS Command Line Tools with Swift 5.9 or later. From this dir
 
 ```sh
 bash build.sh arm64
+python3 -B -m unittest discover -s Tests  # Publisher checks on any build host with Python 3.11+
 bash test.sh        # Intel macOS desktop, including WSM, with Python 3
 ```
 
 Open `Package.swift` in Xcode for development. Use `build.sh` to package the app with the reviewed [BOOT utility](../storage/boot/), update templates, artwork and notices. The script signs the app, verifies the unpacked ZIP and writes the archive and SHA-256 file under `build/<arch>/`. Changes to bundled scripts require interface and digest review in `NativeBoot.swift` or `PairKit.swift`.
 
-The Intel app uses a simulated BOOT folder in `~/Library/Application Support/Pectin Manager/Simulation`. The test harness uses temporary folders for SwiftUI navigation, edit conflicts, backup restoration a staged Imager package and a loopback OTA download with signed test executables. The server shuts down before offline install and recovery. Screenshots go to `build/preview/`. Real administrator prompts, disk mounting and subsequent boot require a Pi.
+The Intel app uses a simulated BOOT folder in `~/Library/Application Support/Pectin Manager/Simulation`. The test harness uses temporary folders for SwiftUI navigation, edit conflicts, backup restoration, a staged Imager package and a loopback OTA download with signed test executables. The server shuts down before offline install and recovery. Screenshots go to `build/preview/`. Real administrator prompts, disk mounting and subsequent boot require a Pi.
 
 The wordmark comes from [Pectin artwork](../../assets/) and the app icon uses the [Imager mark](../imager/ui/assets/pectin.svg). Board illustrations come from [PectinTypes.bundle](../../platform/PectinTypes.bundle/). See the [credits](../../ACKNOWLEDGMENTS.md#board-pictures) and [Raspberry Pi license](../../third_party/licenses/raspberry-pi.txt).

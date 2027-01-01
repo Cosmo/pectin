@@ -1,12 +1,14 @@
 """Build a private two-file Pectin feed. No upload or access to a mounted drive."""
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -19,8 +21,47 @@ from kernel.image import DEVICE_TREES
 from pectin_imager.boot import paired
 
 
+def checked_artifact(path):
+    require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= pkg.ARCHIVE_LIMIT,
+            "Expected a regular Pectin archive")
+    sidecar = path.with_name(path.name + ".sha256")
+    require(sidecar.is_file() and not sidecar.is_symlink() and sidecar.stat().st_size < 1024,
+            "Keep the adjacent .sha256 file with the archive")
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    require(sidecar.read_text(encoding="utf8").splitlines() == [f"{digest}  {path.name}"],
+            "Archive SHA-256 mismatch")
+
+
+def installer_pair(path):
+    # Pectin Installer saves a checksummed runtime alongside a new image.
+    # Never extract paths or run scripts from it.
+    files = {}
+    with tarfile.open(path, "r:gz") as archive:
+        for index, item in enumerate(archive):
+            require(index < 128 and item.offset_data + item.size <= 256 << 20, "Oversized runtime")
+            root, _, name = item.name.partition("/")
+            require(root == "Pectin-Update-" + payload.BUILD, "Wrong Pectin Installer build")
+            if name in (payload.KERNEL, payload.DRIVER, "SHA256SUMS"):
+                limit = 65536 if name == "SHA256SUMS" else pkg.LIMIT
+                require(name not in files and item.isreg() and not item.issparse() and 0 < item.size <= limit,
+                        "Unexpected baseline member")
+                files[name] = archive.extractfile(item).read()
+    require(len(files) == 3, "Missing kernel, Metal or checksums in runtime")
+    hashes = payload.parse_checksums(files.pop("SHA256SUMS"))
+    require(all(sha(data) == hashes[name] for name, data in files.items()), "Runtime pair checksum mismatch")
+    return files[payload.KERNEL], files[payload.DRIVER]
+
+
 def baseline(path):
+    if not path.name.endswith(".recovery.zip"):
+        checked_artifact(path)
+    if path.name.endswith(".tar.gz"):
+        return installer_pair(path)
+    require(0 < path.stat().st_size <= pkg.ARCHIVE_LIMIT, "Unexpected baseline size")
     raw = path.read_bytes()
+    if path.name.endswith(".recovery.zip"):
+        require(path.name.endswith("-" + sha(raw) + ".recovery.zip"), "Imager recovery checksum mismatch")
     if pkg.paired_backup(raw):
         with zipfile.ZipFile(path) as archive:
             if pkg.TARGET in archive.namelist():
@@ -36,6 +77,7 @@ def baseline(path):
 def prepare(previous, update, resources, version):
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}", version), "Invalid version")
     old, current = baseline(previous)
+    checked_artifact(update)
     meta, kernel, driver = pkg.read(update.read_bytes())
     require(driver and old != kernel and set(meta["firmware"]) == {pkg.STUB, *DEVICE_TREES},
             "Expected a new paired kernel and matching firmware layout")
