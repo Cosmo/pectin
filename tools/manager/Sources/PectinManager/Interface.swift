@@ -14,10 +14,29 @@ struct RootView: View {
                 HStack {
                     Text(model.page.rawValue).font(.system(size: 23, weight: .bold))
                     Spacer()
-                    if model.busy { ProgressView().controlSize(.small) }
+                    if let phase = model.phase { Text(phase).foregroundStyle(.secondary).font(.callout) }
+                    if model.busy || model.checking { ProgressView().controlSize(.small) }
                     Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.borderless).foregroundStyle(.secondary)
                         .help("Refresh BOOT").keyboardShortcut("r").disabled(model.busy)
+                }
+                if model.review?.state == .mixed || model.pairState == .mixed {
+                    Label("Recovery required. Restore both files before restarting.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange).fontWeight(.medium)
+                } else if model.restart {
+                    Label("Restart required to apply the verified changes.", systemImage: "restart.circle.fill")
+                        .foregroundStyle(.orange).fontWeight(.medium)
+                }
+                if model.hasNews && model.page != .software {
+                    Button { model.select(.software) } label: {
+                        HStack {
+                            Label(model.newerApp ? "A new Pectin Manager version is available" : "A kernel and Metal update is available",
+                                  systemImage: "arrow.down.circle.fill")
+                            Spacer()
+                            Text("Review").fontWeight(.medium)
+                            Image(systemName: "chevron.right").font(.caption)
+                        }.padding(12).background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).disabled(model.busy)
                 }
                 if let error = model.problem {
                     HStack(alignment: .top) {
@@ -49,7 +68,7 @@ struct RootView: View {
             Button("Save") { model.save() }
         } message: {
             Text(model.board.simulated ? "Only the simulated folder will change." :
-                    "A copy of the original file will be saved on this Mac. Incorrect settings can prevent startup.")
+                    "Manager will back up the original file. Restart to apply your changes. Incorrect settings can prevent startup.")
         }
         .alert("Discard unsaved changes?", isPresented: $model.discard) {
             Button("Cancel", role: .cancel) {}
@@ -73,9 +92,12 @@ struct RootView: View {
                         Image(systemName: page.symbol).frame(width: 18)
                         Text(page.rawValue).fontWeight(page == model.page ? .semibold : .regular).lineLimit(1)
                         Spacer(minLength: 0)
+                        if page == .software && model.hasNews {
+                            Circle().fill(Color.accentColor).frame(width: 8, height: 8).accessibilityLabel("Update available")
+                        }
                     }
                     .padding(.horizontal, 12).frame(height: 38)
-                    .background(page == model.page ? Color.primary.opacity(0.10) : .clear,
+                    .background(page == model.page ? Color.accentColor.opacity(0.20) : .clear,
                                 in: RoundedRectangle(cornerRadius: 9))
                     .contentShape(Rectangle())
                 }
@@ -95,14 +117,9 @@ struct RootView: View {
         switch model.page {
         case .overview: Overview(model: model)
         case .boot: BootView(model: model)
-        case .software:
-            Card {
-                Row(title: "Pectin Manager", value: "\(Manager.version) · \(Manager.channel)")
-                Divider()
-                Row(title: "macOS", value: "\(model.board.os) (\(model.board.build))")
-            }
-            UpdateView(model: model)
+        case .software: UpdateView(model: model)
         case .backups:
+            SavedPairs(model: model)
             HStack {
                 Text("Original BOOT settings").foregroundStyle(.secondary)
                 Spacer()
@@ -114,7 +131,13 @@ struct RootView: View {
                 Card {
                     ForEach(model.savedFiles, id: \.self) { url in
                         HStack {
-                            Label(url.lastPathComponent, systemImage: "doc.text").font(.callout)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Label(url.lastPathComponent.hasSuffix("cmdline.txt") ? "cmdline.txt" : "config.txt",
+                                      systemImage: "doc.text").fontWeight(.medium)
+                                Text(String(url.lastPathComponent.prefix(10)) + " " +
+                                     String(url.lastPathComponent.dropFirst(11).prefix(8)).replacingOccurrences(of: "-", with: ":") + " UTC")
+                                    .font(.callout).foregroundStyle(.secondary).help(url.lastPathComponent)
+                            }
                             Spacer()
                             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                             Button("Restore…") { model.previewBackup(url) }.disabled(!model.mounted || model.busy)
@@ -143,6 +166,7 @@ struct RootView: View {
                 }
             }
         case .settings:
+            UpdateSettings(model: model)
             Card {
                 HStack {
                     Label("Appearance", systemImage: "circle.lefthalf.filled")

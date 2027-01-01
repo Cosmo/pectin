@@ -22,7 +22,36 @@ enum Page: String, CaseIterable, Identifiable {
 
 @MainActor final class Manager: ObservableObject {
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"
-    static let channel = "dev4"
+    static let channel = "Build " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "–")
+    @Published var latest: ManagerRelease?
+    @Published var available: NetworkUpdate?
+    @Published var installed: InstalledPair?
+    @Published var lastVerified: InstalledPair?
+    @Published var copies: [Recovery] = []
+    @Published var chosen: Recovery?
+    @Published var checking = false
+    @Published var releaseError: String?
+    @Published var feedError: String?
+    @Published var pairError: String?
+    @Published var lastCheck: Date?
+    @Published var phase: String?
+    @Published var restart = false
+    @Published var server = UserDefaults.standard.string(forKey: "otaServer") ?? ""
+    @Published var address = UserDefaults.standard.string(forKey: "otaServer") ?? ""
+    @Published var automatic = (UserDefaults.standard.object(forKey: "autoCheck") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(automatic, forKey: "autoCheck") }
+    }
+    private static let session: String? = {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return nil }
+        var value = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &value, &size, nil, 0) == 0 else { return nil }
+        return String(cString: value)
+    }()
+    var newerApp: Bool { latest?.isNewer(than: Self.version) == true }
+    var pairState: PairState? { available.flatMap { installed?.state(for: $0) } }
+    var hasNews: Bool { newerApp || pairState == .old || (!mounted && available.map { lastVerified?.state(for: $0) == .old } == true) }
+    var canApply: Bool { (chosen != nil || matched) && !board.simulated && !busy }
     let board: Board
     let service: BootService
     @Published var page = Page.overview
@@ -93,8 +122,7 @@ enum Page: String, CaseIterable, Identifiable {
             page = destination
             message = nil
             if destination == .config { edit(.config) }
-            if destination == .backups { listBackups() }
-            if destination == .boot || destination == .software { refresh() }
+            if [.boot, .software, .backups].contains(destination) { refresh() }
         }
     }
 
@@ -104,7 +132,7 @@ enum Page: String, CaseIterable, Identifiable {
         message = nil
         problem = nil
         Task {
-            defer { busy = false }
+            defer { busy = false; phase = nil }
             do { try await work() }
             catch { problem = error.localizedDescription }
         }
@@ -118,7 +146,7 @@ enum Page: String, CaseIterable, Identifiable {
                 self.document = nil
                 try self.update(await self.service.inspect())
                 if self.page == .config { try await self.load(.config) }
-                if self.page == .backups { self.listBackups() }
+                await self.inventory()
             }
         }
     }
@@ -126,7 +154,17 @@ enum Page: String, CaseIterable, Identifiable {
     func update(_ new: Volume) {
         review = nil
         matched = false
+        installed = nil
+        copies = []
+        chosen = nil
+        pairError = nil
+        if !board.simulated, let session = Self.session {
+            restart = UserDefaults.standard.string(forKey: "restart-" + new.root.uuidString) == session
+        }
         volume = new
+        lastVerified = UserDefaults.standard.data(forKey: "pair-" + new.root.uuidString).flatMap {
+            try? JSONDecoder().decode(InstalledPair.self, from: $0)
+        }
         document = nil
         staged = new.path.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("update.sh").path) } ?? false
     }
@@ -136,6 +174,7 @@ enum Page: String, CaseIterable, Identifiable {
         perform {
             self.volume = nil
             self.update(try await self.service.toggle(v))
+            await self.inventory()
             if self.page == .config { try await self.load(.config) }
         }
     }
@@ -169,7 +208,9 @@ enum Page: String, CaseIterable, Identifiable {
             let result = try await self.service.save(original, text: text)
             self.draft = result.text
             self.document = result
+            self.review = nil
             self.message = "Saved and verified"
+            self.markRestart()
         }
     }
 
@@ -184,8 +225,102 @@ enum Page: String, CaseIterable, Identifiable {
         }
     }
 
+    func markRestart() {
+        guard !board.simulated, let volume else { return }
+        restart = true
+        if let session = Self.session {
+            UserDefaults.standard.set(session, forKey: "restart-" + volume.root.uuidString)
+        }
+    }
+
+    func remember(_ value: InstalledPair?) {
+        guard let volume, !board.simulated else { return }
+        lastVerified = value
+        UserDefaults.standard.set(value.flatMap { try? JSONEncoder().encode($0) }, forKey: "pair-" + volume.root.uuidString)
+    }
+
+    func inventory() async {
+        listBackups()
+        guard let v = volume, !board.simulated else { return }
+        do { copies = try await service.recoveries(v) }
+        catch { pairError = error.localizedDescription }
+        guard mounted, page != .config && page != .boot else { return }
+        phase = "Reading installed versions…"
+        do {
+            installed = try await service.installedPair(v)
+            remember(installed)
+        }
+        catch { pairError = error.localizedDescription }
+    }
+
+    func saveAddress() {
+        let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if !value.isEmpty { _ = try NetworkUpdate.endpoint(value) }
+            UserDefaults.standard.set(value, forKey: "otaServer")
+            address = value
+            server = value
+            problem = nil
+            available = nil
+            checkOnline()
+        } catch { problem = error.localizedDescription }
+    }
+
+    func checkOnline() {
+        guard !checking else { return }
+        checking = true
+        latest = nil
+        available = nil
+        releaseError = nil
+        feedError = nil
+        Task {
+            defer { checking = false; lastCheck = Date() }
+            async let app = ManagerRelease.latest()
+            if !server.isEmpty {
+                do { available = try await NetworkUpdate.check(server) }
+                catch { feedError = error.localizedDescription }
+            }
+            do { latest = try await app }
+            catch { releaseError = error.localizedDescription }
+        }
+    }
+
+    func prepare(_ copy: Recovery? = nil) {
+        guard let v = volume, !board.simulated else { return }
+        let offer = available
+        review = nil
+        matched = false
+        chosen = nil
+        receipt = nil
+        perform {
+            var disk = v
+            if !v.mounted {
+                self.phase = "Mounting BOOT…"
+                disk = try await self.service.toggle(v)
+                self.update(disk)
+            }
+            let item: Recovery
+            if let copy { item = copy }
+            else if let offer {
+                item = try await self.service.stage(offer, on: disk) { step in
+                    await self.showProgress(step)
+                }
+            } else { throw ManagerError("Check for updates first.") }
+            await self.inventory()
+            self.phase = "Verifying the backup and both Metal signatures…"
+            let result = try await self.service.checkPair(disk, recovery: item)
+            self.chosen = item
+            self.review = result
+            self.page = .software
+        }
+    }
+
+    private func showProgress(_ value: String) { phase = value }
+
     func checkPair() {
         guard let v = volume, mounted, staged else { return }
+        chosen = nil
+        phase = "Checking the staged package…"
         matched = false
         review = nil
         receipt = nil
@@ -195,17 +330,22 @@ enum Page: String, CaseIterable, Identifiable {
     }
 
     func applyPair() {
-        guard let approval = review, matched, approval.volume == volume else { return }
+        guard let approval = review, canApply, approval.volume == volume else { return }
+        let recovery = chosen
+        phase = approval.operation == .install ? "Installing and verifying both files…" : "Restoring and verifying both files…"
         matched = false
         review = nil
         perform {
             do {
-                self.update(try await self.service.applyPair(approval))
+                self.update(try await self.service.applyPair(approval, recovery: recovery))
+                self.markRestart()
+                self.remember(approval.operation == .install ? recovery?.target : recovery?.previous)
+                await self.inventory()
                 self.receipt = approval.operation == .install ? "New kernel and Metal installed" : "Original kernel and Metal restored"
             } catch {
                 self.volume = nil
                 self.staged = false
-                if let live = try? await self.service.inspect() { self.update(live) }
+                if let live = try? await self.service.inspect() { self.update(live); await self.inventory() }
                 throw error
             }
         }

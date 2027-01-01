@@ -10,13 +10,25 @@ struct PectinManager: App {
         Window("Pectin Manager", id: "manager") {
             RootView(model: model)
                 .interactiveDismissDisabled(model.busy || model.dirty)
+                .task {
+                    while !Task.isCancelled {
+                        if model.automatic { model.checkOnline() }
+                        do { try await Task.sleep(for: .seconds(6 * 60 * 60)) } catch { return }
+                    }
+                }
                 .onAppear {
                     delegate.model = model
                     model.refresh()
                 }
         }
-        .defaultSize(width: 890, height: 596)
+        .defaultSize(width: 920, height: 670)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    model.select(.software)
+                    model.checkOnline()
+                }.disabled(model.busy || model.checking)
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { model.select(.settings) }
                     .keyboardShortcut(",")

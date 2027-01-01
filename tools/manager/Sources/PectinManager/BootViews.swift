@@ -118,6 +118,9 @@ struct ConfigurationView: View {
                 if let message = model.message { Label(message, systemImage: "checkmark.circle").foregroundStyle(.green) }
             }.disabled(model.busy)
             if let doc = model.document {
+                Label(model.dirty ? "Save to create a backup. Restart to apply changes." :
+                    "Changes take effect after a restart.", systemImage: "clock.arrow.circlepath")
+                    .font(.callout).foregroundStyle(.secondary)
                 TextEditor(text: $model.draft)
                     .font(.system(size: 13, design: .monospaced))
                     .scrollContentBackground(.hidden).padding(12)

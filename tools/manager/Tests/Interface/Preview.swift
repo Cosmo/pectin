@@ -50,6 +50,10 @@ struct Preview {
         model.refresh()
         try await wait()
         try snapshot("Overview")
+        model.latest = ManagerRelease(version: "0.3.0")
+        model.select(.settings)
+        try await wait()
+        try snapshot("Settings")
         model.select(.boot)
         try await wait()
         model.toggle()
@@ -63,6 +67,12 @@ struct Preview {
                                   state: .old, before: "3a5d830cd501", after: "717ea3566421")
         try await wait()
         try snapshot("SoftwareUpdate")
+        model.review = nil
+        model.latest = ManagerRelease(version: Manager.version)
+        model.restart = true
+        try await wait()
+        try snapshot("Current")
+        model.restart = false
         model.matched = true
         model.select(.boot)
         try await wait()
@@ -90,6 +100,7 @@ struct Preview {
         precondition(model.validation != nil)
         model.draft = model.document!.text
         model.select(.backups)
+        try await wait()
         precondition(model.savedFiles.count == 1)
         model.previewBackup(model.savedFiles[0])
         try await wait()
@@ -97,6 +108,7 @@ struct Preview {
         model.save()
         try await wait()
         model.select(.backups)
+        try await wait()
         precondition(model.savedFiles.count == 2)
         try snapshot("Backups")
         model.select(.boot)
