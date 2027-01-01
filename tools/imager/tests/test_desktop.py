@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from pectin_imager import drives, service, settings
-from pectin_imager.flash import writer
+from pectin_imager.flash import ranges, win_helper, writer
 from test_flash import DISK, SIZE, fixture, inspect
 from test_revisions import LINK, REVIEWED
 
@@ -315,6 +315,48 @@ class DesktopTests(unittest.TestCase):
         self.stage("idle")
         self.controller.confirm("ERASE")
         self.flash.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Sparse Flash is Windows only")
+    def test_sparse_is_opt_in_and_consumes_one_confirmation(self):
+        from test_sparse import RUNS
+        path = self.prepare_flash()
+        disk = replace(DISK, capacity=SIZE + 64_000_000_000)
+        self.enterContext(patch.object(drives, "scan", return_value=[disk]))
+        self.enterContext(patch.object(ranges, "discover", return_value=RUNS))
+        flash = self.enterContext(patch.object(win_helper, "flash", return_value="0"*64))
+        with patch.object(self.desktop.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            self.click("settingsButton")
+            self.click("flashExisting")
+        self.stage("choose")
+        mode = self.find("flashMode")
+        self.assertTrue(mode.property("visible"))
+        self.assertEqual(mode.property("currentIndex"), 0)
+        mode.setProperty("currentIndex", 1)
+        self.find("flashDrive").setProperty("currentIndex", 1)
+        self.click("flashAction")
+        self.stage("confirm")
+        self.assertIn("Sparse Flash", self.find("flashScope").property("text"))
+        self.assertIn("64.00 GB", self.find("freeSpaceNotice").property("text"))
+        self.assertNotIn("entire drive", self.find("freeSpaceNotice").property("text"))
+        selection = self.controller._plan.selection
+        image = self.controller._plan.image
+        self.assertEqual(image.capacity, SIZE)
+        self.assertLess(selection.total, SIZE)
+        self.controller.confirm("erase")
+        flash.assert_not_called()
+        self.find("eraseConfirmation").setProperty("text", "ERASE")
+        self.click("flashAction")
+        self.stage("done")
+        self.controller.confirm("ERASE")
+        flash.assert_called_once()
+        self.flash.assert_not_called()
+        writer.prepare.assert_not_called()
+        self.assertEqual(self.controller._capacity, selection.total)
+        self.assertTrue(flash.call_args.args[0].closed)
+        self.assertFalse(image.path.exists())
+        self.click("flashAction")
+        self.stage("idle")
+        self.assertEqual(mode.property("currentIndex"), 0)
 
     def test_flash_failure_needs_fresh_confirmation(self):
         path = self.prepare_flash()

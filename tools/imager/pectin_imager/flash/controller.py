@@ -10,14 +10,15 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, QUrl
 from PySide6.QtGui import QDesktopServices
 
 from .. import drives, settings
-from . import media, targets, writer
+from . import media, ranges, sparse, targets, win_helper, windows, writer
 
 
 @dataclass(frozen=True)
 class Plan:
     disk: drives.Drive
     image: media.Image
-    writer: writer.Writer
+    writer: writer.Writer | None
+    selection: sparse.Plan | None = None
 
 
 class FlashController(QObject):
@@ -35,6 +36,7 @@ class FlashController(QObject):
         self._disks = []
         self._cancel = Event()
         self._scratch = None
+        self._locked = None
         self._rate = None
 
     @Property("QVariantMap", notify=changed)
@@ -48,11 +50,13 @@ class FlashController(QObject):
     def open(self, path, built=None, preferred=None):
         if self._view["busy"]:
             return False
+        self._release()
         self._path, self._built, self._preferred = path, built, preferred
         self._plan = self._log = None
         self._view = dict(stage="idle", busy=False, file=path.name, folder=str(path.parent),
                           items=[], selected=0, log=False, version=writer.VERSION, message="", target="", digest="",
-                          linux=sys.platform == "linux", phase="", percent=-1)
+                          linux=sys.platform == "linux", windows=sys.platform == "win32",
+                          sparse=False, phase="", percent=-1)
         self.refresh()
         return True
 
@@ -78,6 +82,9 @@ class FlashController(QObject):
         self._set(phase=label, percent=percent, detail=detail)
 
     def _release(self):
+        if self._locked:
+            self._locked.close()
+            self._locked = None
         if self._scratch:
             try:
                 self._scratch.cleanup()
@@ -113,7 +120,8 @@ class FlashController(QObject):
         elif stage == "checking":
             self._plan = result
             self._set(stage="confirm", busy=False, digest=result.image.raw_sha256,
-                      unallocated=result.image.unallocated,
+                      transfer=result.selection.total if result.selection else result.disk.capacity,
+                      unallocated=result.image.unallocated + result.disk.capacity - result.image.capacity,
                       target=str(result.disk), device=targets.destination(result.disk))
         elif stage == "writing":
             self._set(stage="done", busy=False, log=True, percent=100, detail="")
@@ -126,36 +134,57 @@ class FlashController(QObject):
         self._release()
         self._start("scanning", lambda: targets.eligible(drives.scan()))
 
-    @Slot(int)
-    def check(self, index):
+    @Slot(int, bool)
+    def check(self, index, use_sparse=False):
         if self._view["stage"] != "choose" or not 1 <= index <= len(self._disks):
             return
         disk = self._disks[index - 1]
         self._preferred = disk
-        self._set(target=str(disk), selected=index, unallocated=0)
+        if use_sparse and sys.platform != "win32":
+            self._set(message="Sparse Flash requires Windows.")
+            return
+        self._set(target=str(disk), selected=index, unallocated=0, sparse=use_sparse)
 
         def inspect():
             self._progress.emit("Checking the drive", -1)
             targets.guard(disk, self._path, self._built.capacity if self._built else None)
-            self._progress.emit("Checking Raspberry Pi Imager", -1)
-            engine = writer.prepare()
-            last = -1
+            engine = None
+            if not use_sparse:
+                self._progress.emit("Checking Raspberry Pi Imager", -1)
+                engine = writer.prepare()
+            label, last = "Checking image and SHA-256", -1
 
             def percent(value):
                 nonlocal last
                 if value != last:
                     last = value
-                    self._progress.emit("Checking image and SHA-256", value)
+                    self._progress.emit(label, value)
+
             work = None
-            if self._path.suffix == ".xz" or self._path.stat().st_size < disk.capacity:
+            archive = self._path.suffix == ".xz"
+            if archive or (not use_sparse and self._path.stat().st_size < disk.capacity):
                 parent = settings.paths()["work-dir"]
                 parent.mkdir(parents=True, exist_ok=True)
                 self._scratch = tempfile.TemporaryDirectory(dir=parent, prefix="flash-")
                 work = Path(self._scratch.name)
-            image = media.check(self._path, disk.capacity, percent, self._cancel, self._built, scratch=work)
+            if use_sparse and not archive:
+                self._locked = windows.lock_source(self._path)
+            image = media.check(self._path, disk.capacity, percent, self._cancel, self._built,
+                                scratch=work, fit=not use_sparse)
+            selection = None
+            if use_sparse:
+                if archive:
+                    # Verify the staged bytes under the same read lock as the write.
+                    self._locked = windows.lock_source(image.path)
+                    label, last = "Checking unpacked image", -1
+                    media.check(image.path, disk.capacity, percent, self._cancel, image)
+                self._progress.emit("Reading BOOT and APFS allocation maps", -1)
+                paths = settings.paths()
+                runs = ranges.discover(self._locked, paths["cache"], paths["work-dir"], self._cancel)
+                selection = sparse.plan(self._locked, disk.capacity, runs)
             self._progress.emit("Confirming the drive identity", -1)
             targets.refresh(disk, image.path, image.capacity)
-            return Plan(disk, image, engine)
+            return Plan(disk, image, engine, selection)
 
         self._start("checking", inspect)
 
@@ -170,7 +199,7 @@ class FlashController(QObject):
         if text != "ERASE" or self._view["stage"] != "confirm" or not self._plan:
             return
         plan, self._plan = self._plan, None
-        self._capacity, self._rate = plan.image.capacity, None
+        self._capacity, self._rate = self._view["transfer"], None
 
         def write():
             folder = settings.HOME / "logs"
@@ -178,7 +207,8 @@ class FlashController(QObject):
             with tempfile.NamedTemporaryFile("w", encoding="utf8", prefix="flash-", suffix=".log",
                                              dir=folder, delete=False) as log:
                 self._log = Path(log.name)
-                print(f"Raspberry Pi Imager {writer.VERSION}\n{plan.disk}\n{self._path}\n"
+                mode = "Sparse Flash" if plan.selection else f"Raspberry Pi Imager {writer.VERSION}"
+                print(f"{mode} ({self._capacity:,} bytes per pass)\n{plan.disk}\n{self._path}\n"
                       f"Raw SHA-256 {plan.image.raw_sha256}",
                       file=log, flush=True)
 
@@ -189,7 +219,11 @@ class FlashController(QObject):
                     except OSError:
                         pass  # Keep draining Imager's progress pipe if logging fails.
                 try:
-                    writer.flash(plan.writer, plan.image, plan.disk, progress)
+                    if plan.selection:
+                        receipt = win_helper.flash(self._locked, plan.image, plan.disk, plan.selection, progress)
+                        print(f"Verified range digest {receipt}", file=log)
+                    else:
+                        writer.flash(plan.writer, plan.image, plan.disk, progress)
                 except Exception as exc:
                     print(str(exc), file=log)
                     raise

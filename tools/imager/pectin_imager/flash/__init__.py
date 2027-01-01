@@ -1,1 +1,1 @@
-"""Optional, separately confirmed Raspberry Pi Imager integration."""
+"""Separately confirmed Standard and Sparse Flash writers."""

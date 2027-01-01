@@ -88,10 +88,10 @@ The default output is `build/output/`. Keep the image and its `.sha256` together
 ## Flash and verify
 
 > [!WARNING]
-> Flashing erases the **entire drive**. Back it up first. A smaller image leaves the extra space unallocated. Writing and verification still cover the full drive. [How sizing works](docs/flashing.md#smaller-images-on-larger-drives)
+> Flashing replaces **all partitions**. Back up the drive first. Sparse Flash can leave old data in skipped space. A smaller image leaves extra space unallocated. [How sizing works](docs/flashing.md#smaller-images-on-larger-drives)
 
-1. [Prepare Raspberry Pi Imager 2.1.0](docs/flashing.md#prepare-the-writer). Windows and macOS need the official app. Ubuntu downloads the verified writer on first use.
-2. Choose **Flash and verify** or **App Options → Flash existing image → Open**. Select the drive and choose **Check image**.
+1. For **Standard** (default), [prepare Raspberry Pi Imager 2.1.0](docs/flashing.md#prepare-the-writer). Windows also offers experimental [Sparse Flash](docs/flashing.md#sparse-flash-on-windows) using the existing build cache.
+2. Choose **Flash and verify** or **App Options → Flash existing image → Open**. Select the drive, choose a flash mode on Windows and choose **Check image**.
 3. Confirm the device path, model and capacity. Type `ERASE`, choose **Erase and flash** and approve the system prompt.
 4. Wait for **Drive verified**, eject safely and connect the drive to the powered-off Pi. Turn it on and complete [first startup](../prepare/README.md#first-startup). Remote Login starts off.
 

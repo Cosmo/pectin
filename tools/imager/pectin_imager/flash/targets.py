@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import sys
 
-from .. import drives, settings, source
+from .. import drives
 
 
 def destination(drive):
@@ -22,6 +22,8 @@ def eligible(scanned):
 
 
 def guard(drive, path, capacity=None):
+    from .. import settings, source
+
     drives.size(drive.capacity)
     if not drive.identity:
         raise ValueError("Choose a uniquely identifiable writable drive.")
@@ -46,8 +48,12 @@ def guard(drive, path, capacity=None):
     return destination(drive)
 
 
-def refresh(selected, path, capacity):
+def current(selected):
     matches = [d for d in eligible(drives.scan()) if d == selected]
     if len(matches) != 1:
         raise ValueError("Drive removed, changed or no longer writable. Select it again.")
-    return guard(matches[0], path, capacity)
+    return matches[0]
+
+
+def refresh(selected, path, capacity):
+    return guard(current(selected), path, capacity)

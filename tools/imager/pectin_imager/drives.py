@@ -1,4 +1,4 @@
-"""Read external drive metadata. Only the upstream Imager opens a disk for writing."""
+"""Read external drive metadata. No disk is opened for writing here."""
 from dataclasses import dataclass, field
 import hashlib
 import json

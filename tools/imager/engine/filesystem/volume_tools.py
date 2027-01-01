@@ -6,9 +6,7 @@ import tarfile
 from types import SimpleNamespace
 import zipfile
 
-from tools.imager_prepare import sources
-from tools.installer.core.artifact import regular
-from tools.installer.filesystem import file_io
+from . import file_io
 
 REVISION = "189280d3e8c06b48c18d14a49ddf2927a3aa5a79"
 UPSTREAM = "https://raw.githubusercontent.com/Cam396/ProjectMalum/" + REVISION + "/"
@@ -31,6 +29,8 @@ IPSW_SHA = "8b34108444db320ac4d715a0b7ece5bd92e9725309a09eb7f1bbd566567c5581"
 
 
 def decoder(cache, work):
+    from tools.imager_prepare import sources
+
     url = "https://github.com/blacktop/ipsw/releases/download/v3.1.764/"
     if sys.platform == "win32":
         binary = work / "ipsw.exe"
@@ -63,8 +63,11 @@ def filesystem(cache, work, *, offline=False):
         url = UPSTREAM + ("" if name == "LICENSE" else "core/installer/") + name
         path = cache / "malum" / name
         if not offline:
+            from tools.imager_prepare import sources
             sources.fetch(path, url, sha)
-        data = regular(path).read_bytes()
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Expected a regular file: {path}")
+        data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != sha:
             raise ValueError(f"Changed host module {name}")
         (folder / name).write_bytes(data)
@@ -80,7 +83,7 @@ def filesystem(cache, work, *, offline=False):
         if sys.platform == "win32":
             apfs_read.os = apfs_write.os = file_io
         return SimpleNamespace(files=apfs_files, read=apfs_read, write=apfs_write,
-                               allocated=apfs_space.allocated, fat=fat32)
+                               allocated=apfs_space.allocated, checksum=apfs_xart.checksum, fat=fat32)
     finally:
         sys.path.pop(0)
         for name in names:

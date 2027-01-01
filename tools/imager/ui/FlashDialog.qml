@@ -26,6 +26,7 @@ Dialog {
     background: Rectangle { radius: 15; color: "white" }
     onClosed: {
         consent.clear()
+        mode.currentIndex = 0
         controller.dismiss()
     }
     onStageChanged: {
@@ -110,7 +111,29 @@ Dialog {
                 }
                 ImButton { text: qsTr("Refresh"); enabled: dialog.choosing; onClicked: dialog.controller.refresh() }
             }
+            RowLayout {
+                visible: !!dialog.stateInfo.windows
+                spacing: 12
+                LabelText { text: qsTr("Flash mode"); font.weight: Font.DemiBold }
+                ImComboBox {
+                    id: mode
+                    objectName: "flashMode"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 38
+                    Accessible.name: qsTr("Flash mode")
+                    model: [qsTr("Standard - Raspberry Pi Imager"), qsTr("Sparse Flash - experimental")]
+                    enabled: dialog.choosing
+                }
+            }
             LabelText {
+                visible: !!dialog.stateInfo.windows && mode.currentIndex === 1
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                font.pixelSize: 13
+                text: qsTr("Write and verify used blocks. Skipped space may retain old data.")
+            }
+            LabelText {
+                visible: !!text
                 Layout.fillWidth: true
                 color: Style.muted
                 font.pixelSize: 14
@@ -139,7 +162,11 @@ Dialog {
                 width: parent.width - 28
                 spacing: 6
                 LabelText {
-                    text: dialog.confirm ? qsTr("All data on this drive will be permanently erased.") : qsTr("Destination drive")
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: !dialog.confirm ? qsTr("Destination drive") : dialog.stateInfo.sparse ?
+                          qsTr("This replaces all partitions. Skipped space may retain old data.") :
+                          qsTr("All data on this drive will be permanently erased.")
                     color: dialog.confirm ? Style.raspberryRed : Style.muted
                     font.weight: Font.DemiBold
                     font.pixelSize: 14
@@ -156,7 +183,8 @@ Dialog {
                 LabelText {
                     objectName: "freeSpaceNotice"
                     visible: dialog.confirm && !!dialog.stateInfo.unallocated
-                    text: qsTr("%1 GB will remain unallocated. The entire drive will be written.")
+                    text: (dialog.stateInfo.sparse ? qsTr("%1 GB will remain unallocated.") :
+                           qsTr("%1 GB will remain unallocated. The entire drive will be written."))
                           .arg((Number(dialog.stateInfo.unallocated || 0) / 1e9).toFixed(2))
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
@@ -164,7 +192,11 @@ Dialog {
                 }
                 LabelText {
                     visible: dialog.confirm
-                    text: dialog.stateInfo.device || ""
+                    objectName: "flashScope"
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: (dialog.stateInfo.device || "") + (dialog.stateInfo.sparse ?
+                          qsTr("   Sparse Flash   %1 GB per pass").arg((Number(dialog.stateInfo.transfer || 0) / 1e9).toFixed(2)) : "")
                     color: Style.muted
                     font.pixelSize: 13
                 }
@@ -179,7 +211,7 @@ Dialog {
                 font.pixelSize: 13
                 color: Style.muted
                 wrapMode: Text.WrapAnywhere
-                text: qsTr("Write SHA-256   ") + (dialog.stateInfo.digest || "")
+                text: (dialog.stateInfo.sparse ? qsTr("Image SHA-256   ") : qsTr("Write SHA-256   ")) + (dialog.stateInfo.digest || "")
             }
             LabelText {
                 Layout.fillWidth: true
@@ -242,6 +274,7 @@ Dialog {
             maximumLineCount: 7
             color: dialog.failed ? Style.raspberryRed : Style.green
             text: dialog.failed ? dialog.stateInfo.message :
+                  dialog.stateInfo.sparse ? qsTr("All written ranges verified. Safely eject the drive before connecting it to your Raspberry Pi 5.") :
                   qsTr("Raspberry Pi Imager finished writing and verifying. After ejection, connect the drive to your Raspberry Pi 5.")
             Accessible.role: Accessible.AlertMessage
         }
@@ -275,7 +308,7 @@ Dialog {
                       dialog.confirm ? qsTr("Erase and flash") :
                       dialog.failed ? qsTr("Select again") : qsTr("Done")
                 onClicked: {
-                    if (dialog.choosing) dialog.controller.check(drive.currentIndex)
+                    if (dialog.choosing) dialog.controller.check(drive.currentIndex, mode.currentIndex === 1)
                     else if (dialog.confirm) dialog.controller.confirm(consent.text)
                     else if (dialog.failed) dialog.controller.refresh()
                     else if (dialog.completed) dialog.close()

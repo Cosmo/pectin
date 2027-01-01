@@ -106,7 +106,7 @@ def _fit_drive(path, size, capacity, original_hash, progress, cancelled):
     return written.hexdigest()
 
 
-def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
+def check(path, capacity, progress, cancelled, built=None, *, scratch=None, fit=True):
     """Check the original image first. Only a flash plan can stage a drive-sized copy."""
     before = stamp(path)
     expected = expected_hash(path)
@@ -121,7 +121,7 @@ def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
 
     # The writer only reports integer input percentages. Feed it raw bytes so
     # percentages, speed and remaining time share the same unit as the drive.
-    staged = scratch / "Pectin.img" if scratch and (archive or size < capacity) else None
+    staged = scratch / "Pectin.img" if scratch and (archive or (fit and size < capacity)) else None
     decode = archive and (not built or staged)
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=128 << 20) if decode else None
     stored = hashlib.sha256()
@@ -176,7 +176,7 @@ def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
                 if size and length > size:
                     raise ValueError("Unexpected trailing image data.")
                 if size:
-                    scale = 50 if staged and size < capacity else 100
+                    scale = 50 if fit and staged and size < capacity else 100
                     progress(min(scale - 1, length * scale // size))
                 if not decoder or decoder.needs_input or decoder.eof:
                     break
@@ -195,6 +195,8 @@ def check(path, capacity, progress, cancelled, built=None, *, scratch=None):
     if staged:
         if stamp(staged)[2] != size:
             raise ValueError("Incorrect staged image size.")
+        if not fit:
+            capacity = size
         if size < capacity:
             digest = _fit_drive(staged, size, capacity, digest, progress, cancelled)
         staged.with_name(staged.name + ".sha256").write_bytes(f"{digest}  {staged.name}\n".encode())
