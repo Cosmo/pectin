@@ -19,6 +19,7 @@ public struct PairReview: Equatable, Sendable {
 // Only render the template from the app, with validated values from the Imager manifest.
 struct PairKit {
     let program, digest, folder, before, after: String
+    let recovery: URL?
     static let launcher = "b52c972a39147894731fb3162145d43d48608482d9d427f110de17eed128a031"
     static let installer = "15d2627b822865382d07c2abf06225121c3955068765b3fba6c4b144bc0fc1cb"
     static let previous = "20d0c4da3cfe35a012c34fe8badf196f62bb4c4b1723995d5eb4f04fb54234bd"
@@ -55,6 +56,7 @@ struct PairKit {
     }
 
     init(directory: URL, root: UUID, selected: String) throws {
+        recovery = nil
         let entry = try Self.text(directory.appendingPathComponent("update.sh"))
         let head = try Self.match(#"\nfolder='(Pectin-[0-9a-f]{16})'\nexpected='([a-f0-9]{64})'\n"#, in: entry)
         folder = head[0]
@@ -113,8 +115,13 @@ extension BootService {
         return try PairKit(directory: folder, root: volume.root, selected: kernel)
     }
 
-    public func checkPair(_ volume: Volume) throws -> PairReview {
-        let package = try kit(volume)
+    func package(_ volume: Volume, _ copy: Recovery?) throws -> PairKit {
+        if let copy { return try recoveryKit(volume, copy) }
+        return try kit(volume)
+    }
+
+    public func checkPair(_ volume: Volume, recovery: Recovery? = nil) throws -> PairReview {
+        let package = try package(volume, recovery)
         let result = try NativeBoot.pair(.check, volume: volume, kit: package)
         let state = try PairKit.match(#"(?m)^PECTIN_STATE=(old|new|mixed)$"#, in: result)
         guard let current = PairState(rawValue: state[0]) else { throw ManagerError("Unknown installed pair.") }
@@ -122,10 +129,10 @@ extension BootService {
                           before: package.before, after: package.after)
     }
 
-    public func applyPair(_ approved: PairReview) throws -> Volume {
-        let fresh = try checkPair(approved.volume)
+    public func applyPair(_ approved: PairReview, recovery: Recovery? = nil) throws -> Volume {
+        let fresh = try checkPair(approved.volume, recovery: recovery)
         try require(fresh == approved, "The installed pair changed. Check the update again.")
-        let package = try kit(approved.volume)
+        let package = try package(approved.volume, recovery)
         try require(package.digest == approved.digest, "The update changed. Check it again.")
         _ = try NativeBoot.pair(approved.operation, volume: approved.volume, kit: package)
         let result = try inspect()

@@ -12,7 +12,7 @@ app="$stage/PectinManager.app"
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
 mkdir -p "$bin" "$resources"
-flags=(-swift-version 5 -parse-as-library -module-cache-path "${PECTIN_MODULE_CACHE:-$PWD/build/modules}"
+flags=(-whole-module-optimization -swift-version 5 -parse-as-library -module-cache-path "${PECTIN_MODULE_CACHE:-$PWD/build/modules}"
        -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target "$arch-apple-macosx14.0")
 
 xcrun swiftc "${flags[@]}" -emit-module -emit-library -static -module-name PectinCore \
@@ -40,7 +40,8 @@ plutil -lint "$app/Contents/Info.plist"
 test "$(lipo -archs "$bin/PectinManager")" = "$arch"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-zip="PectinManager-dev4-$arch.zip"
+version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+zip="PectinManager-$version-$arch.zip"
 ditto -c -k --keepParent --norsrc "$app" "$stage/$zip"
 ditto -x -k "$stage/$zip" "$stage/verify"
 codesign --verify --deep --strict "$stage/verify/PectinManager.app"

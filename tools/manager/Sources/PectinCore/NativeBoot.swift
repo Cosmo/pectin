@@ -39,8 +39,16 @@ enum NativeBoot {
             fail 'Package changed. Check it again.'
         set -- "$1"
         """
-        let script = try program(commands: guardDrive + "\n" + kit.program)
-        let args = [script, "Pectin-Manager", operation.rawValue, volume.identity]
+        // Pass paths as a quoted positional argument, never as part of the program.
+        let guardLocal = """
+        [[ $identity == "$2" && -n $mount_point && $writable == true ]] || fail 'Drive changed. Refresh BOOT.'
+        readonly local_pair="$3"
+        set -- "$1"
+        """
+        let checks = kit.recovery == nil ? guardDrive : guardLocal
+        let script = try program(commands: checks + "\n" + kit.program)
+        var args = [script, "Pectin-Manager", operation.rawValue, volume.identity]
+        if let folder = kit.recovery { args.append(folder.path) }
         if operation == .check { return try run("/bin/bash", ["-p", "-c"] + args) }
         return try run("/usr/bin/osascript", ["-e", authorize, "--"] + args)
         #else

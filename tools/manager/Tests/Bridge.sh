@@ -1,6 +1,7 @@
 #!/bin/bash
 # Exercise the production shell and AppleScript quoting on macOS without sudo.
-set -euo pipefail
+set -eEuo pipefail
+trap 'echo "Bridge check failed at $LINENO" >&2' ERR
 cd "$(dirname "$0")/.."
 [[ $(uname -m) == x86_64 && $EUID != 0 ]] || exit 1
 lab=$(mktemp -d "$PWD/build/bridge.XXXXXXXX")
@@ -88,7 +89,23 @@ echo 'BOOT bridge passed with simulated diskutil and unprivileged AppleScript.'
 
 if [[ $# == 0 ]]; then exit 0; fi
 python3 -IB Tests/StagePair.py "$lab" "$sys"
-"$1" "$boot" "$sys"
+mkdir "$lab/feed"
+python3 -IB -u - "$lab/feed" > "$lab/server.log" 2>&1 <<'PY' &
+import http.server, os, sys
+os.chdir(sys.argv[1])
+server = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+print(server.server_port)
+server.serve_forever()
+PY
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :; rm -rf "$lab"' EXIT
+for i in {1..100}; do [[ -s "$lab/server.log" ]] && break; sleep 0.05; done
+port=$(head -n1 "$lab/server.log")
+[[ $port =~ ^[0-9]+$ ]]
+"$1" "$boot" "$sys" "http://127.0.0.1:$port/"
+kill "$pid"
+wait "$pid" 2>/dev/null || :
+trap 'rm -rf "$lab"' EXIT
 # Keep the real sha256, codesign, lookups, copy, rename, read-back and rollback logic.
 # Only the simulated disk, OS identity, file locations and administrator-only operations differ.
 cat >> "$lab/mock" <<'PAIR'
@@ -96,14 +113,17 @@ sw_vers() { echo 26B131; }
 install() { cp "$7" "$8"; }
 PAIR
 # Reuse the discovery preamble up to (and including) its probe call.
+render() {
 pair="$(cat "$lab/mock")
 $(printf '%s\n' "$mock" | sed -n '/^source \/dev\/stdin /,/^probe$/p')
 $(cat "$lab/guard.sh")
 $(sed -e 's@\$EUID == 0@1 == 1@g;s@/Volumes/\*@"$lab/Test BOOT"@g' \
       -e 's@^installed=/Library/.*@installed=$lab/installed@;s@^driver=/System/.*@driver=$lab/driver@' \
-      -e 's@^data=/System/.*@data=$driver@;s@/private/tmp/@$lab/@g;s@/private/var/run/@$lab/@g' \
+      -e 's@^data=/System/.*@data=$driver@;s@/private/tmp/@$lab/@g;s@/private/var/run/@$lab/@g;s@/Library/Apple/@$lab/Apple/@g' \
       "$lab/pair.sh")"
 [[ $pair != *"/private/"* && $pair != *"/System/"* && $pair != *"/Library/"* && $pair != *"/usr/sbin/diskutil"* ]]
+}
+render
 transaction() {
     /usr/bin/osascript -e "$authorize" -- "$pair" Pectin-Manager "$lab" "$sys" "$part" "$vol" "$1" "${2:-$identity}"
 }
@@ -132,3 +152,19 @@ if transaction install > "$lab/result" 2>&1; then exit 1; fi
 transaction restore > "$lab/result"
 cmp "$lab/driver" "$lab/old/PectinMetal.bundle/Contents/MacOS/PectinMetal"
 echo 'Imager staging, Manager parsing, signed pair check, install, restore and mixed-pair recovery passed.'
+sed -n '/let guardLocal = """/,/^        """$/p' "$source_file" | sed '1d;$d' > "$lab/guard.sh"
+cp "$lab/ota.sh" "$lab/pair.sh"
+render
+offline() {
+    /usr/bin/osascript -e "$authorize" -- "$pair" Pectin-Manager "$lab" "$sys" "$part" "$vol" "$1" "$identity" "$(cat "$lab/ota-path")"
+}
+touch "$lab/mounted"
+[[ $(offline check) == *'PECTIN_STATE=old'* ]]
+offline install > "$lab/result"
+[[ ! -e $lab/mounted && $(cat "$boot/kernel_2712.img") == 'new kernel' ]]
+touch "$lab/mounted"
+[[ $(offline check) == *'PECTIN_STATE=new'* ]]
+offline restore > "$lab/result"
+[[ ! -e $lab/mounted && $(cat "$boot/kernel_2712.img") == 'old kernel' ]]
+cmp "$lab/driver" "$lab/old/PectinMetal.bundle/Contents/MacOS/PectinMetal"
+echo 'OTA installation and offline recovery passed.'
