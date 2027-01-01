@@ -19,7 +19,7 @@ from pectin_imager.flash import sparse, targets, windows
 LIMIT = 1 << 20
 
 
-def launch(args):
+def launch(args, *, script=__file__):
     from ctypes import wintypes as w
 
     class ExecuteInfo(ctypes.Structure):
@@ -36,7 +36,7 @@ def launch(args):
     execute.restype = w.BOOL
     info = ExecuteInfo(cbSize=ctypes.sizeof(ExecuteInfo), fMask=0x40 | 0x100,  # NOCLOSEPROCESS | NOASYNC
                        verb="runas", file=sys._base_executable, show=0,
-                       parameters=subprocess.list2cmdline(["-IBS", str(Path(__file__).resolve()), *args]))
+                       parameters=subprocess.list2cmdline(["-IBS", str(Path(script).resolve()), *args]))
     if not execute(ctypes.byref(info)):
         raise ctypes.WinError(ctypes.get_last_error())
     if not info.process:

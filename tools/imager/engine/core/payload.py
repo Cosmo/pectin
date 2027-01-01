@@ -44,7 +44,7 @@ def parse_checksums(data):
     return hashes
 
 
-def check_pair(files, *, notices_sha256=None):
+def check_pair(files, *, notices_sha256=None, project=PROJECT):
     hashes = parse_checksums(files["SHA256SUMS"])
     for name in FILES:
         if not files.get(name) or sha(files[name]) != hashes[name]:
@@ -64,7 +64,7 @@ def check_pair(files, *, notices_sha256=None):
         raise ValueError("Missing or outdated Metal notices")
 
     image = files[KERNEL]
-    logo = (PROJECT / "platform/bcm2712/pectin.rle").read_bytes()
+    logo = (project / "platform/bcm2712/pectin.rle").read_bytes()
     if (image[56:60] != b"ARMd" or int.from_bytes(image[16:24], "little") != len(image)
             or not logo or logo not in image[:0x6000] or b"macOS 27.2.1 (26B131)" not in image):
         raise ValueError("Expected the Pectin 26B131 boot image")
