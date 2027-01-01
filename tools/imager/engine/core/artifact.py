@@ -26,7 +26,7 @@ def verify_file(path):
 
 
 @contextmanager
-def publish(path, suffix, *, expected=None):
+def publish(path, suffix, *, expected=None, readback=None):
     if not path.name.endswith(suffix) or any(c in path.name for c in "\r\n\\:"):
         raise ValueError(f"Choose an output filename ending in {suffix}")
     sidecar = checksum(path)
@@ -36,7 +36,7 @@ def publish(path, suffix, *, expected=None):
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".pectin-") as scratch:
         staged = Path(scratch) / path.name
         yield staged
-        sha = digest(staged)
+        sha = (readback or digest)(staged)
         if expected is not None and sha != expected.hexdigest():
             raise ValueError('Image read-back SHA-256 mismatch')
         checksum(staged).write_bytes(f"{sha}  {path.name}\n".encode())

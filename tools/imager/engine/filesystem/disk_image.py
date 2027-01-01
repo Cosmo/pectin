@@ -1,4 +1,4 @@
-"""Stream an unpersonalized, four-partition Pectin installation to Raspberry Pi Imager."""
+"""Stream a fresh four-partition Pectin installation to a verified output file."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import gzip
@@ -21,23 +21,25 @@ END = 33 * layout.SECTOR
 
 def region(stream, count, label, *, partition_file=False):
     """Check volume signatures while copying. APFS roles are verified during preparation."""
-    first = True
-    while count:
-        length = min(count, CHUNK)
-        block = stream.read(length)
-        if len(block) != length:
-            raise ValueError(f"Short image input for {label}")
-        if first:
+    def sequential(remaining):
+        while remaining:
+            data = stream.read(min(remaining, CHUNK))
+            if not data:
+                raise ValueError(f"Short image input for {label}")
+            remaining -= len(data)
+            yield data
+
+    chunks = file_io.logical_blocks(stream, count, CHUNK) if partition_file else sequential(count)
+    for index, block in enumerate(chunks):
+        if index == 0:
             if label == "BOOT":
                 if block[82:90] != b"FAT32   " or block[510:512] != b"\x55\xaa":
                     raise ValueError("Expected a FAT32 BOOT image")
             elif block[32:36] != b"NXSB" or struct.unpack_from("<I", block, 36)[0] != 4096:
                 raise ValueError(f"Expected an APFS container for {label}")
-            first = False
         yield block
         if partition_file:
-            file_io.release_pages(stream, stream.tell() - length, length)
-        count -= length
+            file_io.release_pages(stream, stream.tell() - len(block), len(block))
 
 
 def blocks(source):
@@ -131,14 +133,23 @@ def read_back(path, expected):
     return expected
 
 
+def raw_digest(path):
+    """Read the staged file independently, including every zero in its logical SHA-256."""
+    result = hashlib.sha256()
+    with progress.activity("Verifying sparse image SHA-256"), path.open("rb") as stream:
+        for block in file_io.logical_blocks(stream, os.fstat(stream.fileno()).st_size, CHUNK):
+            result.update(block)
+    return result.hexdigest()
+
+
 def export(source, output, preset, *, threads=1, fast=False):
     if output.suffix == ".img":
         # Hash the entire logical stream, including holes. publish() independently
         # reads the staged file before linking it and its checksum into place.
         raw = hashlib.sha256()
         zeros = bytes(CHUNK)
-        with progress.activity("Writing and checking sparse image"), publish(output, ".img", expected=raw) as staged:
-            with staged.open("xb") as target:
+        with publish(output, ".img", expected=raw, readback=raw_digest) as staged:
+            with progress.activity("Writing sparse image"), staged.open("xb") as target:
                 file_io.sparse(target)
                 for block in blocks(source):
                     raw.update(block)
@@ -146,7 +157,8 @@ def export(source, output, preset, *, threads=1, fast=False):
                         target.seek(CHUNK, os.SEEK_CUR)
                     else:
                         target.write(block)
-                target.truncate()
+                target.flush()
+                os.fsync(target.fileno())
         return raw.hexdigest()
     with publish(output, ".img.xz") as staged:
         if fast:
