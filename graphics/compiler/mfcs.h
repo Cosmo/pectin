@@ -54,7 +54,7 @@ struct mfcs_buffer {
     * (MTLAttributeStrideStatic): Apple's GPU then reads every vertex at the same place */
    uint32_t attr_stride;
    uint32_t surface_id;  /* nonzero for IOSurface-backed storage */
-   uint8_t owned_bo;     /* direct allocation with one handle, no heap, mirror or import */
+   uint8_t owned_bo;     /* direct allocation with one handle, no heap or import */
    const void *contents; /* what the CPU has written at 'offset', if it may be read ('size' bytes): see fs_values */
 };
 
@@ -91,7 +91,8 @@ struct mfcs_texture {
 
 #define MFCS_SWIZZLE_IDENTITY 0x05040302u
 enum { MFCS_TEX_2D = 0, MFCS_TEX_1D = 1, MFCS_TEX_1D_ARRAY = 2, MFCS_TEX_2D_ARRAY = 3, MFCS_TEX_3D = 4,
-       MFCS_TEX_CUBE = 5, MFCS_TEX_2D_MS = 6, MFCS_TEX_CUBE_ARRAY = 7 /* layers: 6 per cube */ };
+       MFCS_TEX_CUBE = 5, MFCS_TEX_2D_MS = 6, MFCS_TEX_CUBE_ARRAY = 7 /* layers: 6 per cube */,
+       MFCS_TEX_BUFFER = 8 /* texels of a buffer, one row */ };
 
 struct mfcs_sampler {
    uint8_t valid;
@@ -196,9 +197,10 @@ int mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
  * A pipeline is created from the vertex and fragment functions' AIR (Apple's
  * front end has already specialised their function constants) and the
  * descriptor state; a variant is compiled per texture-format / sampler
- * combination and cached. Buffers are read as UBOs (TMU loads), textures as
- * raw memory like in compute kernels, render targets go through the tile
- * buffer (TLB) with framebuffer fetch, hardware blending and stencil.
+ * combination and cached. Buffers are read as UBOs (TMU loads), or are SSBOs
+ * in a function that writes to one, textures are raw memory like in compute
+ * kernels, render targets go through the tile buffer (TLB) with framebuffer
+ * fetch, hardware blending and stencil.
  *
  * A pass records draws into one V3D render job and runs it (synchronously)
  * at mfrp_pass_end.
@@ -244,9 +246,12 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
                                                   const struct mf_air_constants *constants,
                                                   const struct mfrp_linked_function *linked, unsigned linked_count,
                                                   char *err, size_t err_size);
-/* An OpenCL kernel (MTLComputePipelineDescriptor openCLModeEnabled): see mf_air_to_nir_linked. */
-struct mfcs_pipeline *mfcs_pipeline_create_opencl(const void *bitcode, size_t size, const char *name, char *err,
-                                                  size_t err_size);
+/* The pipeline of this process with the same bitcode, name and language if there is one, else a new one.
+ * The last ones released are kept: VideoToolbox makes the same pipelines anew for each picture or tile of one.
+ * Release it with mfcs_pipeline_destroy, and don't change it.
+ * opencl: an OpenCL kernel (MTLComputePipelineDescriptor openCLModeEnabled), see mf_air_to_nir_linked. */
+struct mfcs_pipeline *mfcs_pipeline_create_shared(const void *bitcode, size_t size, const char *name, int opencl,
+                                                  char *err, size_t err_size);
 
 /* Function constant values by index (bit i of set: index i has a value; bytes[i]: its
  * little-endian bytes as MTLFunctionConstantValues holds them, vectors packed, zero padded) -
@@ -457,14 +462,16 @@ int mfrp_format_resolves(uint32_t pixel_format);
  * compiler lock, so they must not enter this backend. mfrp_pass_share names the surface for 'call' and promises that
  * the compositor's open job writes nothing the pass reads; 'surface' stays valid until the pass ends. */
 struct mf_job;
-void mfrp_set_shared_jobs(int (*call)(const void *surface, struct mf_job *part, uint64_t *receipt),
+struct mfws_surface;
+void mfrp_set_shared_jobs(int (*call)(const struct mfws_surface *surface, struct mf_job *part, uint64_t *receipt),
                           void (*submit)(void));
-void mfrp_pass_share(struct mfrp_pass *pass, const void *surface);
-/* Set on the owning encoder thread before drawing. The pass calls prepare(ctx)
+void mfrp_pass_share(struct mfrp_pass *pass, const struct mfws_surface *surface);
+/* Set on the owning encoder thread before drawing. The pass calls prepare(ctx, 0)
  * synchronously before each intermediate job's texture copies and submit, with
- * the backend mutex held. The callback must not re-enter this backend. The
+ * the backend mutex held. If it returns 0, no pass may be running for the work it
+ * has to do: the pass waits for all of them and calls prepare(ctx, 1). The callback must not re-enter this backend. The
  * caller owns ctx through pass end/abort and prepares the final job itself. */
-void mfrp_pass_set_prepare_split(struct mfrp_pass *pass, void (*prepare)(void *), void *ctx);
+void mfrp_pass_set_prepare_split(struct mfrp_pass *pass, int (*prepare)(void *ctx, int idle), void *ctx);
 /* Called after WS mirrors are uploaded, immediately before pass end. Only narrows
  * the supertile range when verified positions or a scissor bound every draw. */
 typedef const void *(*mfrp_ws_lookup)(void *ctx, uint32_t handle, uint32_t va, size_t *size);
@@ -488,7 +495,8 @@ int mfrp_pass_set_zs_store(struct mfrp_pass *pass, uint8_t stencil, uint8_t stor
 /* Occlusion queries: the pass writes a 64-bit sample count to 'results' at every offset counted at, 0 without
  * draws, or 1 for any samples if the offset is boolean. With 'add' the count is added to what 'results' holds, and a
  * boolean result sets its lowest bit.
- * The pass must not be queued (mfrp_enqueue), and 'results' must last until it ends. */
+ * A pass that counts (mfrp_pass_counts) must not be queued (mfrp_enqueue), and 'results' must last until it ends. */
+int mfrp_pass_counts(const struct mfrp_pass *pass);
 void mfrp_pass_set_visibility(struct mfrp_pass *pass, void *results, size_t size, int add);
 int mfrp_pass_count_at(struct mfrp_pass *pass, uint32_t offset, int boolean, char *err, size_t err_size);
 /* A render pass barrier (textureBarrier, memoryBarrier... after the fragment or tile stage):
@@ -525,6 +533,8 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
 /* Whether a draw so far used a pipeline that stores to memory other than the attachments. */
 int mfrp_pass_writes_memory(const struct mfrp_pass *pass);
 int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p);   /* its shaders store to buffers or textures */
+int mfrp_pipeline_fragment_writes(const struct mfrp_pipeline *p);
+uint32_t mfrp_pipeline_written_textures(struct mfrp_pipeline *p);   /* the slots its fragment function writes */
 void mfrp_pass_abort(struct mfrp_pass *pass);
 /* For tests: the vertex stride the last mfrp_draw put in its first vertex buffer's
  * attribute records. */

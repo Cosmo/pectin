@@ -4,6 +4,8 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+#include <algorithm>
 #include <vector>
 
 using namespace pectin::watchdog;
@@ -126,6 +128,40 @@ void test_sleep() {
     assert(off.power().writes.empty() && off.timer().writes.empty());
 }
 
+// What the next start finds in RAM.
+void test_marker() {
+    alignas(16) char end[17]{};
+    const auto marked = [&] { return !memcmp(end, "PectinWatchdogOn", 16); };
+    const auto clear = [&] { return std::all_of(end, end + 16, [](char c) { return !c; }); };
+    const auto on = [&](Dog &dog) {
+        dog.arm();
+        assert(clear());
+        dog.mark(end);
+        dog.tick(true);
+        assert(marked() && !end[16]);
+    };
+    Dog restart;
+    on(restart);
+    restart.stop();
+    assert(clear());
+
+    Dog panic;
+    on(panic);
+    // Gone before the last refill, so a hang in the middle of the panic leaves none either.
+    static char *place = end;
+    panic.power().on_write = [](uint32_t) { assert(!*place); };
+    panic.last_refill();
+    assert(clear());
+
+    // The watchdog doesn't run during sleep, so a failed wake isn't its doing.
+    Dog sleep;
+    on(sleep);
+    sleep.pause();
+    assert(clear());
+    sleep.resume();
+    assert(marked());
+}
+
 constexpr uint64_t kSecond = 1000000;
 
 void test_already_running() {
@@ -216,6 +252,7 @@ int main() {
     test_stop_is_bounded();
     test_panic();
     test_sleep();
+    test_marker();
     test_already_running();
     test_open_timeout();
     test_no_limit_before_the_first_check_in();

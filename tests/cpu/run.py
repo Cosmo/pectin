@@ -84,10 +84,10 @@ def device_memory(work):
 
 def panic_log(work):
     image, source = work / "panic_log.elf", work / "keep.S"
-    source.write_text(keep_panic_log(0x48200004, 0x4820002c, 0x42d00000, 0x100000))
+    source.write_text(keep_panic_log(0x48200004, 0x4820002c, 0x42d00000, 0x100000, 0x4820003c))
     subprocess.run([*compiler, "-I", work, "-Wl,-Ttext=0x40080000,--no-warn-rwx-segments", tests / "panic_log.S",
                     "-o", image], check=True)
-    return run(image, "virt", b"PASS panic log kept once\n", 10, "-m", "1G")
+    return run(image, "virt", b"PASS panic log and watchdog marker\n", 10, "-m", "1G")
 
 
 def sleep(work):

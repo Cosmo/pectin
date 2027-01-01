@@ -25,6 +25,7 @@ struct OSDictionary;
 namespace fan { struct Config; }
 namespace led { struct Config; }
 namespace header { struct Config; }
+namespace dsi { struct Config; }
 namespace sd { enum class Queueing : uint8_t; }
 namespace xhci::host { struct Tuning; }
 namespace supply { struct Supply; }
@@ -48,6 +49,8 @@ bool ethernet_interrupt() noexcept;
 
 // Resolved cooling configuration. No pointers into the temporary FDT copy.
 const header::Config &ports() noexcept;
+// Displays on CAM/DISP 0 and 1.
+const dsi::Config &display_port() noexcept;
 const fan::Config &cooling() noexcept;
 // ACT LED wiring and trigger; not valid when the tree describes another layout.
 const led::Config &activity_led() noexcept;

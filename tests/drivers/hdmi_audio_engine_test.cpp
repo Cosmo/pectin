@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include "ioaudio.cpp"
 #include "dummy_audio.cpp"
@@ -39,14 +40,15 @@ struct Monitor {
     unsigned starts, prepared;
     uint32_t hz;
     LpcmRates rates;
-    void (*changed)(void *) noexcept;
+    uint8_t identity[16];
+    void *wrap_context;
 };
 
 // An engine and its device.
 struct Unit {
     AudioDevice *device;
     AudioEngine *engine;
-    std::string name;
+    std::string name, location;
     uint32_t transport;
     uint32_t state, pauses, clients, stops, config, hz;
     bool published, inactive;
@@ -68,11 +70,12 @@ std::vector<std::unique_ptr<Unit>> g_units;
 std::map<const void *, const uint64_t *> g_tables;
 std::map<const void *, int> g_references;
 AudioDevice *g_starting;
-AudioDevice *g_leaving;
+std::vector<AudioDevice *> g_leaving;
 bool g_slow_removal, g_held, g_dummy;
 std::vector<AudioEngine *> g_kept; // By CoreAudio, after their outputs have gone
-void *g_wrap_context;
-Monitor monitor;
+void (*g_report)(void *) noexcept;
+Monitor monitors[hdmi_audio::kPortCount];
+Monitor &monitor = monitors[0];
 App app;
 
 template<class Result, class... Args> Result method(const void *object, uint32_t slot, Result (*family)(Args...), Args... args) {
@@ -153,26 +156,27 @@ void drop(const void *object) {
 
 // What IOKit does on its own thread after terminate.
 void finish_removal() {
-    if (!g_leaving) return;
-    Unit &u = unit(std::exchange(g_leaving, nullptr));
-    if (app.on == &u) stop_client();
-    auto *engine = u.engine;
-    auto *provider = reinterpret_cast<IOService *>(u.device);
-    ++g_references[engine];
-    g_kept.push_back(engine);
-    method(engine, kpi::kSlotStop, kpi_IOAudioEngine_stop, engine, provider);
-    assert(u.state == kStopped); // Or the stop of the device stops the engine again.
-    drop(engine);
-    drop(u.device);
-    choose_default();
+    for (auto *device : std::exchange(g_leaving, {})) {
+        Unit &u = unit(device);
+        if (app.on == &u) stop_client();
+        auto *engine = u.engine;
+        auto *provider = reinterpret_cast<IOService *>(u.device);
+        ++g_references[engine];
+        g_kept.push_back(engine);
+        method(engine, kpi::kSlotStop, kpi_IOAudioEngine_stop, engine, provider);
+        assert(u.state == kStopped); // Or the stop of the device stops the engine again.
+        drop(engine);
+        drop(u.device);
+        choose_default();
+    }
 }
 void coreaudio_lets_go() { for (auto *engine : std::exchange(g_kept, {})) drop(engine); }
 
 void run_output_thread() {
-    auto &o = hdmi_audio::g_output;
-    while (!g_held && o.seen != o.changes) {
-        o.seen = o.changes;
-        hdmi_audio::follow_connection();
+    auto &changes = hdmi_audio::g_changes;
+    while (!g_held && changes.seen != changes.reported) {
+        changes.seen = changes.reported;
+        hdmi_audio::follow_connections();
         if (!g_slow_removal) finish_removal();
     }
 }
@@ -193,29 +197,29 @@ void run_ms(uint64_t ms, uint64_t late = 0) {
     g_now = end;
 }
 
-void report() { if (monitor.changed) monitor.changed(nullptr); }
-void link_up() {
+void report() { if (g_report) g_report(nullptr); }
+void link_up(Monitor &monitor = monitors[0]) {
     monitor.sound = monitor.clock = true;
     // The stream that was running belongs to the earlier link.
     if (monitor.dma) monitor.clock = false;
 }
-void link_down() { monitor.sound = monitor.clock = false; }
-void plug(const LpcmRates &rates, const char *name = "ARZOPA") {
+void link_down(Monitor &monitor = monitors[0]) { monitor.sound = monitor.clock = false; }
+void plug(const LpcmRates &rates, const char *name = "ARZOPA", Monitor &monitor = monitors[0]) {
     static uint32_t connections;
     monitor.rates = rates;
     monitor.name = name;
-    link_up();
+    link_up(monitor);
     monitor.sink = ++connections;
     report();
 }
-void unplug() {
-    link_down();
+void unplug(Monitor &monitor = monitors[0]) {
+    link_down(monitor);
     monitor.sink = 0;
     report();
 }
-void new_mode(const LpcmRates &rates) {
+void new_mode(const LpcmRates &rates, Monitor &monitor = monitors[0]) {
     monitor.rates = rates;
-    link_up();
+    link_up(monitor);
     report();
 }
 
@@ -241,9 +245,12 @@ void kpi_IOService_registerService(IOService *service, uint32_t) {
 }
 void kpi_IOService_terminate(IOService *service, uint32_t) {
     auto *device = reinterpret_cast<AudioDevice *>(service);
-    assert(!g_leaving && unit(device).published);
+    assert(unit(device).published && !unit(device).inactive);
     unit(device).inactive = true;
-    g_leaving = device;
+    g_leaving.push_back(device);
+}
+void kpi_IORegistryEntry_setLocation(void *entry, const char *location, const void *) {
+    unit(static_cast<AudioEngine *>(entry)).location = location;
 }
 uint64_t kpi_mach_absolute_time() { return g_now; }
 void kpi_IOAudioDevice_ctor(AudioDevice *device, const OSMetaClass *) {
@@ -293,7 +300,7 @@ void kpi_IOAudioEngine_ctor(AudioEngine *engine, const OSMetaClass *) {
     unit(g_starting).engine = engine;
 }
 void kpi_IOAudioEngine_dtor(AudioEngine *engine) {
-    assert(g_wrap_context != engine);
+    for (auto &m : monitors) assert(m.wrap_context != engine);
     for (auto &timer : g_timers) assert(timer->owner != reinterpret_cast<OSObject *>(engine) || !timer->attached);
 }
 void kpi_IOAudioEngine_free(AudioEngine *) {}
@@ -398,45 +405,49 @@ bool bootdev::dummy_audio() noexcept { return g_dummy; }
 
 // The hardware half, reduced to what the engine can see of it.
 namespace hdmi_audio {
+struct Port { Monitor &monitor; };
+constinit Port g_ports[]{{monitors[0]}, {monitors[1]}};
+Port &hdmi_port(uint32_t number) noexcept { return g_ports[number]; }
+const uint8_t *sink_identity(const Port &p) noexcept { return p.monitor.identity; }
 bool enabled() noexcept { return true; }
-bool prepare() noexcept {
-    assert(!monitor.dma);
-    ++monitor.prepared;
+bool prepare(Port &p) noexcept {
+    assert(!p.monitor.dma);
+    ++p.monitor.prepared;
     return true;
 }
-const char *controller_compatible() noexcept { return "host"; }
-const char *sink_name() noexcept { return monitor.name.c_str(); }
-uint32_t connected_sink() noexcept { return monitor.sink; }
-bool link_ok() noexcept { return monitor.sound; }
-bool link_clock_unchanged() noexcept { return monitor.clock; }
-bool offered_rates(LpcmRates &out) noexcept {
-    if (monitor.sound) out = monitor.rates;
-    return monitor.sound;
+const char *controller_compatible(const Port &) noexcept { return "host"; }
+const char *sink_name(const Port &p) noexcept { return p.monitor.name.c_str(); }
+uint32_t connected_sink(const Port &p) noexcept { return p.monitor.sink; }
+bool link_ok(const Port &p) noexcept { return p.monitor.sound; }
+bool link_clock_unchanged(const Port &p) noexcept { return p.monitor.clock; }
+bool offered_rates(const Port &p, LpcmRates &out) noexcept {
+    if (p.monitor.sound) out = p.monitor.rates;
+    return p.monitor.sound;
 }
-void set_sink_callback(void (*cb)(void *) noexcept, void *) noexcept { monitor.changed = cb; }
-void set_wrap_callback(void (*)(void *, uint64_t) noexcept, void *context) noexcept { g_wrap_context = context; }
-bool irq_active() noexcept { return monitor.interrupt; }
-bool start(const StreamFormat &format) noexcept {
-    assert(!monitor.dma);
-    if (!monitor.sound || monitor.start_fails || !supported_format(monitor.rates, format)) return false;
-    monitor.dma = monitor.clock = true;
-    monitor.hz = format.hz;
-    monitor.started = g_now;
-    ++monitor.starts;
+void set_sink_callback(void (*cb)(void *) noexcept, void *) noexcept { g_report = cb; }
+void set_wrap_callback(Port &p, void (*)(void *, uint64_t) noexcept, void *context) noexcept { p.monitor.wrap_context = context; }
+bool irq_active(const Port &p) noexcept { return p.monitor.interrupt; }
+bool start(Port &p, const StreamFormat &format) noexcept {
+    assert(!p.monitor.dma);
+    if (!p.monitor.sound || p.monitor.start_fails || !supported_format(p.monitor.rates, format)) return false;
+    p.monitor.dma = p.monitor.clock = true;
+    p.monitor.hz = format.hz;
+    p.monitor.started = g_now;
+    ++p.monitor.starts;
     return true;
 }
-bool stop() noexcept { return stop_transport(); }
-bool stop_transport() noexcept {
-    monitor.dma = false;
-    return !monitor.stop_fails;
+bool stop(Port &p) noexcept { return stop_transport(p); }
+bool stop_transport(Port &p) noexcept {
+    p.monitor.dma = false;
+    return !p.monitor.stop_fails;
 }
-bool dma_frame(uint32_t &frame) noexcept {
-    if (!monitor.dma || monitor.stuck) return false;
-    frame = static_cast<uint32_t>(to_ns(g_now - monitor.started) / 1000 * monitor.hz / 1000000 % kRingFrames);
+bool dma_frame(const Port &p, uint32_t &frame) noexcept {
+    if (!p.monitor.dma || p.monitor.stuck) return false;
+    frame = static_cast<uint32_t>(to_ns(g_now - p.monitor.started) / 1000 * p.monitor.hz / 1000000 % kRingFrames);
     return true;
 }
-void log_transport_state(bool) noexcept {}
-void write_frame(uint32_t, const int32_t *) noexcept { ++monitor.written; }
+void log_transport_state(const Port &, bool) noexcept {}
+void write_frame(const Port &p, uint32_t, const int32_t *) noexcept { ++p.monitor.written; }
 void write_barrier() noexcept {}
 } // namespace hdmi_audio
 
@@ -681,6 +692,87 @@ void check_link() {
     assert(!hdmi_audio::self(hdmi.engine).running && !hdmi_audio::self(hdmi.engine).timer_armed);
     std::puts("PASS DMA faults on a working link");
 }
+
+// Another app, which plays to one output whatever the default is.
+void play_on(Unit &u) {
+    auto *client = static_cast<AudioEngineUserClient *>(nullptr);
+    assert(method(u.engine, kpi::kSlotAudioStartClient, kpi_IOAudioEngine_startClient, u.engine, client) == kIOReturnSuccess);
+}
+
+void check_two_monitors() {
+    quit();
+    for (auto &m : monitors) m.stop_fails = false, m.interrupt = true;
+    unplug();
+    run_ms(5);
+    coreaudio_lets_go();
+    assert(outputs() == 1);
+    Monitor &left = monitors[0], &right = monitors[1];
+    const auto idle = [](const Monitor &m) { return !m.dma; };
+    const uint8_t lg[16]{0x1e, 0x6d, 0x4f, 0x77, 0, 0, 0, 0, 0x0b, 0x1f, 0x01, 0x03, 0x80, 0x46, 0x28, 0x78};
+    const uint8_t msi[16]{0x36, 0x69, 0xb5, 0x40, 0, 0, 0, 0, 0x26, 0x23, 0x01, 0x04, 0xa5, 0x35, 0x1d, 0x78};
+    mem_copy(left.identity, lg, 16);
+    mem_copy(right.identity, msi, 16);
+
+    // Both appear at once, each with its own name, formats and ID.
+    plug(kEverything, "Left", left);
+    plug(kStereo48, "Right", right);
+    run_ms(5);
+    Unit *l = output("Left"), *r = output("Right");
+    assert(outputs() == 3 && l && r && l->formats.size() == 63 && r->formats.size() == 1);
+    assert(l->location == "1E6D4F77-0000-0000-0B1F-010380462878" && r->location == "3669B540-0000-0000-2623-0104A5351D78");
+
+    // Two apps play to them. Samples and time go to the right monitor.
+    const uint64_t before[] = {left.written, right.written};
+    play_on(*l);
+    assert(left.dma && idle(right));
+    play_on(*r);
+    assert(left.dma && right.dma && left.hz == 48000 && l->format.bits == 24 && r->format.bits == 16);
+    assert(left.wrap_context == l->engine && right.wrap_context == r->engine);
+    send_samples(*l);
+    assert(left.written == before[0] + 1024 && right.written == before[1]);
+    send_samples(*r);
+    assert(left.written == before[0] + 1024 && right.written == before[1] + 1024);
+    run_ms(5000);
+
+    // A new video mode, a fault and a pulled cable on one leave the other alone.
+    const unsigned starts = left.starts;
+    link_down(right);
+    run_ms(150);
+    assert(l->state == kRunning && left.dma && idle(right));
+    new_mode(kStereo48, right);
+    run_ms(300);
+    right.stuck = true;
+    run_ms(300);
+    right.stuck = false;
+    assert(l->state == kRunning && left.dma && left.starts == starts);
+    unplug(right);
+    run_ms(5);
+    assert(outputs() == 2 && !output("Right") && l->state == kRunning && left.dma && left.starts == starts && left.wrap_context == l->engine);
+
+    // Both go at once, and come back as two of the same kind. Their IDs differ, and stay with the ports.
+    unplug(left);
+    run_ms(5);
+    coreaudio_lets_go();
+    mem_copy(right.identity, lg, 16);
+    const std::string id = "1E6D4F77-0000-0000-0B1F-010380462878";
+    for (int round = 0; round < 2; ++round) {
+        plug(kEverything, "Left", left);
+        plug(kEverything, "Right", right);
+        run_ms(5);
+        assert(outputs() == 3 && output("Left")->location == id && output("Right")->location == id + "_1");
+        unplug(left);
+        run_ms(5);
+        plug(kEverything, "Left", left);
+        run_ms(5);
+        assert(output("Left")->location == id && output("Right")->location == id + "_1");
+        unplug(left);
+        unplug(right);
+        run_ms(5);
+        coreaudio_lets_go();
+        assert(outputs() == 1);
+    }
+    std::puts("PASS two monitors, each with its own output");
+}
 } // namespace
 } // namespace pectin
 
@@ -690,4 +782,5 @@ int main() {
     pectin::check_dummy();
     pectin::check_monitors();
     pectin::check_link();
+    pectin::check_two_monitors();
 }

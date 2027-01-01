@@ -5,6 +5,7 @@
 #include <string.h>
 #include "cursor.hpp"
 #include "hdr.hpp"
+#include "hdr_offer.hpp"
 
 using namespace pectin::display;
 
@@ -41,6 +42,36 @@ void tint_request() {
     }
     const Matrix one = Matrix::identity();
     assert(read(9, one.m, sizeof(one.m), out) == Request::set && out == one && !Light(out).on);
+}
+
+struct Part { unsigned at; uint8_t bit; };
+
+// RGB wherever ten bits fit through the cable, then 4:2:2, then no HDR.
+void offers(const hdr::Sink &sink) {
+    using namespace pectin;
+    mbox::EdidMode mode{};
+    mode.is_hdmi = mode.scdc_supported = true;
+    mode.max_tmds_mhz = 600;
+    mode.hdr = sink;
+    const auto check = [&](uint32_t hz, bool shown, bool ycc422, uint32_t link) {
+        mbox::EdidTiming t{};
+        t.pclk_hz = hz;
+        assert(hdr::offer(mode, t) == shown && t.ycc422 == ycc422 && t.link_hz() == link);
+        assert(t.hdr_peak == (shown ? sink.peak : 0));
+    };
+    check(148'500'000, true, false, 185'625'000);
+    check(480'000'000, true, false, 600'000'000);
+    check(594'000'000, true, true, 594'000'000);
+    mode.max_tmds_mhz = 300;
+    check(297'000'000, true, true, 297'000'000);
+    check(594'000'000, false, false, 594'000'000);
+    mode.max_tmds_mhz = 600;
+    mode.hdr.ycc422 = false;
+    check(148'500'000, true, false, 185'625'000);
+    check(594'000'000, false, false, 594'000'000);
+    mode.hdr = sink;
+    mode.hdr.pq = false;
+    check(594'000'000, false, false, 594'000'000);
 }
 
 tint::Matrix fixed(const double (&from)[3][3]) {
@@ -186,6 +217,29 @@ int main() {
         assert(!less.ready());
         cta[at] = kept;
     }
+
+    // 4:2:2 needs the format and BT.2020 for it. Without either, HDR stays RGB only.
+    assert(sink.ycc422);
+    for (auto [at, bit] : {Part{3, 0x10}, Part{14, 0x40}}) {
+        cta[at] ^= bit;
+        hdr::Sink rgb{};
+        rgb.read(cta);
+        assert(rgb.ready() && !rgb.ycc422);
+        cta[at] ^= bit;
+    }
+    offers(sink);
+
+    // The matrix for it: grays carry no color, and black to white is 64 to 940 of 1023.
+    constexpr auto &matrix = hdr::ycc_matrix;
+    const auto cell = [&](unsigned row, unsigned at) {
+        return static_cast<int16_t>(matrix.words[row * 2 + at / 2] >> (at % 2 * 16));
+    };
+    const double gray[3] = {876.0 / 1023, 0, 0}, first[3] = {64.0 / 1024, 0.5, 0.5};
+    for (unsigned row = 0; row < 3; ++row) {
+        assert(near((cell(row, 0) + cell(row, 1) + cell(row, 2)) / 8192.0, gray[row], 1.0 / 8192));
+        assert(cell(row, 3) / 16384.0 == first[row]);
+    }
+    assert(near(cell(1, 2) / 8192.0, 448.0 / 1023, 1e-4) && near(cell(2, 0) / 8192.0, 448.0 / 1023, 1e-4));
 
     for (unsigned code = 0; code < 256; ++code)
         assert(near(hdr::nits(static_cast<uint8_t>(code)), 50 * pow(2, code / 32.0), 1 + 50 * pow(2, code / 32.0) / 300));

@@ -10,6 +10,7 @@ struct IOMemoryDescriptor;
 }
 
 struct addon_scanout;
+struct addon_mode;
 
 namespace pectin::display {
 
@@ -33,7 +34,8 @@ struct BootHdmiScanout {
 bool boot_hdmi_scanout(uint32_t port, BootHdmiScanout &out) noexcept;
 
 // WindowServer negotiates the display-directed hardware present path on its V3D connection.
-int32_t enable_dual_presentation(void *task, uintptr_t owner) noexcept;
+// outputs: 2, or 1 for a display without a scaler, whose pictures the client has to draw at its size (can_scale).
+int32_t enable_display_swaps(void *task, uintptr_t owner, bool can_scale, uint32_t &outputs) noexcept;
 bool owns_dual_presentation(void *task, uintptr_t owner) noexcept;
 bool owns_dual_presentation(uintptr_t owner) noexcept;
 void release_dual_presentation(uintptr_t owner) noexcept;
@@ -109,6 +111,7 @@ int32_t show_again(void *task, uintptr_t owner, uint32_t display, uint32_t sid) 
 void direct_forget(uint32_t sid) noexcept;
 /* A picture that the driver draws later. 0: its swap cannot be held back. */
 uint32_t awaited_open(void *task, uintptr_t owner, uint32_t sid) noexcept;
+uint32_t awaited_open(void *task, uint32_t sid) noexcept;
 /* Has its swap come? */
 bool awaited_swapped(void *task, uintptr_t owner, uint32_t ticket) noexcept;
 /* It is drawn or given up. Carries out a swap that came in the meantime. */
@@ -119,15 +122,20 @@ bool direct_finish(void *task, uintptr_t owner, uint32_t display, uint32_t sid, 
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display = 0u) noexcept;
 
-/* The primary output for an add-on (addon_slot.h): its picture and cursor as scanned out now. */
-bool addon_view(addon_scanout &out) noexcept;
-/* The hidden buffer, for an add-on that writes a picture back. Shown with scanout_flip(), given up with
- * scanout_release(). Never waits. kUnavailable: no monitor; kBadState: the last flip is still pending;
+/* How many displays an add-on can use, known after register_display(). */
+uint32_t addon_displays() noexcept;
+/* A display for an add-on (addon_slot.h), 0 the primary: its picture and cursor as scanned out now. */
+bool addon_view(uint32_t display, addon_scanout &out) noexcept;
+/* The hidden buffer, for an add-on that writes a picture back. Shown with addon_flip(), given up with
+ * addon_release(). Never waits. kUnavailable: no monitor; kBadState: the last flip is still pending;
  * kBusy: there is no second buffer, WindowServer uses it, or owner is 0. */
-ScanoutResult addon_target(uintptr_t owner, addon_scanout &out) noexcept;
+ScanoutResult addon_target(uint32_t display, uintptr_t owner, addon_scanout &out) noexcept;
+bool addon_flip(uint32_t display, uintptr_t owner, uint32_t index) noexcept;
+void addon_release(uintptr_t owner) noexcept;
+/* The EDID of the monitor on the add-on's card: see addon_slot.h. gone: it was unplugged, so the display goes too. */
+void addon_monitor(uint32_t display, const uint8_t *edid, bool gone, const addon_mode *modes = nullptr,
+                   uint32_t count = 0u) noexcept;
 void system_sleep() noexcept;
-void system_wake() noexcept;
-/* The EDID of the monitor on the add-on's card: see addon_slot.h. */
-void addon_monitor(const uint8_t *edid) noexcept;
+void system_wake(bool rp1) noexcept;   // did RP1 come back?
 
 }  // namespace pectin::display

@@ -411,6 +411,13 @@ void test_sleep() {
     // Microseconds stay exact after years, where ticks times a million would overflow.
     assert((Monotonic{0, 0}.usecs(hz * 400000000 + 27, hz)) == 400000000000000);
     assert((Monotonic{0, 0}.usecs(hz * 400000000 + 54, hz)) == 400000000000001);
+
+    // A wake date becomes a value of the counter, also years ahead. One that has passed ends the sleep at once.
+    constexpr uint64_t ahead[] = {0, 1, 120, 8 * 3600, 400000000};
+    for (const uint64_t seconds : ahead)
+        assert(clock.ticks(500000000 + seconds * 1000000, hz) == start + seconds * hz);
+    assert(clock.usecs(clock.ticks(777777777, hz), hz) + 1 >= 777777777);
+    assert(clock.ticks(499999999, hz) == start && clock.ticks(0, hz) == start);
 }
 
 // timed adds its own offset to the monotonic clock, so between two starts the

@@ -1666,6 +1666,7 @@ struct Dvfs {
     uint32_t load_peak;
     uint64_t pmic_uv, pmic_ua;
     bool pmic_ok;
+    uint32_t input_uv;
     char state[48];
 };
 
@@ -1815,6 +1816,8 @@ void sample_rails() noexcept {
         __atomic_store_n(&gd.pmic_ua, core.ua, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&gd.pmic_ok, core.paired(), __ATOMIC_RELEASE);
+    const auto input = pmic::read(text, "EXT5V");
+    __atomic_store_n(&gd.input_uv, input.voltage ? input.uv : 0u, __ATOMIC_RELAXED);
 
     IOService *pe = kpi_IOService_getPlatform();
     if (!pe) return;
@@ -2043,11 +2046,9 @@ void cpu_dvfs_status(CpuDvfsStatus &out) noexcept {
     out.transitions = gd.transitions;
 }
 
-bool latest_pmic(uint64_t *out_uv, uint64_t *out_ua) noexcept {
-    if (!__atomic_load_n(&gd.pmic_ok, __ATOMIC_ACQUIRE)) return false;
-    if (out_uv) *out_uv = __atomic_load_n(&gd.pmic_uv, __ATOMIC_RELAXED);
-    if (out_ua) *out_ua = __atomic_load_n(&gd.pmic_ua, __ATOMIC_RELAXED);
-    return true;
+bool input_voltage(uint32_t &uv) noexcept {
+    uv = __atomic_load_n(&gd.input_uv, __ATOMIC_RELAXED);
+    return uv != 0u;
 }
 
 }  // namespace pectin::mbox

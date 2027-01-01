@@ -64,6 +64,10 @@ static void display_scaling() {
     static_assert(own.pitch == 7680 && !own.scaled(hd));
     static_assert(smaller.width == 1280 && smaller.height == 720 && smaller.pitch == 5120 && smaller.scaled(hd));
     static_assert(Raster::for_direct(1344, 756, hd).pitch == 5376);
+    constexpr Raster panel{800, 480, 3200};
+    static_assert(Raster::for_direct(800, 480, panel, false).pitch == 3200);
+    static_assert(!Raster::for_direct(1000, 600, panel, false).width);
+    static_assert(!Raster::for_direct(640, 400, panel, false).width);
     static_assert(!Raster::for_direct(2560, 1440, hd).width && !Raster::for_direct(320, 200, hd).width);
     static_assert(hvs::coefficient_word(5) == (240u | 240u << 9));
     for (unsigned i = 0; i < 5; ++i) assert(hvs::coefficient_word(i) == hvs::coefficient_word(10 - i));
@@ -155,7 +159,7 @@ static void underscan() {
 static void cursor_scaling() {
     using namespace pectin::display::cursor;
     using namespace pectin::display::hvs;
-    static_assert(banks * bank_bytes == 192 * 1024);
+    static_assert(banks * bank_bytes == 768 * 1024);
     // Replay the 26B131 cursor rectangles, including the letterboxed mode.
     for (unsigned n : {64, 85, 128, 192, 230, 256, 512}) {
         for (unsigned skip = 0; skip < n; ++skip) {
@@ -197,6 +201,41 @@ static void cursor_scaling() {
     const pectin::display::cursor::Plane mixed(image, 1920, 1080, 0, 0x490cc007, 0, 0x690);
     assert(mixed.size == mixed.limit && mixed.words[3] == 0);
     assert(mixed.words[11] == 0x02000000 && mixed.words[12] == 32767);
+}
+
+// What IOMFBDisplay::set_cursor_surface of 26B131 submits for its 128 × 128 pointer when the desktop has another
+// size than its area on the output. Outside of the reported limits QuartzCore resizes the picture by powers of two.
+static void cursor_at_every_resolution() {
+    using namespace pectin::display::cursor;
+    constexpr uint32_t bgra = 0x42475241;
+    static uint32_t pixels[source_side * source_side], shadow[source_side * source_side];
+    unsigned largest = 0;
+    for (const Rect output : {Rect{0, 0, 640, 480}, Rect{0, 0, 1280, 720}, Rect{0, 0, 1920, 1080}, Rect{0, 0, 1920, 1200},
+                              Rect{0, 0, 2560, 1080}, Rect{0, 0, 2560, 1440}, Rect{0, 0, 3440, 1440}, Rect{0, 0, 3840, 2160}})
+        for (int width = 640; width <= 4096; ++width)
+            for (const Rect shape : {output, Rect{0, 0, 16, 9}, Rect{0, 0, 16, 10}, Rect{0, 0, 4, 3}}) {
+                const int height = width * shape.height / shape.width;
+                const float fit = std::fmin(float(output.width) / width, float(output.height) / height);
+                if (height < 360 || fit < 0.25f) continue;
+                const float across = std::round(width * fit) / width, down = std::round(height * fit) / height;
+                float picture = 1;
+                while (0.5f * picture > std::fmin(across, down)) picture /= 2;
+                if (picture == 1) while (max_scale * picture < std::fmax(across, down)) picture *= 2;
+                const int side = int(128 * picture);
+                if (unsigned(side) > largest) largest = side;
+                const Update update{37, {0, 0, side, side},
+                                    {0, 0, int(std::round(128 * across)), int(std::round(128 * down))}};
+                const Image image{reinterpret_cast<const uint8_t *>(pixels), uint32_t(side), uint32_t(side), uint32_t(side) * 4,
+                                  uint64_t(side) * side * 4};
+                if (!update.accepts(image, bgra))
+                    printf("%dx%d on %dx%d: pointer of %d pixels, shown at %dx%d, refused\n", width, height, output.width,
+                           output.height, side, update.destination.width, update.destination.height);
+                assert(update.accepts(image, bgra));
+                Snapshot cache{shadow};
+                cache.refresh(update, image);
+                assert(Plane(cache, output.width, output.height, 0, 0x490cc007, 0, 0x690).size);
+            }
+    assert(largest == source_side);   // 640 × 480 on a 4K display
 }
 
 static void cursor_plane() {
@@ -272,8 +311,8 @@ static void cursor_plane() {
     for (unsigned y = 0; y < 128; ++y) for (unsigned x = 0; x < 128; ++x)
         pattern[y * 128 + x] = 0xff000000u | (2 * y << 8) | (2 * x);
     Image full{reinterpret_cast<uint8_t *>(pattern), 128, 128, 512, sizeof(pattern)};
-    Update oversized{37, {0, 0, 129, 128}, {0, 0, 128, 128}};
-    Image large{reinterpret_cast<uint8_t *>(pixels), 129, 128, 576, bank_bytes};
+    Update oversized{37, {0, 0, 257, 256}, {0, 0, 256, 256}};
+    Image large{reinterpret_cast<uint8_t *>(pixels), 257, 256, 1088, sizeof(pixels) + 256 * 64};
     assert(!oversized.accepts(large, bgra));
     bool first = true;
     for (int n : {128, 192, 230, 256, 512, 64, 128}) {
@@ -287,9 +326,9 @@ static void cursor_plane() {
         size.destination.x = 50;
         assert(cache.refresh(size, full) == Snapshot::geometry);
         assert(cache.refresh(size, full) == Snapshot::unchanged);
-        size.destination.width = 513;
+        size.destination.width = output_side + 1;
         assert(!size.accepts(full, bgra));
-        size.destination = {0, 0, 128, 513};
+        size.destination = {0, 0, 128, output_side + 1};
         assert(!size.accepts(full, bgra));
     }
     Storage storage{};
@@ -1163,6 +1202,7 @@ int main() {
     display_scaling();
     underscan();
     cursor_scaling();
+    cursor_at_every_resolution();
     cursor_plane();
     flip_wait();
     redraw_gives_way();

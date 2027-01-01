@@ -18,13 +18,18 @@
  */
 
 #include "v3d_service.hpp"
+#include "addon_slot.h"
 #include "display_bcm2712.hpp"
+#include "scaler_service.hpp"
 #include "submission.hpp"
 #include "service_class.hpp"
 #include "vc_mailbox.hpp"
+#include "window_surface.hpp"
 #include "hevc_service.hpp"
 #include "vma2_kpi.hpp"
 #include "uart_log.hpp"
+
+extern "C" const volatile addon_slot pectin_addon_slot;
 
 namespace pectin::v3d_svc {
 
@@ -34,9 +39,9 @@ inline constexpr uint32_t kSgxInstanceSize = 0x180u;
 inline constexpr uint32_t kSvcInstanceSize = 0x400u;
 inline constexpr uint32_t kUcInstanceSize  = 0x200u;
 inline constexpr uint32_t kUcTaskOffset    = 0x180u;
+inline constexpr uint32_t kUcSurfaceOffset = 0x188u;
 
 ServiceClass<kSgxInstanceSize> profilerNode{};
-ServiceClass<kSgxInstanceSize> scaler{};
 ServiceClass<kSvcInstanceSize> accelerator{};
 ServiceClass<kUcInstanceSize> clients{};
 Publication live{};
@@ -45,6 +50,12 @@ static_assert(kUcTaskOffset + sizeof(task_t) <= kUcInstanceSize);
 inline task_t &client_task(void *self) noexcept {
     auto *storage = static_cast<uint8_t *>(self);
     return *reinterpret_cast<task_t *>(storage + kUcTaskOffset);
+}
+
+/* open only for a client of type window_surface::kClientType */
+static_assert(kUcSurfaceOffset + sizeof(window_surface::Surface) <= kUcInstanceSize);
+inline window_surface::Surface &client_surface(void *self) noexcept {
+    return *reinterpret_cast<window_surface::Surface *>(static_cast<uint8_t *>(self) + kUcSurfaceOffset);
 }
 
 using DtorFn = void (*)(void *);
@@ -166,7 +177,6 @@ void publish_client_usage() noexcept {
 }
 
 const OSMetaClass *sgx_getMetaClass(const void *) noexcept { return profilerNode.type.as_meta(); }
-const OSMetaClass *scaler_getMetaClass(const void *) noexcept { return scaler.type.as_meta(); }
 
 /* =========================================================================
  * IOAccelV3DUserClient virtual methods
@@ -183,6 +193,7 @@ void uc_release_bos(void *self, const char *why) noexcept {
     pectin::hevc::service::close_owner(uc_owner(self));
     display::release_dual_presentation(uc_owner(self));
     display::scanout_release(uc_owner(self));
+    if (client_surface(self).task) window_surface::close(client_surface(self));
     const uint32_t n = v3d::release_owner(uc_owner(self));
     if (n) vlog("[pectin:gpu] %s: freed %u BO(s) left by client %p\n", why, n, self);
 }
@@ -202,7 +213,8 @@ bool uc_initWithTask4(void *self, task_t task, void *security, uint32_t type,
                       OSDictionary *props) noexcept {
     if (!kpi_IOUserClient_initWithTask4(self, task, security, type, props)) return false;
     client_task(self) = task;
-    track_client_add(self);
+    if (type == window_surface::kClientType) window_surface::open(client_surface(self), task);
+    else track_client_add(self);
     return true;
 }
 
@@ -240,8 +252,7 @@ uint32_t requested_display(const IOExternalMethodArguments &args) noexcept {
     return args.scalarInput && args.scalarInputCount && args.scalarInput[0] == 1u ? 1u : 0u;
 }
 
-IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
-                           IOExternalMethodDispatch *, OSObject *, void *) noexcept {
+[[gnu::noinline]] IOReturn gpu_request(void *self, uint32_t selector, IOExternalMethodArguments *args) noexcept {
     if (!args) return kIOReturnBadArgument;
     switch (selector) {
         case 32u: case 33u: case 34u: case 35u: case 36u: case 38u:
@@ -407,21 +418,14 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 return kIOReturnBadArgument;
             }
             // The negotiated route is owned by the WindowServer task, not by applications.
-            constexpr uint32_t kWindowServerUid = 88u;
-            char name[32];
-            mem_zero(name, sizeof(name));
-            kpi_proc_selfname(name, sizeof(name));
-            constexpr char expected[] = "WindowServer";
-            const void *cred = kpi_kauth_cred_get();
-            if (!cred || kpi_kauth_cred_getuid(cred) != kWindowServerUid) return kIOReturnUnsupported;
-            for (size_t i = 0; i < sizeof(expected); ++i) {
-                if (name[i] != expected[i]) return kIOReturnUnsupported;
-            }
+            if (!called_by_window_server()) return kIOReturnUnsupported;
             const auto task = client_task(self);
-            const IOReturn rc = display::enable_dual_presentation(task, uc_owner(self));
+            uint32_t outputs = 0u;
+            const IOReturn rc = display::enable_display_swaps(task, uc_owner(self), args->scalarOutputCount >= 2u, outputs);
             if (rc == kIOReturnSuccess) {
-                args->scalarOutput[0] = 2u;
-                args->scalarOutputCount = 1u;
+                args->scalarOutput[0] = outputs;
+                if (outputs == 1u) args->scalarOutput[1] = PECTIN_SWAP_NATIVE_RASTER;
+                args->scalarOutputCount = outputs == 1u ? 2u : 1u;
             }
             return rc;
         }
@@ -572,6 +576,14 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     }
 }
 
+IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
+                           IOExternalMethodDispatch *, OSObject *, void *) noexcept {
+    if (!args) return kIOReturnBadArgument;
+    if (client_surface(self).task) return window_surface::call(client_surface(self), selector, *args);
+    if (selector == PECTIN_WINDOW_SURFACE) return window_surface::share(client_task(self), *args);
+    return gpu_request(self, selector, args);
+}
+
 /* =========================================================================
  * PectinV3DAccelerator IOService virtual methods
  * ========================================================================= */
@@ -606,12 +618,10 @@ AcceleratorBase accelerator_base() noexcept {
             kpi::kVtableSlotsIOAccelerator, kpi_IOAccelerator_ctor};
 }
 
-bool define_classes(const OSMetaClass *base_meta, bool &hasNode, bool &hasScaler) noexcept {
+bool define_classes(const OSMetaClass *base_meta, bool &hasNode) noexcept {
     void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     hasNode =
         profilerNode.type.init("PectinPi5SGXNode", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
-    hasScaler =
-        scaler.type.init("AppleM2ScalerParavirtDriver", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
     if (!clients.type.init("IOAccelV3DUserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize, uc_alloc) ||
         !accelerator.type.init("PectinV3DAccelerator", base_meta, kSvcInstanceSize, svc_alloc)) {
         if (mod) kpi_OSMetaClass_postModLoad(mod);
@@ -688,25 +698,9 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
     return publish_node(sgx, resources) ? sgx : resources;
 }
 
-/* QuartzCore offers HDR modes only on a Mac whose scaler processes HDR, which it looks up by this name in a
- * virtual machine. This one only says so and cannot be opened.
- * Unlike Apple: PectinMetal keeps the work itself on the GPU. */
-void publish_scaler(IOService *resources) noexcept {
-    if (!scaler.prepare(kpi_vtable_IOService, kpi::kVtableSlotsIOService,
-                        [](auto *m) { permanent_methods(m, scaler_getMetaClass); })) return;
-    auto *node = scaler.create(kpi_IOService_ctor);
-    if (!node || !kpi_IOService_init(node, nullptr)) return;
-    kpi_IORegistryEntry_setName(node, "AppleM2ScalerParavirtDriver", nullptr);
-    if (OSDictionary *can = kpi_OSDictionary_withCapacity(1u)) {
-        kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesHDR", kpi_OSBoolean_withBoolean(true));
-        kpi_IORegistryEntry_setPropObj(node, "IOSurfaceAcceleratorCapabilitiesDict", reinterpret_cast<OSObject *>(can));
-        kpi_OSObject_release(reinterpret_cast<const OSObject *>(can));
-    }
-    (void)publish_node(node, resources);
-}
-
 IOService *publish_accelerator() noexcept {
     (void)hevc::service::init();
+    if (!window_surface::init()) return nullptr;
     if (!g_client_lock) g_client_lock = kpi_IOLockAlloc();
     if (!g_client_usage) {
         constexpr size_t bytes = sizeof(ClientUsage) * kMaxTrackedClients;
@@ -714,8 +708,8 @@ IOService *publish_accelerator() noexcept {
         if (g_client_usage) mem_zero(g_client_usage, bytes);
     }
     const auto base = accelerator_base();
-    bool hasNode = false, hasScaler = false;
-    if (!define_classes(base.meta, hasNode, hasScaler)) return nullptr;
+    bool hasNode = false;
+    if (!define_classes(base.meta, hasNode)) return nullptr;
     if (!accelerator.prepare(base.table, base.slots, [](auto *m) {
         permanent_methods(m, svc_getMetaClass);
         set_vslot(m, kpi::kSlotNewUserClient4, svc_newUserClient4);
@@ -730,7 +724,7 @@ IOService *publish_accelerator() noexcept {
     describe_gpu(svc, gpu);
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
-    if (hasScaler) publish_scaler(resources);
+    scaler::publish(resources, !pectin_addon_slot.entry);
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
@@ -748,6 +742,20 @@ IOService *publish_accelerator() noexcept {
 }
 
 } // namespace
+
+bool called_by_window_server() noexcept {
+    constexpr uint32_t kWindowServerUid = 88u;
+    char name[32];
+    mem_zero(name, sizeof(name));
+    kpi_proc_selfname(name, sizeof(name));
+    constexpr char expected[] = "WindowServer";
+    const void *cred = kpi_kauth_cred_get();
+    if (!cred || kpi_kauth_cred_getuid(cred) != kWindowServerUid) return false;
+    for (size_t i = 0; i < sizeof(expected); ++i) {
+        if (name[i] != expected[i]) return false;
+    }
+    return true;
+}
 
 bool register_service() noexcept {
     if (!v3d::is_online() || !live.install(publish_accelerator)) return false;

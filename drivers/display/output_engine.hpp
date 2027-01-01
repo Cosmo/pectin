@@ -117,9 +117,9 @@ static void start_output(uint32_t port, const mbox::EdidTiming& t, bool hdmi,
     out.vco_div = values.plan.divider;
     out.rm_offset = values.plan.count;
     if (!power_up(local.phy, local.rm, values.plan) ||
-        !pixel_pipeline::core(local.hdmi, local.dvp, values.image, t.hdr_peak != 0) ||
+        !pixel_pipeline::core(local.hdmi, local.dvp, values.image, t.hdr_peak && !t.ycc422) ||
         !pixel_pipeline::valve(local.pixelvalve, values.image.counts) ||
-        !pixel_pipeline::colour(local.csc, local.dvp, local.hdmi)) return;
+        !pixel_pipeline::colour(local.csc, local.dvp, local.hdmi, t.ycc422)) return;
     complete_output(port, t, hdmi, values, out, before);
 }
 

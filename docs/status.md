@@ -16,6 +16,8 @@ Boards with 2 GB of memory are untested. The model identifier `VirtualMac2,1` is
 
 On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (1280 × 720 HiDPI), the other at 1920 × 1080 and 120 Hz. Monitors can be connected and removed while macOS runs. Without one, the desktop is a virtual 1920 × 1080 display.
 
+[Displays on CAM/DISP](displays.md#displays-on-camdisp) (DSI) are untested.
+
 [Monitor controls](displays.md#monitor-controls) such as brightness work with BetterDisplay on the Pi 5.
 
 - Moving large windows can stutter, even at a high refresh rate.
@@ -27,9 +29,10 @@ On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (
 | Feature | Hardware result | Limit |
 | --- | --- | --- |
 | Metal | The Pi 5 and CM5 rendered all nine test scenes correctly, and compute results matched the CPU. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
+| OpenGL | Versions up to 4.1 work, as on every Mac. | Games can be slow. |
 | Safari | JavaScript and Canvas work. | Browser speed was not measured. |
 | HEVC | 4K 10-bit video plays at normal speed on the Pi 5, [decoded](../drivers/video/hevc_engine.cpp) and [rearranged](../drivers/video/isp.cpp) in hardware. | 4K at 60 pictures per second needs full screen. It skips pictures it has no time for. |
-| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. | 5.1, 7.1 and two monitors at once are untested. |
+| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. Two monitors play at the same time, each with its own output. | 5.1 and 7.1 are untested. |
 
 ### Music
 
@@ -53,6 +56,7 @@ While no one is signed in, `audiomxd` and `configd` keep more than one core busy
 - **Sleep.** On the Pi 500+, sleep works, and the built-in keyboard, a USB mouse and the power button wake it. It also works on a Pi 5 with a USB startup disk, woken through a wireless USB receiver. The power button of the Pi 5, sleep on the other boards and connecting or unplugging USB devices during sleep are untested. A sleeping Pi can’t be reached over the network until [Wake on LAN](runtime.md#wake-on-lan) wakes it. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
 - **Deep sleep.** [It turns off almost everything but the memory](sleep.md) and works on a Pi 500+ with an SSD. Only the power button wakes it. It is off by default, needs a bootloader from December 2026 or later and doesn’t work together with [faster memory](memory.md). Other boards are untested.
 - **Wake on LAN.** A magic packet over the network cable [wakes a sleeping Pi 500+](runtime.md#wake-on-lan) if “Wake for network access” is on. It doesn’t work over Wi-Fi or after shutting down. The Pi 5 and sleep proxies are untested.
+- **Scheduled wake.** The Pi [wakes from sleep at a set time](runtime.md#scheduled-wakes), but not from deep sleep.
 - **Display sleep.** The HDMI signal stops while the display is off, so the monitor goes into standby. HDMI audio stops with it. Tested on a Pi 5 with one 4K monitor at 60 Hz.
 - **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
 - **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
@@ -71,7 +75,7 @@ SSDs without their own DRAM can borrow up to 128 MiB of the Pi’s memory. The b
 
 ## Monitoring and cooling
 
-The fan follows the [firmware fan curve](cooling.md) and reports its speed on the Pi 5 and CM5. On the Pi 5, setting the speed by hand and returning to automatic control also worked.
+The fan follows the [firmware fan curve](cooling.md) and reports its speed on the Pi 5 and CM5. Mac apps such as Stats can also [set the speed](cooling.md#monitoring-and-manual-control) of a fan with a speed signal.
 
 - Several temperature labels can refer to the same chip sensor.
 - [Power readings](cooling.md#power-readings) don’t show what the whole board or the CPU uses.

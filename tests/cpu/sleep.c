@@ -174,7 +174,7 @@ void start(uint64_t context) {
         suspend();
     }
     if (suspends == 2 + Lines) {
-        hvc(SLEEP_KIND, 0, 1, 0);
+        hvc(SLEEP_KIND, 0, ticks() + frequency(), 0);
         suspend();
     }
     // One that is taken back, as when macOS cancels a sleep, does not count.

@@ -8,6 +8,7 @@
 #include "hdmi_kms_bcm2712.hpp"
 #include "paired_start.hpp"
 #include "output_signal.hpp"
+#include "rgb_identity.hpp"
 #include "board_planes.hpp"
 #include "hvs_plane.hpp"
 #include "board_clock.hpp"
@@ -238,9 +239,9 @@ static Plan test_plan(uint32_t hz) noexcept {
 }
 }
 namespace pectin::board_signal {
-static bool test_avi(uint16_t width, uint16_t height, uint8_t vic, bool hdr, avi_image::Image &frame) noexcept {
+static bool test_avi(uint16_t width, uint16_t height, uint8_t vic, bool hdr, bool ycc422, avi_image::Image &frame) noexcept {
     using namespace hdmi_kms::calc;
-    if (failure != Failure::avi) return metadata(width, height, vic, hdr, frame);
+    if (failure != Failure::avi) return metadata(width, height, vic, hdr, ycc422, frame);
     injected = true;
     return false;
 }
@@ -621,6 +622,28 @@ int main(int argc, char **argv) {
     check_depth(false);
     hdr.pclk_hz = 594'000'000;   // 742.5 MHz through the cable
     request(false, hdr);
+
+    // As YCbCr 4:2:2 it fits: the clock and the depth registers of SDR, limited range, its own matrix.
+    const auto check_ycc = [&](bool ycc) {
+        constexpr auto &matrix = display::hdr::ycc_matrix;
+        assert((registers.at(h.hdmi.base + 0x18c) & 0x70f) == 0x200u);
+        assert((registers.at(h.hdmi.base + 0x198) & 0xffff) == 0x0010u);
+        assert(registers.at(h.csc.base) == (ycc ? 0x7fu : 7u) && registers.at(h.csc.base + 0x2c) == (ycc ? 0x80u : 0u));
+        assert(registers.at(h.dvp.base + 0xf0) == (ycc ? 8u : 0u));
+        assert(registers.at(h.dvp.base + 0xf4) == (ycc ? 0x543210u : 0x354021u));
+        for (unsigned i = 0; i < 6; ++i)
+            assert(registers.at(h.csc.base + 4 + 4 * i) == (ycc ? matrix.words[i] : pectin::rgb_identity::words[i]));
+        const auto frame = registers.at(h.packet.base + 2 * 0x24 + 4);
+        assert((frame & 0x6000u) == (ycc ? 0x2000u : 0u));   // Y
+        assert((frame & 0x7cc00000u) == (ycc ? 0x60c00000u : 0x08000000u));   // colorimetry and RGB range
+        assert(((registers.at(h.hdmi.base + 0xc4) & HdrPacket::mask) != 0) == ycc);
+    };
+    hdr.ycc422 = true;
+    request(true, hdr);
+    assert(trace.scdc);
+    check_ycc(true);
+    request(true);
+    check_ycc(false);
 
     // A caller may reuse its request during the callback. Program the validated snapshot.
     static auto caller = mode;

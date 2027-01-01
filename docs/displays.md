@@ -27,6 +27,23 @@ Cam396's [underscan support in Project Malum](https://github.com/Cam396/ProjectM
 
 Apps such as BetterDisplay can change the brightness, contrast, volume and input of a monitor over HDMI. The monitor has to support DDC/CI, and some have it turned off in their own menu.
 
+## Displays on CAM/DISP
+
+**Not tested with a display yet.** The CAM/DISP connectors of a Pi can drive a DSI panel. Describe it in `BOOT/config.txt` with Raspberry Pi's [`vc4-kms-dsi-generic` overlay](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/README), using the numbers from the panel's data sheet. For example, for a panel with two lanes on CAM/DISP 0:
+
+```ini
+display_auto_detect=0
+dtoverlay=vc4-kms-dsi-generic,dsi0,two-lane
+dtparam=clock-frequency=30000000,hactive=800,hfp=40,hsync=4,hbp=40
+dtparam=vactive=480,vfp=10,vsync=4,vbp=10,width-mm=108,height-mm=65
+```
+
+Without `dsi0`, the panel is on CAM/DISP 1. That connector then can't be used for a camera.
+
+- The panel has to show a picture as soon as it gets one. Pectin does not send it commands and does not switch its power or backlight. Displays with a controller of their own, such as Raspberry Pi's Touch Displays, need a driver that Pectin doesn't have. Neither is there one for touch.
+- Pectin uses the panel if no HDMI monitor is connected at startup. It is then the only display until the next start.
+- A small panel starts with a desktop that is 768 points high, because the windows of macOS need that much space. **System Settings → Displays** offers smaller ones down to the panel's own size. The GPU scales them, because the output for panels can't.
+
 ## Night Shift, Color Filters, contrast and Invert Colors
 
 macOS gives each display a color matrix for Night Shift and another one for the Color Filters in the Accessibility settings: grayscale, the filters for color blindness and the color tint. Pectin applies them as macOS defines them: to red, green and blue together and in linear light. The pointer gets the same colors. Screenshots do not, as on a Mac.

@@ -117,7 +117,8 @@ struct ctx {
    bool has_priv;               /* allocas were translated (indirect derefs to lower) */
    bool has_subgroups;          /* subgroup ops emitted (lower reductions/scans/shuffles) */
    bool has_gradients;
-   bool vertex_stores;   /* stores_device_memory */
+   bool device_stores;   /* a vertex or fragment function: writes_device_memory */
+   bool ordered;         /* a buffer or texture argument has a raster order group */
    nir_load_const_instr *ib_base_const; /* patched to imageblock_shared_base after globals */
    nir_def *ib_size_def;        /* uvec2(imageblock_w, imageblock_h) from param UBO */
    /* tile function: implicit imageblock members (byte offset -> render target), see
@@ -861,6 +862,9 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
       int li = md_find(ops, n, "air.location_index");
       unsigned loc = li >= 0 ? (unsigned)md_int(ops[li + 1], 0) : 0;
       const bool by_value = !strcmp(kind, "air.constant");
+      if ((!strcmp(kind, "air.buffer") || !strcmp(kind, "air.texture")) &&
+          md_find(ops, n, "air.raster_order_group") >= 0)
+         c->ordered = true;
       const bool unused = md_find(ops, n, "air.arg_unused") >= 0;
 
       if (!strcmp(kind, "air.vertex_input")) {
@@ -884,7 +888,7 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          const int64_t space = as >= 0 ? md_int(ops[as + 1], 0) :
                                LLVMGetTypeKind(ty) == LLVMPointerTypeKind ? LLVMGetPointerAddressSpace(ty) : -1;
          /* constant buffers (addrspace 2) become UBOs; device buffers (addrspace 1)
-          * become SSBOs in compute kernels (read+write) or UBOs in graphics stages;
+          * become SSBOs in compute kernels and in functions that write to one, else UBOs;
           * threadgroup buffers (addrspace 3) map to compute shared memory. */
          if (c->opencl && space != 3) {
             loc += MF_AIR_CL_ARGUMENTS;
@@ -918,7 +922,7 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
             return;
          } else {
             int sz = md_find(ops, n, "air.buffer_size");
-            const bool is_ssbo = space == 1 && (b->shader->info.stage == MESA_SHADER_COMPUTE || c->vertex_stores);
+            const bool is_ssbo = space == 1 && (b->shader->info.stage == MESA_SHADER_COMPUTE || c->device_stores);
             struct aval *a = new_val(c, arg, is_ssbo ? AV_PTR_SSBO : AV_PTR_UBO);
             a->res = loc;
             a->offset = nir_imm_int(b, 0);
@@ -1356,8 +1360,8 @@ static void
 store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
 {
    nir_builder *b = &c->b;
-   if (p->kind == AV_PTR_GLOBAL && b->shader->info.stage != MESA_SHADER_COMPUTE) {
-      fail(c, "store through a pointer from an argument buffer outside a kernel");
+   if (p->kind == AV_PTR_GLOBAL && b->shader->info.stage == MESA_SHADER_VERTEX) {
+      fail(c, "store through a pointer from an argument buffer in a vertex function");
       return;
    }
    if (p->nn) {
@@ -1983,6 +1987,7 @@ tex_dim_props(int dim)
 {
    switch (dim) {
    case MF_AIR_TEX_1D:
+   case MF_AIR_TEX_BUFFER:
       return (struct tex_dim_info){ GLSL_SAMPLER_DIM_1D, false, false, true, 1 };
    case MF_AIR_TEX_1D_ARRAY:
       return (struct tex_dim_info){ GLSL_SAMPLER_DIM_1D, true, false, true, 1 };
@@ -2029,6 +2034,7 @@ parse_tex_dim_suffix(const char *s)
       { "texture_3d",         MF_AIR_TEX_3D },
       { "texture_2d",         MF_AIR_TEX_2D },
       { "texture_1d",         MF_AIR_TEX_1D },
+      { "texture_buffer_1d",  MF_AIR_TEX_BUFFER },
       { "depth_2d_array",     MF_AIR_TEX_2D_ARRAY_DEPTH },
       { "depth_cube_array",   MF_AIR_TEX_CUBE_ARRAY_DEPTH },
       { "depth_cube",         MF_AIR_TEX_CUBE_DEPTH },
@@ -2266,7 +2272,7 @@ gather_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
    return res;
 }
 
-/* air.read_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array,2d_ms}[.i16].*
+/* air.read_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array,2d_ms,buffer_1d}[.i16].*
  * air.read_depth_{2d,2d_array,cube,cube_array,2d_ms}[.i16].*
  * A cube face is read as image 'face' of a 2D array, a cube array's as image 6 * index + face. */
 static nir_def *
@@ -2379,7 +2385,7 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    return res;
 }
 
-/* air.write_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array}[.i16].* (a cube array's image
+/* air.write_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array,buffer_1d}[.i16].* (a cube array's image
  * 6 * index + face, as image_store's third coordinate) */
 static void
 write_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
@@ -2394,7 +2400,7 @@ write_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    nir_def *val = getd(c, LLVMGetOperand(call, idx++));
    const unsigned nargs = LLVMGetNumArgOperands(call);
    nir_def *lod = NULL;
-   if (dim != MF_AIR_TEX_1D && dim != MF_AIR_TEX_1D_ARRAY && idx + 1 < nargs)
+   if (di.glsl_dim != GLSL_SAMPLER_DIM_1D && idx + 1 < nargs)
       lod = getd(c, LLVMGetOperand(call, idx));
    if (c->failed)
       return;
@@ -3740,8 +3746,8 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
       return true;
    }
    if (ptr->kind == AV_PTR_GLOBAL && !starts(p, "load.")) {
-      if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
-         fail(c, "atomic %s through a pointer from an argument buffer outside a kernel", name);
+      if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+         fail(c, "atomic %s through a pointer from an argument buffer in a vertex function", name);
          return true;
       }
       c->info->writes_addresses = true;
@@ -4057,6 +4063,21 @@ emit_pack(nir_builder *b, const char *name, nir_def *v)
    return NULL;
 }
 
+/* A texture read returns { texel, i8 residency }. Libraries built for older
+ * Metal versions (SDL's built-in shaders) declare the texel alone. */
+static void
+set_texel(struct ctx *c, LLVMValueRef inst, nir_def *texel)
+{
+   if (LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMStructTypeKind) {
+      set_def(c, inst, texel);
+      return;
+   }
+   struct aval *r = new_val(c, inst, AV_AGG);
+   r->m[0] = texel;
+   r->m[1] = nir_imm_intN_t(&c->b, 0, 8);
+   r->nm = 2;
+}
+
 static void
 emit_call(struct ctx *c, LLVMValueRef inst)
 {
@@ -4072,10 +4093,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = sample_tex(c, inst, name, dim, is_cmp);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
@@ -4086,10 +4104,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = gather_tex(c, inst, name, dim, is_cmp);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
@@ -4099,10 +4114,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = read_tex(c, inst, name, dim);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
@@ -5979,9 +5991,9 @@ mf_air_to_nir(struct mf_device *dev, const void *bitcode, size_t size, const cha
    return mf_air_to_nir_linked(dev, bitcode, size, name, constants, NULL, 0, false, varyings, info, err, err_size);
 }
 
-/* Whether a vertex function stores to device memory. Its device buffers are then SSBOs, as a kernel's. */
+/* Whether a vertex or fragment function writes to device memory. Its device buffers are then SSBOs, as a kernel's. */
 static bool
-stores_device_memory(LLVMValueRef fn)
+writes_device_memory(LLVMValueRef fn)
 {
    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb))
       for (LLVMValueRef i = LLVMGetFirstInstruction(bb); i; i = LLVMGetNextInstruction(i)) {
@@ -5989,7 +6001,28 @@ stores_device_memory(LLVMValueRef fn)
                           : LLVMIsAMemSetInst(i) || LLVMIsAMemCpyInst(i) || LLVMIsAMemMoveInst(i) ? LLVMGetOperand(i, 0) : NULL;
          if (p && LLVMGetPointerAddressSpace(LLVMTypeOf(p)) == 1)
             return true;
+         LLVMValueRef callee = LLVMIsACallInst(i) ? LLVMGetCalledValue(i) : NULL;
+         if (callee && LLVMIsAFunction(callee)) {
+            size_t len;
+            const char *name = LLVMGetValueName2(callee, &len);
+            if (starts(name, "air.atomic.global.") && !starts(name, "air.atomic.global.load."))
+               return true;
+         }
       }
+   return false;
+}
+
+/* [[early_fragment_tests]] follows the function, its outputs and its arguments. */
+static bool
+has_early_fragment_tests(LLVMValueRef node)
+{
+   LLVMValueRef ops[16];
+   const unsigned n = md_ops(node, ops, 16);
+   for (unsigned i = 3; i < n; i++) {
+      const char *s = md_str(ops[i]);
+      if (s && !strcmp(s, "early_fragment_tests"))
+         return true;
+   }
    return false;
 }
 
@@ -6222,13 +6255,17 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       }
    }
    t_int64 = uses_int64(fn);
-   c.vertex_stores = stage == MESA_SHADER_VERTEX && stores_device_memory(fn);
+   c.device_stores = stage != MESA_SHADER_COMPUTE && writes_device_memory(fn);
+   if (stage == MESA_SHADER_FRAGMENT)
+      c.b.shader->info.fs.early_fragment_tests = has_early_fragment_tests(node);
    bind_args(&c, fn, md[2]);
    if (!c.failed && LLVMGetTypeKind(ret) != LLVMVoidTypeKind)
       make_outputs(&c, ret, md[1], &outs);
 
    if (!c.failed)
       emit_cfg(&c, fn, &outs);
+   if (!c.failed && c.ordered && stage == MESA_SHADER_FRAGMENT && c.b.shader->info.writes_memory)
+      fail(&c, "raster order groups are not supported for memory that a fragment function writes");
    if (!c.failed && c.info->imageblock_pixel_bytes && c.ib_base_const) {
       uint32_t base = (c.b.shader->info.shared_size + 15u) & ~15u;
       c.info->imageblock_shared_base = base;

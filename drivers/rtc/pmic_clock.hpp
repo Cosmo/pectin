@@ -4,7 +4,7 @@
 
 namespace pectin::rtc {
 
-// IOPMCalendarStruct: when macOS asks for a start, in UTC. All zero cancels it.
+// IOPMCalendarStruct: when macOS asks for a start or a wake, in UTC. All zero cancels it.
 struct PowerDate {
     uint32_t year;
     uint8_t month, day, hour, minute, second, selector;
@@ -82,6 +82,13 @@ struct Monotonic {
         const uint64_t passed = ticks - start;
         return base_usecs + passed / frequency * offset::kUsecPerSec +
                passed % frequency * offset::kUsecPerSec / frequency;
+    }
+
+    // The other way around. A time before the base gives the start.
+    constexpr uint64_t ticks(uint64_t usecs, uint64_t frequency) const noexcept {
+        const uint64_t passed = usecs > base_usecs ? usecs - base_usecs : 0;
+        return start + passed / offset::kUsecPerSec * frequency +
+               passed % offset::kUsecPerSec * frequency / offset::kUsecPerSec;
     }
 };
 

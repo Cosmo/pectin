@@ -24,9 +24,16 @@ inline constexpr uint32_t kMatch = 1u << 3;
 inline constexpr uint32_t kIntId = 99u;               /* GIC SPI 67 */
 inline constexpr uint32_t kPeriodUs = 5000000u;
 
+/* Lies in the last 16 bytes of /pram while the watchdog runs. If it is still there after a restart, the
+ * watchdog caused it: stage 1 looks for it (keep_panic_log() in kernel/image.py). */
+inline constexpr char kMarker[] = "PectinWatchdogOn";
+inline constexpr uint32_t kMarkerBytes = sizeof kMarker - 1;
+static_assert(kMarkerBytes == 16);
+
 template<class Registers>
 class Watchdog {
     Registers power_{}, timer_{};
+    void *marker_ = nullptr;
     uint32_t ticks_ = 0, writers_ = 0;
     bool armed_ = false, stopped_ = false;
 
@@ -42,6 +49,13 @@ class Watchdog {
             }
         }
         __atomic_fetch_sub(&writers_, 1u, __ATOMIC_SEQ_CST);
+    }
+
+    void set_marker(bool on) noexcept {
+        if (!marker_) return;
+        constexpr char none[kMarkerBytes]{};
+        __builtin_memcpy(marker_, on ? kMarker : none, kMarkerBytes);
+        __asm__ volatile("dsb sy" ::: "memory");
     }
 
 public:
@@ -68,9 +82,16 @@ public:
 
     void arm() noexcept { refill(true); }
 
+    /* From now on, a reset by the watchdog leaves the marker. Every other way to end macOS removes it. */
+    void mark(void *place) noexcept {
+        marker_ = place;
+        set_marker(true);
+    }
+
     /* Before the firmware restarts the board or turns it off with the same countdown: a refill would
      * put that off. Doesn't wait forever for a core that failed during a refill. */
     void stop() noexcept {
+        set_marker(false);
         __atomic_store_n(&stopped_, true, __ATOMIC_SEQ_CST);
         const uint32_t begin = timer_.rd32(kCounter);
         while (__atomic_load_n(&writers_, __ATOMIC_SEQ_CST) && timer_.rd32(kCounter) - begin < 1000u) {}
@@ -79,7 +100,9 @@ public:
     /* The machine sleeps. Nothing could refill the countdown, so it stops. One core is left, and its
      * interrupts are off, so no refill is running. */
     void pause() noexcept {
-        if (armed()) power_.wr32(kControl, kPassword | (power_.rd32(kControl) & 0x00ffffffu & ~kActionMask));
+        if (!armed()) return;
+        power_.wr32(kControl, kPassword | (power_.rd32(kControl) & 0x00ffffffu & ~kActionMask));
+        set_marker(false);
     }
 
     /* The same core after waking. The timer has lost its settings. */
@@ -87,10 +110,12 @@ public:
         if (!armed()) return;
         schedule(kPeriodUs);
         refill(true);
+        set_marker(true);
     }
 
     /* A panic begins: it gets the full 15 seconds to write its log, but only once. */
     void last_refill() noexcept {
+        set_marker(false);              /* before XNU computes the log's checksum */
         if (armed()) refill(false);
         stop();
     }

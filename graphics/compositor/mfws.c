@@ -4136,7 +4136,11 @@ mfws_draw_alone(uint32_t conn, const struct mfws_draw *d, uint64_t *seq)
    if (g_batch.active || g_parked.active) {
       r = MFWS_OPEN;
    } else if (init_locked(conn)) {
-      r = draw_locked(d);
+      /* A scaled tint redraw runs alone. Clear the borders in this same
+       * job, without submitting a separate clear on the drawing thread. */
+      const float black[4] = {0, 0, 0, 1};
+      if (d->op != MFWS_OP_COPY_CLAMP || d->copy_edge != 4 || begin_locked(&d->dst, MF_LOAD_CLEAR, black))
+         r = draw_locked(d);
       if (g_batch.active) {
          submit_batch_locked(false);
          const struct sub_slot *sl = &g_slots[g_last_slot];

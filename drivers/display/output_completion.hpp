@@ -100,10 +100,10 @@ static void complete_output(uint32_t port, const mbox::EdidTiming& t, bool hdmi,
     out.hvs_ctrl0 = shared.hvs.rd32(values.channel.control0);
     out.ok = display_guard::confirmed(true, values.high, acknowledged);
     klog("[pectin:kms] port %u %ux%u %u mHz pixel %u kHz chip %02x div %u mult %u "
-         "SCDC required %u accepted %u ctrl0 %08x hdr %u\n",
+         "SCDC required %u accepted %u ctrl0 %08x hdr %u 4:2:2 %u\n",
          port, t.width, t.height, t.refresh_mhz, t.pclk_hz / 1000, state.chip,
          out.vco_div, out.rm_offset, values.high, acknowledged, out.hvs_ctrl0,
-         unsigned(t.hdr_peak));
+         unsigned(t.hdr_peak), t.ycc422);
 }
 
 } // namespace pectin::hdmi_kms::native

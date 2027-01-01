@@ -131,6 +131,87 @@ int main(void)
    }
    mfrp_pipeline_destroy(p);
    puts("PASS visibility results: counted draws, 0 without draws, other bytes unchanged");
+   for (unsigned step = 0; step < 2; ++step) {
+      d.layout[0].step_function = d.layout[0].step_rate = step;
+      st.pipeline = p = mfrp_pipeline_create(&d, err, sizeof(err));
+      ps = p ? mfrp_pass_begin(&pd, err, sizeof(err)) : NULL;
+      st.visibility = 0;
+      if (!ps || !mfrp_draw(ps, &st, &draw, err, sizeof(err)) || mfrp_debug_last_vb_stride() != step * 20) {
+         fprintf(stderr, "vertex step function %u failed: %s\n", step, err);
+         return 1;
+      }
+      rp_pass_free_locked(ps);
+      mfrp_pipeline_destroy(p);
+   }
+   puts("PASS a constant vertex attribute reads one element for all vertices");
+   struct mfrp_pipeline_desc many = d;
+   many.vs_name = "buffers_vertex";
+   struct mf_bo *vb = mf_bo_create(&g_dev, 4096, "vertices"), *texels = mf_bo_create(&g_dev, 6000 * 16, "texels");
+   memset(&st.vs, 0, sizeof(st.vs));
+   for (unsigned i = 0; i < MFRP_MAX_ATTRS; ++i) {
+      many.attr[i] = (struct mfrp_vertex_attr){ .format = 31, .buffer = i };
+      many.layout[i] = (struct mfrp_vertex_layout){ .stride = 16, .step_function = 1, .step_rate = 1 };
+      st.vs.buffers[i] = (struct mfcs_buffer){ .handle = vb->handle, .va = vb->offset, .offset = i * 64, .size = 4096 };
+   }
+   st.vs.textures[0] = (struct mfcs_texture){ .handle = texels->handle, .va = texels->offset, .width = 6000, .height = 1,
+                                              .pitch = 6000 * 16, .pixel_format = 125, .kind = MFCS_TEX_BUFFER };
+   st.pipeline = p = mfrp_pipeline_create(&many, err, sizeof(err));
+   ps = p ? mfrp_pass_begin(&pd, err, sizeof(err)) : NULL;
+   if (!ps || !mfrp_draw(ps, &st, &draw, err, sizeof(err))) {
+      fprintf(stderr, "vertices from 16 buffers failed: %s\n", err);
+      return 1;
+   }
+   /* the record of each attribute starts with its address */
+   for (unsigned i = 0; i < MFRP_MAX_ATTRS; ++i) {
+      const uint32_t want = vb->offset + i * 64;
+      if (!memmem(ps->job.indirect.base, (const uint8_t *)ps->job.indirect.next - (const uint8_t *)ps->job.indirect.base,
+                  &want, sizeof(want))) {
+         fprintf(stderr, "attribute %u does not read its own buffer\n", i);
+         return 1;
+      }
+   }
+   rp_pass_free_locked(ps);
+   mfrp_pipeline_destroy(p);
+   puts("PASS vertices from 16 buffers and from a texture buffer of 6000 texels");
+   d.fs_name = "cube_fragment";
+   struct mf_bo *faces = mf_bo_create(&g_dev, 6 * 4096 * 5, "faces");
+   st.fs.textures[0] = (struct mfcs_texture){ .handle = faces->handle, .va = faces->offset, .width = 32, .height = 32,
+      .pitch = 128, .pixel_format = 70, .kind = MFCS_TEX_CUBE, .layers = 6, .levels = 2, .gen = 1,
+      .level_offset = { 0, 6 * 4096 }, .level_pitch = { 128, 64 } };
+   st.fs.samplers[0] = (struct mfcs_sampler){ .valid = 1, .min_linear = 1, .mag_linear = 1, .mip = 2, .lod_max = 1000,
+                                              .normalized = 1 };
+   st.vs.buffers[0] = (struct mfcs_buffer){ .bytes = vertices, .bytes_len = sizeof(vertices) };
+   st.pipeline = p = mfrp_pipeline_create(&d, err, sizeof(err));
+   ps = p ? mfrp_pass_begin(&pd, err, sizeof(err)) : NULL;
+   if (!ps || !mfrp_draw(ps, &st, &draw, err, sizeof(err)) || ps->nshadow != 1) {
+      fprintf(stderr, "sampling a cube map failed: %s\n", err);
+      return 1;
+   }
+   const struct rp_shadow *cube = &ps->shadow[0];
+   const unsigned copied = gpu.tfu_count;
+   ok = cube->dst.layer_stride && !(cube->dst.layer_stride % 64) && rp_copy_shadows(ps, err, sizeof(err)) &&
+        gpu.tfu_count == copied + 12;
+   /* face by face, each with its two levels */
+   for (unsigned i = 0; ok && i < 12; ++i) {
+      const unsigned face = i / 2, level = i % 2;
+      const struct mf_submit_tfu *copy = &gpu.tfu[copied + i];
+      ok = copy->iia == faces->offset + (level ? 6 * 4096 + face * 1024 : face * 4096) &&
+           copy->ioa == cube->dst.bo->offset + face * cube->dst.layer_stride + cube->mt.slice[level].offset;
+   }
+   if (!ok) {
+      fprintf(stderr, "the copy of a cube map has a wrong layout: %s\n", err);
+      return 1;
+   }
+   rp_pass_free_locked(ps);
+   mfrp_pipeline_destroy(p);
+   puts("PASS a cube map is sampled by the texture unit, from six tiled faces with their levels");
+   d.fs_name = "choice_fragment";
+   if (!(p = mfrp_pipeline_create(&d, err, sizeof(err)))) {
+      fprintf(stderr, "a chain of comparisons failed: %s\n", err);
+      return 1;
+   }
+   mfrp_pipeline_destroy(p);
+   puts("PASS a chain of comparisons that LLVM turns into a switch");
    d.vs_name = "packed_vertex";
    d.fs_name = "depth_fragment";
    d.depth_format = 252;

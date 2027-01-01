@@ -33,19 +33,11 @@ bool has_monotonic{};
 int64_t calendar_offset{};
 bool start_unsaved{};
 uint32_t power_on{}; // when macOS wants the board to start, or zero
+uint32_t wake_on{};  // when macOS wants to wake from the next sleep, or zero
+const OSSymbol *settings[5]{};
 SysctlOid seconds_oid{}, usecs_oid{}, offset_oid{};
 
-uint64_t counter() noexcept {
-    uint64_t ticks;
-    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(ticks));
-    return ticks;
-}
-
-uint64_t monotonic_usecs() noexcept {
-    uint64_t frequency;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    return monotonic.usecs(counter(), frequency);
-}
+uint64_t monotonic_usecs() noexcept { return monotonic.usecs(counter(), counter_frequency()); }
 
 void publish_time(IOService *target, Sample value) noexcept {
     if (!target || !value.readable) return;
@@ -208,15 +200,16 @@ void register_calendar() noexcept {
     kpi_sysctl_register_oid(&offset_oid);
 }
 
-// powerd passes the next start scheduled with pmset or by an app whenever it changes.
-IOReturn schedule(OSObject *, const OSSymbol *, OSObject *value, uintptr_t) noexcept {
+// powerd passes the next start scheduled with pmset or by an app whenever it changes, and the next
+// wake each time the system falls asleep.
+IOReturn schedule(OSObject *, const OSSymbol *setting, OSObject *value, uintptr_t) noexcept {
     if (!value || !kpi_OSMetaClassBase_metaCast(value, "OSData")) return kIOReturnBadArgument;
     const auto *data = reinterpret_cast<const OSData *>(value);
     PowerDate date{};
     if (kpi_OSData_getLength(data) < sizeof date) return kIOReturnBadArgument;
     mem_copy(&date, kpi_OSData_getBytesNoCopy(data), sizeof date);
     platform::ScopedIoLock guard(write_lock);
-    power_on = date.epoch();
+    (setting == settings[0] ? power_on : wake_on) = date.epoch();
     return kIOReturnSuccess;
 }
 
@@ -242,14 +235,17 @@ IOReturn power_changed(void *, void *, uint32_t type, IOService *, void *, unsig
 }
 
 void register_schedule(IOService *clock_service) noexcept {
-    static const OSSymbol *settings[2]{};
+    // powerd picks the earliest of all wakes and passes only that one, in the setting for its kind. Without
+    // the last two (IOPM.h, IOPMPrivate.h), a wake for upkeep would therefore hide a later one of the user.
+    constexpr const char *names[] = {"PowerByCalendarDate", "WakeByCalendarDate", "MaintenanceWakeCalendarDate",
+                                     "SleepServiceWakeCalendarKey"};
     static OSObject *handle{};
     auto *root = kpi_IOService_getPMRootDomain();
-    settings[0] = kpi_OSSymbol_withCString("PowerByCalendarDate");
+    for (unsigned i = 0; i < 4; ++i) settings[i] = kpi_OSSymbol_withCString(names[i]);
     if (!root || !settings[0] || !kpi_registerPrioritySleepWakeInterest(power_changed, clock_service, nullptr) ||
         kpi_IOPMrootDomain_registerPMSettingController(root, settings, schedule,
                                                        reinterpret_cast<OSObject *>(clock_service), 0, &handle))
-        klog("[pectin:rtc] scheduled starts not offered\n");
+        klog("[pectin:rtc] scheduled starts and wakes not offered\n");
 }
 
 // Does nothing: macOS sets no alarm time here.
@@ -353,6 +349,21 @@ void resume_start() noexcept {
     const auto time = clock.sample();
     if (const uint32_t start = readable ? clock.end_alarm(time, parked) : 0) count_from(start, time);
     else klog("[pectin:rtc] the clock holds an alarm, and no start is saved for it\n");
+}
+
+uint64_t wake_ticks() noexcept {
+    if (!has_monotonic) return 0;
+    platform::ScopedIoLock guard(write_lock);
+    return wake_on ? monotonic.ticks(wake_on * offset::kUsecPerSec - calendar_offset, counter_frequency()) : 0;
+}
+
+void slept(bool time_was_up) noexcept {
+    const uint64_t wake = wake_ticks();
+    wake_on = 0;   // powerd passes it again before the next sleep, unless it was cancelled
+    if (!time_was_up || !wake || counter() < wake) return;
+    constexpr IOOptionBits is_source = 1;   // kIOPMWakeEventSource
+    // The name that a Mac's clock uses. With it, the kernel finds out which kind of wake this is.
+    kpi_IOPMrootDomain_claimSystemWakeEvent(kpi_IOService_getPMRootDomain(), service, is_source, "rtc", nullptr);
 }
 
 } // namespace pectin::rtc

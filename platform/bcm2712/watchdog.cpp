@@ -20,6 +20,9 @@ int halt(unsigned type) noexcept {
     return next_halt(type);
 }
 
+/* The end of /pram, through XNU's own mapping. It has already cleared the last panic log. */
+void *marker_place() noexcept { return reinterpret_cast<void *>(kpi_gPanicBase + kpi_gPanicSize - kMarkerBytes); }
+
 int64_t relay(bool enable) noexcept {
     register uint64_t x0 __asm__("x0") = 0x77770008ULL;
     register uint64_t x1 __asm__("x1") = kIntId;
@@ -61,6 +64,7 @@ void take_over(uint32_t open_timeout) noexcept {
         return;
     }
     dog.arm();
+    dog.mark(marker_place());
     klog("[pectin:watchdog] on since the firmware started: macOS has %u s to start (0: no limit)\n", open_timeout);
 }
 
@@ -75,6 +79,7 @@ void start() noexcept {
     next_halt = kpi_PE_halt_restart;
     __atomic_store_n(&kpi_PE_halt_restart, halt, __ATOMIC_RELEASE);
     if (!dog.armed()) dog.arm();
+    dog.mark(marker_place());
     klog("[pectin:watchdog] on: restarts the Pi 15 s after a freeze\n");
     publish_service();
 }

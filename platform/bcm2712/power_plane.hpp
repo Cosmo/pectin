@@ -42,6 +42,9 @@ pectin::IOReturn kpi_IOPMrootDomain_registerPMSettingController(
     pectin::IOService *root, const pectin::OSSymbol *settings[],
     pectin::IOReturn (*changed)(pectin::OSObject *target, const pectin::OSSymbol *, pectin::OSObject *value, uintptr_t),
     pectin::OSObject *target, uintptr_t context, pectin::OSObject **handle);
+// Names the device that ended the sleep, before the kernel has left it.
+void kpi_IOPMrootDomain_claimSystemWakeEvent(pectin::IOService *root, pectin::IOService *device,
+                                             pectin::IOOptionBits flags, const char *reason, pectin::OSObject *details);
 void *kpi_registerPrioritySleepWakeInterest(
     pectin::IOReturn (*handler)(void *target, void *context, uint32_t type, pectin::IOService *, void *argument,
                                 unsigned long size),

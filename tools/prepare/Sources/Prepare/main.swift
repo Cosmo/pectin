@@ -33,7 +33,7 @@ The installer requires a typed confirmation before erasing a drive.
 func ask(_ text: String) throws -> String {
     print(text, terminator: " ")
     fflush(stdout)
-    guard let line = readLine() else { throw SetupError("Cancelled.") }
+    guard let line = readPrompt() else { throw SetupError("Cancelled.") }
     return line.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
@@ -249,8 +249,16 @@ func run(_ args: [String]) throws {
             "On the Pi, with Apple's Setup Assistant",
             "Now, as an administrator"
         ]) == 1 {
-            account = try ask("What should the short account name be?")
-            guard account?.isEmpty == false else { throw SetupError("An account name is required.") }
+            let reserved: Set<String> = ["root", "daemon", "nobody", "guest"]
+            while true {
+                let candidate = try ask("What should the short account name be?")
+                if candidate.range(of: #"\A[a-z][a-z0-9_]{0,30}\z"#, options: .regularExpression) != nil,
+                   !reserved.contains(candidate) {
+                    account = candidate
+                    break
+                }
+                print("Use a short name starting with a lowercase letter (letters, digits, or underscore).")
+            }
             autoLogin = try pick("Do you want the Pi to sign in automatically?", [
                 "No, ask for the password",
                 "Yes (anyone with the drive can access the account and recover its password)"
@@ -267,9 +275,16 @@ func run(_ args: [String]) throws {
             + ["Another key"]
         let choice = try pick("Which SSH public key do you want to add for \(user)?", items)
         if choice == items.count - 1 {
-            let path = try ask("Where is the public key file (.pub)?")
-            guard !path.isEmpty else { throw SetupError("A public key path is required.") }
-            sshKey = try validatedSSHPublicKey(file(path))
+            while true {
+                let path = try ask("Where is the public key file (.pub)? (leave blank to skip)")
+                if path.isEmpty { break }
+                do {
+                    sshKey = try validatedSSHPublicKey(file(path))
+                    break
+                } catch {
+                    print(error.localizedDescription)
+                }
+            }
         } else if choice > 0 {
             sshKey = try validatedSSHPublicKey(keys[choice - 1])
         }
@@ -347,7 +362,15 @@ func run(_ args: [String]) throws {
         if !verify { print("Drive verification is off. Write errors may go undetected.") }
         print("All data on the selected drive will be erased.")
         try confirm("ERASE", drive)
-        try drive.write(plan, verify: verify)
+        try Preparation.retryWrite(interactive: isatty(STDIN_FILENO) == 1) {
+            try drive.write(plan, verify: verify)
+        } shouldRetry: { error in
+            try drive.recheck()
+            print("\nCould not write to \(drive.name): \(error.localizedDescription)")
+            print("Prepared images were kept. Close any Finder windows or apps using \(drive.name) and try again.")
+            let answer = try ask("Retry writing to \(drive.name)? [Y/n]").lowercased()
+            return answer.isEmpty || answer == "y" || answer == "yes"
+        }
     }
     print("Connect the drive to your Raspberry Pi and power it on.")
     print("First sign-in can pause halfway for several minutes while macOS prepares your account.")

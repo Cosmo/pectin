@@ -26,7 +26,17 @@ enum PectinV3DMethod {
     PECTIN_REGISTER_SCANOUT_CONVERSION = 20,
     PECTIN_DIRECT_SCANOUT = 21,
     PECTIN_SUBMIT_CSD2 = 22,
+    PECTIN_WINDOW_SURFACE = 23,
 };
+
+// WINDOW_SURFACE takes the number of an OpenGL window's surface, a buffer index, the IOSurface to use for that
+// buffer or 0, and a size to draw at (width | height << 16) or 0. It returns the surface's mode, the size to
+// draw at and a Mach port for the buffer, 0 without one.
+enum { PECTIN_WINDOW_SURFACE_WORDS = 3, PECTIN_WINDOW_SURFACE_BUFFERS = 2 };
+
+// ENABLE_DISPLAY_SWAPS v2 returns the number of outputs. Clients offering
+// a second word can also render at scanout size on a link without a scaler.
+enum { PECTIN_SWAP_NATIVE_RASTER = 1u };
 
 enum PectinDisplayMemory {
     PECTIN_FB_PRIMARY = 0xFB00,

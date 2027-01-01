@@ -1,6 +1,35 @@
 import Darwin
 import Foundation
 
+var interrupted: sig_atomic_t = 0
+
+// By default, Ctrl-C ends the installer before it can remove its scratch folder.
+// With this handler, a waiting prompt returns and a running tool stops, so the
+// caller can clean up. Tools don't inherit the handler.
+func catchInterrupts() -> () -> Void {
+    interrupted = 0
+    var action = sigaction(), previous = sigaction()
+    action.__sigaction_u.__sa_handler = { _ in interrupted = 1 }
+    sigaction(SIGINT, &action, &previous)
+    return {
+        sigaction(SIGINT, &previous, nil)
+        interrupted = 0
+    }
+}
+
+// Swift's readLine starts over after a signal, so Ctrl-C would not end a prompt.
+public func readPrompt() -> String? {
+    var line: UnsafeMutablePointer<CChar>?, capacity = 0
+    defer { free(line) }
+    while interrupted == 0 {
+        errno = 0
+        if getline(&line, &capacity, stdin) >= 0, let line { return String(cString: line) }
+        guard errno == EINTR else { return nil }
+        clearerr(stdin)
+    }
+    return nil
+}
+
 enum Command {
     // Foundation.Process creates a separate process group. Terminal clients
     // such as getpass and sudo need to stay in the launcher's foreground group.
@@ -18,6 +47,9 @@ enum Command {
             if errno == EINTR { continue }
             throw SetupError("Could not wait for \(tool): \(String(cString: strerror(errno)))")
         }
+        // sudo can run a tool in its own terminal, where Ctrl-C reaches only the tool.
+        if status & 0x7f == SIGINT { interrupted = 1 }
+        if status != 0 && interrupted != 0 { throw SetupError("Cancelled.") }
         // Darwin's WTERMSIG and WEXITSTATUS macros are unavailable in Swift.
         let signal = status & 0x7f
         if signal != 0 { throw SetupError("\(tool) stopped by signal \(signal).") }

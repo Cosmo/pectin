@@ -3,7 +3,9 @@
   "private": {
     "kpi_IODMACommand_setSpecification": ["__TEXT_EXEC", "0xfffffe000a73a688"],
     "kpi_clock_initialize_calendar": ["__TEXT_EXEC", "0xfffffe0009f1e070"],
-    "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"]
+    "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"],
+    "kpi_gPanicBase": ["__DATA", "0xfffffe000ac35800"],
+    "kpi_gPanicSize": ["__DATA", "0xfffffe000ac35978"]
   },
   "sysctls": {
     "kpi_pl031_sysctl_monotonicclock": ["0xfffffe000ad14950", "monotonicclock",

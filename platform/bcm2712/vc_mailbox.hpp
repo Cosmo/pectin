@@ -60,9 +60,10 @@ struct EdidTiming {
     uint8_t vic;
     bool preferred;
     uint8_t hdr_peak;             /* shown as HDR10 with this peak brightness (EDID code), 0: SDR */
+    bool ycc422;                  /* HDR10 goes out as YCbCr 4:2:2 instead of RGB */
 
-    // Clock of the cable, in characters per second. Ten bits per color need a quarter more.
-    constexpr uint32_t link_hz() const noexcept { return hdr_peak ? pclk_hz + pclk_hz / 4u : pclk_hz; }
+    // Clock of the cable, in characters per second. Ten bits per color need a quarter more as RGB.
+    constexpr uint32_t link_hz() const noexcept { return hdr_peak && !ycc422 ? pclk_hz + pclk_hz / 4u : pclk_hz; }
 };
 
 struct EdidMode {
@@ -202,7 +203,7 @@ struct CpuDvfsStatus {
 };
 void cpu_dvfs_start() noexcept;
 void cpu_dvfs_status(CpuDvfsStatus &out) noexcept;
-bool latest_pmic(uint64_t *out_uv, uint64_t *out_ua) noexcept;
+bool input_voltage(uint32_t &uv) noexcept; // microvolts at the 5 V input
 void query_telemetry(Telemetry &out) noexcept;
 void set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz,
                        uint32_t *actual_arm_mhz, uint32_t *actual_v3d_mhz) noexcept;

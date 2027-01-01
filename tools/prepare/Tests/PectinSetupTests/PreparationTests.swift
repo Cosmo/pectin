@@ -166,4 +166,75 @@ final class PreparationTests: XCTestCase {
         expected[512..<1024] = Data(repeating: 9, count: 512)
         XCTAssertEqual(try Data(contentsOf: image), expected)
     }
+
+    func testRetryWriteKeepsPreparedFilesUntilSucceededOrDeclined() throws {
+        var attempts = 0
+        try Preparation.retryWrite(interactive: true) {
+            attempts += 1
+            if attempts < 3 { throw SetupError("Unmount of disk4 failed") }
+        } shouldRetry: { _ in true }
+        XCTAssertEqual(attempts, 3)
+
+        attempts = 0
+        XCTAssertThrowsError(try Preparation.retryWrite(interactive: true) {
+            attempts += 1
+            throw SetupError("Unmount of disk4 failed")
+        } shouldRetry: { _ in false })
+        XCTAssertEqual(attempts, 1)
+
+        attempts = 0
+        XCTAssertThrowsError(try Preparation.retryWrite(interactive: false) {
+            attempts += 1
+            throw SetupError("Unmount of disk4 failed")
+        } shouldRetry: { _ in XCTFail("non-interactive must not prompt"); return true })
+        XCTAssertEqual(attempts, 1)
+
+        attempts = 0
+        XCTAssertThrowsError(try Preparation.retryWrite(interactive: true) {
+            attempts += 1
+            throw SetupError("Write failed")
+        } shouldRetry: { _ in throw SetupError("Drive changed. Start over.") }) {
+            XCTAssertEqual($0.localizedDescription, "Drive changed. Start over.")
+        }
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testInterruptRemovesPreparedFiles() throws {
+        let fm = FileManager.default, previous = fm.currentDirectoryPath
+        XCTAssertTrue(fm.changeCurrentDirectoryPath(dir.path))
+        defer { XCTAssertTrue(fm.changeCurrentDirectoryPath(previous)) }
+        try fm.createDirectory(atPath: "tools/prepare", withIntermediateDirectories: true)
+        // Stands in for Ctrl-C, which reaches the installer and its tool alike.
+        try #"""
+            import os, signal, sys
+            open(os.path.join(sys.argv[sys.argv.index("--work") + 1], "kcpassword"), "w").close()
+            os.kill(os.getppid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGINT)
+            """#.write(toFile: "tools/prepare/prepare.py", atomically: true, encoding: .utf8)
+        let request = Preparation(release: try Catalog.resolve("26B131"), archive: dir, runtime: nil)
+        XCTAssertThrowsError(try request.assemble(for: nil, account: nil) { _ in }) {
+            XCTAssertEqual($0.localizedDescription, "Cancelled.")
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: "build/prepare"), [])
+    }
+
+    func testInterruptEndsAPrompt() {
+        let input = Pipe(), terminal = dup(STDIN_FILENO), reader = pthread_self()
+        dup2(input.fileHandleForReading.fileDescriptor, STDIN_FILENO)
+        let restore = catchInterrupts()
+        defer { restore(); dup2(terminal, STDIN_FILENO); close(terminal) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { pthread_kill(reader, SIGINT) }
+        // Ends the test if the prompt keeps waiting.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { input.fileHandleForWriting.write(Data("late\n".utf8)) }
+        XCTAssertNil(readPrompt())
+    }
+
+    func testInterruptedToolIsNotRetried() {
+        XCTAssertThrowsError(try Preparation.retryWrite(interactive: true) {
+            try Command.run("/bin/sh", ["-c", "kill -INT $$"])
+        } shouldRetry: { _ in XCTFail("Ctrl-C must not prompt"); return false }) {
+            XCTAssertEqual($0.localizedDescription, "Cancelled.")
+        }
+        interrupted = 0
+    }
 }

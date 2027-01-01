@@ -137,6 +137,8 @@ exports:
       - _IOSurfaceGetID
       - _IOSurfaceGetSeed
       - _IOSurfaceLookup
+      - _IOSurfaceLookupFromMachPort
+      - _IOSurfaceCreate
       - _IOSurfaceIncrementUseCount
       - _IOSurfaceDecrementUseCount
       - _IOSurfaceCopyValue

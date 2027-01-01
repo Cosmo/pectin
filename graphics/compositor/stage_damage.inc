@@ -135,3 +135,23 @@ static int rv_sd_take(uint32_t sid, uint32_t w, uint32_t h, uint32_t seed, int f
     os_unfair_lock_unlock(&gRvSdLock);
     return n;
 }
+
+// Project dirty source cells onto a smaller raster. Include both taps of
+// the bilinear filter and round outwards. Keep the original quad and UVs
+// so a partial update samples exactly the same locations as a full frame.
+static int rv_sd_scaled_bounds(int rects[][4], int n, int w, int h, int dw, int dh, int clip[4]) {
+    if (n <= 0 || dw <= 0 || dh <= 0 || dw > w || dh > h || w > 4096 || h > 2160) return 0;
+    int x0 = w, y0 = h, x1 = 0, y1 = 0;
+    for (int i = 0; i < n; ++i) {
+        if (rects[i][0] < x0) x0 = rects[i][0];
+        if (rects[i][1] < y0) y0 = rects[i][1];
+        if (rects[i][2] > x1) x1 = rects[i][2];
+        if (rects[i][3] > y1) y1 = rects[i][3];
+    }
+    clip[0] = x0 > 0 ? (x0 - 1) * dw / w : 0;
+    clip[1] = y0 > 0 ? (y0 - 1) * dh / h : 0;
+    clip[2] = x1 < w ? ((x1 + 1) * dw + w - 1) / w : dw;
+    clip[3] = y1 < h ? ((y1 + 1) * dh + h - 1) / h : dh;
+    // With a large update a full overwrite avoids loading the old tiles.
+    return 2 * (clip[2] - clip[0]) * (clip[3] - clip[1]) < dw * dh;
+}

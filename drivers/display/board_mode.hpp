@@ -12,7 +12,7 @@ struct Request {
     uint32_t stride, port, slot, context, profiles;
     uint32_t link_hz;
     uint8_t vic;
-    bool later, hdmi, capable, hdr;
+    bool later, hdmi, capable, hdr, ycc422;
 };
 
 struct Values {
@@ -35,7 +35,7 @@ struct Values {
         },
         [](const Request& r, Values& draft) noexcept {
             if (r.hdmi && !board_signal::metadata(r.raster.h.active, r.raster.v.active,
-                                                   r.vic, r.hdr, draft.frame)) return Stage::unsupported;
+                                                   r.vic, r.hdr, r.ycc422, draft.frame)) return Stage::unsupported;
             draft.high = board_signal::high_requested(r.link_hz, r.capable);
             return Stage::ok;
         },

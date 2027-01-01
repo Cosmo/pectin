@@ -84,6 +84,7 @@ inline IOService *kpi_IOService_getResourceService() { return reinterpret_cast<I
 bool kpi_IOService_attach(IOService *, IOService *);
 void kpi_IOService_registerService(IOService *, uint32_t);
 inline void kpi_IORegistryEntry_setName(void *, const char *, const void *) {}
+void kpi_IORegistryEntry_setLocation(void *, const char *, const void *);
 inline void kpi_IORegistryEntry_setPropStr(void *, const char *, const char *) {}
 inline bool kpi_IORegistryEntry_setPropObj(void *, const char *, OSObject *) { return true; }
 inline OSArray *kpi_OSArray_withCapacity(uint32_t) { return nullptr; }

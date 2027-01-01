@@ -570,17 +570,18 @@ def main():
     dt.children["/device-tree/arm-io"].append(gio_intc_path)
     dt.children[gio_intc_path] = []
 
-    # BCM2712 DMA40 channel 10 (HDMI audio). Both Pi 5 DTBs specify SPI 90, level high.
-    dma10_path = "/device-tree/arm-io/dma10"
-    dt.nodes[dma10_path] = {
-        "name": Property("name", b"dma10\x00"),
-        "compatible": Property("compatible", b"brcm,bcm2712-dma\x00"),
-        "reg": Property("reg", struct.pack("<QQ", 0x10600, 0x600)),
-        "interrupt-parent": Property("interrupt-parent", gic_phandle),
-        "interrupts": Property("interrupts", struct.pack("<II", 122, 1)),
-    }
-    dt.children["/device-tree/arm-io"].append(dma10_path)
-    dt.children[dma10_path] = []
+    # BCM2712 DMA40 channels 10 and 9 (sound of HDMI0 and HDMI1), with SPI 80 + channel, level high.
+    for channel in (10, 9):
+        dma_path = f"/device-tree/arm-io/dma{channel}"
+        dt.nodes[dma_path] = {
+            "name": Property("name", f"dma{channel}\0".encode()),
+            "compatible": Property("compatible", b"brcm,bcm2712-dma\x00"),
+            "reg": Property("reg", struct.pack("<QQ", 0x10600, 0x600)),
+            "interrupt-parent": Property("interrupt-parent", gic_phandle),
+            "interrupts": Property("interrupts", struct.pack("<II", 32 + 80 + channel, 1)),
+        }
+        dt.children["/device-tree/arm-io"].append(dma_path)
+        dt.children[dma_path] = []
 
     # BCM2712 HVS6 EOF L2 interrupt controller. Both Pi 5 DTBs specify SPI 97, level high.
     hvs_intc_path = "/device-tree/arm-io/hvs-intc"
@@ -612,6 +613,7 @@ def main():
     # startup drive.
     dt.put("/device-tree/chosen", "firmware-fdt", bytes(16))
     dt.put("/device-tree/chosen", "pectin-panic-log", bytes(16))
+    dt.put("/device-tree/chosen", "pectin-watchdog-reset", bytes(4))
     dt.put("/device-tree/chosen", "pi5-bluetooth-hcd", hcd_descriptor)
     if wifi_descriptor:
         dt.put("/device-tree/chosen", "pi5-wifi-firmware", wifi_descriptor)
@@ -647,7 +649,8 @@ def main():
 nvram_done:
 """
     panic_log_asm = keep_panic_log(DT_PA + dt_offs["/device-tree/pram/reg"][0],
-                                   DT_PA + dt_offs["/device-tree/chosen/pectin-panic-log"][0], PANIC_LOG_PA, PANIC_SIZE)
+                                   DT_PA + dt_offs["/device-tree/chosen/pectin-panic-log"][0], PANIC_LOG_PA, PANIC_SIZE,
+                                   DT_PA + dt_offs["/device-tree/chosen/pectin-watchdog-reset"][0])
     (WORK / "vma2_pi5.dt").write_bytes(dt_blob)
 
     # 2. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 @ 0x1c00030000 + Aff1 PSCI)
@@ -1544,6 +1547,7 @@ msg_nvram:   .asciz "[pectin:boot] NVRAM loaded from BOOT\\r\\n"
 msg_tb_24:   .asciz "[pectin:boot] System counter 24 MHz (Apple timebase)\\r\\n"
 msg_tb_other: .asciz "[pectin:boot] System counter is not 24 MHz: DT follows CNTFRQ_EL0 (Swift sleeps need the 24 MHz armstub)\\r\\n"
 msg_panic_log: .asciz "[pectin:boot] Kept the panic log for macOS\\r\\n"
+msg_watchdog_reset: .asciz "[pectin:boot] The watchdog restarted the Pi\\r\\n"
 msg_fdt_none: .asciz "[pectin:boot] No firmware device tree in x0 (startup drive by rd= order)\\r\\n"
 msg_dram_2g:  .asciz "[pectin:boot] Dynamic DRAM: 2 GB configured from OTP board rev\\r\\n"
 msg_dram_4g:  .asciz "[pectin:boot] Dynamic DRAM: 4 GB configured from OTP board rev\\r\\n"

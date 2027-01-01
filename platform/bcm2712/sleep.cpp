@@ -12,6 +12,7 @@
 #include "power_plane.hpp"
 #include "pwrbtn_bcm2712.hpp"
 #include "rp1_msi.hpp"
+#include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
 #include "service_class.hpp"
 #include "sysinfo_pi5.hpp"
@@ -54,6 +55,8 @@ struct State {
 };
 State *state;   // set if the board can sleep deeply
 bool deep;
+uint64_t deep_from; // value of the counter from which on a sleep is deep, or 0
+bool time_was_up;   // that, or a scheduled wake, ended the last sleep
 
 // Calls of kernel/shim/el2.c
 constexpr uint64_t kSleepKind = 0x7777000d, kTakeWake = 0x7777000a;
@@ -88,6 +91,7 @@ IOReturn system_power(void *, void *, uint32_t type, IOService *, void *, unsign
         if (wanted.on && !wanted.seconds) set_deep(true);
     } else if (type == power::will_not_sleep || type == power::will_wake) {
         set_deep(false);
+        deep_from = 0;
     }
     return kIOReturnSuccess;
 }
@@ -149,7 +153,7 @@ void start_drivers() noexcept {
     sdhci::system_wake();
     if (rp1) apple_usb::system_wake();
     v3d::system_wake();
-    display::system_wake();
+    display::system_wake(rp1);
     if (rp1) eth::system_wake();
     cam::system_wake(rp1);
     hevc::service::system_wake();
@@ -160,11 +164,16 @@ void start_drivers() noexcept {
 // Threads still run, and macOS has turned off its devices.
 void begin() noexcept {
     const auto wanted = standby();
-    (void)el2_call(kSleepKind, is_deep(), wanted.on ? wanted.seconds : 0);
+    if (!wanted.on) deep_from = 0;
+    else if (!deep_from) deep_from = counter() + wanted.seconds * counter_frequency();
+    (void)el2_call(kSleepKind, is_deep(), sooner(deep_from, rtc::wake_ticks()));
     if (is_deep()) stop_drivers();
 }
 void end() noexcept {
     if (is_deep()) start_drivers();
+    time_was_up = el2_call(kTakeWake, kTimeWasUp) == 1;
+    if (!time_was_up) deep_from = 0;
+    rtc::slept(time_was_up);
 }
 
 // The kernel calls each action by the name of its property.
@@ -253,7 +262,7 @@ bool define() noexcept {
             if (!asleep) {
                 wifi::set_asleep(false);
                 // The time for a light sleep was up. macOS sleeps again by itself, unless someone uses the Pi now.
-                set_deep(el2_call(kTakeWake, kTimeWasUp) == 1 && standby().on);
+                set_deep(time_was_up && deep_from && counter() >= deep_from);
             }
             return kIOReturnSuccess;   // kIOPMAckImplied
         });
@@ -266,11 +275,9 @@ bool publish() noexcept {
     auto *node = service.create(kpi_IOService_ctor);
     if (!node || !kpi_IOService_init(node, nullptr)) return false;
     kpi_IORegistryEntry_setName(node, "PectinSleep", nullptr);
-    if (prepare_deep()) {
-        for (const auto &action : actions) kpi_IORegistryEntry_setPropU64(node, action.name, priority, 32);
-        // Without this feature, macOS accepts standbydelay but keeps it from the kernel.
-        kpi_IOPMrootDomain_publishFeature(kpi_IOService_getPMRootDomain(), "DeepSleep");
-    }
+    for (const auto &action : actions) kpi_IORegistryEntry_setPropU64(node, action.name, priority, 32);
+    // Without this feature, macOS accepts standbydelay but keeps it from the kernel.
+    if (prepare_deep()) kpi_IOPMrootDomain_publishFeature(kpi_IOService_getPMRootDomain(), "DeepSleep");
     if (!kpi_IOService_attach(node, resources) || !kpi_IOService_start(node, resources) || !power::join(node))
         return false;
     kpi_IOService_registerService(node, 0);   // the kernel looks for the actions of registered services

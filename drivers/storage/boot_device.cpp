@@ -10,6 +10,7 @@
 #include "supply_tree.hpp"
 #include "sd_tree.hpp"
 #include "header_config.hpp"
+#include "dsi_tree.hpp"
 #include "rp1_interrupts.hpp"
 #include "dwc3_tree.hpp"
 #include "console.hpp"
@@ -63,6 +64,7 @@ struct State {
     supply::Supply supply;
     sd::Queueing sd_queueing;
     header::Config ports;
+    dsi::Config display_port;
     bool have_boot_mode;
     bool have_partition;
     bool have_rsts, have_power_reset;
@@ -458,6 +460,7 @@ const char *read_firmware_fdt() noexcept {
         g.have_rtc_charge = charge.size == 4 && firmware::text(tree.get(rtc, "compatible"), "raspberrypi,rpi-rtc");
         if (g.have_rtc_charge) g.rtc_charge_uv = firmware::load_be32(charge.bytes);
         g.ports=header::discover(tree,console::select(tree)==console::Route::header,targets);
+        g.display_port = dsi::discover(tree, g.ports);
     }
     if (!g.ports.valid) while (targets) {
         auto *d=targets;
@@ -525,7 +528,7 @@ bool install_root_matching() noexcept {
 
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept {
     if (port >= 2 || !g.fdt_ok || !g.dma40_compatible || g.dma40_cells != 1 ||
-        !hdmi_dma::available(g.dma40_channel_mask)) return nullptr;
+        !hdmi_dma::available(port, g.dma40_channel_mask)) return nullptr;
     const HdmiAudioNode &node = g.hdmi[port];
     if (!node.compatible[0] || !node.dma_parent || node.dma_parent != g.dma40_phandle ||
         (node.dma_request & 31u) == 0) return nullptr;
@@ -565,6 +568,7 @@ bool ethernet_interrupt() noexcept {
 }
 
 const header::Config &ports() noexcept { return g.ports; }
+const dsi::Config &display_port() noexcept { return g.display_port; }
 
 uint32_t pcie1_link_speed() noexcept {
     return g.pcie1_speed ? g.pcie1_speed : platform::pcie::default_link_speed;

@@ -108,7 +108,7 @@ static bool prepare_output(uint32_t port, const BootTarget& target,
     return board_mode::prepare({
         calc::raster_input(t), target.address, target.stride, port, target.slot,
         display::hvs::context, profiles, t.link_hz(), t.vic, state.chip == 0x54, target.hdmi, capable,
-        t.hdr_peak != 0
+        t.hdr_peak != 0, t.ycc422
     }, values);
 }
 

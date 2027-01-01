@@ -8,7 +8,8 @@
 // power, and only the power button ends it.
 //
 // Every sleep starts light. With pmset's standby setting on it turns deep after
-// standbydelay seconds. macOS leaves that to a Mac's power controller.
+// standbydelay seconds. macOS leaves that to a Mac's power controller. Scheduled
+// wakes with the screen off in between don't start the delay again.
 namespace pectin::sleep {
 
 // Registers that only have to be written back as they were.
@@ -50,6 +51,9 @@ struct Standby {
 constexpr Standby read_standby(bool enabled, bool has_delay, uint64_t seconds) noexcept {
     return {enabled && has_delay, static_cast<uint32_t>(seconds)};
 }
+
+// The earlier of two values of the counter. Zero stands for never.
+constexpr uint64_t sooner(uint64_t a, uint64_t b) noexcept { return !a || (b && b < a) ? b : a; }
 
 // Whether the bootloader finds the memory again after a deep sleep. On a Pi 500+ it doesn't with SDRAM_BANKLOW=3, and
 // other values than the Pi 5's default of 1 are untested. A line below a filter such as [pi4] counts as well: better one

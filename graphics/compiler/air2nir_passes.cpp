@@ -8,7 +8,10 @@
  * uses, plus the analyses those passes query. Equivalent pipeline string:
  *
  *   globalopt,always-inline,cgscc(inline),
- *   function(sroa,early-cse,instcombine<no-verify-fixpoint>,dse,lower-switch,simplifycfg)
+ *   function(sroa,early-cse,instcombine<no-verify-fixpoint>,dse,lower-switch,simplifycfg,lower-switch)
+ *
+ * lower-switch, twice: simplifycfg makes a switch again from a chain of comparisons
+ * of one value, and the translator has no switches.
  *
  * dse: a store that nothing reads, e.g. of a texture into a struct whose other
  * fields are written in a loop (so SROA keeps it in private memory), would
@@ -157,6 +160,7 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
    fpm.addPass(DSEPass());
    fpm.addPass(LowerSwitchPass());
    fpm.addPass(SimplifyCFGPass());
+   fpm.addPass(LowerSwitchPass());
 
    ModulePassManager mpm;
    mpm.addPass(GlobalOptPass());

@@ -16,28 +16,128 @@ static void directory() {
     assert(!find_key_by_code(fourcc('F','0','m','d'),false,ft));
     assert(!find_key_by_index(count,false,ft));
     ft.active = ft.automatic = true;
-    assert(active_key_count(false,ft) == count+1);
-    assert(attributes(KeyKind::FanMode,ft) == 0x80);
+    assert(active_key_count(false,ft) == count);
     ft.measured = true;
     assert(active_key_count(false,ft) == count+2);
+    assert(attributes(KeyKind::FanMode,ft) == 0x80);
     const auto *ac = find_key_by_code(fourcc('F','0','A','c'),false,ft);
     assert(ac && ac->data_type == kTypeFlt && attributes(ac->kind,ft) == 0x84);
     ft.controllable = true;
-    assert(active_key_count(false,ft) == count+3);
+    ft.min_rpm = 3000;
+    ft.max_rpm = 8000;
+    assert(active_key_count(false,ft) == count+5);
+    for (auto k : {fourcc('F','0','M','n'),fourcc('F','0','M','x')}) {
+        const auto *limit = find_key_by_code(k,false,ft);
+        assert(limit && limit->data_type == kTypeFlt && limit->data_size == 4);
+    }
+    assert(attributes(KeyKind::FanMinRpm,ft) == 0x84 && attributes(KeyKind::FanMaxRpm,ft) == 0x85);
     const auto *mode = find_key_by_code(fourcc('F','0','m','d'),false,ft);
     assert(mode && mode->data_size == 1 && attributes(mode->kind,ft) == 0xd0);
     const auto *target = find_key_by_code(fourcc('F','0','T','g'),false,ft);
     assert(target && target->data_size == 4 && attributes(target->kind,ft) == 0xd4);
-    for (auto k : {fourcc('F','0','M','n'),fourcc('F','0','M','x'),fourcc('F','0','M','d'),
-                   fourcc('F','0','I','D')}) assert(!find_key_by_code(k,false,ft));
-    for (unsigned i=0; i<count+3; ++i) {
+    for (auto k : {fourcc('F','0','M','d'),fourcc('F','0','I','D')}) assert(!find_key_by_code(k,false,ft));
+    for (unsigned i=0; i<count+5; ++i) {
         const auto *key = find_key_by_index(i,false,ft);
         assert(key && find_key_by_code(key->key,false,ft) == key);
     }
     const auto *heat = find_key_by_code(fourcc('m','T','P','L'),false,ft);
     assert(heat && heat->data_type == 0x73693332 /* si32, as on a Mac */ && heat->data_size == 4 && attributes(heat->kind,ft) == 0x85);
-    const uint8_t rpm[] = {0,0xd0,0x10,0x45}, nan[] = {0,0,0xc0,0x7f}, neg[] = {0,0,0x80,0xbf};
-    assert(target_rpm(rpm) == 2317 && !target_rpm(nan) && !target_rpm(neg));
+    const uint8_t rpm[] = {0,0xd0,0x10,0x45}, nan[] = {0,0,0xc0,0x7f}, neg[] = {0,0,0x80,0xbf}, off[] = {0,0,0,0};
+    assert(target_rpm(rpm) == 2317 && target_rpm(off) == 0);
+    assert(target_rpm(nan) == UINT32_MAX && target_rpm(neg) == UINT32_MAX);
+}
+
+// A fan that takes a few seconds to change its speed and needs some power to turn at all.
+struct Fan {
+    Controller ctrl{};
+    unsigned stall = 40, speed{};
+    unsigned settled(unsigned duty) const { return duty < stall ? 0 : 1200 + 27*duty - duty*duty/50; }
+    void run(const Config &c, unsigned temp, unsigned seconds) {
+        while (seconds--) {
+            ctrl.sample(c,temp,speed);
+            const int target = static_cast<int>(settled(ctrl.state.duty));
+            speed = static_cast<unsigned>(static_cast<int>(speed) + (target - static_cast<int>(speed)) * 7/10);
+            if (!target && speed < 300) speed = 0;
+        }
+    }
+    bool near(unsigned rpm) const { return speed > rpm*96/100 && speed < rpm*104/100; }
+};
+
+static void measurement(const Config &c) {
+    Fan fan{};
+    fan.run(c,45000,1);
+    assert(fan.ctrl.state.duty == 255 && fan.ctrl.measuring() && !fan.ctrl.state.controllable);
+    fan.run(c,45000,17);
+    assert(!fan.ctrl.measuring() && fan.ctrl.state.controllable && !fan.ctrl.state.duty);
+    const auto low = fan.ctrl.state.min_rpm, high = fan.ctrl.state.max_rpm;
+    assert(low >= fan.settled(75) && low < fan.settled(75)*104/100);
+    assert(high <= fan.settled(255) && high > fan.settled(255)*96/100);
+
+    // No speed signal: nothing to show or control, and the curve still applies.
+    Controller silent{};
+    for (unsigned i=0; i<10; ++i) silent.sample(c,62000,0);
+    assert(!silent.measuring() && !silent.state.measured && !silent.state.controllable && silent.state.duty == 125);
+
+    // Stands still at the slowest step: full speed, and no control.
+    Fan weak{};
+    weak.stall = 100;
+    weak.run(c,45000,20);
+    assert(!weak.ctrl.measuring() && weak.ctrl.state.measured && !weak.ctrl.state.controllable);
+
+    // A failed temperature reading only delays the measurement.
+    Fan late{};
+    late.run(c,0,3);
+    assert(late.ctrl.state.duty == 255 && late.ctrl.measuring());
+    late.run(c,45000,18);
+    assert(late.ctrl.state.controllable);
+}
+
+// The calls that Stats makes, in its order.
+static void stats(const Config &c) {
+    Fan fan{};
+    auto mode = [&](unsigned m){ return fan.ctrl.request(true,m,true); };
+    auto speed = [&](unsigned rpm){ return fan.ctrl.request(false,rpm,true); };
+    assert(mode(1) == Result::Unavailable);
+    fan.run(c,45000,20);
+    const auto low = fan.ctrl.state.min_rpm, high = fan.ctrl.state.max_rpm;
+    assert(fan.ctrl.request(true,1,false) == Result::Denied);
+    assert(mode(2) == Result::Invalid && speed(4300) == Result::Denied);
+    assert(mode(1) == Result::Success);
+    for (unsigned rpm : {4000u,5500u,3600u,high,low}) {
+        assert(speed(rpm) == Result::Success);
+        fan.run(c,45000,16);
+        assert(fan.near(rpm));
+    }
+    assert(speed(high+500) == Result::Success && fan.ctrl.state.requested_rpm == high);
+    assert(speed(low-500) == Result::Success && fan.ctrl.state.requested_rpm == low);
+    assert(speed(UINT32_MAX) == Result::Invalid);
+    // Slower than the curve, or off.
+    fan.run(c,62000,10);
+    assert(fan.ctrl.state.duty == 75);
+    assert(speed(0) == Result::Success);
+    fan.run(c,62000,10);
+    assert(fan.ctrl.state.manual && !fan.ctrl.state.duty && !fan.speed);
+    fan.run(c,76000,6);
+    assert(fan.ctrl.state.manual && fan.ctrl.state.duty == 75 && fan.speed);
+    fan.run(c,79000,2);
+    assert(fan.ctrl.state.duty == 165);
+    fan.run(c,72000,2);
+    assert(fan.ctrl.state.duty == 75);
+    fan.run(c,70000,6);
+    assert(!fan.ctrl.state.duty);
+    assert(mode(0) == Result::Success && speed(0) == Result::Success);
+    assert(!fan.ctrl.state.manual && !fan.ctrl.state.requested_rpm);
+    fan.run(c,62000,10);
+    assert(fan.ctrl.state.duty == 125);
+
+    // Too hot: full speed and automatic control.
+    assert(mode(1) == Result::Success && speed(low) == Result::Success);
+    fan.run(c,82000,1);
+    assert(fan.ctrl.state.duty == 255 && !fan.ctrl.state.manual && mode(1) == Result::Unavailable);
+    fan.run(c,73000,2);
+    assert(fan.ctrl.state.duty == 255);
+    fan.run(c,52000,5);
+    assert(fan.ctrl.state.duty == 75);
 }
 
 static void controller(const Config &c) {
@@ -53,82 +153,22 @@ static void controller(const Config &c) {
     assert(t.update(c,80000) == 250 && t.update(c,40000) == 0);
     assert(pwm_ticks(c.period_ns,0) == 0 && pwm_ticks(c.period_ns,255) == 2078);
     assert(pwm_ticks(c.period_ns,75) == 611 && pwm_ticks(c.period_ns,125) == 1019);
-    Controller ctrl{};
-    int a, b;
-    auto mode = [&](void *client, unsigned m){ return ctrl.request(client,true,m,true); };
-    auto target = [&](unsigned rpm){ return ctrl.request(&a,false,rpm,true); };
-    assert(mode(&a,1) == Result::Unavailable);
-    for (unsigned i=0; i<5; ++i) ctrl.sample(c,51000,3100);
-    assert(!ctrl.state.controllable);
-    for (unsigned i=0; i<5; ++i) ctrl.sample(c,62000,5400);
-    assert(ctrl.state.controllable);
-    ctrl.sample(c,52000,5400);
-    assert(ctrl.request(&a,true,1,false) == Result::Denied);
-    assert(mode(&a,2) == Result::Invalid && target(4300) == Result::Denied);
-    assert(mode(&a,1) == Result::Success && mode(&b,1) == Result::Busy);
-    assert(mode(&b,0) == Result::Busy && target(0) == Result::Invalid);
-    assert(target(3099) == Result::Invalid && target(5401) == Result::Invalid);
-    assert(target(5400) == Result::Success);
-    ctrl.sample(c,51000,3100);
-    assert(ctrl.state.manual && ctrl.state.duty == 125 && ctrl.state.requested_rpm == 5400);
-    assert(target(5000) == Result::Success);
-    ctrl.sample(c,51000,5400);
-    assert(ctrl.state.duty == 100);
-    for (unsigned i=0; i<3; ++i) ctrl.sample(c,51000,5400);
-    assert(ctrl.state.duty == 87);
-    for (unsigned i=0; i<3; ++i) ctrl.sample(c,51000,4300);
-    assert(ctrl.state.duty == 94);
-    for (unsigned i=0; i<4; ++i) ctrl.sample(c,51000,4950);
-    assert(ctrl.state.duty == 94);
-    ctrl.sample(c,70000,4800);
-    assert(ctrl.state.duty == 175);
-    ctrl.release(&b);
-    assert(ctrl.state.manual);
-    ctrl.release(&a);
-    ctrl.sample(c,51000,4700);
-    assert(!ctrl.state.manual && ctrl.state.duty == 75 && !ctrl.state.requested_rpm);
-    assert(mode(&a,1) == Result::Success && mode(&a,0) == Result::Success);
-    ctrl.sample(c,40000,0);
-    for (unsigned i=0; i<6; ++i) ctrl.sample(c,40000,0);
+    Fan fan{};
+    auto &ctrl = fan.ctrl;
+    fan.run(c,40000,20);
     assert(ctrl.condition == Condition::Stopped && !ctrl.state.duty);
-    ctrl.sample(c,60000,0);
-    for (unsigned i=0; i<3; ++i) ctrl.sample(c,60000,0);
+    for (unsigned i=0; i<4; ++i) ctrl.sample(c,60000,0);
     assert(ctrl.condition == Condition::MissingFeedback && ctrl.state.duty == 255);
     ctrl.sample(c,62000,5000);
-    assert(ctrl.state.duty == 125 && mode(&a,1) == Result::Success);
+    assert(ctrl.state.duty == 125);
     ctrl.sample(c,0,5000);
     assert(ctrl.state.duty == 125);
     ctrl.sample(c,UINT32_MAX,5000);
-    assert(ctrl.state.duty == 255 && !ctrl.state.manual && !ctrl.state.controllable);
-    ctrl.sample(c,82000,UINT32_MAX);
-    assert(ctrl.state.duty == 255 && !ctrl.state.measured);
-    ctrl.sample(c,73000,6000);
-    assert(ctrl.state.duty == 255);
+    assert(ctrl.state.duty == 255 && !ctrl.state.controllable);
     ctrl.sample(c,50000,5000);
     assert(ctrl.state.duty == 75);
-
-    Controller cold{};
-    cold.sample(c,0,UINT32_MAX);
-    assert(cold.state.duty == 255 && !cold.state.controllable);
-    cold.sample(c,40000,0);
-    assert(!cold.state.duty);
-    for (unsigned i=0; i<10; ++i) cold.sample(c,52000,0);
-    assert(!cold.state.controllable && cold.condition == Condition::Unobserved);
-    for (unsigned i=0; i<10; ++i) cold.sample(c,52000,i%2 ? 3000 : 3900);
-    assert(!cold.range.low.duty);
-    cold.sample(c,c.critical,3500);
-    assert(cold.state.duty == 255 && cold.condition == Condition::Emergency);
-
-    Controller thermal{};
-    for (unsigned i=0; i<5; ++i) thermal.sample(c,50000,3000);
-    for (unsigned i=0; i<5; ++i) thermal.sample(c,68000,7500);
-    assert(thermal.request(&a,true,1,true) == Result::Success);
-    assert(thermal.request(&a,false,3000,true) == Result::Success);
-    thermal.sample(c,76000,7500);
-    assert(thermal.state.duty == 250 && thermal.state.requested_rpm == 3000);
-    thermal.sample(c,83000,9000);
-    assert(thermal.state.duty == 255 && !thermal.state.manual && !thermal.owner);
-    assert(thermal.request(&b,true,1,true) == Result::Unavailable);
+    ctrl.sample(c,c.critical,3500);
+    assert(ctrl.state.duty == 255 && ctrl.condition == Condition::Emergency);
 
     // EMA temperature smoothing: single 1-tick spike doesn't trip 60 C immediately,
     // sustained heat does, and critical/vhot bypasses smoothing immediately.
@@ -182,6 +222,8 @@ int main(int argc, char **argv) {
             for (unsigned i=0; i<4; ++i)
                 assert(c.steps[i].enter == temps[i] && c.steps[i].level == levels[i] && c.steps[i].hysteresis == 5000);
             controller(c);
+            measurement(c);
+            stats(c);
             directory();
         } else if (test("custom")) {
             Trips t{};
@@ -192,6 +234,7 @@ int main(int argc, char **argv) {
             Controller control{};
             for (unsigned i=0; i<10; ++i) control.sample(c,62000,6000);
             assert(!control.state.measured && !control.state.controllable && control.state.duty==125);
+            assert(!control.measuring());
         }
     }
 }

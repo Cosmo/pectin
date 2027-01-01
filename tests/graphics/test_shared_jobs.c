@@ -228,7 +228,7 @@ main(void)
       .attr[0] = { .format = 31 }, .attr[1] = { .format = 13, .offset = 16 } };
    pipeline = mfrp_pipeline_create(&d, err, sizeof(err));
    CHECK(pipeline);
-   mfrp_set_shared_jobs((int (*)(const void *, struct mf_job *, uint64_t *))mfws_call, mfws_submit);
+   mfrp_set_shared_jobs(mfws_call, mfws_submit);
    A = target("A");
    B = target("B");
    scan = target("scanout");
@@ -487,6 +487,38 @@ main(void)
    settled(at);
    CHECK(draws == 40 && at - first >= 4 && at - first < 20);
 
+   /* a pass with more buffers than a job holds is recorded to its end while its first jobs run */
+   for (int abandon = 0; abandon < 2; abandon++) {
+      struct mfrp_pass_desc pd = { .width = W, .height = H, .color[0] = { .pixel_format = 80, .handle = B.handle, .va = B.va,
+                                   .width = W, .height = H, .pitch = B.pitch, .load = 2, .store = 1, .gpu_clean = 1, .no_post_sync = 1 },
+                                   .depth = { .pixel_format = 252, .load = 2, .clear = { 1 } } };
+      const uint64_t before = completed;
+      ps = mfrp_pass_begin(&pd, err, sizeof(err));
+      CHECK(ps);
+      mfrp_enqueue(ps, &ticket);
+      for (int i = 0; i < 150; i++) {
+         struct mf_bo *vertices = mf_bo_create(&g_dev, 4096, "vertices");
+         struct mfrp_draw_state state = { .pipeline = pipeline, .viewport = { 0, 0, W, H, 0, 1 }, .depth_compare = 7 };
+         state.vs.buffers[0] = (struct mfcs_buffer){ .handle = vertices->handle, .va = vertices->offset, .size = 4096, .owned_bo = 1 };
+         const struct mfrp_draw dr = { .primitive = 3, .vertex_count = 3, .instance_count = 1 };
+         CHECK(mfrp_draw(ps, &state, &dr, err, sizeof(err)));
+      }
+      CHECK(ps->parts && in_flight_count == 2 && completed == before);
+      if (abandon) {
+         mfrp_pass_abort(ps);
+         CHECK(mfrp_finish(&ticket));
+         at += 2;
+      } else {
+         end(ps);
+         CHECK(in_flight_count == 3 && completed == before);
+         CHECK(mfrp_finish(&ticket));
+         CHECK(jobs[at].st.draws + jobs[at + 1].st.draws + jobs[at + 2].st.draws == 150);
+         CHECK(!jobs[at].st.loads && jobs[at + 1].st.loads == 2 && jobs[at + 2].st.loads == 2);
+         at += 3;
+      }
+      settled(at);
+   }
+
    /* the display copy joins the job although a pass drew last */
    mfws_onepass_pair(&A, &scan);
    int damage[1][4] = { { 600, 300, 650, 350 } };
@@ -524,6 +556,31 @@ main(void)
    rect(&A);
    mfws_flush();
    expect(&at, &A, 1);
+   settled(at);
+
+   /* A scaled panel redraw from the tint thread and a clipped update from
+    * the drawing thread both sample at the original pixel centres. */
+   struct mfws_draw scaled = alone;
+   scaled.copy_edge = 4;
+   scaled.copy_rc[0] = scaled.copy_rc[1] = 0.5f;
+   scaled.copy_rc[2] = W - 0.5f;
+   scaled.copy_rc[3] = H - 0.5f;
+   scaled.clip_x1 = W / 2;
+   scaled.clip_y1 = H / 2;
+   struct mfws_vertex quad[4];
+   memcpy(quad, whole, sizeof(quad));
+   for (int i = 0; i < 4; ++i) {
+      quad[i].x *= 0.5f;
+      quad[i].y *= 0.5f;
+   }
+   scaled.verts = quad;
+   CHECK(mfws_draw_alone(1, &scaled, &seq) == 1 && seq == last && njobs == at + 1);
+   expect(&at, &scan, 1);
+   CHECK(mfws_wait_job(seq, NULL));
+   scaled.clip_x0 = W / 4;
+   CHECK(mfws_draw(1, &scaled));
+   mfws_flush();
+   expect(&at, &scan, 1);
    settled(at);
 
    /* a waiting pass samples a texture copy; refilling it comes after that pass */

@@ -28,14 +28,15 @@ struct MmioRegion {
 };
 
 namespace platform {
-alignas(kHostPageSize) inline uint32_t ring[64 * 192 * 8 + 8]; // Eight channels and the DMA descriptor
+alignas(kHostPageSize) inline uint32_t rings[2][64 * 192 * 8 + 4096]; // Eight channels and the DMA descriptor, for each port
+inline unsigned used_rings;
 struct UncachedDmaRegion {
     uint64_t phys{}, uncached_va{};
     bool valid() const noexcept { return phys != 0; }
     bool alloc(size_t length, size_t alignment) noexcept {
-        assert(length <= sizeof(ring) && alignment == kHostPageSize);
-        phys = 0x200000;
-        uncached_va = reinterpret_cast<uintptr_t>(ring);
+        assert(length <= sizeof(rings[0]) && used_rings < 2 && alignment == kHostPageSize);
+        phys = 0x200000 * (1 + used_rings);
+        uncached_va = reinterpret_cast<uintptr_t>(rings[used_rings++]);
         return true;
     }
     void release() noexcept { phys = uncached_va = 0; }

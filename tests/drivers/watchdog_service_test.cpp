@@ -6,6 +6,7 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
+#include <map>
 #include <string>
 
 using namespace pectin;
@@ -20,6 +21,10 @@ unsigned freed;
 std::string panicked;
 jmp_buf after_panic;
 IOService *published;
+uint32_t reset;         // what stage 1 wrote into /chosen
+std::map<std::string, uint64_t> numbers;
+std::string faults;
+int chosen, property, array, text;
 
 std::string panic_text(void (*run)()) {
     panicked.clear();
@@ -68,15 +73,35 @@ IOService *kpi_IOService_getResourceService() { return reinterpret_cast<IOServic
 void kpi_IOService_registerService(IOService *node, IOOptionBits) { published = node; }
 void kpi_IORegistryEntry_setName(void *, const char *name, const IORegistryPlane *) { assert(!strcmp(name, "IOWatchdog")); }
 bool kpi_IORegistryEntry_setPropU64(void *, const char *key, uint64_t value, unsigned bits) {
-    return assert(!published && !strcmp(key, "IOPMUPrimary") && value == 1 && bits == 32), true;
+    assert(!published && bits == 32);
+    numbers[key] = value;
+    return true;
 }
+bool kpi_IORegistryEntry_setPropObj(void *, const char *key, OSObject *value) {
+    assert(!published && !strcmp(key, "IOPMUBootFaultInfo") && value == reinterpret_cast<OSObject *>(&array));
+    return true;
+}
+IORegistryEntry *kpi_IOBSDRegistryEntryForDeviceTree(const char *path) {
+    return assert(!strcmp(path, "/chosen")), reinterpret_cast<IORegistryEntry *>(&chosen);
+}
+OSObject *kpi_IORegistryEntry_copyProperty(const IORegistryEntry *, const char *key) {
+    return assert(!strcmp(key, "pectin-watchdog-reset")), reinterpret_cast<OSObject *>(&property);
+}
+void *kpi_OSMetaClassBase_metaCast(const void *object, const char *) { return const_cast<void *>(object); }
+unsigned kpi_OSData_getLength(const OSData *) { return sizeof reset; }
+const void *kpi_OSData_getBytesNoCopy(const OSData *) { return &reset; }
+OSArray *kpi_OSArray_withCapacity(uint32_t) { return reinterpret_cast<OSArray *>(&array); }
+OSObject *kpi_OSString_withCString(const char *value) { return faults += value, reinterpret_cast<OSObject *>(&text); }
+bool kpi_OSArray_setObject(OSArray *, const OSObject *) { return true; }
 IOReturn kpi_IOUserClient_clientHasPrivilege(void *, const char *who) {
     return !strcmp(who, "root") && root ? kIOReturnSuccess : kIOReturnNotPrivileged;
 }
 OSObject *kpi_IOUserClient_copyClientEntitlement(task_t, const char *) { return reinterpret_cast<OSObject *>(entitlement); }
 OSObject *kpi_OSBoolean_withBoolean(bool value) { return reinterpret_cast<OSObject *>(value ? &yes : &no); }
 void kpi_OSObject_release(const OSObject *object) {
-    if (object == reinterpret_cast<OSObject *>(&yes) || object == reinterpret_cast<OSObject *>(&no)) return;
+    for (const void *mine : {static_cast<void *>(&yes), static_cast<void *>(&no), static_cast<void *>(&chosen),
+                             static_cast<void *>(&property), static_cast<void *>(&array), static_cast<void *>(&text)})
+        if (object == mine) return;
     base_dtor = [](void *) {};
     client_delete(const_cast<OSObject *>(object));
 }
@@ -98,7 +123,15 @@ void pectin_darwin_panic_tramp(const char *format, const uint64_t *args, size_t 
 
 int main() {
     publish_service();
-    assert(published);
+    assert(published && faults.empty() && numbers == (std::map<std::string, uint64_t>{{"IOPMUPrimary", 1}}));
+    // After a freeze, DumpPanic gets what a Mac's power chip would report.
+    published = nullptr;
+    reset = 1;
+    publish_service();
+    assert(published && faults == "wdog");
+    assert(numbers == (std::map<std::string, uint64_t>{
+        {"IOPMUPrimary", 1}, {"IOPMUBootErrorPanicCount", 0}, {"IOPMUBootErrorFailCount", 1},
+        {"IOPMUBootErrorStage", 0xfe}, {"IOPMUBootErrorAppName", 0}}));
 
     // Only watchdogd, and only one.
     IOUserClient *first = nullptr, *second = nullptr;

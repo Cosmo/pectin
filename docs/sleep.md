@@ -12,14 +12,14 @@ sudo pmset -a standby 1 standbydelay 3600
 
 The delay is in seconds. With a delay of 0, every sleep is deep from the start. `sudo pmset -a standby 0` turns deep sleep off again.
 
-When the delay is over, macOS wakes with the screen off for about 15 seconds, then goes into deep sleep. If someone uses the Pi in that time, it stays awake.
+Scheduled wakes with the screen off don't start the delay again. When it is over, macOS wakes with the screen off for about 15 seconds, then goes into deep sleep. If someone uses the Pi in that time, it stays awake.
 
 ## Requirements and limits
 
 - The bootloader has to be from 2 December 2026 or later, [installed once with the full recovery image](memory.md). It then reports `/chosen/bootloader/suspend-to-ram = 1`.
 - **It doesn't work together with [faster memory](memory.md).** With `SDRAM_BANKLOW=3`, the bootloader of the Pi 500+ reported a memory error on waking and the Pi restarted, so everything that was open was lost. Pectin only offers deep sleep with the default value.
 - [Pectin's TF-A](../third_party/tf-a/) has to be the one built from this tree.
-- The keyboard, the mouse, the network and starts scheduled with `pmset` don't end a deep sleep.
+- The keyboard, the mouse, the network and [scheduled wakes](runtime.md#scheduled-wakes) don't end a deep sleep. If a scheduled wake matters, leave deep sleep off.
 - Not available if macOS runs from a USB drive, if the USB-C port takes USB devices, or if the SSD sits behind a PCIe switch. The Pi then stays in normal sleep. The log names the reason at startup: `[pectin:sleep] no deep sleep`.
 - Bluetooth and a running camera stop too. Bluetooth and Wi-Fi need a few seconds after waking.
 - A picture that still comes from the firmware (`pi5_kms=0`) stays dark after a deep sleep.

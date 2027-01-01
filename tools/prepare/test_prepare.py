@@ -31,7 +31,7 @@ class Tests(unittest.TestCase):
         (boot / "config.txt").write_bytes((prepare.ROOT / "config/config.txt").read_bytes())
         for name in ("armstub8-2712.bin", "bcm2712-rpi-500.dtb", "bcm2712-rpi-5-b.dtb",
                      "bcm2712d0-rpi-5-b.dtb", "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb",
-                     "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo"):
+                     "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo", "overlays/vc4-kms-dsi-generic.dtbo"):
             (boot / name).write_bytes(b"fixture")
         return boot
 
@@ -276,8 +276,11 @@ class Tests(unittest.TestCase):
                      patch.object(layout, "rosetta", side_effect=InterruptedError) as rosetta, \
                      patch.object(layout.apfs, "system", side_effect=InterruptedError):
                     with self.assertRaises(InterruptedError):
-                        layout.assemble(work, None, runtime, 64_000_000_000, None, intel=intel)
+                        layout.assemble(work, None, runtime, 64_000_000_000, {"account.plist": b"record"}, intel=intel)
                 self.assertEqual(rosetta.call_count, intel)
+                if not intel:
+                    self.assertEqual((work / "account.plist").read_bytes(), b"record")
+                    self.assertEqual((work / "account.plist").stat().st_mode & 0o777, 0o600)
 
     def test_installed_boot_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -292,7 +295,7 @@ class Tests(unittest.TestCase):
                 with patch.object(layout, "partition_map", wraps=layout.partition_map) as partition_map, \
                      patch.object(layout, "volume", side_effect=InterruptedError):
                     with self.assertRaises(InterruptedError):
-                        layout.assemble(work, None, runtime, 32_000_000_000, None)
+                        layout.assemble(work, None, runtime, 32_000_000_000, {})
                 root = partition_map.call_args.args[1]
                 roots.add(root)
                 self.assertEqual((work / "boot/config.txt").read_bytes(), config)
@@ -482,17 +485,32 @@ class Tests(unittest.TestCase):
             self.assertLess(sum(r["length"] for r in ranges), 48 << 20)
 
     def test_account(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "user"
-            for bad in ["root", "../other", "x;echo", ""]:
-                with self.assertRaises(ValueError):
-                    layout.account(bad, path)
-            with patch("getpass.getpass", return_value="sample hidden password"):
-                layout.account("testuser", path)
-            self.assertNotIn(b"sample hidden password", path.read_bytes())
-            user = plistlib.loads(path.read_bytes())
-            self.assertEqual(user["home"], ["/Users/testuser"])
-            self.assertIn("SALTED-SHA512-PBKDF2", plistlib.loads(user["ShadowHashData"][0]))
+        for bad in ["root", "../other", "x;echo", ""]:
+            with self.assertRaises(ValueError):
+                layout.account(bad)
+        with patch("getpass.getpass", side_effect=["", "first", "second", "sample hidden password", "sample hidden password"]):
+            files = layout.account("testuser")
+        self.assertEqual(list(files), ["account.plist"])
+        self.assertNotIn(b"sample hidden password", files["account.plist"])
+        user = plistlib.loads(files["account.plist"])
+        self.assertEqual(user["home"], ["/Users/testuser"])
+        self.assertIn("SALTED-SHA512-PBKDF2", plistlib.loads(user["ShadowHashData"][0]))
+        with patch("getpass.getpass", side_effect=EOFError), self.assertRaises(ValueError):
+            layout.account("testuser")
+
+    def test_password_comes_before_the_slow_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            command = ["prepare.py", "--build", "26B131", "--ipsw", tmp, "--work", str(work), "--size", "32000000000",
+                       "--account", "testuser", "--auto-login"]
+            with patch.object(prepare, "ROOT", Path(tmp)), patch.object(prepare.sys, "argv", command), \
+                 patch.object(prepare.restore, "unpack", side_effect=InterruptedError), \
+                 patch("getpass.getpass", return_value="sample hidden password") as getpass:
+                with self.assertRaises(InterruptedError):
+                    prepare.main()
+            self.assertEqual(getpass.call_count, 2)
+            self.assertEqual(list(work.iterdir()), [])
 
     def test_login_password_format(self):
         encode = layout.automatic_login_password
@@ -527,13 +545,14 @@ class Tests(unittest.TestCase):
                     for group in ("admin", "staff"):
                         (records / "groups" / (group + ".plist")).write_bytes(plistlib.dumps({"users": ["root"]}))
                     with patch("getpass.getpass", return_value="sample hidden password"):
-                        layout.account("testuser", stage / "account.plist", auto_login=auto)
+                        for name, content in layout.account("testuser", auto_login=auto).items():
+                            (stage / name).write_bytes(content)
                 if ssh:
                     (stage / "enable-ssh").touch()
                 if ssh_key:
                     pub = stage / "test.pub"
                     pub.write_text(sample_key + "\n")
-                    layout.authorized_keys(pub, stage / "authorized_keys")
+                    (stage / "authorized_keys").write_bytes(layout.authorized_keys(pub))
                 if user and ssh:
                     overrides.write_bytes(plistlib.dumps({"example.other": True}))
                 if ssh:
@@ -651,10 +670,7 @@ class Tests(unittest.TestCase):
             root = Path(d)
             pub = root / "id_ed25519.pub"
             pub.write_text(f"# comment\n\n{good_key}\n")
-            dst = root / "authorized_keys"
-            layout.authorized_keys(pub, dst)
-            self.assertEqual(dst.read_text(), good_key + "\n")
-            self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(layout.authorized_keys(pub), good_key.encode() + b"\n")
 
             for name, content in [
                 ("empty.pub", "\n# only comments\n"),
@@ -670,12 +686,14 @@ class Tests(unittest.TestCase):
                 else:
                     src.write_text(content)
                 with self.subTest(bad=name), self.assertRaises(ValueError):
-                    layout.authorized_keys(src, root / f"out-{name}")
+                    layout.authorized_keys(src)
 
-            with self.assertRaisesRegex(ValueError, "--ssh-key requires"):
-                layout.assemble(root, None, root, 32_000_000_000, None, ssh=True, ssh_key=pub)
-            with self.assertRaisesRegex(ValueError, "--ssh-key requires"):
-                layout.assemble(root, None, root, 32_000_000_000, "devran", ssh=False, ssh_key=pub)
+            for options in (["--ssh"], ["--account", "devran"]):
+                command = ["prepare.py", "--build", "26B131", "--ipsw", d, "--work", d, "--ssh-key", str(pub), *options]
+                with patch.object(prepare.sys, "argv", command), patch("sys.stderr", new_callable=io.StringIO) as output:
+                    with self.assertRaises(SystemExit):
+                        prepare.main()
+                self.assertIn("--ssh-key requires", output.getvalue())
 
 
 if __name__ == "__main__":

@@ -1373,6 +1373,13 @@ bool create_bo(size_t req_size, uintptr_t owner, BoCreateResult &out) noexcept {
     return ok;
 }
 
+IOSurfaceRoot *surface_root() noexcept {
+    kpi_IOLockLock(g.lock);
+    IOSurfaceRoot *root = get_surface_root_locked();
+    kpi_IOLockUnlock(g.lock);
+    return root;
+}
+
 bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreateResult &out) noexcept {
     if (!g.online || owner == kKernelOwner) return false;
     kpi_IOLockLock(g.lock);

@@ -11,6 +11,7 @@ namespace pectin::display::hdr {
 // What a display's CTA extensions say about it. Zero brightness codes are not given.
 struct Sink {
     bool pq, metadata, ten_bits, wide;
+    bool ycc422;   // YCbCr 4:2:2 in BT.2020: ten bits at the clock of eight, with half the color detail
     uint8_t peak, average, darkest;
 
     constexpr bool ready() const noexcept { return pq && metadata && ten_bits && wide; }
@@ -27,6 +28,7 @@ struct Sink {
                 ten_bits = data[5] & 0x10;
             } else if (tag == 7 && size >= 2 && data[0] == 5) {
                 wide = data[1] & 0x80;
+                ycc422 = (data[1] & 0x40) && (cta[3] & 0x10);
             } else if (tag == 7 && size >= 3 && data[0] == 6) {
                 pq = data[1] & 4;
                 metadata = data[2] & 1;
@@ -71,6 +73,25 @@ constexpr avi_image::Image infoframe(uint8_t peak) noexcept {
     }
     return out;
 }
+
+// Full-range RGB to limited-range BT.2020 YCbCr, in the layout of rgb_identity: coefficients in
+// steps of 1 / 8192, offsets in steps of 1 / 16384. Rows Y, Cb, Cr.
+struct Matrix { uint32_t words[6]; };
+consteval Matrix make_ycc_matrix() {
+    constexpr double red = 0.2627, blue = 0.0593, green = 1 - red - blue;
+    constexpr double y = 8192 * 876.0 / 1023, c = 8192 * 896.0 / 1023;
+    constexpr double cb = c / (2 - 2 * blue), cr = c / (2 - 2 * red);
+    constexpr double rows[3][4] = {{y * red, y * green, y * blue, 1024},
+                                   {-cb * red, -cb * green, cb * (1 - blue), 8192},
+                                   {cr * (1 - red), -cr * green, -cr * blue, 8192}};
+    Matrix out{};
+    for (unsigned i = 0; i < 12; ++i) {
+        const double v = rows[i / 4][i % 4];
+        out.words[i / 2] |= uint32_t{static_cast<uint16_t>(static_cast<int>(v < 0 ? v - 0.5 : v + 0.5))} << (i % 2 * 16);
+    }
+    return out;
+}
+inline constexpr Matrix ycc_matrix = make_ycc_matrix();
 
 // The desktop's white until macOS sets the brightness of SDR content.
 inline constexpr uint32_t usual_white = 200;

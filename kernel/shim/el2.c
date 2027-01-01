@@ -45,7 +45,7 @@
 #define PECTIN_HVC_WAKE_TAKE       0x7777000aULL
 #define PECTIN_HVC_WAKE_EARLY      0x7777000bULL
 #define PECTIN_HVC_CLASS_COUNTS    0x7777000cULL
-#define PECTIN_HVC_SLEEP_KIND      0x7777000dULL /* deep or not, seconds until a light sleep ends */
+#define PECTIN_HVC_SLEEP_KIND      0x7777000dULL /* deep or not, counter value at which a light sleep ends */
 #define PECTIN_WOKEN_BY_TIME       1u /* for WAKE_TAKE, where no shared interrupt has this number */
 
 /* UART writes are synchronous while the trapped CPU waits. Stage 1 only
@@ -67,7 +67,7 @@ static uint32_t g_woken_by;                       /* the one that ended the last
 static volatile uint32_t g_early_wake;            /* one that came while macOS fell asleep, or 0 */
 static uint32_t g_deep_offered;                   /* the firmware can suspend to RAM */
 static volatile uint32_t g_deep_sleep;            /* the kernel wants that for the next sleep */
-static uint64_t g_light_seconds;                  /* the longest light sleep, or 0 */
+static uint64_t g_light_until;                    /* when a light sleep ends by itself, or 0 */
 
 static inline uint64_t read_cntpct(void);
 static inline uint64_t read_cntfrq(void);
@@ -495,9 +495,8 @@ static uint64_t suspend(TrapFrame *frame) {
     uint64_t stream;
     __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(stream));
     __asm__ volatile("msr cntkctl_el1, xzr\nmsr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
-    const uint64_t begin = read_cntpct(), limit = g_light_seconds * read_cntfrq();
     while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources))) {
-        if (limit && read_cntpct() - begin >= limit) line = PECTIN_WOKEN_BY_TIME;
+        if (g_light_until && read_cntpct() >= g_light_until) line = PECTIN_WOKEN_BY_TIME;
         else __asm__ volatile("dsb sy\nwfe" ::: "memory");
     }
     __asm__ volatile("msr cntkctl_el1, %0" :: "r"(stream));
@@ -610,7 +609,7 @@ static void el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
         } else if (fid == PECTIN_HVC_SLEEP_KIND) {
             const int valid = !tf->x[1] || g_deep_offered;
             g_deep_sleep = valid && tf->x[1];
-            g_light_seconds = (uint32_t)tf->x[2];
+            g_light_until = tf->x[2];
             tf->x[0] = valid ? 0ULL : (uint64_t)-2LL;
         } else
 #endif

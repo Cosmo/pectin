@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core_positions.hpp"
+#include "hdr.hpp"
 #include "rgb_identity.hpp"
 #include "word_access.hpp"
 
@@ -64,12 +65,14 @@ constexpr void store(const auto& region, const uint32_t (&words)[N]) noexcept {
     return true;
 }
 
-[[nodiscard]] constexpr bool colour(const auto& csc, const auto& dvp, const auto& hdmi) noexcept {
+[[nodiscard]] constexpr bool colour(const auto& csc, const auto& dvp, const auto& hdmi,
+                                    bool ycc422) noexcept {
     if (!csc.valid() || !dvp.valid() || !hdmi.valid()) return false;
-    detail::store<csc_bytes, 0x04>(csc, rgb_identity::words);
-    detail::store<dvp_bytes, 0xf0>(dvp, {0, 0x354021});
-    detail::store<csc_bytes, 0x2c>(csc, {0});
-    detail::store<csc_bytes, 0>(csc, {7});
+    // The values for 4:2:2 are from Linux, vc5_hdmi_csc_setup() in vc4_hdmi.c.
+    detail::store<csc_bytes, 0x04>(csc, ycc422 ? display::hdr::ycc_matrix.words : rgb_identity::words);
+    detail::store<dvp_bytes, 0xf0>(dvp, {ycc422 ? 8u : 0u, ycc422 ? 0x543210u : 0x354021u});
+    detail::store<csc_bytes, 0x2c>(csc, {ycc422 ? 0x80u : 0u});
+    detail::store<csc_bytes, 0>(csc, {ycc422 ? 0x7fu : 7u});
     detail::store<hdmi_bytes, 0x7c>(hdmi, {fifo::master_slave_n});
     return true;
 }

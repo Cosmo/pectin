@@ -78,6 +78,29 @@ main(void)
       CHECK(n == 1);
       ralloc_free(s);
    }
+   name = "read_buffer";
+   char err[256] = "";
+   struct mf_air_varyings v = { 0 };
+   struct mf_air_info info;
+   nir_shader *s = mf_air_to_nir(NULL, bc, size, name, NULL, &v, &info, err, sizeof(err));
+   if (!s)
+      fprintf(stderr, "%s\n", err);
+   CHECK(s && info.texture_dim[0] == MF_AIR_TEX_BUFFER);
+   unsigned reads_seen = 0, sizes_seen = 0;
+   nir_foreach_function_impl(impl, s)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            if (t->op == nir_texop_txs)
+               sizes_seen++;
+            else if (t->op == nir_texop_txf && source_is(t, nir_tex_src_coord, coord, 1))
+               reads_seen++;
+         }
+   CHECK(reads_seen == 1 && sizes_seen == 1);
+   ralloc_free(s);
+   puts("PASS a texture buffer is read by texel and answers its width");
    glsl_type_singleton_decref();
    puts("PASS texture reads with and without a read sampler use the coordinate, layer and level given");
    return 0;

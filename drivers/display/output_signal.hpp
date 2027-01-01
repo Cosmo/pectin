@@ -35,14 +35,14 @@ using HdrLocation = packet::Slot<7, 7>;
 
 namespace pectin::board_signal {
 
-[[nodiscard]] constexpr bool metadata(uint16_t width, uint16_t height, uint8_t vic, bool hdr,
+[[nodiscard]] constexpr bool metadata(uint16_t width, uint16_t height, uint8_t vic, bool hdr, bool ycc422,
                                       avi_image::Image& output) noexcept {
     using native_plan::Aspect;
     const auto shape = native_plan::aspect(width, height, true);
     const uint32_t picture = shape == Aspect::ratio_4_3 ? 1u :
                              shape == Aspect::ratio_16_9 ? 2u : 0u;
     // Keep A0 clear and R at 8. AVI version 2 has a seven-bit VIC.
-    return video_plan::avi({false, picture, 8, vic <= 127 ? vic : 0u, hdr}, output);
+    return video_plan::avi({false, picture, 8, vic <= 127 ? vic : 0u, hdr, ycc422}, output);
 }
 
 [[nodiscard]] constexpr bool high_requested(uint32_t hz, bool capable) noexcept {

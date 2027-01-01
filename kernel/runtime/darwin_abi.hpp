@@ -372,6 +372,9 @@ extern const int kpi_hz;
 /* What XNU calls to turn the machine off (0) or to restart it (1, after a panic 4). */
 using PlatformHaltFn = int (*)(unsigned int type);
 extern PlatformHaltFn kpi_PE_halt_restart;
+/* Where check_for_panic_log() mapped /pram, uncached, and its size. */
+extern uint64_t kpi_gPanicBase;
+extern uint32_t kpi_gPanicSize;
 bool kpi_IOPMRootDomainGetWillShutdown(void);
 bool kpi_vfs_shutdown_in_progress(void);
 bool kpi_vfs_shutdown_finished(void);
@@ -436,6 +439,7 @@ bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits optio
 void kpi_clock_initialize_calendar(void);
 bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits options);
 void kpi_IORegistryEntry_setName(void *self, const char *name, const pectin::IORegistryPlane *plane);
+void kpi_IORegistryEntry_setLocation(void *self, const char *location, const pectin::IORegistryPlane *plane);
 pectin::IORegistryEntry *kpi_IORegistryEntry_alloc(const pectin::OSMetaClass *meta);
 bool kpi_IORegistryEntry_init(pectin::IORegistryEntry *self, pectin::OSDictionary *dict);
 extern const pectin::OSMetaClass kpi_gMetaClass_IORegistryEntry;
@@ -494,6 +498,8 @@ void kpi_IOEthernetInterface_ctor(void *self, const pectin::OSMetaClass *mc);
 
 /* IOSurface */
 pectin::IOSurface *kpi_IOSurfaceRoot_lookupSurface(pectin::IOSurfaceRoot *root, uint32_t surfaceID, pectin::task_t task);
+pectin::IOReturn kpi_IOSurfaceRoot_copyPortNameForSurfaceInTask(pectin::IOSurfaceRoot *root, pectin::task_t task,
+                                                                pectin::IOSurface *surf, uint32_t *name);
 pectin::IOMemoryDescriptor *kpi_IOSurface_getMemoryDescriptor(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getWidth(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getHeight(const pectin::IOSurface *surf);
@@ -633,6 +639,7 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOUserClient;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOAccelerator;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOGPU;
+extern const pectin::OSMetaClass kpi_gMetaClass_AppleM2ScalerCSCDriver;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOBootFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebufferLegacy;
