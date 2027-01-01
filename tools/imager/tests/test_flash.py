@@ -5,18 +5,15 @@ import json
 import lzma
 from pathlib import Path
 import plistlib
-import struct
-import subprocess
 import sys
 import tempfile
 from threading import Event
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
-from zlib import crc32
 
 from pectin_imager import drives
-from pectin_imager.flash import media, targets, writer
+from pectin_imager.flash import media, sparse, targets
 from recipes.tools.imager_prepare import layout
 
 SIZE = 8 * layout.MIB
@@ -48,10 +45,6 @@ def pack(path, data):
     Path(str(path) + ".sha256").write_text(f"{checksum}  {path.name}\n")
 
 
-def inspect(path, built=None):
-    return media.check(path, SIZE, lambda _: None, Event(), built)
-
-
 class ImageTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -59,179 +52,96 @@ class ImageTests(unittest.TestCase):
         self.folder = Path(self.temp.name).resolve()
         self.path, self.data = fixture(self, self.folder)
 
-    def test_import_and_build_use_uncompressed_digest(self):
-        image = inspect(self.path)
-        self.assertEqual(image.raw_sha256, hashlib.sha256(self.data).hexdigest())
-        self.assertNotEqual(image.raw_sha256, image.file_sha256)
-        receipt = media.built_image(self.path, SIZE, image.raw_sha256)
-        with patch.object(lzma, "LZMADecompressor", side_effect=AssertionError):
-            self.assertEqual(inspect(self.path, receipt), image)
+    def prepare_raw(self, built=None):
+        return media.stage(media.select(self.path, built), SIZE, self.folder, lambda _: None, Event())
 
-    def test_wrong_capacity_or_backup_gpt(self):
-        with self.assertRaisesRegex(ValueError, "requires"):
-            media.check(self.path, SIZE - 512, lambda _: None, Event())
-        pack(self.path, self.data[:-1] + b"\xff")
-        with self.assertRaisesRegex(ValueError, "GPT"):
-            inspect(self.path)
+    def test_unpack_once_without_reading_back_or_hashing(self):
+        receipt = media.built_image(self.path, SIZE, hashlib.sha256(self.data).hexdigest())
+        Path(str(self.path) + ".sha256").unlink()
+        opened = []
+        original = Path.open
 
-    def test_larger_drives_move_gpt_only_and_preserve_exports(self):
+        def track(path, mode, *args, **kwargs):
+            opened.append((path, mode))
+            return original(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", track), patch.object(hashlib, "sha256", side_effect=AssertionError), \
+                patch.object(lzma, "LZMADecompressor", wraps=lzma.LZMADecompressor) as decoder:
+            image = self.prepare_raw(receipt)
+        self.assertEqual(decoder.call_count, 1)
+        self.assertEqual(opened, [(self.path, "rb"), (image.path, "xb")])
+        self.assertEqual(image.path.read_bytes(), self.data)
+        self.assertFalse(Path(str(image.path) + ".sha256").exists())
+
+    def test_matching_raw_image_does_not_scan_data(self):
         raw = self.folder / "source.img"
         raw.write_bytes(self.data)
-        raw.with_suffix(".img.sha256").write_text(f"{hashlib.sha256(self.data).hexdigest()}  {raw.name}\n")
-        for path in (self.path, raw):
-            original = path.read_bytes()
-            for gap in (512, 5 * layout.MIB):
-                with self.subTest(kind=path.suffix, gap=gap), tempfile.TemporaryDirectory() as tmp:
-                    capacity = SIZE + gap
-                    ticks = []
-                    image = media.check(path, capacity, ticks.append, Event(), scratch=Path(tmp).resolve())
-                    self.assertEqual(image.capacity, capacity)
-                    self.assertEqual(image.unallocated, gap)
-                    self.assertEqual(ticks, sorted(ticks))
-                    self.assertEqual(ticks[-1], 100)
-                    result = image.path.read_bytes()
-                    self.assertEqual(len(result), capacity)
-                    self.assertEqual(hashlib.sha256(result).hexdigest(), image.raw_sha256)
-                    self.assertEqual(result[1024:SIZE-33*512], self.data[1024:-33*512])
-                    self.assertEqual(result[SIZE-33*512:-33*512], bytes(gap))
-                    self.assertEqual(result[-33*512:-512], self.data[-33*512:-512])
-                    last = capacity // 512 - 1
-                    self.assertEqual(struct.unpack_from("<I", result, 458)[0], last)
-                    for block, here, there, entries in ((result[512:1024], 1, last, 2),
-                                                        (result[-512:], last, 1, last-32)):
-                        self.assertEqual(struct.unpack_from("<QQQQ", block, 24), (here, there, 34, last-33))
-                        self.assertEqual(struct.unpack_from("<Q", block, 72)[0], entries)
-                        header = bytearray(block[:92])
-                        header[16:20] = bytes(4)
-                        self.assertEqual(struct.unpack_from("<I", block, 16)[0], crc32(header))
-                    self.assertEqual(path.read_bytes(), original)
+        with patch.object(Path, "open", side_effect=AssertionError):
+            image = media.stage(media.select(raw), SIZE, self.folder, lambda _: None, Event())
+        self.assertEqual(image.path, raw)
 
-    def test_partial_flash_cannot_skip_gpt_preparation(self):
+    def test_wrong_capacity_or_backup_gpt(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "requires"):
+            media.stage(media.select(self.path), SIZE - 512, Path(tmp), lambda _: None, Event())
+        pack(self.path, self.data[:-1] + b"\xff")
         image = self.prepare_raw()
-        larger = replace(DISK, capacity=SIZE+512)
-        targets.guard(larger, self.path, SIZE)
-        with self.assertRaisesRegex(ValueError, "GPT"):
-            writer.flash(None, image, larger, lambda *_: None)
+        with image.path.open("rb") as stream, self.assertRaisesRegex(ValueError, "backup GPT"):
+            sparse.plan(stream, SIZE, ())
+
+    def test_larger_drive_requires_a_private_fitted_copy(self):
+        for path in (self.path, self.folder / "source.img"):
+            if path.suffix == ".img":
+                path.write_bytes(self.data)
+                path.with_suffix(".img.sha256").write_text(f"{hashlib.sha256(self.data).hexdigest()}  {path.name}\n")
+            original = path.read_bytes()
+            with tempfile.TemporaryDirectory() as tmp:
+                image = media.stage(media.select(path), SIZE + 512, Path(tmp), lambda _: None, Event())
+                self.assertNotEqual(image.path, path)
+                self.assertEqual(image.path.read_bytes(), self.data)
+                with image.path.open("rb") as f, self.assertRaisesRegex(ValueError, "exact drive"):
+                    sparse.plan(f, SIZE + 512, ())
+            self.assertEqual(path.read_bytes(), original)
         with self.assertRaisesRegex(ValueError, "at least"):
             targets.guard(DISK, self.path, SIZE+512)
 
-    def test_wrong_checksum_trailing_data_and_cancellation(self):
+    def test_truncated_trailing_and_corrupt_xz_stop_preparation(self):
+        original = self.path.read_bytes()
+        for sample in (original[:-1], original + b"trailing", b"invalid archive"):
+            with self.subTest(length=len(sample)), tempfile.TemporaryDirectory() as tmp:
+                self.path.write_bytes(sample)
+                with self.assertRaises((ValueError, lzma.LZMAError)):
+                    media.stage(media.select(self.path), SIZE, Path(tmp), lambda _: None, Event())
+
+    def test_cancel_before_unpacking(self):
         stop = Event()
         stop.set()
         with self.assertRaises(InterruptedError):
-            media.check(self.path, SIZE, lambda _: None, stop)
-        sidecar = Path(str(self.path) + ".sha256")
-        sidecar.write_text("0" * 64 + "  " + self.path.name)
-        with self.assertRaisesRegex(ValueError, "mismatch"):
-            inspect(self.path)
-        packed = self.path.read_bytes() + b"trailing"
-        self.path.write_bytes(packed)
-        sidecar.write_text(hashlib.sha256(packed).hexdigest() + "  " + self.path.name)
-        with self.assertRaisesRegex(ValueError, "trailing"):
-            inspect(self.path)
-
-    def prepare_raw(self):
-        return media.check(self.path, SIZE, lambda _: None, Event(), scratch=self.folder)
-
-    def test_xz_stages_exact_raw_bytes_and_checks_both_gpts(self):
-        image = self.prepare_raw()
-        self.assertEqual(image.path.read_bytes(), self.data)
-        self.assertEqual(inspect(image.path), image)
-        broken = self.data[:-1] + b"\xff"
-        image.path.write_bytes(broken)
-        Path(str(image.path) + ".sha256").write_text(hashlib.sha256(broken).hexdigest() + "  " + image.path.name)
-        with self.assertRaisesRegex(ValueError, "GPT"):
-            inspect(image.path)
+            media.stage(media.select(self.path), SIZE, self.folder, lambda _: None, stop)
 
     def test_pass_speed_uses_raw_capacity_and_ignores_wait_for_access(self):
-        self.assertEqual(writer.statistics(250_000_000_000, 25, 5, 100),
+        self.assertEqual(sparse.statistics(250_000_000_000, 25, 5, 100),
                          "62.50 / 250.00 GB    ~500.0 MB/s    6:15 left")
-        self.assertNotIn("MB/s", writer.statistics(250_000_000_000, 25, 25, 0))
-        self.assertNotIn("left", writer.statistics(250_000_000_000, 100, 0, 100))
+        self.assertNotIn("MB/s", sparse.statistics(250_000_000_000, 25, 25, 0))
+        self.assertNotIn("left", sparse.statistics(250_000_000_000, 100, 0, 100))
 
     def test_swapped_disk_never_starts_writer(self):
         image = self.prepare_raw()
-        engine = writer.Writer(Path("dummy"))
-        with patch.object(writer, "locate", return_value=engine), \
-                patch.object(subprocess, "Popen", side_effect=AssertionError):
-            for replacement in ([], [replace(DISK, identity="other")], [replace(DISK, capacity=SIZE + 512)],
-                                [replace(DISK, name="other")], [replace(DISK, identity="")], [DISK, DISK]):
-                with self.subTest(replacement=replacement), patch.object(drives, "scan", return_value=replacement):
-                    with self.assertRaises(ValueError):
-                        writer.flash(engine, image, DISK, lambda *_: None)
+        for replacement in ([], [replace(DISK, identity="other")], [replace(DISK, capacity=SIZE + 512)],
+                            [replace(DISK, name="other")], [replace(DISK, identity="")], [DISK, DISK]):
+            with self.subTest(replacement=replacement), patch.object(drives, "scan", return_value=replacement):
+                with self.assertRaises(ValueError):
+                    targets.refresh(DISK, image.path, SIZE)
 
     def test_same_volume_or_changed_image(self):
         with self.assertRaises(ValueError):
             targets.guard(replace(DISK, mounts=(str(self.folder),)), self.path)
-        image = inspect(self.path)
+        image = media.select(self.path)
         self.path.write_bytes(b"replaced")
         with self.assertRaisesRegex(ValueError, "changed"):
             image.recheck()
 
-    def test_native_subprocess_round_trip_to_regular_file_only(self):
-        image = self.prepare_raw()
-        script = self.folder / "mock_cli.py"
-        destination = self.folder / "readback.bin"
-        script.write_text("""
-from pathlib import Path
-import hashlib, lzma, sys, time
-assert len(sys.argv) == 6 and sys.argv[2] == "--sha256"
-stream = open("CONOUT$", "w") if sys.platform == "win32" else sys.stdout
-def emit(message):
-    end = "\\r" if "%" in message else "\\n"
-    print(message, end=end, file=stream, flush=True)
-    time.sleep(0.25)
-emit("Writing: [->   ] 25 %")
-# Ignore the device argument. Only touch the temporary regular file.
-assert sys.argv[4].endswith(".img")
-payload = Path(sys.argv[4]).read_bytes()
-target = Path(sys.argv[1])
-assert target.name == "readback.bin"
-target.write_bytes(payload)
-emit("Verifying: [---> ] 70 %")
-assert hashlib.sha256(target.read_bytes()).hexdigest() == sys.argv[3]
-emit("\\x1b[0KWrite successful.")
-""")
-        engine = writer.Writer(Path(sys.executable), ("-I", str(script), str(destination)))
-        events = []
-        with patch.object(writer, "locate", return_value=engine), patch.object(drives, "scan", return_value=[DISK]):
-            writer.flash(engine, image, DISK, lambda *v: events.append(v))
-        self.assertIn(("Writing", 25), events)
-        self.assertIn(("Verifying", 70), events)
-        self.assertEqual(events[-1], ("Verified", 100))
-        self.assertEqual(destination.read_bytes(), self.data)
-
-    def test_failed_or_unconfirmed_write_never_reports_success(self):
-        image = self.prepare_raw()
-        engine = writer.Writer(Path("mock"))
-        with patch.object(writer, "locate", return_value=engine), patch.object(drives, "scan", return_value=[DISK]):
-            for code, output in [(1, ["Error: Verification failed"]), (0, []), (0, ["Write successful."]),
-                                 (1, ["Verifying: [>  ] 30 %", "Write successful."])]:
-                with patch.object(subprocess, "Popen") as popen:
-                    proc = popen.return_value.__enter__.return_value
-                    proc.stdout = output
-                    proc.wait.return_value = code
-                    with self.assertRaisesRegex(ValueError, "did not confirm"):
-                        writer.flash(engine, image, DISK, lambda *_: None)
-                    args = popen.call_args.args[0]
-                    self.assertEqual(args[-4:], ["--sha256", image.raw_sha256, str(image.path),
-                                                 targets.destination(DISK)])
-                    self.assertNotIn("--disable-verify", args)
-                    self.assertNotIn("--enable-writing-system-drives", args)
-                    popen.assert_called_once()
-
 
 class DiskTests(unittest.TestCase):
-    def test_modified_imager_cannot_start(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app = Path(tmp) / "imager"
-            app.write_bytes(b"official fixture")
-            digest = hashlib.sha256(app.read_bytes()).hexdigest()
-            writer.check_binary(app, digest)
-            app.write_bytes(b"changed")
-            with self.assertRaisesRegex(ValueError, "Unrecognized"):
-                writer.check_binary(app, digest)
-
     def test_paths_are_whole_devices(self):
         for system, key, expected in [("win32", "3", r"\\.\PhysicalDrive3"), ("darwin", "disk2", "/dev/disk2"),
                                       ("linux", "sdb", "/dev/sdb"), ("linux", "mmcblk0", "/dev/mmcblk0")]:

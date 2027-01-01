@@ -69,7 +69,7 @@ ApplicationWindow {
             previousAction = action
             step = 2
         } else if (step === 2) {
-            plan = backend.review(action, options.output.trim(), options.capacity, options.archive.trim(), options.driveIndex)
+            plan = backend.review(action, options.folder, options.outputName, options.archive.trim())
             if (plan.error) issue = plan.error
             else step = 3
         } else if (step === 3) begin("")
@@ -137,7 +137,7 @@ ApplicationWindow {
                     Layout.bottomMargin: 10
                 }
                 Repeater {
-                    model: [qsTr("Device"), qsTr("OS"), window.update ? qsTr("Output") : qsTr("Storage"),
+                    model: [qsTr("Device"), qsTr("OS"), qsTr("Output"),
                             qsTr("Review"), qsTr("Build"), qsTr("Done")]
                     delegate: AbstractButton {
                         id: nav

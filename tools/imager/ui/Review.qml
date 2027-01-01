@@ -19,10 +19,10 @@ ColumnLayout {
     }
     Repeater {
         model: [
-            [qsTr("Build type"), review.plan.capacity ? qsTr("Disk image") : qsTr("Pi update")],
+            [qsTr("Build type"), review.plan.image ? qsTr("Disk image") : qsTr("Pi update")],
             [qsTr("Source"), review.plan.source || qsTr("Local checkout")],
             ["macOS", "27.2.1   ·   " + review.info.build],
-            review.plan.capacity ? [qsTr("Capacity"), review.plan.capacity] : [qsTr("Required build"), "53baed0   ·   exact checksums"],
+            ...(review.plan.image ? [] : [[qsTr("Required build"), "53baed0"]]),
             ["IPSW", review.plan.ipsw || ""],
             [qsTr("File name"), review.plan.file || ""],
             [qsTr("Folder"), review.plan.folder || ""]
@@ -79,6 +79,13 @@ ColumnLayout {
         visible: !!review.plan.commit
         color: Style.raspberryRed
         text: qsTr("Build only a commit you trust.")
+    }
+    LabelText {
+        visible: !!review.plan.replace
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("The previous image will be replaced after verification.")
+        color: Style.raspberryRed
     }
     Item { Layout.fillHeight: true }
 }

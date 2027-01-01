@@ -3,7 +3,7 @@
 A local image build and a local Pi update build can share the signed PectinMetal bundle. The first build compiles everything from the checkout. On subsequent builds look for `Verified cached PectinMetal` in the log. To force a fresh compile without reading or replacing the bundle, run
 
 ```sh
-python -B pectin-imager build-image --size 32000000000 --no-build-cache
+python -B pectin-imager build-image --no-build-cache
 ```
 
 The same switch works with `build-update` on compatible sources. The GUI uses the cache automatically for local source. Selecting a custom GitHub revision bypasses this cache in both interfaces.
@@ -27,9 +27,11 @@ The last command previews verified volumes eligible for removal. Add `--apply` o
 | `tools/`, `packages/` | Installed toolchain and downloaded packages |
 | `compiled/` | Verified Metal bundle for repeat builds |
 | `tmp/`, `logs/` | Per-job files and diagnostic logs |
-| `output/` | Images, updates, TF-A and checksums |
+| `output/` | Images, updates and checksums |
 
-[Image preflight](../engine/filesystem/builder.py) budgets 30 GiB for missing volumes, 18 GiB for scratch space and 17 GiB for output. It adds reservations on the same filesystem. A Windows run with 75.3 GB free ran out of space during readback. Budget **100 GB free** for a first 32 GB image and another 26 GB to keep the full IPSW. Larger images and [flash staging](flashing.md#checks-and-limitations) may need more. Copying a sparse file can allocate its entire logical size.
+[Image preflight](../engine/filesystem/builder.py) budgets 30 GiB for missing volumes, 18 GiB for scratch space and 17 GiB for output. It adds reservations on the same filesystem. A Windows run with 75.3 GB free ran out of space during readback. Budget **100 GB free** for the first image and another 26 GB to keep the full IPSW. Allow room for the previous archive during a rebuild and a private sparse file during [flash preparation](flashing.md#checks-and-limitations). Copying a sparse file can allocate its entire logical size.
+
+On Windows, check **Size on disk** for the space a raw image occupies. Its **Size** is the capacity required on the destination. During raw export, Imager asks [NTFS for allocated ranges](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_query_allocated_ranges) and includes every hole as zeros in the full SHA-256. It still reads the allocated data and rejects mismatches. If verification fails, check the path and free space in the build log before retrying. The image and checksum appear in the output folder only after verification. Flashing uses [one unpacking pass](flashing.md#checks-and-limitations) and checks written ranges on the device.
 
 ## What gets reused
 

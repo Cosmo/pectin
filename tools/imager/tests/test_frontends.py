@@ -27,11 +27,10 @@ class InterfaceTests(unittest.TestCase):
     def test_only_one_pinned_build(self):
         self.assertEqual(set(service.SUFFIX), {"build-image", "build-update"})
         self.assertEqual(self.command("build-update"), service.plan("build-update"))
-        self.assertEqual(self.command("build-image", "--size", str(SD)),
-                         service.plan("build-image", size=SD))
+        self.assertEqual(self.command("build-image"), service.plan("build-image"))
 
     def test_compiled_cache_is_private_and_can_be_bypassed(self):
-        for args in [("build-image", "--size", str(SD)), ("build-update",)]:
+        for args in [("build-image",), ("build-update",)]:
             self.assertEqual(self.command(*args)["compiled"], str(self.home / "compiled"))
             self.assertNotIn("compiled", self.command(*args, "--no-build-cache"))
         self.assertNotIn("compiled", self.command("setup"))
@@ -45,18 +44,12 @@ class InterfaceTests(unittest.TestCase):
         self.assertFalse(any("SHA" in call.args[0] for call in ask.call_args_list))
         run.assert_called_once_with(service.plan("build-update"))
 
-    def test_drive_lookup_reads_only_capacity(self):
-        media = [drives.Drive("5", "Card", SD)]
-        with patch.object(drives, "scan", return_value=media):
-            result = self.command("build-image", "--detect-size")
-            self.assertEqual(result["size"], SD)
+    def test_image_build_does_not_scan_drives(self):
+        with patch.object(drives, "scan", side_effect=AssertionError):
+            result = self.command("build-image")
+            self.assertEqual(result["size"], drives.MIN_BYTES)
             self.assertNotIn("disk", result)
-            media.append(drives.Drive("8", "USB", SD))
-            with self.assertRaises(ValueError):
-                self.command("build-image", "--detect-size")
-            self.assertEqual(result, self.command("build-image", "--disk", "5"))
-            with self.assertRaises(ValueError):
-                self.command("build-image", "--disk", "0")
+            self.assertEqual(Path(result["output"]).name, "Pectin-26B131.img.xz")
 
     def test_capacity_and_worker_limits(self):
         self.assertEqual(drives.size("63,887,638,528"), SD)
@@ -65,7 +58,7 @@ class InterfaceTests(unittest.TestCase):
                 drives.size(bad)
         for count in (0, 9, -1):
             with self.assertRaises(ValueError):
-                service.plan("build-image", size=SD, threads=count)
+                service.plan("build-image", threads=count)
 
     def test_device_sector_filter(self):
         rows = [(1, "SD\nCard", SD, 512), (2, "USB", SD, 4096), (3, "tiny", 512, 512)]
@@ -107,19 +100,19 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(len(service.failure_summary([wrapper])), 270)
 
     def test_image_ignores_existing_update(self):
-        output = self.home / "pi.img"
+        output = self.home / "pi.img.xz"
         (self.home / "pi.update.tar.gz").touch()
-        service.plan("build-image", output=output, size=SD)
-        self.assertEqual([p.name for p in service.targets(output, "build-image")],
-                         ["pi.img", "pi.img.sha256", "pi.tf-a.bin", "pi.tf-a.bin.sha256"])
+        service.plan("build-image", output=output)
+        self.assertEqual([p.name for p in service.targets(output)],
+                         ["pi.img.xz", "pi.img.xz.sha256"])
 
     def test_protected_artifacts(self):
         first = service.suggest("build-image", self.home)
-        for path in service.targets(first, "build-image"):
+        for path in service.targets(first):
             path.touch()
             with self.subTest(path=path), self.assertRaises(ValueError):
-                service.plan("build-image", output=first, size=SD)
-            self.assertNotEqual(first, service.suggest("build-image", self.home))
+                service.plan("build-image", output=first)
+            self.assertEqual(first, service.suggest("build-image", self.home))
             path.unlink()
 
     def test_settings_and_immutable_cache(self):

@@ -1,6 +1,5 @@
 """Exercise the real QML controls with a temporary workspace and synthetic jobs."""
 import os
-from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
@@ -9,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from pectin_imager import drives, service, settings
-from pectin_imager.flash import ranges, win_helper, writer
-from test_flash import DISK, SIZE, fixture, inspect
+from pectin_imager.flash import media, ranges, win_helper, posix_helper
+from test_flash import DISK, SIZE, fixture
 from test_revisions import LINK, REVIEWED
 
 try:
@@ -77,7 +76,7 @@ class DesktopTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(condition())
 
-    def open_storage(self):
+    def open_output(self):
         self.click("board0")
         self.click("os0")
 
@@ -94,55 +93,29 @@ class DesktopTests(unittest.TestCase):
             for index in (1, 2):
                 self.assertFalse(self.find(prefix + str(index)).isEnabled())
             self.click(prefix + "0")
-        self.wait(lambda: not self.backend.scanning)
         self.assertEqual(self.window.property("step"), 2)
 
-    def test_large_storage_size_and_format(self):
-        drive = drives.Drive("3", "Test NVMe", 250059350016, "test")
-        with patch.object(drives, "scan", return_value=[drive]):
-            self.open_storage()
-            self.wait(lambda: not self.backend.scanning)
-        self.click("drive0")
-        size = self.find("sizeLimit")
-        self.assertEqual(self.find("bytes").property("text"), str(drive.capacity))
-        self.assertEqual(size.property("from"), 32)
-        size.setProperty("value", 32)
-        size.moved.emit()
-        self.assertEqual(self.find("bytes").property("text"), "32000000000")
-        size.setProperty("value", size.property("to"))
-        size.moved.emit()
-        self.assertEqual(self.find("bytes").property("text"), str(drive.capacity))
-        self.assertTrue(self.find("destination").property("text").endswith(".img"))
-        self.click("imageOptions")
-        self.find("formatChoice").activated.emit(1)
-        self.assertTrue(self.find("destination").property("text").endswith(".img.xz"))
-        self.click("next")
-        self.assertEqual(self.backend.task["size"], drive.capacity)
-        self.assertEqual(self.backend._preferred, drive)
+    def test_choose_name_without_a_drive(self):
+        with patch.object(drives, "scan", side_effect=AssertionError):
+            self.open_output()
+            field = self.find("destination")
+            self.assertEqual(field.property("text"), "Pectin-26B131.img.xz")
+            self.click("next")
+            self.assertEqual(self.backend.task, service.plan("build-image"))
 
     def test_image_validation_and_review(self):
-        self.open_storage()
-        self.wait(lambda: not self.backend.scanning)
-        self.assertEqual(self.find("driveSelector").property("count"), 1)
-        self.click("manualSize")
-        self.find("bytes").setProperty("text", "1234")
+        self.open_output()
+        field = self.find("destination")
+        field.setProperty("text", "../outside")
         self.click("next")
-        self.assertTrue(self.window.property("issue"))
         self.assertEqual(self.window.property("step"), 2)
-        self.find("bytes").setProperty("text", "63887638528")
+        field.setProperty("text", "My Pi")
         self.click("next")
         self.assertEqual(self.window.property("step"), 3)
-        self.assertEqual(self.find("reviewSource").property("text"), "Local checkout")
-        self.assertEqual(self.find("reviewCommit").property("text"), "")
-        self.assertEqual(self.backend.task, service.plan("build-image", size=63887638528, output=service.suggest("build-image", raw=True)))
-        self.click("back")
-        self.assertEqual(self.window.property("step"), 2)
-        self.assertEqual(self.find("bytes").property("text"), "63887638528")
+        self.assertEqual(Path(self.backend.task["output"]).name, "My Pi.img.xz")
 
     def test_build_shows_driver_error_and_keeps_full_log(self):
-        self.open_storage()
-        self.wait(lambda: not self.backend.scanning)
-        self.click("drive0")
+        self.open_output()
         self.click("next")
         self.assertEqual(self.window.property("step"), 3)
         diagnostic = "AssertionError: RX overflow: 0x9391c > 0x91830"
@@ -165,7 +138,7 @@ class DesktopTests(unittest.TestCase):
         self.find("choices").forceActiveFocus()
         QTest.keyClick(self.window, Qt.Key_Down)
         self.click("saveOptions")
-        self.open_storage()
+        self.open_output()
         self.assertEqual(self.window.property("action"), "build-update")
         self.assertEqual(self.window.property("step"), 2)
         self.click("next")
@@ -202,9 +175,7 @@ class DesktopTests(unittest.TestCase):
         self.click("sourceTrust")
         self.click("sourceAction")
         self.assertEqual(self.backend.revision, REVIEWED)
-        self.open_storage()
-        self.wait(lambda: not self.backend.scanning)
-        self.find("bytes").setProperty("text", "63887638528")
+        self.open_output()
         self.click("next")
         self.assertEqual(self.find("reviewSource").property("text"), REVIEWED.label)
         self.assertEqual(self.find("reviewCommit").property("text"), REVIEWED.commit)
@@ -217,7 +188,7 @@ class DesktopTests(unittest.TestCase):
         self.click("next")
         self.assertIsNone(self.backend.revision)
         self.assertFalse(self.backend.selectSource(REVIEWED.commit))
-        self.open_storage()
+        self.open_output()
         self.assertNotIn("custom-", self.find("destination").property("text"))
 
     def test_changing_link_removes_consent(self):
@@ -233,130 +204,97 @@ class DesktopTests(unittest.TestCase):
     def prepare_flash(self):
         path, _ = fixture(self, settings.HOME)
         self.enterContext(patch.object(drives, "scan", return_value=[DISK]))
-        self.enterContext(patch.object(writer, "prepare", return_value=writer.Writer(Path("mock"))))
-        self.flash = self.enterContext(patch.object(writer, "flash"))
+        from test_sparse import RUNS
+        self.enterContext(patch.object(ranges, "filesystem"))
+        self.enterContext(patch.object(ranges, "discover", return_value=RUNS))
+        helper = win_helper if sys.platform == "win32" else posix_helper
+        self.flash = self.enterContext(patch.object(helper, "flash", return_value="0"*64))
         self.controller = self.backend.flasher
         return path
 
     def stage(self, name):
         self.wait(lambda: self.controller.view["stage"] == name)
 
-    def test_size_build_check_and_one_confirmed_flash(self):
+    def open_flash(self):
         path = self.prepare_flash()
-        self.open_storage()
-        self.wait(lambda: not self.backend.scanning)
-        self.click("drive0")
-        self.assertEqual(self.find("bytes").property("text"), str(SIZE))
-        self.click("next")
-        image = inspect(path)
-        with patch.object(self.desktop.jobs, "run", return_value=image):
-            self.click("next")
-            self.wait(lambda: self.window.property("step") == 5)
-        self.flash.assert_not_called()
-        self.click("flashBuilt")
+        with patch.object(self.desktop.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            self.click("settingsButton")
+            self.click("flashExisting")
         self.stage("choose")
-        self.assertEqual(self.find("flashDrive").property("currentIndex"), 1)
+        self.assertFalse(self.find("flashAction").property("enabled"))
+        self.find("flashDrive").setProperty("currentIndex", 1)
         self.click("flashAction")
         self.stage("confirm")
-        self.assertIn(DISK.name, self.find("flashTarget").property("text"))
-        consent = self.find("eraseConfirmation")
-        consent.setProperty("text", "erase")
-        self.assertFalse(self.find("flashAction").property("enabled"))
-        self.controller.confirm("erase")
-        self.flash.assert_not_called()
-        consent.setProperty("text", "ERASE")
-        self.click("flashAction")
-        self.stage("done")
-        self.controller.confirm("ERASE")
-        self.flash.assert_called_once()
-        staged, target = self.flash.call_args.args[1:3]
-        self.assertEqual(target, DISK)
-        self.assertEqual(staged.raw_sha256, image.raw_sha256)
-        self.assertEqual(staged.path.suffix, ".img")
-        self.assertFalse(staged.path.exists())
-        self.click("flashAction")
-        self.stage("idle")
+        self.assertIn(DISK.key, self.find("flashScope").property("text"))
+        return path
 
-    def test_smaller_image_keeps_drive_and_warns_before_erase(self):
-        path = self.prepare_flash()
-        drive = replace(DISK, capacity=SIZE + 10_000_384)
-        with patch.object(drives, "scan", return_value=[drive]):
-            self.backend._found = [drive]
-            self.backend.review("build-image", "", str(SIZE), "", 0)
-            self.assertEqual(self.backend._preferred, drive)
-            self.backend._built = inspect(path)
-            self.assertTrue(self.backend.openFlash(False))
-            self.find("flashDialog").open()
-            self.stage("choose")
-            self.assertEqual(self.controller.view["selected"], 1)
-            self.click("flashAction")
-            self.stage("confirm")
-            self.assertEqual(self.controller.view["unallocated"], drive.capacity - SIZE)
-            self.assertIn("0.01 GB", self.find("freeSpaceNotice").property("text"))
-            self.assertFalse(self.find("flashAction").property("enabled"))
-            copy = self.controller._plan.image.path
+    def test_cancel_before_any_image_io(self):
+        with patch.object(media, "stage", side_effect=AssertionError) as stage:
+            self.open_flash()
+            self.assertIsNone(self.controller._scratch)
             self.click("flashCancel")
             self.stage("idle")
-            self.assertFalse(copy.exists())
+            stage.assert_not_called()
+        self.flash.assert_not_called()
+
+    def test_changed_source_never_starts_writer(self):
+        path = self.open_flash()
+        path.write_bytes(b"changed since selection")
+        self.controller.confirm("ERASE")
+        self.stage("failed")
+        self.assertIn("changed", self.controller.view["message"])
+        self.assertIn("No drive was written", self.controller.view["message"])
+        self.flash.assert_not_called()
+
+    def test_removed_drive_blocks_unpack_and_write(self):
+        self.open_flash()
+        with patch.object(drives, "scan", return_value=[]), patch.object(media, "stage") as stage:
+            self.controller.confirm("ERASE")
+            self.stage("failed")
+            self.assertIn("Drive removed", self.controller.view["message"])
+            stage.assert_not_called()
             self.flash.assert_not_called()
 
-    def test_existing_image_requires_selection_and_cancel_discards_plan(self):
-        path = self.prepare_flash()
-        with patch.object(self.desktop.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
-            self.click("settingsButton")
-            self.click("flashExisting")
-        self.stage("choose")
-        self.assertEqual(self.find("flashDrive").property("currentIndex"), 0)
-        self.assertFalse(self.find("flashAction").property("enabled"))
-        self.find("flashDrive").setProperty("currentIndex", 1)
-        self.click("flashAction")
-        self.stage("confirm")
-        self.click("flashCancel")
-        self.stage("idle")
-        self.controller.confirm("ERASE")
-        self.flash.assert_not_called()
+    def test_cancel_during_unpack_discards_consent(self):
+        from threading import Event
+        entered = Event()
 
-    @unittest.skipUnless(sys.platform == "win32", "Sparse Flash is Windows only")
-    def test_sparse_is_opt_in_and_consumes_one_confirmation(self):
-        from test_sparse import RUNS
-        path = self.prepare_flash()
-        disk = replace(DISK, capacity=SIZE + 64_000_000_000)
-        self.enterContext(patch.object(drives, "scan", return_value=[disk]))
-        self.enterContext(patch.object(ranges, "discover", return_value=RUNS))
-        flash = self.enterContext(patch.object(win_helper, "flash", return_value="0"*64))
-        with patch.object(self.desktop.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
-            self.click("settingsButton")
-            self.click("flashExisting")
-        self.stage("choose")
-        mode = self.find("flashMode")
-        self.assertTrue(mode.property("visible"))
-        self.assertEqual(mode.property("currentIndex"), 0)
-        mode.setProperty("currentIndex", 1)
-        self.find("flashDrive").setProperty("currentIndex", 1)
-        self.click("flashAction")
-        self.stage("confirm")
-        self.assertIn("Sparse Flash", self.find("flashScope").property("text"))
-        self.assertIn("64.00 GB", self.find("freeSpaceNotice").property("text"))
-        self.assertNotIn("entire drive", self.find("freeSpaceNotice").property("text"))
-        selection = self.controller._plan.selection
-        image = self.controller._plan.image
+        def pause(source, capacity, work, progress, cancelled):
+            entered.set()
+            cancelled.wait(3)
+            raise InterruptedError()
+
+        with patch.object(media, "stage", side_effect=pause):
+            self.open_flash()
+            self.controller.confirm("ERASE")
+            self.wait(entered.is_set)
+            self.click("flashCancel")
+            self.stage("choose")
+            self.controller.confirm("ERASE")
+            self.assertIsNone(self.controller._scratch)
+            self.flash.assert_not_called()
+
+    def test_sparse_consumes_one_confirmation(self):
+        with patch.object(media, "stage", wraps=media.stage) as stage:
+            self.open_flash()
+            self.controller.confirm("erase")
+            self.flash.assert_not_called()
+            stage.assert_not_called()
+            self.find("eraseConfirmation").setProperty("text", "ERASE")
+            self.click("flashAction")
+            self.stage("done")
+            stage.assert_called_once()
+        self.controller.confirm("ERASE")
+        self.flash.assert_called_once()
+        stream, image, disk, selection, _ = self.flash.call_args.args
+        self.assertEqual(disk, DISK)
         self.assertEqual(image.capacity, SIZE)
         self.assertLess(selection.total, SIZE)
-        self.controller.confirm("erase")
-        flash.assert_not_called()
-        self.find("eraseConfirmation").setProperty("text", "ERASE")
-        self.click("flashAction")
-        self.stage("done")
-        self.controller.confirm("ERASE")
-        flash.assert_called_once()
-        self.flash.assert_not_called()
-        writer.prepare.assert_not_called()
         self.assertEqual(self.controller._capacity, selection.total)
-        self.assertTrue(flash.call_args.args[0].closed)
+        self.assertTrue(stream.closed)
         self.assertFalse(image.path.exists())
         self.click("flashAction")
         self.stage("idle")
-        self.assertEqual(mode.property("currentIndex"), 0)
 
     def test_flash_failure_needs_fresh_confirmation(self):
         path = self.prepare_flash()
@@ -385,8 +323,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_failure_does_not_report_success(self):
         self.assertTrue(self.backend.run(""))
-        self.open_storage()
-        self.find("bytes").setProperty("text", "63887638528")
+        self.open_output()
         self.click("next")
         with patch.object(self.desktop.jobs, "run", side_effect=ValueError("Fixture failure")):
             self.click("next")

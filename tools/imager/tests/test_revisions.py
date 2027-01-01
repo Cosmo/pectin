@@ -68,7 +68,7 @@ class SelectorTests(unittest.TestCase):
             self.assertIn("custom-" + SHA[:12], plan["output"])
             self.assertNotIn("revision", service.plan("build-update"))
             with self.assertRaises(ValueError):
-                cli.options(cli.parser().parse_args(["build-image", "--size", "62000000000", "--ref", "main"]))
+                cli.options(cli.parser().parse_args(["build-image", "--ref", "main"]))
             with self.assertRaises(ValueError):
                 service.plan("setup", revision=REVIEWED)
 

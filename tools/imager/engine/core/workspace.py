@@ -131,8 +131,7 @@ def build_runtime(args, work, archive, *, stub=None):
 
 
 def image_inputs(args, work):
-    base = args.output.name.removesuffix(".xz").removesuffix(".img")
-    stub = args.output.with_name(base + ".tf-a.bin")
+    stub = work / "tf-a.bin"
     available(args.output, (".img.xz", ".img"))
     available(stub, ".bin")
     files, _ = build_runtime(args, work, args.ipsw, stub=stub)

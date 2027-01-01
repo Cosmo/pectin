@@ -18,17 +18,11 @@ def partition_map(size, root):
     return encode_map(size, root, uuid4(), uuid4(), uuid4(), uuid4())
 
 
-def encode_map(size, root, disk, store, boot, isc, *, drive_size=None):
+def encode_map(size, root, disk, store, boot, isc):
     """Encode a new layout or reproduce both GPTs for a prepared image."""
     if size < MIN_DRIVE or size % SECTOR:
         raise ValueError("At least 31 GB with 512-byte logical sectors is required")
-    # Partition extents belong to the installation. GPT headers, usable LBAs
-    # and the protective MBR always describe the physical destination.
-    if drive_size is None:
-        drive_size = size
-    if drive_size < size or drive_size % SECTOR:
-        raise ValueError("The drive must fit this image and use whole 512-byte sectors.")
-    last = drive_size // SECTOR - 1
+    last = size // SECTOR - 1
     # Exclude the backup GPT (32 table sectors and its header) before aligning.
     isc_end = (size - 33 * SECTOR) // MIB * MIB
     isc_start = isc_end - ISC_SIZE
@@ -52,17 +46,6 @@ def encode_map(size, root, disk, store, boot, isc, *, drive_size=None):
     struct.pack_into("<8sII", mbr, 446, bytes.fromhex("00000200eeffffff"), 1, min(last, 0xffffffff))
     mbr[510:] = b"\x55\xaa"
     return mbr + header(1, last, 2) + table, table + header(last, 1, last-32), parts
-
-
-def map_for_drive(start, drive_size):
-    """Preserve all partition entries and GUIDs when moving the secondary GPT."""
-    size, _, parts = geometry(start)
-    disk = UUID(bytes_le=start[568:584])
-    store, boot, root, isc = [part[-1] for part in parts]
-    primary, backup, _ = encode_map(size, root, disk, store, boot, isc, drive_size=drive_size)
-    if primary[1024:] != start[1024:len(primary)]:
-        raise ValueError("Unexpected change to the Pectin partition table")
-    return primary, backup
 
 
 def geometry(start):

@@ -12,7 +12,7 @@ Dialog {
     readonly property string stage: stateInfo.stage
     readonly property bool confirm: stage === "confirm"
     readonly property bool choosing: stage === "choose"
-    readonly property bool checking: stage === "checking"
+    readonly property bool preparing: stage === "preparing"
     readonly property bool writing: stage === "writing"
     readonly property bool failed: stage === "failed"
     readonly property bool completed: stage === "done"
@@ -26,7 +26,6 @@ Dialog {
     background: Rectangle { radius: 15; color: "white" }
     onClosed: {
         consent.clear()
-        mode.currentIndex = 0
         controller.dismiss()
     }
     onStageChanged: {
@@ -65,7 +64,7 @@ Dialog {
                           dialog.writing ? qsTr("Writing and verifying") :
                           dialog.completed ? qsTr("Drive verified") :
                           dialog.failed ? qsTr("Flash stopped") :
-                          dialog.checking ? qsTr("Checking the image") : qsTr("Flash and verify")
+                          dialog.preparing ? qsTr("Preparing image") : qsTr("Sparse Flash")
                 }
             }
         }
@@ -111,27 +110,6 @@ Dialog {
                 }
                 ImButton { text: qsTr("Refresh"); enabled: dialog.choosing; onClicked: dialog.controller.refresh() }
             }
-            RowLayout {
-                visible: !!dialog.stateInfo.windows
-                spacing: 12
-                LabelText { text: qsTr("Flash mode"); font.weight: Font.DemiBold }
-                ImComboBox {
-                    id: mode
-                    objectName: "flashMode"
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 38
-                    Accessible.name: qsTr("Flash mode")
-                    model: [qsTr("Standard - Raspberry Pi Imager"), qsTr("Sparse Flash - experimental")]
-                    enabled: dialog.choosing
-                }
-            }
-            LabelText {
-                visible: !!dialog.stateInfo.windows && mode.currentIndex === 1
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                font.pixelSize: 13
-                text: qsTr("Write and verify used blocks. Skipped space may retain old data.")
-            }
             LabelText {
                 visible: !!text
                 Layout.fillWidth: true
@@ -139,14 +117,6 @@ Dialog {
                 font.pixelSize: 14
                 wrapMode: Text.Wrap
                 text: dialog.stateInfo.message || ""
-            }
-            LabelText {
-                visible: dialog.stateInfo.linux || false
-                Layout.fillWidth: true
-                color: Style.muted
-                font.pixelSize: 13
-                wrapMode: Text.Wrap
-                text: qsTr("On Linux the first check downloads the verified Imager CLI into your workspace.")
             }
         }
         Rectangle {
@@ -164,9 +134,7 @@ Dialog {
                 LabelText {
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    text: !dialog.confirm ? qsTr("Destination drive") : dialog.stateInfo.sparse ?
-                          qsTr("This replaces all partitions. Skipped space may retain old data.") :
-                          qsTr("All data on this drive will be permanently erased.")
+                    text: dialog.confirm ? qsTr("Replaces all partitions. Free space may retain old data.") : qsTr("Destination drive")
                     color: dialog.confirm ? Style.raspberryRed : Style.muted
                     font.weight: Font.DemiBold
                     font.pixelSize: 14
@@ -181,22 +149,11 @@ Dialog {
                     maximumLineCount: 3
                 }
                 LabelText {
-                    objectName: "freeSpaceNotice"
-                    visible: dialog.confirm && !!dialog.stateInfo.unallocated
-                    text: (dialog.stateInfo.sparse ? qsTr("%1 GB will remain unallocated.") :
-                           qsTr("%1 GB will remain unallocated. The entire drive will be written."))
-                          .arg((Number(dialog.stateInfo.unallocated || 0) / 1e9).toFixed(2))
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                    font.pixelSize: 13
-                }
-                LabelText {
                     visible: dialog.confirm
                     objectName: "flashScope"
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    text: (dialog.stateInfo.device || "") + (dialog.stateInfo.sparse ?
-                          qsTr("   Sparse Flash   %1 GB per pass").arg((Number(dialog.stateInfo.transfer || 0) / 1e9).toFixed(2)) : "")
+                    text: dialog.stateInfo.device || ""
                     color: Style.muted
                     font.pixelSize: 13
                 }
@@ -206,13 +163,6 @@ Dialog {
             visible: dialog.confirm
             Layout.fillWidth: true
             spacing: 9
-            LabelText {
-                Layout.fillWidth: true
-                font.pixelSize: 13
-                color: Style.muted
-                wrapMode: Text.WrapAnywhere
-                text: (dialog.stateInfo.sparse ? qsTr("Image SHA-256   ") : qsTr("Write SHA-256   ")) + (dialog.stateInfo.digest || "")
-            }
             LabelText {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
@@ -229,13 +179,13 @@ Dialog {
         }
         ColumnLayout {
             Layout.fillWidth: true
-            visible: dialog.writing || dialog.checking
+            visible: dialog.writing || dialog.preparing
             spacing: 9
             RowLayout {
                 LabelText {
                     Layout.fillWidth: true
                     font.weight: Font.DemiBold
-                    text: dialog.stateInfo.phase || qsTr("Rechecking the destination")
+                    text: dialog.stateInfo.phase || qsTr("Preparing the destination")
                 }
                 LabelText {
                     visible: dialog.stateInfo.percent >= 0
@@ -259,12 +209,10 @@ Dialog {
                 palette.highlight: Style.raspberryRed
             }
             LabelText {
+                visible: dialog.writing
                 color: Style.muted
                 font.pixelSize: 14
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: dialog.writing ? qsTr("Keep the drive connected.")
-                                     : qsTr("Checking before writing…")
+                text: qsTr("Keep the drive connected.")
             }
         }
         LabelText {
@@ -274,8 +222,7 @@ Dialog {
             maximumLineCount: 7
             color: dialog.failed ? Style.raspberryRed : Style.green
             text: dialog.failed ? dialog.stateInfo.message :
-                  dialog.stateInfo.sparse ? qsTr("All written ranges verified. Safely eject the drive before connecting it to your Raspberry Pi 5.") :
-                  qsTr("Raspberry Pi Imager finished writing and verifying. After ejection, connect the drive to your Raspberry Pi 5.")
+                  qsTr("Verified. Safely eject the drive.")
             Accessible.role: Accessible.AlertMessage
         }
         RowLayout {
@@ -286,29 +233,24 @@ Dialog {
                 text: qsTr("Open log")
                 onClicked: dialog.controller.showLog()
             }
-            ImButton {
-                visible: dialog.failed && !!dialog.stateInfo.install
-                text: qsTr("Get Imager")
-                onClicked: Qt.openUrlExternally("https://github.com/raspberrypi/rpi-imager/releases/tag/v" + dialog.stateInfo.version)
-            }
             Item { Layout.fillWidth: true }
             ImButton {
                 objectName: "flashCancel"
                 visible: !dialog.completed && !dialog.writing
-                enabled: !dialog.busy || dialog.checking
+                enabled: !dialog.busy || dialog.preparing
                 text: dialog.failed ? qsTr("Close") : qsTr("Cancel")
-                onClicked: dialog.checking ? dialog.controller.cancel() : dialog.close()
+                onClicked: dialog.preparing ? dialog.controller.cancel() : dialog.close()
             }
             ImButtonRed {
                 objectName: "flashAction"
                 visible: !dialog.busy
                 enabled: dialog.choosing ? drive.currentIndex > 0 :
                          dialog.confirm ? consent.text === "ERASE" : dialog.failed || dialog.completed
-                text: dialog.choosing ? qsTr("Check image") :
+                text: dialog.choosing ? qsTr("Next") :
                       dialog.confirm ? qsTr("Erase and flash") :
                       dialog.failed ? qsTr("Select again") : qsTr("Done")
                 onClicked: {
-                    if (dialog.choosing) dialog.controller.check(drive.currentIndex, mode.currentIndex === 1)
+                    if (dialog.choosing) dialog.controller.select(drive.currentIndex)
                     else if (dialog.confirm) dialog.controller.confirm(consent.text)
                     else if (dialog.failed) dialog.controller.refresh()
                     else if (dialog.completed) dialog.close()

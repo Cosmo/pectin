@@ -9,7 +9,7 @@ Build **macOS 27.2.1 (26B131)** for the **Raspberry Pi 5 family** on Windows x64
 ## Before you start
 
 - Use a spare microSD card, USB SSD or external NVMe drive with 512-byte logical sectors. **64 GB** is a good starting point. See [tested boards](../../README.md#tested-boards).
-- Budget **100 GB free on the build computer** for a first 32 GB image. Allow another 26 GB if you keep a full IPSW. Larger images and flashing can require more space.
+- Budget **100 GB free on the build computer** for the first build. Allow another 26 GB if you keep a full IPSW. Use a workspace on NTFS, ext4 or APFS for sparse temporary files.
 - Use a regular account, an internet connection and a short project path without spaces or commas. Keep the project, workspace and image on a different drive from the flash target.
 
 ## Install
@@ -75,49 +75,40 @@ Check **Workspace** and **Free** in the `doctor` output. [Choose another workspa
 ## Build a disk image
 
 1. Select **Raspberry Pi 5** and **macOS 27.2.1**. The default **Local checkout** includes saved edits. Only build code you trust. [Use a fork, commit or PR](docs/custom-source.md).
-2. In **Storage**, select a drive. This reads its capacity without writing to it. Keep **Full** to use all available space, or choose **Enter size** to build without a drive attached.
-3. In **Image Options**, choose **Fast flash (.img)** for local use or **Compressed (.img.xz)** for a smaller file. You can also select a local 26B131 IPSW and output path.
-4. Choose **Next**, review the size and destination, then **Build**. Imager sets up the toolchain and fetches missing inputs. At **Done**, select **Open folder** or continue to flashing.
+2. In **Output**, keep `Pectin-26B131.img.xz` or enter a different name. Optionally change the folder or supply a local IPSW.
+3. Choose **Next**, then **Build**. Leave the drive disconnected until you are ready to flash.
 
-<p align="center"><img src="docs/images/storage.png" width="620" alt="Choosing the full capacity of a 63.89 GB SD card and the output format"></p>
+<p align="center"><img src="docs/images/output.png" width="620" alt="Choosing a file name and output folder"></p>
 
 [Device picker](docs/images/device.png) · [App options](docs/images/options.png) · [Review screen](docs/images/review.png)
 
-The default output is `build/output/`. Keep the image and its `.sha256` together. The image already includes TF-A. You can leave the separate `.tf-a.bin` in the output folder.
+Keep the image and its `.sha256` together in `build/output/`. TF-A is included in the image. Rebuilding with the same name replaces the previous pair after verification. Choose another name to keep both builds.
 
 ## Flash and verify
 
+One image fits multiple drive sizes. **Sparse Flash** sizes APFS to the drive before writing. Use Pectin Imager for this step. A generic XZ writer cannot expand the installation.
+
 > [!WARNING]
-> Flashing replaces **all partitions**. Back up the drive first. Sparse Flash can leave old data in skipped space. A smaller image leaves extra space unallocated. [How sizing works](docs/flashing.md#smaller-images-on-larger-drives)
+> Flashing replaces **all partitions**. Back up the drive first. Data in skipped space may remain recoverable. Only flash images you trust. Imager verifies builds and written ranges but skips a full source checksum before flashing.
 
-1. For **Standard** (default), [prepare Raspberry Pi Imager 2.1.0](docs/flashing.md#prepare-the-writer). Windows also offers experimental [Sparse Flash](docs/flashing.md#sparse-flash-on-windows) using the existing build cache.
-2. Choose **Flash and verify** or **App Options → Flash existing image → Open**. Select the drive, choose a flash mode on Windows and choose **Check image**.
-3. Confirm the device path, model and capacity. Type `ERASE`, choose **Erase and flash** and approve the system prompt.
-4. Wait for **Drive verified**, eject safely and connect the drive to the powered-off Pi. Turn it on and complete [first startup](../prepare/README.md#first-startup). Remote Login starts off.
+1. Connect an external drive with at least **31,000,000,000 bytes** and 512-byte logical sectors. Keep the verified filesystem tools in the build cache.
+2. Choose **Flash and verify** or **App Options → Flash existing image → Open**. Select the drive and choose **Next**.
+3. Check the device name and capacity. Type `ERASE`, choose **Erase and flash** and approve the system prompt.
+4. Wait for **Drive verified**, eject safely and connect the drive to the powered-off Pi. Turn it on and complete [first startup](../prepare/README.md#first-startup).
 
-[Flash dialog](docs/images/flash.png) · [Writer checks and recovery](docs/flashing.md#checks-and-limitations)
+[Flash dialog](docs/images/flash.png) · [Platform requirements and checks](docs/flashing.md)
 
 ## Command line
 
-Run from `tools/imager`. Use `python3` on Ubuntu and `python3.13` on macOS. The CLI builds files only. Run `python -B pectin-imager menu` for a guided build, or choose **one** example below.
+Run from `tools/imager`. Use `python3` on Ubuntu or `python3.13` on macOS. The CLI builds files only. Run `python -B pectin-imager menu` for a guided build or choose one command below.
 
 ```sh
-# Match the only connected external drive and export .img.xz
-python -B pectin-imager build-image --detect-size
-```
+# Reuse the default name
+python -B pectin-imager build-image
 
-```sh
-# List drives, then replace 3 with the ID of your target
-python -B pectin-imager drives
-python -B pectin-imager build-image --disk 3 -o build/output/pi5.img
+# Keep a separate copy
+python -B pectin-imager build-image -o build/output/pi5.img.xz
 ```
-
-```sh
-# Build a 32 GB image without a connected drive
-python -B pectin-imager build-image --size 32000000000 -o build/output/pi5-32.img.xz
-```
-
-Manual sizes are bytes, at least 31,000,000,000 and divisible by 512. Check the actual capacity of a nominal 32 GB card. Omit `-o` to choose an unused name automatically.
 
 ## Downloads and storage
 

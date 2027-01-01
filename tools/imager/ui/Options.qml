@@ -1,6 +1,5 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import "controls"
 
@@ -9,180 +8,58 @@ ColumnLayout {
     required property var backend
     required property string action
     readonly property bool image: action === "build-image"
-    property int driveIndex: -1
-    readonly property real maximum: driveIndex >= 0 && driveIndex < media.length ? Number(media[driveIndex].size) : 0
-    readonly property bool capped: maximum > 0 && Number(capacity) < maximum
-    readonly property bool ready: !image || (!scanning && bytes.text.length > 0)
-    property alias capacity: bytes.text
-    property alias output: destination.text
+    readonly property bool ready: destination.text.trim().length > 0
+    readonly property string outputName: destination.text.trim()
     property alias archive: ipsw.text
-    property var media: []
-    property bool scanning: false
-    property string scanError: ""
-    property bool manual: false
-    property bool advanced: false
-    spacing: 10
+    property string folder
+    spacing: 12
 
     function prepare(resetOutput) {
-        advanced = !image
-        if (resetOutput || !destination.text)
-            destination.text = backend.suggest(action, format.currentIndex === 0)
-        if (image && !scanning && (resetOutput || (!manual && !media.length))) refresh()
-    }
-    function refresh() {
-        driveIndex = -1
-        bytes.clear()
-        scanning = true
-        scanError = ""
-        backend.scan()
-    }
-    function select(index) {
-        driveIndex = index
-        manual = index < 0
-        bytes.text = manual ? "" : media[index].size
-        limit.value = limit.to
-        if (manual) bytes.forceActiveFocus()
-    }
-    Connections {
-        target: options.backend
-        function onDevices(found, message) {
-            options.media = found
-            options.scanning = false
-            options.scanError = message
-            options.manual = found.length === 0
+        if (resetOutput || !destination.text) {
+            const file = backend.suggest(action)
+            folder = file.folder
+            destination.text = file.name
         }
     }
     LabelText {
-        Layout.fillWidth: true
-        text: options.image ? qsTr("Select your storage device") : qsTr("Save Pi update")
+        text: options.image ? qsTr("Save disk image") : qsTr("Save Pi update")
         font.pixelSize: 23
         font.weight: Font.Bold
+        Layout.bottomMargin: 12
     }
-    ListView {
-        id: disk
-        objectName: "driveSelector"
+    LabelText { text: qsTr("File name"); font.weight: Font.DemiBold }
+    ImTextField {
+        id: destination
+        objectName: "destination"
         Layout.fillWidth: true
-        Layout.fillHeight: true
-        Layout.minimumHeight: 66
-        visible: options.image
-        clip: true
-        model: options.media
-        currentIndex: options.driveIndex
-        boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-        delegate: ChoiceRow {
-            required property var modelData
-            required property int index
-            objectName: "drive" + index
-            width: disk.width - 12
-            artwork: "assets/usb.svg"
-            text: modelData.name
-            detail: (Number(modelData.size)/1e9).toFixed(2) + " GB"
-            selected: options.driveIndex === index
-            onClicked: options.select(index)
-        }
+        Accessible.name: qsTr("File name")
+        placeholderText: options.image ? "Pectin-26B131.img.xz" : "Pectin-26B131.update.tar.gz"
+    }
+    RowLayout {
+        Layout.fillWidth: true
         LabelText {
-            visible: options.scanning || !disk.count
-            text: options.scanning ? qsTr("Looking for drives…") : options.scanError ? qsTr("Could not list drives.") : qsTr("No external drives found.")
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            elide: Text.ElideMiddle
             color: Style.muted
-            anchors.centerIn: parent
-        }
-    }
-    RowLayout {
-        visible: options.image
-        ImTextField {
-            id: bytes
-            objectName: "bytes"
-            visible: options.manual
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            placeholderText: qsTr("Exact size in bytes")
-            inputMethodHints: Qt.ImhDigitsOnly
+            text: options.folder
         }
         ImButton {
-            objectName: "manualSize"
-            visible: !options.manual
-            enabled: !options.scanning
-            text: qsTr("ENTER SIZE")
-            onClicked: options.select(-1)
-        }
-        Item { Layout.fillWidth: true; visible: !options.manual }
-        ImButton {
-            objectName: "imageOptions"
-            text: options.advanced ? qsTr("LESS") : qsTr("IMAGE OPTIONS")
-            onClicked: options.advanced = !options.advanced
-        }
-        ImButton { enabled: !options.scanning; text: qsTr("REFRESH"); onClicked: options.refresh() }
-    }
-    RowLayout {
-        visible: options.image && options.maximum > 0
-        LabelText { text: "32 GB"; color: Style.muted; visible: limit.enabled }
-        Slider {
-            id: limit
-            objectName: "sizeLimit"
-            Accessible.name: qsTr("Export size in GB")
-            Layout.fillWidth: true
-            from: 32
-            to: Math.max(32, Math.ceil(options.maximum / 1e9))
-            stepSize: 1
-            enabled: to > from
-            snapMode: Slider.SnapAlways
-            onMoved: bytes.text = String(Math.min(options.maximum, Math.round(value) * 1e9))
-        }
-        LabelText { text: (Number(bytes.text) / 1e9).toFixed(2) + " GB"; font.weight: Font.DemiBold }
-        ImButton { text: qsTr("FULL"); enabled: options.capped; onClicked: options.select(options.driveIndex) }
-    }
-    LabelText {
-        visible: !!text
-        Layout.fillWidth: true
-        wrapMode: Text.Wrap
-        font.pixelSize: 13
-        color: "#93510c"
-        text: !options.image ? qsTr("Requires 53baed0 and unchanged Metal resources.") :
-              options.capped ? qsTr("%1 GB will remain unallocated.").arg(((options.maximum - Number(capacity)) / 1e9).toFixed(2)) :
-              Number(bytes.text) > 64e9 ? qsTr("Over 64 GB. Writing and verification may take longer.") : ""
-    }
-    RowLayout {
-        visible: options.image && options.advanced
-        LabelText { text: qsTr("Format"); Layout.preferredWidth: 74 }
-        ImComboBox {
-            id: format
-            objectName: "formatChoice"
-            Accessible.name: qsTr("Image format")
-            Layout.fillWidth: true
-            Layout.preferredHeight: 33
-            font.pixelSize: 14
-            model: [qsTr("Fast flash (.img)"), qsTr("Compressed (.img.xz)")]
-            onActivated: index => {
-                const name = destination.text.replace(/\.img(\.xz)?$/, "")
-                destination.text = name + (index === 0 ? ".img" : ".img.xz")
-            }
-        }
-    }
-    RowLayout {
-        visible: options.advanced
-        LabelText { text: qsTr("Save as"); Layout.preferredWidth: 74 }
-        ImTextField {
-            id: destination
-            objectName: "destination"
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            onTextChanged: if (options.image) format.currentIndex = text.endsWith(".xz") ? 1 : 0
-        }
-        ImButton {
-            text: qsTr("BROWSE")
+            text: qsTr("CHANGE FOLDER")
             onClicked: {
-                const file = options.backend.browse(options.action, destination.text)
-                if (file) destination.text = file
+                const dir = options.backend.browse("directory", options.folder)
+                if (dir) options.folder = dir
             }
         }
     }
+    Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Style.line; Layout.topMargin: 8 }
+    LabelText { text: qsTr("macOS installer"); font.weight: Font.DemiBold; Layout.topMargin: 8 }
     RowLayout {
-        visible: options.advanced
-        LabelText { text: qsTr("IPSW"); Layout.preferredWidth: 74 }
+        Layout.fillWidth: true
         ImTextField {
             id: ipsw
             objectName: "ipsw"
+            Accessible.name: qsTr("Local IPSW")
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             placeholderText: qsTr("Automatic")
@@ -195,5 +72,5 @@ ColumnLayout {
             }
         }
     }
-    Item { visible: !options.image; Layout.fillHeight: true }
+    Item { Layout.fillHeight: true }
 }

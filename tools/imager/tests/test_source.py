@@ -90,10 +90,10 @@ class CheckoutTests(unittest.TestCase):
 
     def test_local_outputs_need_no_revision(self):
         from pectin_imager import service
-        path = service.suggest("build-image", self.home, raw=True)
-        self.assertEqual(path.name, "Pectin-26B131.img")
+        path = service.suggest("build-image", self.home)
+        self.assertEqual(path.name, "Pectin-26B131.img.xz")
         path.touch()
-        self.assertEqual(service.suggest("build-image", self.home, raw=True).name, "Pectin-26B131-1.img")
+        self.assertEqual(service.suggest("build-image", self.home), path)
 
 
 @unittest.skipUnless(shutil.which("git"), "Git required for export tests")

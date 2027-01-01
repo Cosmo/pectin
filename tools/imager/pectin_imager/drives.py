@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 
-MIN_BYTES = 31_000_000_000
+from recipes.tools.imager_prepare.layout import MIN_DRIVE as MIN_BYTES
 
 
 def size(value):

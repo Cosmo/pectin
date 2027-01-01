@@ -3,7 +3,9 @@ from dataclasses import dataclass
 import hashlib
 import mmap
 import os
+import stat
 import struct
+import sys
 
 from recipes.tools.imager_prepare import layout
 
@@ -39,7 +41,8 @@ def plan(source, capacity, runs):
     source.seek(size - len(secondary))
     if source.read(len(secondary)) != secondary:
         raise ValueError("Invalid backup GPT.")
-    primary, backup = layout.map_for_drive(start, capacity)
+    if size != capacity:
+        raise ValueError("The prepared APFS container must fit this exact drive.")
     runs = tuple(runs)
     previous = FRONT
     required = {p[2] for p in parts[1:]}
@@ -51,12 +54,16 @@ def plan(source, capacity, runs):
         previous = b
     if required:
         raise ValueError("Missing BOOT or APFS metadata.")
-    return Plan(capacity, runs, bytes(primary).ljust(FRONT, b"\0"), bytes(backup))
+    return Plan(capacity, runs, start, bytes(secondary))
 
 
 def _sync(target):
     target.flush()
-    os.fsync(target.fileno())
+    if sys.platform == "darwin" and stat.S_ISCHR(os.fstat(target.fileno()).st_mode):
+        import fcntl
+        fcntl.ioctl(target.fileno(), 0x20006416)  # DKIOCSYNCHRONIZECACHE
+    else:
+        os.fsync(target.fileno())
 
 
 def _pass(source, target, selection, notify, check, expected=None):
@@ -101,6 +108,17 @@ def _pass(source, target, selection, notify, check, expected=None):
     check()
     notify(phase, 100)
     return receipts
+
+
+def statistics(capacity, percent, first, seconds):
+    """Estimate each pass independently using progress ticks, excluding authorization time."""
+    done = capacity * percent // 100
+    detail = f"{done / 1e9:.2f} / {capacity / 1e9:.2f} GB"
+    if seconds >= 1 and first < percent < 100:
+        rate = capacity * (percent - first) / (100 * seconds)
+        minutes, sec = divmod(round((capacity - done) / rate), 60)
+        detail += f"    ~{rate / 1e6:.1f} MB/s    {minutes}:{sec:02d} left"
+    return detail
 
 
 def transfer(source, target, selection, notify, check):

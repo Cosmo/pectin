@@ -1,1 +1,1 @@
-"""Separately confirmed Standard and Sparse Flash writers."""
+"""Sparse Flash for a separately confirmed external drive."""

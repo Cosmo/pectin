@@ -27,9 +27,9 @@ class SparseTests(unittest.TestCase):
         self.source = BytesIO(self.data)
 
     def test_preserve_gaps_clear_store_and_publish_primary_last(self):
-        capacity = SIZE + 2*MIB
+        capacity = SIZE
         selection = sparse.plan(self.source, capacity, RUNS)
-        primary, backup = layout.map_for_drive(self.data[:2*MIB], capacity)
+        primary, backup = self.data[:2*MIB], self.data[-33*512:]
         self.assertEqual(selection.total, 2*MIB + sum(b-a for a, b in RUNS) + len(backup))
         events = []
         with (self.folder / "drive.bin").open("w+b") as f:
@@ -51,7 +51,6 @@ class SparseTests(unittest.TestCase):
         self.assertEqual(len(receipt), 64)
         self.assertEqual(actual[:2*MIB], primary.ljust(2*MIB, b"\0"))
         self.assertEqual(actual[-len(backup):], backup)
-        self.assertEqual(actual[SIZE-len(backup):SIZE], b"X" * len(backup))
         self.assertEqual(actual[4*MIB:5*MIB], b"X" * MIB)
         for a, b in RUNS:
             self.assertEqual(actual[a:b], self.data[a:b])
@@ -91,7 +90,8 @@ class SparseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ranges.coalesce([(0, 4096), (512, 2048)])
         with self.assertRaisesRegex(ValueError, "cache"):
-            ranges.discover(self.source, self.folder, self.folder, Event())
+            with ranges.filesystem(self.folder, self.folder):
+                self.fail("Unexpected cached filesystem tools")
 
     def test_boot_includes_zero_clusters_and_refuses_damaged_tables(self):
         geometry = dict(spc=1, fat_sectors=1, data_start=3, cluster_bytes=512, clusters=3)
@@ -128,13 +128,6 @@ class SparseTests(unittest.TestCase):
         cancelled.set()
         with self.assertRaises(InterruptedError):
             list(ranges.apfs_ranges(tool, BytesIO(header), 0, 8*4096, cancelled))
-
-    def test_archive_only_stages_original_size(self):
-        with patch.object(media, "_fit_drive", side_effect=AssertionError):
-            image = media.check(self.path, SIZE + MIB, lambda _: None, Event(), scratch=self.folder, fit=False)
-            self.assertEqual(image.capacity, SIZE)
-            self.assertEqual(image.path.read_bytes(), self.data)
-            self.assertEqual(media.check(image.path, SIZE + MIB, lambda _: None, Event(), fit=False), image)
 
     def test_windows_blocks_wrong_disk_length_sector_and_unknown_mounts(self):
         disk = replace(DISK, key="7")
@@ -180,8 +173,8 @@ class SparseTests(unittest.TestCase):
     def test_windows_non_elevated_helper_on_regular_file(self):
         from multiprocessing.reduction import duplicate
 
-        image = media.check(self.path, SIZE, lambda _: None, Event(), scratch=self.folder, fit=False)
-        disk = replace(DISK, capacity=SIZE + MIB)
+        image = media.stage(media.select(self.path), SIZE, self.folder, lambda _: None, Event())
+        disk = DISK
         target = self.folder / "readback.bin"
         target.write_bytes(b"X" * disk.capacity)
         # Substitute the physical device entry point before invoking the helper.
@@ -207,7 +200,7 @@ sys.exit(win_helper.main(*sys.argv[3:]))
             return duplicate(int(process._handle))
 
         events = []
-        with windows.lock_source(image.path) as source, patch.object(win_helper, "launch", launch), \
+        with windows.lock_source(image.path, writable=True) as source, patch.object(win_helper, "launch", launch), \
                 patch.object(drives, "scan", return_value=[disk]):
             with self.assertRaises(PermissionError):
                 image.path.open("r+b")

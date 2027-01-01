@@ -23,7 +23,6 @@ The [upstream Qt interface](https://github.com/raspberrypi/rpi-imager/tree/59702
 
 - [ImButton, ImButtonRed and ImTextField](https://github.com/raspberrypi/rpi-imager/tree/59702384339f6096b9b84c98935384564a705fd1/src/qmlcomponents) live in [ui/controls](ui/controls/). The adaptations use local imports, new styling and sizes, Qt's native editing operations, keyboard navigation and accessibility signals. Unused C++-specific dependencies and OS catalogue helpers were removed.
 - [CommonStrings.qml](ui/controls/CommonStrings.qml) retains the upstream accessibility name helper. [Style.qml](ui/controls/Style.qml) adapts the color and metric interface to Pectin. The wizard pages and Python backend are local implementations.
-- The optional [flash workflow](pectin_imager/flash/) invokes the unmodified [Raspberry Pi Imager 2.1.0 CLI](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/src/cli.cpp) from a [separate release](https://github.com/raspberrypi/rpi-imager/releases/tag/v2.1.0). The upstream application manages device access and verification. No Imager executables or privileged helpers are bundled. See [platform checks and removal](docs/flashing.md) and the [upstream license](https://github.com/raspberrypi/rpi-imager/blob/v2.1.0/license.txt).
 
 ## Catalogue artwork
 

@@ -1,4 +1,5 @@
 """Discover occupied blocks in fresh Pectin images, before requesting disk access."""
+from contextlib import contextmanager
 from pathlib import Path
 import struct
 import tempfile
@@ -85,17 +86,21 @@ def coalesce(ranges):
     return tuple(merged)
 
 
-def discover(stream, cache, work, cancelled):
+@contextmanager
+def filesystem(cache, work):
     """Use only the builder's SHA-256 pinned modules. No downloads or elevated imports."""
     if not volume_tools.cached(cache):
         raise ValueError("Sparse Flash needs the filesystem tools from an image build. "
-                         "Restore the build cache or select Standard.")
-    stream.seek(0)
-    _, _, parts = layout.geometry(stream.read(2 * layout.MIB))
+                         "Restore the build cache before flashing.")
     work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work, prefix="allocation-") as tmp:
-        tool = volume_tools.filesystem(cache, Path(tmp).resolve(), offline=True)
-        runs = list(coalesce(boot_ranges(tool.fat, stream, *parts[1][2:4], parts[2][4])))
-        for _, _, start, end, _ in parts[2:]:
-            runs.extend(coalesce(apfs_ranges(tool, stream, start, end, cancelled)))
-        return tuple(runs)
+        yield volume_tools.filesystem(cache, Path(tmp).resolve(), offline=True)
+
+
+def discover(stream, tool, cancelled):
+    stream.seek(0)
+    _, _, parts = layout.geometry(stream.read(2 * layout.MIB))
+    runs = list(coalesce(boot_ranges(tool.fat, stream, *parts[1][2:4], parts[2][4])))
+    for _, _, start, end, _ in parts[2:]:
+        runs.extend(coalesce(apfs_ranges(tool, stream, start, end, cancelled)))
+    return tuple(runs)

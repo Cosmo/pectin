@@ -1,46 +1,46 @@
-# Flash a Pectin image
+# Sparse Flash
 
-**Flashing replaces every partition, including all macOS volumes.** Use a spare card or drive and keep a backup elsewhere. To preserve an existing installation, review [Pi updates](../README.md#build-a-pi-update) instead.
+[Back to the build guide](../README.md#flash-and-verify)
 
-## Prepare the writer
+Build once and select the drive when you flash. The same `Pectin-26B131.img.xz` can fill a 32 GB card, a 64 GB card or a 250 GB SSD. Keep its `.sha256` file alongside it. Use **App Options → Flash existing image → Open** to reuse the image.
 
-Run Pectin Imager as a regular user. In **Standard** mode (default), the desktop calls the official [Raspberry Pi Imager 2.1.0 release](https://github.com/raspberrypi/rpi-imager/releases/tag/v2.1.0) in CLI mode. You stay in the Pectin window. The operating system handles device authorization. Enter credentials only in its system prompt.
+## Before you write
 
-| Host | Setup | What Pectin checks |
-| --- | --- | --- |
-| Windows x64 | Install the official Imager in `%ProgramFiles%\Raspberry Pi Ltd\Imager`. The writer can request UAC. | SHA-256 of both `rpi-imager.exe` and `rpi-imager-writer.exe`, then the CLI version. |
-| Linux x86-64 | Use a native desktop session with `lsblk`, polkit, `/usr/bin/pkexec` and an active graphical authentication agent. Use a workspace that allows executables and hard links. | The first image check downloads `imager-cli_2.1.0_amd64.AppImage` into `<workspace>/imager/` and verifies SHA-256 before running it. Pectin checks the version and availability of `pkexec` for non-root users. |
-| macOS Intel or Apple silicon | Copy the official application to `/Applications/Raspberry Pi Imager.app`. Allow macOS to authorize the writer if requested. | `codesign` verifies the application, Apple trust anchor, bundle identifier `com.raspberrypi.rpi-imager` and team `8RDZTRXE62`. Pectin checks the CLI version. |
+- Back up the destination. **All partitions will be replaced.** Old data can remain in skipped blocks. Use separate secure erasure if you need to sanitize a drive.
+- Use a writable, identifiable external drive with 512-byte logical sectors and at least 31,000,000,000 bytes. Some nominal 32 GB cards are smaller. The upper limit depends on the [pinned APFS writer](../engine/filesystem/volume_tools.py).
+- Keep the image, application and workspace on another drive. Use a local filesystem supporting sparse files. The private copy can have the logical size of the entire target. It normally occupies only the unpacked data and metadata.
+- Keep the verified Project Malum modules in the build cache. Preparing a drive uses them offline.
 
-[Writer pins and launch code](../pectin_imager/flash/writer.py) record the reviewed Windows executables and Linux AppImage digests. The tested macOS `imager_2.1.0.dmg` has SHA-256 `3632c03a55bf31a3d061ce344a70f4bdd5a86104e01605fae4ec2e6a8001a8b8`. Other releases need review before use. Remove Imager through Windows Installed Apps or move its macOS application to the Trash. On Linux, remove just the AppImage from the workspace while idle. The next check will download it again.
+| Host | Before confirming |
+| --- | --- |
+| Windows | Close Explorer windows and files on the target. Allow Administrator access for the write. |
+| Linux | Unmount the target partitions. The writer requires a graphical polkit agent, `pkexec` and disk sequence support. |
+| macOS | Close files on the target. The helper requests administrator privileges and uses `diskutil` to unmount it. |
 
-## Write and verify
+The [POSIX helper](../pectin_imager/flash/posix_helper.py) uses [Linux disk sequence and size controls](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h) or [macOS disk geometry and cache controls](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/disk.h). Linux and macOS device access still needs hardware testing. See [test coverage](compatibility.md#test-results).
 
-1. Disconnect unrelated removable drives. Keep the image, workspace and application on your computer. Connect the target and close any files on it.
-2. Choose **Raspberry Pi 5**, **macOS 27.2.1** with **Disk image** selected in **App Options**. Select the destination on the Storage page. Use **Full** to fill the drive. A smaller size leaves the extra space unallocated. Review the byte count and build. Selecting a drive at this stage only supplies its size to the builder. You can also enter a byte count manually.
-3. Choose **Flash and verify** on completion. To reuse a saved image, choose **App Options → Flash existing image → Open**. Keep the adjacent `.sha256` file with each `.img` or `.img.xz`. Only use trusted builds. A checksum supplied with a file cannot establish its origin.
-4. Confirm the drive selection. On Windows, choose **Standard** or [Sparse Flash](#sparse-flash-on-windows). Choose **Check image**. You can cancel the check. Reopening an image can take several minutes as Pectin reads the entire image.
-5. Compare the device path, model and exact byte count with your intended target. To erase it, type `ERASE` and choose **Erase and flash**. Keep the drive connected through the system prompt, writing and verification. Never swap media in the reader during this process.
-6. Wait for **Drive verified**. If the OS still shows the drive as mounted, safely eject it. Connect it to the Pi only after verification succeeds.
+## Capacity tests
 
-## Sparse Flash on Windows
+One decoded 26B131 image was fitted successively to these simulated drive capacities on Windows. Each layout preserved the root PARTUUID, kernel and Metal hashes. The APFS free space figures come from the allocation maps before first boot. The range sizes below apply to this build only.
 
-**Experimental.** Use a trusted, fresh Pectin image and keep the [pinned Project Malum modules](../engine/filesystem/volume_tools.py) in the build cache. The check runs offline. If the cache is missing or the layout is unsupported, the operation stops. You can select Standard and check the image again.
+| Drive capacity in bytes | Bytes per write or verification pass | APFS bytes free |
+| ---: | ---: | ---: |
+| 32,000,000,000 | 18,066,029,056 | 11,308,982,272 |
+| 63,887,638,528 | 18,119,821,824 | 43,142,385,664 |
+| 64,000,000,000 | 18,119,834,112 | 43,255,619,584 |
+| 250,059,350,016 | 18,141,256,192 | 229,293,522,944 |
 
-- **Before confirmation**, Pectin checks the complete source SHA-256 and both GPTs. It reads the BOOT allocation tables and the space manager bitmaps of both APFS containers. The [range planner](../pectin_imager/flash/ranges.py) includes allocated blocks even when they contain zeros. It merges gaps of up to 1 MiB within each partition. The dialog shows the estimated GB per pass.
-- **After you type ERASE**, the [Windows helper](../pectin_imager/flash/win_helper.py) requests Administrator access for one operation. It uses a read-locked source handle, rechecks the drive, opens the physical disk and [locks its volumes](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_lock_volume). Close files and Explorer windows on that drive before starting.
-- **Writing and verification** use the same ranges. The [writer](../pectin_imager/flash/sparse.py) flushes the payload and backup GPT before writing the first 2 MiB, including the primary GPT and empty Pectin Store. It flushes again, reads back each range and checks SHA-256 over its offset, length and bytes. Progress uses the transferred bytes per pass. The range digest in the log differs from the full image checksum.
-- **Skipped space is neither erased nor verified.** Previous contents may be recoverable. Use Standard for full-device readback. Safely eject the drive yourself after Sparse Flash succeeds.
-
-## Smaller images on larger drives
-
-A 64 GB image on a 250.06 GB drive leaves about 186.06 GB unallocated. Both modes keep the original partition sizes, offsets, GUIDs and BOOT root binding. They adapt the protective MBR and GPT headers and place the backup GPT at the [end of the physical drive](https://uefi.org/specs/UEFI/2.9_A/05_GUID_Partition_Table_Format.html). There is no first-boot resizing. Use **Full** at build time to use the entire drive.
-
-**Standard** prepares a temporary drive-sized sparse file when required. The [Raspberry Pi Imager CLI](https://github.com/raspberrypi/rpi-imager/blob/59702384339f6096b9b84c98935384564a705fd1/src/cli.cpp#L154-L174) receives the uncompressed SHA-256 and writes and verifies the full logical length. **Sparse Flash** reads a raw image directly and generates the two GPT regions in memory. Both modes unpack XZ imports to a temporary sparse file before confirmation. Allow room for the occupied image data.
+The 250 GB case also completed a write and readback of 12 data ranges plus the GPT regions on a temporary NTFS file. A second scan found the same allocation map. Hardware boot testing of the resized installation is pending.
 
 ## Checks and limitations
 
-- The drive must fit the uncompressed image, be at least 31,000,000,000 bytes and use 512-byte logical sectors. Check the actual byte count. A nominal 64 GB card can be smaller than a 64 GB image.
-- Pectin lists external drives using Windows storage metadata, Linux `lsblk` and sysfs, or macOS `diskutil` and I/O Registry. It excludes ambiguous identities and checks the selection again before writing. Avoid readers that assign different cards the same identity.
-- Each confirmation authorizes one attempt. If a write fails, the drive may be unusable. There is no automatic retry or rollback. Check the connection, power and permissions. Review `<workspace>/logs/flash-*.log` and redact personal paths before sharing.
-- [Testing and limitations](compatibility.md#test-results) distinguish simulated transfers from physical hardware tests.
+1. **Select the drive** and choose **Next**. Check its path, model and capacity. Type `ERASE` and choose **Erase and flash**. Closing the dialog before confirmation skips all image processing.
+2. **Image preparation** starts after confirmation. Imager rechecks the drive, unpacks XZ once and fits the private copy to the device. A matching raw image opens directly. You can cancel during preparation. A change to the selected file identity or timestamp, an XZ decoding error or an invalid GPT stops the operation before the writer starts.
+3. **Fit APFS** preserves volume data, UUIDs and the BOOT root binding. The [resizer](../pectin_imager/flash/resize.py) reproduces the container metadata with the pinned writer, regenerates the checkpoint and allocation maps, moves iBoot to the aligned end and places the backup GPT at the last sector. First boot requires no resize script.
+4. **Write and verify** cover the same [allocated ranges](../pectin_imager/flash/ranges.py), including allocated blocks containing zeros. Small gaps may be merged. The [writer](../pectin_imager/flash/sparse.py) flushes the payload and backup GPT before publishing the primary GPT and empty Pectin Store. It reads each written range back and checks its offset, length and bytes with SHA-256. Skipped space is outside this check. Eject manually after **Drive verified**.
+
+The build still verifies its output and publishes a `.sha256` file. Flashing skips both the source SHA-256 scan and a second read of the unpacked image. Device verification compares the written ranges to the data sent to the drive. It cannot establish the authenticity of an imported file. For a transferred image, compare the checksum against a trusted copy separately.
+
+Only fresh, supported installer layouts can be fitted. A legacy raw image or a larger fixed-size archive needs a drive at least as large as its original logical size. A generic writer will preserve the template size. This feature cannot grow an existing installation in place.
+
+If preparation fails, check the archive, checksum, build cache and free space. If writing fails or the drive disconnects, keep it out of the Pi, inspect the flash log, reconnect it and repeat preparation and verification.

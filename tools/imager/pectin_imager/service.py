@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import __version__, drives, settings, source
+from . import __version__, drives, output as artifacts, settings, source
 
 TITLES = {"build-image": "Build a disk image", "build-update": "Build a Pi update",
           "download": "Download macOS", "setup": "Set up build tools", "cache": "Manage the cache"}
@@ -17,27 +17,24 @@ SUFFIX = {"build-image": ".img.xz", "build-update": ".update.tar.gz"}
 HOST = f"{platform.system()} {platform.machine()}"
 
 
-def targets(path, action):
-    files = [path]
-    if action == "build-image":
-        base = path.name.removesuffix(".xz").removesuffix(".img")
-        files.append(path.with_name(base + ".tf-a.bin"))
-    return [f for p in files for f in (p, p.with_name(p.name + ".sha256"))]
+def targets(path):
+    return [path, path.with_name(path.name + ".sha256")]
 
 
-def suggest(action, directory=None, revision=None, *, raw=False):
+def suggest(action, directory=None, revision=None):
     label = "-custom-" + revision.commit[:12] if revision else ""
     folder = directory or settings.paths()["output-dir"]
+    stem = f"Pectin-26B131{label}"
+    if action == "build-image":
+        return folder / (stem + SUFFIX[action])
     for n in range(10000):
-        stem = f"Pectin-26B131{label}" + (f"-{n}" if n else "")
-        suffix = ".img" if raw and action == "build-image" else SUFFIX[action]
-        path = folder / (stem + suffix)
-        if not any(os.path.lexists(p) for p in targets(path, action)):
+        path = folder / (stem + (f"-{n}" if n else "") + SUFFIX[action])
+        if not any(os.path.lexists(p) for p in targets(path)):
             return path
     raise ValueError("Choose a different output folder.")
 
 
-def plan(action, *, output=None, size=None, ipsw=None, threads=None, folders=None, revision=None,
+def plan(action, *, output=None, ipsw=None, threads=None, folders=None, revision=None,
          no_build_cache=False, **extra):
     if action not in TITLES:
         raise ValueError("Unknown build task")
@@ -61,7 +58,7 @@ def plan(action, *, output=None, size=None, ipsw=None, threads=None, folders=Non
         if revision is None and not no_build_cache:
             result["compiled"] = str(settings.HOME / "compiled")
         if action == "build-image":
-            result["size"] = drives.size(size)
+            result["size"] = drives.MIN_BYTES
             count = int(threads) if threads is not None else min(os.cpu_count() or 1, 4)
             if not 1 <= count <= 8:
                 raise ValueError("Choose between 1 and 8 XZ workers.")
@@ -73,9 +70,12 @@ def plan(action, *, output=None, size=None, ipsw=None, threads=None, folders=Non
             ipsw = str(path)
         result["ipsw"] = ipsw or None
         file = Path(output).expanduser().absolute() if output else suggest(action, paths["output-dir"], revision)
-        suffix = (".img.xz", ".img") if action == "build-image" else ".tar.gz"
-        if not file.name.endswith(suffix) or any(os.path.lexists(p) for p in targets(file, action)):
-            raise ValueError("Choose a new output with a supported extension. Existing artifacts and checksums are protected.")
+        if action == "build-image":
+            if not file.name.endswith(".img.xz") or file.name == ".img.xz":
+                raise ValueError("Choose a file ending in .img.xz.")
+            result["previous"] = artifacts.previous(file)
+        elif not file.name.endswith(".tar.gz") or any(os.path.lexists(p) for p in targets(file)):
+            raise ValueError("Choose a new .tar.gz file for the update.")
         if file.resolve().is_relative_to(settings.HOME / "sources"):
             raise ValueError("Keep output files outside the source cache.")
         result["output"] = str(file)
@@ -142,14 +142,15 @@ def execute(options, emit=print):
             report("Setup may install missing Homebrew formulas in /opt/homebrew.")
         report("Preparing macOS 26B131 build files")
         scratch = Path(options["work_dir"])
-        with source.sandbox(scratch, settings.HOME / "sources", revision) as tree:
+        with source.sandbox(scratch, settings.HOME / "sources", revision) as tree, \
+                artifacts.destination(options) as worker_options:
             worker = tree / "tools/installer/worker.py"
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             with subprocess.Popen([sys.executable, "-IBu", "-X", "utf8", worker], cwd=tree,
                                   env=child_environment(), creationflags=flags, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   encoding="utf8", errors="replace") as proc:
-                proc.stdin.write(json.dumps(options))
+                proc.stdin.write(json.dumps(worker_options))
                 proc.stdin.close()
                 tail = deque(maxlen=48)
                 for line in proc.stdout:
@@ -161,15 +162,16 @@ def execute(options, emit=print):
             if action == "build-image":
                 from .flash.media import built_image
                 digest = (tree / "verified-image.sha256").read_text(encoding="ascii")
-                image = built_image(Path(options["output"]), options["size"], digest)
+                built_image(Path(worker_options["output"]), options["size"], digest)
+        if action == "build-image":
+            image = built_image(Path(options["output"]), options["size"], digest)
         if action in SUFFIX:
             output = Path(options["output"])
-            for file in targets(output, action)[::2]:
-                sidecar = file.with_name(file.name + ".sha256")
-                checksum = sidecar.read_text(encoding="utf8").strip()
-                if not file.is_file() or not checksum.endswith("  " + file.name):
-                    raise ValueError(f"Expected a completed artifact at {file}")
-                report(f"Created  {file}")
+            _, sidecar = targets(output)
+            checksum = sidecar.read_text(encoding="utf8").strip()
+            if not output.is_file() or not checksum.endswith("  " + output.name):
+                raise ValueError(f"Expected a completed artifact at {output}")
+            report(f"Created  {output}")
             if action == "build-image":
                 report("To write this image, choose Flash and verify in Pectin Imager.")
             else:

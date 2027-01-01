@@ -41,11 +41,10 @@ Use a reviewed full SHA for an automated build. This example selects an earlier 
 $sha = "3fe0705be7b96dc822ed074476ec808b1b0c9222"
 $link = "https://github.com/Cosmo/pectin/commit/$sha"
 python -B pectin-imager build-update --source $link --trust-commit $sha
-python -B pectin-imager drives
-python -B pectin-imager build-image --source $link --trust-commit $sha --disk DRIVE_ID
+python -B pectin-imager build-image --source $link --trust-commit $sha
 ~~~
 
-Replace `DRIVE_ID` with the identifier from `drives`. This only reads capacity. To build a PR, use its URL as `--source` and the full reviewed PR head as `--trust-commit`. The command stops if GitHub now reports another commit. Use the immutable commit URL to reproduce an earlier review. The guided terminal menu always uses the local checkout.
+To build a PR, use its URL as `--source` and the full reviewed PR head as `--trust-commit`. The command stops if GitHub now reports another commit. Use the immutable commit URL to reproduce an earlier review. The guided terminal menu always uses the local checkout.
 
 ## Compatibility checks
 

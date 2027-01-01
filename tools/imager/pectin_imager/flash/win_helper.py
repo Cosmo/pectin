@@ -55,7 +55,7 @@ def flash(source, image, disk, selection, notify):
         raise ValueError("The locked image changed.")
     request = json.dumps([disk.key, disk.name, disk.capacity, disk.identity, selection.runs]).encode()
     if len(request) > LIMIT:
-        raise ValueError("Too many sparse ranges. Select Standard.")
+        raise ValueError("Too many sparse ranges for one flash operation.")
     notify("Waiting for Administrator access", -1)
     parent, child = connection.Pipe()
     with parent, child:
@@ -89,7 +89,12 @@ def inherited(pid, handle, kind):
 
     parent = win.OpenProcess(win.PROCESS_DUP_HANDLE, False, int(pid))
     try:
-        result = duplicate(int(handle), source_process=parent)
+        if kind == win.FILE_TYPE_DISK:
+            # The parent may have fitted a private copy with a writable handle.
+            # Pass only read access to the elevated process.
+            result = win.DuplicateHandle(parent, int(handle), win.GetCurrentProcess(), win.GENERIC_READ, False, 0)
+        else:
+            result = duplicate(int(handle), source_process=parent)
     finally:
         win.CloseHandle(parent)
     if win.GetFileType(result) != kind:

@@ -10,7 +10,7 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from .flash.controller import FlashController
-from . import __version__, artwork, drives, jobs, revisions, service, settings, source
+from . import __version__, artwork, jobs, revisions, service, settings, source
 
 UI = source.ROOT / "ui"
 
@@ -19,7 +19,6 @@ class Backend(QObject):
     log = Signal(str)
     status = Signal(str)
     completed = Signal(bool, str)
-    devices = Signal("QVariantList", str)
     _fetched = Signal(object)
     sourcePreview = Signal("QVariantMap", str)
     artworkReady = Signal("QVariantMap")
@@ -31,14 +30,11 @@ class Backend(QObject):
         self.revision = self._candidate = None
         self.resolving = False
         self._fetched.connect(self._preview)
-        self._found = []
-        self._preferred = self._built = None
+        self._built = None
         self.task = None
         self.running = False
-        self.scanning = False
         self.last_log = None
         self.completed.connect(self._finished)
-        self.devices.connect(self._scanned)
 
     @Slot(result="QVariantMap")
     def info(self):
@@ -108,9 +104,10 @@ class Backend(QObject):
         self.task = None
         return ""
 
-    @Slot(str, bool, result=str)
-    def suggest(self, action, raw):
-        return str(service.suggest(action, revision=self.revision, raw=raw))
+    @Slot(str, result="QVariantMap")
+    def suggest(self, action):
+        path = service.suggest(action, revision=self.revision)
+        return {"name": path.name, "folder": str(path.parent)}
 
     @Slot(str, str, result=str)
     def browse(self, kind, initial):
@@ -118,50 +115,27 @@ class Backend(QObject):
             return QFileDialog.getExistingDirectory(None, "Choose a folder", initial)
         if kind == "ipsw":
             return QFileDialog.getOpenFileName(None, "Choose macOS 26B131", initial, "Restore archive (*.ipsw)")[0]
-        file_filter = "Disk image (*.img *.img.xz)" if kind == "build-image" else "Pi update (*.tar.gz)"
-        return QFileDialog.getSaveFileName(None, "Choose a new file", initial, file_filter)[0]
+        return ""
 
-    @Slot()
-    def scan(self):
-        if self.scanning:
-            return
-        self.scanning = True
-
-        def worker():
-            try:
-                self._found = drives.scan()
-                found = [{"name": d.name, "size": str(d.capacity)} for d in self._found]
-                self.devices.emit(found, "")
-            except Exception as exc:
-                self.devices.emit([], str(exc))
-        Thread(target=worker, daemon=True).start()
-
-    @Slot()
-    def _scanned(self):
-        self.scanning = False
-
-    @Slot(str, str, str, str, int, result="QVariantMap")
-    def review(self, action, output, capacity, ipsw, drive_index=-1):
+    @Slot(str, str, str, str, result="QVariantMap")
+    def review(self, action, folder, name, ipsw):
         if self.running:
             return {"error": "A task is already running."}
         self.task = None
         try:
             if action not in service.SUFFIX:
                 raise ValueError("Choose a build type.")
-            self.task = service.plan(action, output=output, size=capacity, ipsw=ipsw, revision=self.revision)
-            path = Path(self.task["output"])
-            size = self.task.get("size")
-            self._preferred = None
-            if size and 0 <= drive_index < len(self._found):
-                selected = self._found[drive_index]
-                if size > selected.capacity:
-                    raise ValueError("The image is larger than the selected drive.")
-                self._preferred = selected
+            if not name or Path(name).name != name or any(c in name for c in "/\\:\r\n"):
+                raise ValueError("Enter a file name without a path.")
+            if action == "build-image" and not name.endswith(".img.xz"):
+                name = name.removesuffix(".img") + ".img.xz"
+            path = Path(folder) / name
+            self.task = service.plan(action, output=path, ipsw=ipsw, revision=self.revision)
             return {"file": path.name, "folder": str(path.parent),
                     "source": self.revision.label if self.revision else "",
                     "commit": self.revision.commit if self.revision else "",
-                    "ipsw": self.task["ipsw"] or "Automatic",
-                    "capacity": f"{size:,} bytes   ({size / 1e9:.2f} GB)" if size else ""}
+                    "ipsw": self.task["ipsw"] or "Automatic", "image": action == "build-image",
+                    "replace": bool(self.task.get("previous"))}
         except (ValueError, OSError) as exc:
             return {"error": str(exc)}
 
@@ -175,7 +149,7 @@ class Backend(QObject):
                                                    "Pectin disk image (*.img *.img.xz)")[0]
             return bool(filename) and self.flasher.open(Path(filename))
         if self._built:
-            return self.flasher.open(self._built.path, self._built, self._preferred)
+            return self.flasher.open(self._built.path, self._built)
         return False
 
     @Slot(str, result=str)

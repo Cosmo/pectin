@@ -46,15 +46,13 @@ def parser():
         cmd.add_argument("--profile", choices=["26B131"], default="26B131")
         if action in service.SUFFIX:
             source_args(cmd, build=True)
-            cmd.add_argument("-o", "--output", type=Path)
+            cmd.add_argument("-o", "--output", type=Path,
+                             help="Replace this .img.xz after verification" if action == "build-image"
+                             else "Choose an unused .tar.gz file")
             cmd.add_argument("--no-build-cache", action="store_true",
                              help="Compile Metal from scratch without reading or updating local build products")
             cmd.add_argument("--ipsw", type=Path, help="Complete local 26B131 IPSW")
         if action == "build-image":
-            pick = cmd.add_mutually_exclusive_group(required=True)
-            pick.add_argument("--size", help="Exact size in bytes")
-            pick.add_argument("--disk", help="Read the capacity of this external drive")
-            pick.add_argument("--detect-size", action="store_true", help="Require exactly one external drive")
             cmd.add_argument("--threads", type=int, choices=range(1, 9))
         for key, label in settings.LABELS.items():
             if action == "download" and key != "download-dir":
@@ -112,15 +110,8 @@ def options(args):
     if args.action == "cache":
         return service.plan("cache", operation=args.operation, group=args.group, apply=args.apply, verbose=args.verbose)
     folders = {key: getattr(args, key.replace("-", "_"), None) for key in settings.FOLDERS}
-    size = getattr(args, "size", None)
-    if args.action == "build-image" and not size:
-        found = [d for d in drives.scan() if args.disk is None or d.key == args.disk]
-        if len(found) != 1:
-            raise ValueError("Select one drive using --disk or enter the exact capacity with --size.")
-        print("Reading capacity only  ", found[0])
-        size = found[0].capacity
     revision = selection(args) if args.action in service.SUFFIX else None
-    return service.plan(args.action, revision=revision, output=getattr(args, "output", None), size=size, folders=folders,
+    return service.plan(args.action, revision=revision, output=getattr(args, "output", None), folders=folders,
                         no_build_cache=getattr(args, "no_build_cache", False),
                         ipsw=getattr(args, "ipsw", None), threads=getattr(args, "threads", None))
 
@@ -187,12 +178,6 @@ def menu(p):
             elif key in ("1", "2", "3", "4"):
                 kind = ("build-image", "build-update", "download", "setup")[int(key)-1]
                 values = {}
-                if kind == "build-image":
-                    media = drives.scan()
-                    for n, disk in enumerate(media, 1):
-                        print(f"  {n}   {disk}")
-                    value = ask("Choose a drive number or type the exact size in bytes" if media else "Exact size in bytes")
-                    values["size"] = media[int(value)-1].capacity if value.isdigit() and 1 <= int(value) <= len(media) else value
                 if kind in service.SUFFIX:
                     values["ipsw"] = ask("Local IPSW path or Enter for automatic") or None
                     default = service.suggest(kind)
@@ -201,7 +186,9 @@ def menu(p):
                 console.section("Review  /  " + service.TITLES[kind])
                 if sys.platform == "darwin" and service.HOST.endswith("arm64") and kind != "download":
                     print("  Setup may install missing formulas in /opt/homebrew.")
-                for name in ("size", "output", "ipsw", "download_dir", "cache", "toolchain"):
+                if task.get("previous"):
+                    print("  The previous image will be replaced after verification.")
+                for name in ("output", "ipsw", "download_dir", "cache", "toolchain"):
                     if task.get(name):
                         print(f"  {name:15} {task[name]}")
                 if ask("Continue? [y/N]").lower() == "y":
@@ -228,7 +215,7 @@ def dispatch(p, argv):
     if args.action == "config":
         return config(args)
     if args.action == "drives":
-        print("\n".join(map(str, drives.scan())) or "No eligible external drives. Enter a size manually.")
+        print("\n".join(map(str, drives.scan())) or "No eligible external drives.")
         return
     if args.action == "source":
         if selection(args):

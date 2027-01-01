@@ -1,4 +1,4 @@
-"""Windows handle ownership and volume locks for the optional sparse writer."""
+"""Windows handle ownership and volume locks for Sparse Flash."""
 from contextlib import ExitStack, contextmanager
 import ctypes
 import os
@@ -30,11 +30,12 @@ def stream(handle, *, writable=False):
     return os.fdopen(fd, "r+b" if writable else "rb", buffering=0)
 
 
-def lock_source(path):
-    """Hold the same read-only file object across validation, consent and UAC."""
+def lock_source(path, *, writable=False):
+    """Deny other writers from validation through consent and UAC."""
     import _winapi as win
 
-    return stream(win.CreateFile(str(path), win.GENERIC_READ, 1, 0, win.OPEN_EXISTING, 0, 0))
+    access = win.GENERIC_READ | (win.GENERIC_WRITE if writable else 0)
+    return stream(win.CreateFile(str(path), access, 1, 0, win.OPEN_EXISTING, 0, 0), writable=writable)
 
 
 def open_target(path):

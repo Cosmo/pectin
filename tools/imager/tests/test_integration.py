@@ -212,7 +212,9 @@ class AssembledTests(unittest.TestCase):
         from tools.installer.core import reference, update, workspace
         from tools.installer.toolchain import source_build
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        args = Namespace(cache=root, output=root / "pi.img", ipsw=None)
+        work = root / "scratch"
+        work.mkdir()
+        args = Namespace(cache=root, output=root / "pi.img.xz", ipsw=None)
         (root / "pi.update.tar.gz").write_bytes(b"existing update")
         self.enterContext(patch.object(workspace, "compiler", return_value=nullcontext(("prefix", None, None))))
         self.enterContext(patch.object(reference, "previous_manifest", side_effect=AssertionError("baseline read")))
@@ -221,7 +223,9 @@ class AssembledTests(unittest.TestCase):
         self.enterContext(patch.object(source_build, "firmware",
                                        side_effect=lambda c, w, p, prefix: p.write_bytes(b"firmware")))
         self.enterContext(patch.object(source_build, "assemble", return_value=({"kernel": b"new"}, {})))
-        files, stub = workspace.image_inputs(args, root)
+        files, stub = workspace.image_inputs(args, work)
+        self.assertEqual(stub.parent, work)
+        self.assertFalse(list(root.glob("*.bin*")))
         self.assertEqual(files, {"kernel": b"new"})
         self.assertEqual(stub.read_bytes(), b"firmware")
         self.assertEqual((root / "pi.update.tar.gz").read_bytes(), b"existing update")
@@ -341,7 +345,7 @@ class AssembledTests(unittest.TestCase):
         from tools.installer import worker
         from tools.installer.filesystem import builder, disk_image
         from pectin_imager.flash.media import built_image
-        from test_flash import SIZE, fixture, inspect
+        from test_flash import SIZE, fixture
 
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
@@ -362,12 +366,15 @@ class AssembledTests(unittest.TestCase):
                 worker.run(options)
             digest = (folder / "verified-image.sha256").read_text()
             self.assertEqual(digest, sha256(data).hexdigest())
-            self.assertEqual(built_image(output, SIZE, digest), inspect(output))
+            receipt = built_image(output, SIZE, digest)
+            self.assertEqual(receipt.file_sha256, sha256(output.read_bytes()).hexdigest())
+            self.assertEqual(receipt.raw_sha256, digest)
+            receipt.recheck()
 
     def test_sparse_export_writes_a_complete_image_and_rejects_bad_hash(self):
         from tools.installer.core import artifact
         from tools.installer.filesystem import disk_image
-        from test_flash import SIZE, fixture, inspect
+        from test_flash import SIZE, fixture
 
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
@@ -377,7 +384,7 @@ class AssembledTests(unittest.TestCase):
             output = folder / "test.img"
             with patch.multiple(disk_image.layout, MIN_DRIVE=SIZE, BOOT=1 << 20, ISC_SIZE=1 << 20):
                 digest = disk_image.export(original, output, 1)
-            self.assertEqual(inspect(output).raw_sha256, digest)
+            self.assertEqual(sha256(output.read_bytes()).hexdigest(), digest)
             self.assertEqual(output.read_bytes(), data)
             bad = folder / "bad.img"
             with self.assertRaisesRegex(ValueError, "SHA-256"):
