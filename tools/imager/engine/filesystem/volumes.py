@@ -1,4 +1,4 @@
-"""Pectin's unpersonalized install.sh profile using file-backed APFS.
+"""Pectin's install.sh profile using file-backed APFS.
 
 The container adoption and extent relocation follow Cam396's linux_build.py
 (v0.3.6). All paths and preferences here follow Pectin's install.sh.
@@ -12,24 +12,18 @@ from uuid import UUID, uuid4
 from tools.prepare import layout
 from tools.installer.core import payload
 from tools.installer.core.components import require
-from tools.installer.filesystem import file_io
+from tools.installer.filesystem import account, file_io, manager
 from tools.installer.filesystem.volume_inputs import VOLUMES
+from tools.installer.filesystem.profile import DRIVER, OVERRIDES, SETUP_DONE, SSHD, SYMLINK, SYSTEM, TYPES
 
 TEMPLATE = "System/Library/Templates/Data"
-TYPES = "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/"
-DRIVER = TYPES + "PectinMetal.bundle/Contents/MacOS/PectinMetal"
-SYMLINK = b"com.apple.fs.symlink\0"
 SAFARI = "Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari"
 DYLD = "Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"
-SETUP_DONE = "private/var/db/.AppleSetupDone"
-OVERRIDES = "private/var/db/com.apple.xpc.launchd/disabled.plist"
-SSHD = "com.openssh.sshd"
 SETTINGS = {
     "Library/Preferences/com.apple.loginwindow.plist": {"SHOWFULLNAME": True},
     "Library/Preferences/com.apple.WindowServer.plist": {"CAEnableIOSurfaceCompression": False},
     OVERRIDES: {"com.apple.fairplayd": True},
 }
-SYSTEM = {"Macintosh HD": 1, "Macintosh HD - Data": 0x40, "Preboot": 0x10, "VM": 8}
 ISC = {"iSCPreboot": 0x10, "xART": 0x100, "Hardware": 0x140}
 CRYPTEX = {"cryptex.raw": ("FizzB26B131.arm64eSystemCryptex", "OS"), "app.raw": ("AppCryptex", "App")}
 
@@ -47,50 +41,55 @@ def files_to_install(runtime):
     return files
 
 
-def populate(fs, system, files):
+def populate(fs, system, files, private=None):
     data = fs.TreePath(fs.load(system, system.lookup(TEMPLATE)))
     require(not (data / SETUP_DONE).exists(), "Expected first-boot Setup Assistant")
     for name, content in files.items():
         dest = data / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.add(fs.File(fs.IFREG | (0o755 if name == DRIVER else 0o644), content))
+        dest.add(fs.File(fs.IFREG | (0o755 if name in (DRIVER, manager.EXECUTABLE) else 0o644), content))
     # Match the inline link attribute and NUL termination in Apple's Data template.
     link = fs.File(fs.IFLNK | 0o755)
     link.xattrs[SYMLINK] = (6, ("/" + DRIVER).encode() + b"\0")
     (data / payload.DRIVER).parent.mkdir(parents=True, exist_ok=True)
     (data / payload.DRIVER).add(link)
-    write_settings(data)
+    if private and "account.plist" in private:
+        account.install(data, private)
+    write_settings(data, private)
     return data.file()
 
 
-def write_settings(data):
+def write_settings(data, private=None):
     for name, values in SETTINGS.items():
         dest = data / name
         prefs = plistlib.loads(dest.read_bytes()) if dest.exists() else {}
         require(isinstance(prefs, dict), f"Expected a dictionary in {name}")
         prefs.update(values)
+        if name == OVERRIDES and private and private.get("ssh"):
+            prefs[SSHD] = False
         dest.write_bytes(plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY))
         dest.chown(0, 0)
         dest.chmod(0o644)
 
 
-def check_settings(fs, data):
+def check_settings(fs, data, private=None):
+    created = bool(private and "account.plist" in private)
+    ssh = bool(private and private.get("ssh"))
     try:
         data.lookup(SETUP_DONE)
     except FileNotFoundError:
-        pass
+        require(not created, "Missing setup marker")
     else:
-        raise ValueError("Expected first-boot Setup Assistant")
+        require(created, "Expected first-boot Setup Assistant")
+        account.verify(fs, data, private)
     for name, expected in SETTINGS.items():
         node = fs.load(data, data.lookup(name))
         require((node.uid, node.gid, node.mode) == (0, 0, fs.IFREG | 0o644), f"Incorrect permissions for {name}")
         prefs = plistlib.loads(node.contents())
         require(isinstance(prefs, dict) and all(prefs.get(k) is v for k, v in expected.items()), f"Incorrect {name}")
         if name == OVERRIDES:
-            # The 26B131 template has no sshd override and its launch daemon defaults to disabled.
-            require(SSHD not in prefs,
-                    "Expected Remote Login to be disabled.")
-    print("Verified Setup Assistant and Remote Login off", flush=True)
+            require((prefs.get(SSHD) is False) if ssh else SSHD not in prefs, "Remote Login mismatch")
+    print("Verified account settings and Remote Login", flush=True)
 
 
 def volumes(tool, image, size, expected, *, offset=0, installed=False):
@@ -167,7 +166,7 @@ def compare_tree(fs, source, installed, path):
                    for name, (child, _) in source.children.items())
 
 
-def check_system(tool, image, size, files, group, system_id, cache, free=None, *, offset=0):
+def check_system(tool, image, size, files, group, system_id, cache, free=None, *, offset=0, private=None):
     table = volumes(tool, image, size, SYSTEM, offset=offset)
     check_space(tool, image, size, table, free, offset=offset)
     system, data, preboot = (table[k] for k in ("Macintosh HD", "Macintosh HD - Data", "Preboot"))
@@ -184,10 +183,10 @@ def check_system(tool, image, size, files, group, system_id, cache, free=None, *
     require(plistlib.loads(version)["ProductBuildVersion"] == payload.BUILD, "Unexpected System build")
     for path, content in files.items():
         file = read(data, path)
-        mode = 0o755 if path == DRIVER else 0o644
+        mode = 0o755 if path in (DRIVER, manager.EXECUTABLE) else 0o644
         require((file.uid, file.gid, file.mode) == (0, 0, fs.IFREG | mode) and file.contents() == content,
                 f"Data read-back failed for {path}")
-    check_settings(fs, data)
+    check_settings(fs, data, private)
     for vol, name, target in (
         (data, payload.DRIVER, "/" + DRIVER),
         (data, "Applications/Safari.app", "../System/Cryptexes/App/System/Applications/Safari.app"),
@@ -237,7 +236,7 @@ def copy_images(cache, image):
     return locations
 
 
-def compose(tool, image, size, positions, files):
+def compose(tool, image, size, positions, files, private=None):
     fs, read, write = tool.files, tool.read, tool.write
     group = uuid4()
     behind = image.tell() // read.BLOCK
@@ -245,7 +244,7 @@ def compose(tool, image, size, positions, files):
     system, = source.volumes
     require(system.name == "Macintosh HD" and system.sb["role"] == write.SYSTEM
             and not system.sealed and not system.sb["num_snapshots"], "Unexpected System volume")
-    data = populate(fs, system, files)
+    data = populate(fs, system, files, private)
     boot = fs.TreePath(fs.File(fs.IFDIR | 0o755))
     (boot / "Cryptexes").mkdir()
     for name, (identity, folder) in CRYPTEX.items():
@@ -266,11 +265,15 @@ def compose(tool, image, size, positions, files):
     return group, system.sb["uuid"], free
 
 
-def system(tool, cache, path, size, runtime):
+def system(tool, cache, path, size, runtime, private=None, *, applications=None):
     files = files_to_install(runtime)
+    if applications:
+        files.update(applications)
     with path.open("x+b", buffering=0) as image:
         file_io.allocate(image, size)
         positions = copy_images(cache, image)
-        group, identity, free = compose(tool, image, size, positions, files)
+        group, identity, free = compose(tool, image, size, positions, files, private)
     with path.open("rb") as image:
-        check_system(tool, image, size, files, group, identity, cache, free)
+        check_system(tool, image, size, files, group, identity, cache, free, private=private)
+        if applications:
+            print("Verified Pectin Manager on APFS Data, including executable permissions", flush=True)

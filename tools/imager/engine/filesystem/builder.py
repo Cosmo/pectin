@@ -83,7 +83,7 @@ def preflight(cache, work, output, size):
 
 
 def build(files, cache, size, output, ipsw=None, *, preset=1, threads=1,
-          work_dir=None, tfa, fast=False):
+          work_dir=None, tfa, fast=False, private=None, applications=None):
     arch = platform.machine().lower()
     if not ((sys.platform in ("linux", "win32") and arch in ("amd64", "x86_64"))
             or (sys.platform == "darwin" and arch in ("x86_64", "arm64"))):
@@ -107,7 +107,7 @@ def build(files, cache, size, output, ipsw=None, *, preset=1, threads=1,
         boot(tool, cache, work, work / "boot.cdr", root, files[payload.KERNEL], tfa)
         volumes.iboot(tool, work / "isc.raw")
         volume_inputs.prepare(cache, ipsw, work)
-        volumes.system(tool, cache, work / "macos.raw", system_size, files)
+        volumes.system(tool, cache, work / "macos.raw", system_size, files, private, applications=applications)
         (work / "start").write_bytes(primary.ljust(disk_image.START, b"\0"))
         (work / "end").write_bytes(secondary)
         return disk_image.export(work, output, preset, threads=threads, fast=fast)
