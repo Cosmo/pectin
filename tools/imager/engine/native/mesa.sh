@@ -6,13 +6,13 @@ PROJECT="$PWD"
 ROOT="$PROJECT/build/graphics"
 INPUTS="${PECTIN_INPUTS:-$PROJECT/inputs}"
 DEPS="$PROJECT/third_party/mesa"
-ARCHIVE="$INPUTS/mesa-26.3.2.tar.xz"
+ARCHIVE="$INPUTS/${PECTIN_MESA_ARCHIVE:?}"
 MESA="$ROOT/mesa"
 OUT="$ROOT/out"
 [[ "$ARCH" == arm64 ]] || OUT="$ROOT/$ARCH"
 mkdir -p "$ROOT"
 hash=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)
-test "$hash" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d || { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
+test "$hash" = "${PECTIN_MESA_SHA256:?}" || { echo "Unexpected Mesa archive" >&2; exit 1; }
 patches=("$DEPS"/patches/{render,register-pressure,byte-dot,snorm8,rgb9e5,unread-attributes}.patch)
 revision=$(cat "${patches[@]}" | shasum -a 256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then

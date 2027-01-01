@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 
-from tools.imager_prepare import sources
 from tools.installer.core import payload
 from tools.installer.core.components import require
 from tools.installer.toolchain import macos_tools, metal_build
@@ -19,10 +18,8 @@ def mesa_targets(host):
 
 
 def build_metal(cache, work, runtime):
-    sources.graphics(cache)
     inputs = work / "inputs"
-    for name in ("mesa-26.3.2.tar.xz", "webkit"):
-        (inputs / name).symlink_to(cache / name)
+    mesa_env = metal_build.stage_graphics(cache, inputs)
 
     if platform.machine() == "arm64":
         # The worker already has Pectin's native compiler names, SDK and
@@ -40,7 +37,7 @@ def build_metal(cache, work, runtime):
                     "llvm/23.1.7/lib/libLLVM*.a", "llvm/23.1.7/lib/clang/23/lib/darwin/libclang_rt.osx.a"],
                    cwd=work, check=True)
     sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-    env = dict(os.environ, PECTIN_INPUTS=str(inputs), PECTIN_OUTPUT=str(runtime),
+    env = dict(os.environ, **mesa_env, PECTIN_INPUTS=str(inputs), PECTIN_OUTPUT=str(runtime),
                PECTIN_CLANG=shutil.which("clang"), PECTIN_LD64_LLD=shutil.which("ld64.lld"),
                PECTIN_DARWIN_LLVM=str(work / "llvm/23.1.7"), SDKROOT=sdk, PECTIN_GRAPHICS_DIAGNOSTICS="0")
     for arch in mesa_targets(platform.machine()):

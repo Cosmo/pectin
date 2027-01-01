@@ -1,20 +1,19 @@
-"""Materialize checksummed Pi and compiler inputs under build/, outside the checkout sources."""
+"""Select verified downloads from the current checkout's Pectin Prepare recipe."""
+from functools import cache
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
 
 from tools.prepare import sources as prepare
-from tools.prepare.sources import RADIO, RAW, TREES
 
 
 LZFSE = "https://codeload.github.com/lzfse/lzfse/tar.gz/refs/tags/lzfse-1.0"
 LZFSE_SHA = "cf85f373f09e9177c0b21dbfbb427efaedc02d035d2aade65eb58a3cbf9ad267"
-MESA_SHA = "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d"
-TFA_SHA = "70d19ea79f677ea87b432b8954a3bbff8316776da927487eacde5e559e009008"
 
 
 def digest(path, label=None):
@@ -53,51 +52,75 @@ def fetch(out, url, expected, *, headers=()):
     return out
 
 
-RADIO_FILES = {
-    "brcmfmac43455-sdio.bin": (RADIO + "cypress/cyfmac43455-sdio-standard.bin",
-                              "d608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3"),
-    "brcmfmac43455-sdio.txt": (RADIO + "brcm/brcmfmac43455-sdio.txt",
-                              "ca709be81a78bdb6932936374f39943acbd7af07fae6151011127599a3ce9e3d"),
-    "brcmfmac43455-sdio.clm_blob": (RADIO + "cypress/cyfmac43455-sdio.clm_blob",
-                                   "9823842cae9fb9a5dd1e5fb31f595516ec7deee341354bef30bb3026eee29cc1"),
-    "BCM4345C0.hcd": (RAW + "RPi-Distro/bluez-firmware/6851250bf9d51ff50e3c5b2cf2111e2419d4335b/broadcom/BCM4345C0.hcd",
-                      "51c45e77ddad91a19e96dc8fb75295b2087c279940df2634b23baf71b6dea42c"),
-}
+@cache
+def runtime_downloads():
+    """Collect Prepare's non-Intel downloads once per disposable build worker."""
+    downloads = {}
+
+    def record(path, url, expected):
+        relative = path.relative_to(root)
+        name = relative.as_posix()
+        if (not relative.parts or ".." in relative.parts or name in downloads
+                or not url.startswith("https://") or not re.fullmatch("[0-9a-f]{64}", expected)):
+            raise ValueError(f"Invalid or duplicate Pectin Prepare download: {name}")
+        downloads[name] = (url, expected)
+        return path
+
+    # Prepare has no list-only mode. Give it a private module namespace so its
+    # fetch calls never replace the real downloader used for hash verification.
+    recipe = importlib.util.module_from_spec(prepare.__spec__)
+    prepare.__spec__.loader.exec_module(recipe)
+    recipe.fetch = record
+    with tempfile.TemporaryDirectory(prefix="prepare-") as tmp:
+        # runtime() removes an optional Rosetta package and installs Python deps
+        # unless already provisioned. Imager supplies its own host toolchain.
+        root = Path(tmp)
+        (root / "pydeps").mkdir()
+        (root / "pydeps/.ready").touch()
+        recipe.runtime(root, intel=False)
+    return downloads
 
 
-def radio(fw):
-    return tuple(fetch(fw / name, url, sha) for name, (url, sha) in RADIO_FILES.items())
+def boot_trees():
+    from kernel.image import DEVICE_TREES
 
-
-def graphics(inputs):
-    webkit = (RAW + "WebKit/WebKit/956f84cfdc69442db08021f699979c0f62757b34/"
-              "Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/")
-    manifest = Path(__file__).resolve().parents[2] / "media/hevc/spi/HEADERS.sha"
-    for line in manifest.read_text().splitlines():
-        expected, name = line.split()
-        fetch(inputs / "webkit" / name, webkit + name, expected)
-    fetch(inputs / "mesa-26.3.2.tar.xz", "https://archive.mesa3d.org/mesa-26.3.2.tar.xz", MESA_SHA)
-
-
-BOOT_TREES = {
-    "bcm2712-rpi-500.dtb": "8854aa3bd4d56803df588d7164ef9dace390e2e0f7222c40c45a7adc321090fb",
-    "bcm2712-rpi-5-b.dtb": "5dc2627ac581eb9f82366bc28011e1e70a7da41a63a10ecca908ab2719766945",
-    "bcm2712d0-rpi-5-b.dtb": "5a44e1041339a04a037f4ee60213a586c6105cf23153b20398f880ec7e535d11",
-    "bcm2712-rpi-cm5-cm5io.dtb": "a60798b1cbf0ba8ef206d499f10eacb004b63e9f5f181a64681349dd1e36ce83",
-    "bcm2712-rpi-cm5l-cm5io.dtb": "ff79a7889a5ede71d177e09caa0b5a0665dfc552eed83a3e93fec179f398874c",
-    "overlays/bcm2712d0.dtbo": "b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec",
-    "overlays/dwc2.dtbo": "3e6f8e33e5749bcb2a5c7808b48123e65e88fc465d64ec16b74d50ffe5037e34"
-}
+    downloads = runtime_downloads()
+    names = ["firmware/" + name for name in DEVICE_TREES]
+    missing = [name for name in names if name not in downloads]
+    if missing:
+        raise ValueError("Missing BOOT inputs in tools/prepare/sources.py: " + ", ".join(missing))
+    return {name: downloads[name] for name in names}
 
 
 def firmware(inputs):
-    fw = inputs / "firmware"
-    for name, sha in BOOT_TREES.items():
-        fetch(fw / name, TREES + name, sha)
+    for name, pin in boot_trees().items():
+        fetch(inputs / name, *pin)
+
+
+def radio(fw):
+    return tuple(fetch(fw / Path(name).name, *pin)
+                 for name, pin in runtime_downloads().items()
+                 if Path(name).parent == Path("firmware") and not name.endswith((".dtb", ".dtbo")))
+
+
+def archive(prefix, suffix):
+    names = [name for name in runtime_downloads()
+             if "/" not in name and name.startswith(prefix) and name.endswith(suffix)]
+    if len(names) != 1:
+        raise ValueError(f"Expected one {prefix}*{suffix} archive in tools/prepare/sources.py")
+    return names[0]
+
+
+def graphics(inputs):
+    downloads = runtime_downloads()
+    mesa = archive("mesa-", ".tar.xz")
+    for name, pin in downloads.items():
+        if name.startswith("webkit/"):
+            fetch(inputs / name, *pin)
+    url, sha = downloads[mesa]
+    return fetch(inputs / mesa, url, sha), sha
 
 
 def tf_a(inputs):
-    # GitHub's git archive has a top-level prefix. The runtime recipe expects the root tree.
-    fetch(inputs / "tf-a-2.16.0.tar.gz",
-          "https://codeload.github.com/ARM-software/arm-trusted-firmware/tar.gz/87cc230066271910096e025cf07376dba6c361d8",
-          TFA_SHA)
+    name = archive("tf-a-", ".tar.gz")
+    fetch(inputs / name, *runtime_downloads()[name])

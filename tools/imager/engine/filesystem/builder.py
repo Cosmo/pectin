@@ -30,8 +30,7 @@ def boot_files(cache, root, kernel, stub):
         files["nvram.bin"] = layout.empty_banks()
     require(("initramfs nvram.bin " in files["config.txt"].decode()) == ("nvram.bin" in files),
             "The selected firmware config and BOOT layout disagree on NVRAM")
-    names = list(DEVICE_TREES)
-    for name in names:
+    for name in DEVICE_TREES:
         data = (cache / "firmware" / name).read_bytes()
         require(data[:4] == b"\xd0\x0d\xfe\xed", f"Invalid device tree {name}")
         if name.startswith("overlays/"):
@@ -71,6 +70,8 @@ def verify_runtime(files):
 def preflight(cache, work, output, size):
     workspace.available(output, (".img.xz", ".img"))
     _, _, parts = layout.partition_map(size, uuid4())
+    # Check the selected checkout before compiling the runtime, even with a warm cache.
+    sources.boot_trees()
     # Project Malum v0.3.6 apfs_write.MAX_BLOCKS = 10800 * CHUNK, 4 KiB blocks.
     # Repeat this bound with the verified module before volume construction.
     if (parts[2][3] - parts[2][2]) > 10800 * 32768 * 4096:

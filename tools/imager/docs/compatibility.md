@@ -4,10 +4,11 @@
 
 ## Test results
 
-The current profile targets **macOS 27.2.1 (26B131)**. These results cover the integration with [Pectin `ef493f5`](https://github.com/Cosmo/pectin/commit/ef493f56145f458151cb3a4cf6eac255f297df91) and the [Linux driver fix](https://github.com/vietnhatthai/pectin/commit/3874178). A successful image build checks the file on the host. Flash verification and a physical boot are separate tests.
+The current profile targets **macOS 27.2.1 (26B131)**. The Windows build with automatic dependency discovery used `3d76001`. Earlier results cover [Pectin `ef493f5`](https://github.com/Cosmo/pectin/commit/ef493f56145f458151cb3a4cf6eac255f297df91) and the [Linux driver fix](https://github.com/vietnhatthai/pectin/commit/3874178). A successful image build checks the file on the host. Flash verification and a physical boot are separate tests.
 
 | Environment | Evidence |
 | --- | --- |
+| Windows x64, native · [Pectin `3d76001`](https://github.com/Cosmo/pectin/commit/3d760019509dc95bfc78ca8c2fe704bd1e426c2c) | The 32 GB raw image passed SHA-256 readback. A separate check verified both GPTs, the APFS volume group, kernel and signed Metal bundle. All eight device trees and overlays on BOOT matched Prepare, including `vc4-kms-dsi-generic.dtbo`. Flash and boot testing are pending for this revision. |
 | Ubuntu x86-64, Hyper-V | The CLI produced `pi5.img.xz` and `pi5.tf-a.bin`. Writing indexed XZ blocks took **202.7 s** and reading back the compressed image took **104.6 s**. These are two stages of the build. |
 | Physical Raspberry Pi | The tester flashed two images, one built on Windows and one on Ubuntu. Both booted successfully. The report did not specify the board variant, storage device or flash verification results. |
 | Windows x64, native | A 32 GB raw image built from the checkout using cached Apple inputs occupied 18.16 GB on NTFS. SHA-256 readback passed. A separate check covered both GPTs, BOOT, root PARTUUID, 32 KiB NVRAM, TF-A, kernel, APFS System/Data pairing and the signed Metal executable. |
@@ -50,11 +51,17 @@ When syncing with Pectin, start with the [integration tests](../tests/test_integ
 | Upstream dependency | What Imager relies on | What to check after a change |
 | --- | --- | --- |
 | [26B131 profile](../../prepare/26B131.json), [Release.swift](../../prepare/Sources/PectinSetup/Release.swift), [restore.py](../../prepare/restore.py) | [Profile hashes](../profiles/26B131.json), [IPSW members](../engine/core/components.py) and [volume digests](../engine/filesystem/volume_inputs.py) | A new release or kernelcache can change device identities, member sizes and cache contents. Test both a fresh download and reuse of older caches. |
-| [Prepare downloads](../../prepare/sources.py) | [Imager download recipes](../recipes/tools/imager_prepare/sources.py) still carry some URLs and digests for selective downloads. | Check parity for firmware, device trees, Mesa, WebKit and TF-A. Review changed pins against the original archives. |
+| [Prepare downloads](../../prepare/sources.py), [BOOT files](../../../kernel/image.py) | The [Imager adapter](../recipes/tools/imager_prepare/sources.py) reads URLs and SHA-256 hashes from the selected checkout. Image preflight checks that every entry in `DEVICE_TREES` has a download. | Run the dependency and BOOT tests if Prepare changes its download calls, directory layout or archive names. Review host build scripts when compiler inputs change. |
 | [Makefile](../../../Makefile), [TF-A build script](../../../third_party/tf-a/build.sh) | [Firmware build](../engine/toolchain/source_build.py) calls `make timebase`. The checkout controls patch order. | Changes to the target, compiler names, archive layout, ELF symbols or output paths can break staging or verification. |
 | [Kernel builder](../../../kernel/build.py), [driver build](../../../kernel/interfaces/build.py), [packer](../../../kernel/pack.py) | [Host adapter](../engine/native/kernel_host.py) calls `prepare_kernel` and the checkout's driver and packing tools. | Check function arguments, generated objects, memory limits and packer options on each compiler. The Mac17,7 USB serial input and the Linux RX overflow are recent examples. |
 | [Graphics build](../../../graphics/build.sh), [Metal notices](../../../graphics/metal/notices.py) | [Apple silicon](../engine/toolchain/macos_build.py) uses `make graphics`. Windows, Linux and Intel Macs use [cross-build recipes](../engine/toolchain/). | Changes to source lists, SDK or LLVM requirements and sealed files affect [cache invalidation](../engine/toolchain/metal_cache.py), [signature checks](../engine/core/payload.py) and [update compatibility](../engine/core/reference.py). |
 | [Prepare layout](../../prepare/layout.py), [firmware configuration](../../../config/), [install script](../../prepare/install.sh) | [BOOT and GPT creation](../engine/filesystem/builder.py), [APFS provisioning](../engine/filesystem/volumes.py) and [flash geometry checks](../recipes/tools/imager_prepare/layout.py) | Review partition order and sizes, NVRAM, root UUID, volume roles, Metal paths and first-boot settings. Check a finished image and boot it on a Pi. |
+
+### How Imager reads the download list
+
+Imager runs Prepare's `runtime(..., intel=False)` once per worker in a private module with a temporary input directory. It records calls to `fetch` and marks Python dependencies as provisioned there. This keeps Prepare's package installation and Rosetta cleanup away from the real cache. The worker downloads only the inputs each step needs and verifies every file against the recorded SHA-256. Host tools, the SDK and target LLVM still use Imager's own pins.
+
+This depends on Prepare using `fetch` and honoring `pydeps/.ready`. A future read-only download list in Prepare could replace the adapter. Custom revisions still run with your account's permissions.
 
 ## Run the tests
 

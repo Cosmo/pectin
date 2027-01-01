@@ -69,12 +69,13 @@ def pins(group):
         from tools.installer.filesystem import volume_inputs
         return {name: sha for name, _, sha in volume_inputs.VOLUMES.values()}
     if group == "firmware":
-        radio = {n: sha for n, (_, sha) in sources.RADIO_FILES.items()}
-        return {"firmware/" + name: sha for name, sha in (sources.BOOT_TREES | radio).items()}
+        return {name: sha for name, (_, sha) in sources.runtime_downloads().items()
+                if name.startswith("firmware/")}
     if group == "sources":
         from tools.installer.filesystem import volume_tools
         items = {
-            "mesa-26.3.2.tar.xz": sources.MESA_SHA, "tf-a-2.16.0.tar.gz": sources.TFA_SHA,
+            **{name: sha for name, (_, sha) in sources.runtime_downloads().items()
+               if name.startswith(("webkit/", "mesa-", "tf-a-"))},
             volume_tools.WINDOWS_IPSW: volume_tools.WINDOWS_SHA, volume_tools.MAC_IPSW: volume_tools.MAC_SHA,
             volume_tools.IPSW_ARCHIVE: volume_tools.IPSW_SHA,
             **{"malum/" + name: sha for name, sha in volume_tools.MODULES.items()},
@@ -82,9 +83,6 @@ def pins(group):
         if workspace.SOURCE:
             from tools.installer.toolchain import metal_build
             items.update({"llvm-arm64.tar.gz": metal_build.LLVM_SHA, "082-41241.pkg": metal_build.SDK_SHA})
-            for line in (payload.PROJECT / "media/hevc/spi/HEADERS.sha").read_text().splitlines():
-                sha, name = line.split()
-                items["webkit/" + name] = sha
         return items
     if group == "packages" and workspace.SOURCE:
         from tools.installer.toolchain import macos_tools, windows_tools

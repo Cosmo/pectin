@@ -107,7 +107,51 @@ class AssembledTests(unittest.TestCase):
                         recipe.radio(root / "firmware")
             return downloads
 
-        self.assertEqual(plan(upstream), plan(sources))
+        from tools.installer.core import storage
+        expected = plan(upstream)
+        with patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+            sources.runtime_downloads.cache_clear()
+            self.assertEqual(expected, plan(sources))
+            pins = storage.pins("firmware") | storage.pins("sources")
+        for path, (_, digest) in expected.items():
+            self.assertEqual(pins[path.as_posix()], digest)
+
+    def test_boot_downloads_follow_the_selected_checkout(self):
+        from kernel import image
+        from tools.imager_prepare import sources
+        from tools.installer.filesystem import builder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay = "overlays/new-panel.dtbo"
+            name = "firmware/" + overlay
+            downloads = dict(sources.runtime_downloads())
+            self.enterContext(patch.object(image, "DEVICE_TREES", (*image.DEVICE_TREES, overlay)))
+            self.enterContext(patch.object(sources, "runtime_downloads", return_value=downloads))
+            # A stale cache entry must never replace a missing Prepare pin.
+            (root / name).parent.mkdir(parents=True)
+            (root / name).write_bytes(b"old overlay")
+            with self.assertRaisesRegex(ValueError, "new-panel"):
+                builder.preflight(root, root, root / "pi.img", 32_000_000_000)
+            downloads[name] = ("https://example.org/new-panel.dtbo", "a" * 64)
+            with patch.object(sources, "fetch") as fetch:
+                sources.firmware(root)
+                fetch.assert_any_call(root / name, *downloads[name])
+                self.assertEqual(fetch.call_count, len(image.DEVICE_TREES))
+
+    def test_mesa_staging_follows_prepare_archive(self):
+        from tools.imager_prepare import sources
+        from tools.installer.toolchain import metal_build
+
+        name = "mesa-next.tar.xz"
+        pin = ("https://example.org/" + name, "b" * 64)
+        with patch.object(sources, "runtime_downloads", return_value={name: pin}), \
+                patch.object(sources, "fetch", side_effect=lambda path, *_: path) as fetch, \
+                patch.object(Path, "symlink_to"):
+            env = metal_build.stage_graphics(Path("cache"), Path("inputs"))
+            fetch.assert_called_once_with(Path("cache") / name, *pin)
+            self.assertEqual(env["PECTIN_MESA_ARCHIVE"], name)
+            self.assertEqual(env["PECTIN_MESA_SHA256"], pin[1])
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux driver launcher")
     def test_linux_driver_compiler_preserves_optimization_policy(self):
@@ -154,7 +198,7 @@ class AssembledTests(unittest.TestCase):
     def test_native_mac_uses_checkout_graphics_target(self):
         from tools.installer.toolchain import macos_build
         with tempfile.TemporaryDirectory() as tmp, patch.object(macos_build.platform, "machine", return_value="arm64"), \
-                patch.object(macos_build.sources, "graphics"), patch.object(Path, "symlink_to"), \
+                patch.object(macos_build.metal_build, "stage_graphics"), \
                 patch.object(macos_build.metal_build, "llvm_bottle", side_effect=AssertionError("unexpected download")), \
                 patch.object(macos_build.metal_build, "verify_darwin_link") as verify, \
                 patch.object(subprocess, "run") as run:

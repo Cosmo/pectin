@@ -125,6 +125,14 @@ def verify_darwin_link(binary, env=None):
         require(exports == [["_OBJC_CLASS_$_PectinV3DDevice"]], f"Unexpected {arch} exports")
 
 
+def stage_graphics(cache, inputs):
+    """Link only the selected Mesa archive and WebKit headers into the job."""
+    mesa, sha = sources.graphics(cache)
+    for path in (mesa, cache / "webkit"):
+        (inputs / path.name).symlink_to(path)
+    return {"PECTIN_MESA_ARCHIVE": mesa.name, "PECTIN_MESA_SHA256": sha}
+
+
 def build(cache, work, runtime):
     cache = cache.resolve()
     bindir = subprocess.check_output(["llvm-config", "--bindir"], text=True).strip()
@@ -135,7 +143,6 @@ def build(cache, work, runtime):
     subprocess.run(["pkg-config", "--atleast-version=2.4.109", "libdrm"], check=True)
     tree = work / "source"
     stage_sources(tree)
-    sources.graphics(cache)
     archive = sources.fetch(cache / "082-41241.pkg", SDK_URL, SDK_SHA)
     bottle = llvm_bottle(cache)
     sdk = unpack_sdk(archive, work)
@@ -143,8 +150,7 @@ def build(cache, work, runtime):
                     "llvm/23.1.7/lib/libLLVM*.a", "llvm/23.1.7/lib/clang/23/lib/darwin/libclang_rt.osx.a"],
                    check=True)
     inputs = work / "inputs"
-    for name in ("mesa-26.3.2.tar.xz", "webkit"):
-        (inputs / name).symlink_to(cache / name)
+    env.update(stage_graphics(cache, inputs))
     env.update(PECTIN_INPUTS=str(inputs), PECTIN_OUTPUT=str(runtime), SDKROOT=str(sdk),
                PECTIN_DARWIN_LLVM=str(work / "llvm/23.1.7"), PECTIN_GRAPHICS_DIAGNOSTICS="0")
     for key in ("PECTIN_CLANG", "PECTIN_LD64_LLD", "LLVM_CONFIG"):

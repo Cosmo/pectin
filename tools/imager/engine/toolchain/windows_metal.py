@@ -11,14 +11,14 @@ from tools.installer.toolchain import metal_build, windows_sdk
 
 
 def unpack_mesa(cache, tree):
-    sources.graphics(cache)
+    archive, _ = sources.graphics(cache)
     mesa = tree / "build/graphics/mesa"
     mesa.mkdir(parents=True)
     # The pinned tarball's symlinks are CI, editor and Android-only paths.
     # Exclude those instead of requesting Windows symlink privileges.
     skip = (".github", ".gitlab-ci", "CLAUDE.md", "GEMINI.md", "bin/ci/pipeline_message.py",
             "include/android_stub/sync/sync.h", "src/compiler/isaspec/README.rst", ".clang-format")
-    subprocess.run(["tar.exe", "-xf", cache / "mesa-26.3.2.tar.xz", "--strip-components", "1",
+    subprocess.run(["tar.exe", "-xf", archive, "--strip-components", "1",
                     "-C", mesa, *("--exclude=" + name for name in skip)], check=True)
     for name in ("render", "register-pressure", "byte-dot", "snorm8", "rgb9e5", "unread-attributes"):
         patch = tree / "third_party/mesa/patches" / (name + ".patch")
