@@ -150,8 +150,23 @@ def authorized_keys(source):
             blob = base64.b64decode(fields[key_idx + 1], validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError(f"Invalid base64 key data in {path}") from exc
-        if len(blob) < 16:
-            raise ValueError(f"Truncated SSH public key in {path}")
+        # The blob is SSH wire format: length-prefixed fields, the first of
+        # which repeats the key type. sshd ignores a line whose blob is
+        # malformed or whose inner type differs from the stated type, so
+        # refuse it here instead of installing a key that cannot sign in.
+        parts = []
+        pos = 0
+        while pos < len(blob):
+            if pos + 4 > len(blob):
+                raise ValueError(f"Truncated SSH public key in {path}")
+            size = int.from_bytes(blob[pos:pos + 4], "big")
+            pos += 4
+            if size > len(blob) - pos:
+                raise ValueError(f"Truncated SSH public key in {path}")
+            parts.append(blob[pos:pos + size])
+            pos += size
+        if len(parts) < 2 or parts[0] != fields[key_idx].encode("utf-8"):
+            raise ValueError(f"SSH public key type does not match its key data in {path}")
         keys.append(line)
     if not keys:
         raise ValueError(f"No OpenSSH public keys found in {path}")

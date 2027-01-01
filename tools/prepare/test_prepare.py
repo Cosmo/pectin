@@ -695,7 +695,7 @@ class Tests(unittest.TestCase):
             layout.boot_config("[pi500]\n#dtparam=spi=on\n", fan_curve="quiet")
 
     def test_authorized_keys(self):
-        good_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyMaterialForTestingOnly1234567890 devran@mac"
+        good_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f devran@mac"
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             pub = root / "id_ed25519.pub"
@@ -708,6 +708,8 @@ class Tests(unittest.TestCase):
                 ("bad_type.pub", "ssh-unknown AAAA\n"),
                 ("bad_b64.pub", "ssh-ed25519 !!!notbase64!!!\n"),
                 ("short.pub", "ssh-ed25519 AAAA\n"),
+                ("truncated_blob.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyMaterialForTestingOnly1234567890\n"),
+                ("mismatched.pub", "ssh-ed25519 AAAAB3NzaC1yc2EAAAADAQABAAAAEQCqqqqqqqqqqqqqqqqqqqqq\n"),
                 ("binary.pub", b"\x00\x01\x02"),
             ]:
                 src = root / name
