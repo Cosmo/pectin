@@ -223,7 +223,7 @@ Dialog {
             maximumLineCount: 7
             color: dialog.failed ? Style.raspberryRed : Style.green
             text: dialog.failed ? dialog.stateInfo.message :
-                  dialog.hasManager ? qsTr("Verified. Eject the drive, start your Pi and open Pectin Manager in Applications.") :
+                  dialog.hasManager ? qsTr("Verified. Eject the drive, start your Pi and open Pectin Manager on the Desktop.") :
                   qsTr("Verified. Safely eject the drive.")
             Accessible.role: Accessible.AlertMessage
         }

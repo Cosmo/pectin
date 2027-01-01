@@ -376,6 +376,39 @@ class AssembledTests(unittest.TestCase):
             self.assertEqual(link.xattrs[volumes.SYMLINK], (6, ("/" + volumes.DRIVER).encode() + b"\0"))
             for name in (payload.INFO, payload.NOTICES, payload.RESOURCES):
                 self.assertEqual((data / name).read_bytes(), name.encode())
+            self.assertFalse((data / volumes.MANAGER_DESKTOP).exists())
+
+    def test_manager_desktop_shortcut_for_setup_and_personalised_images(self):
+        import plistlib
+        import secrets
+        from pectin_imager import account
+        from tools.installer.filesystem import account as home, manager, volume_tools, volumes
+
+        cache = settings.paths()["cache"]
+        if not volume_tools.cached(cache):
+            self.skipTest("no local filesystem modules")
+        with tempfile.TemporaryDirectory() as tmp:
+            fs = volume_tools.filesystem(cache, Path(tmp).resolve(), offline=True).files
+            system = Namespace(lookup=lambda path: path)
+            secret = secrets.token_hex()
+            for user in (None, account.prepare("piuser", secret, secret, False)):
+                template = fs.TreePath(fs.File(fs.IFDIR | 0o755))
+                for name in (*volumes.SETTINGS, volumes.MANAGER_DESKTOP, "Users/piuser", home.DB + "/users/user"):
+                    (template / name).parent.mkdir(parents=True, exist_ok=True)
+                (template / home.DB / "groups").mkdir()
+                for group in ("admin", "staff"):
+                    (template / home.DB / "groups" / (group + ".plist")).write_bytes(plistlib.dumps({}))
+                with patch.object(fs, "load", return_value=template.file()):
+                    data = fs.TreePath(volumes.populate(fs, system, {manager.EXECUTABLE: b"app"}, user))
+                self.assertEqual((data / manager.EXECUTABLE).read_bytes(), b"app")
+                self.assertEqual((data / "Users/piuser").exists(), bool(user))
+                expected = [("Library/User Template/Non_localized", 0, 0)]
+                if user:
+                    expected.append(("Users/piuser", 501, 20))
+                for root, uid, gid in expected:
+                    link = (data / root / "Desktop/Pectin Manager.app").file()
+                    self.assertEqual((link.mode, link.uid, link.gid), (fs.IFLNK | 0o755, uid, gid))
+                    self.assertEqual(link.xattrs[volumes.SYMLINK], (6, b"/Applications/PectinManager.app\0"))
 
     def test_fat32_overlay_directory_offline(self):
         from tools.installer.filesystem import boot, file_io, volume_tools

@@ -17,6 +17,8 @@ from tools.installer.filesystem.volume_inputs import VOLUMES
 from tools.installer.filesystem.profile import DRIVER, OVERRIDES, SETUP_DONE, SSHD, SYMLINK, SYSTEM, TYPES
 
 TEMPLATE = "System/Library/Templates/Data"
+MANAGER_DESKTOP = "Library/User Template/Non_localized/Desktop/Pectin Manager.app"
+MANAGER_TARGET = "/Applications/PectinManager.app"
 SAFARI = "Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari"
 DYLD = "Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"
 SETTINGS = {
@@ -41,6 +43,13 @@ def files_to_install(runtime):
     return files
 
 
+def add_link(fs, path, target):
+    # Match the inline link attribute and NUL termination in Apple's Data template.
+    link = fs.File(fs.IFLNK | 0o755)
+    link.xattrs[SYMLINK] = (6, target.encode() + b"\0")
+    path.add(link)
+
+
 def populate(fs, system, files, private=None):
     data = fs.TreePath(fs.load(system, system.lookup(TEMPLATE)))
     require(not (data / SETUP_DONE).exists(), "Expected first-boot Setup Assistant")
@@ -48,11 +57,11 @@ def populate(fs, system, files, private=None):
         dest = data / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.add(fs.File(fs.IFREG | (0o755 if name in (DRIVER, manager.EXECUTABLE) else 0o644), content))
-    # Match the inline link attribute and NUL termination in Apple's Data template.
-    link = fs.File(fs.IFLNK | 0o755)
-    link.xattrs[SYMLINK] = (6, ("/" + DRIVER).encode() + b"\0")
     (data / payload.DRIVER).parent.mkdir(parents=True, exist_ok=True)
-    (data / payload.DRIVER).add(link)
+    add_link(fs, data / payload.DRIVER, "/" + DRIVER)
+    if manager.EXECUTABLE in files:
+        # Seed new homes before Imager or Setup Assistant copies the user template.
+        add_link(fs, data / MANAGER_DESKTOP, MANAGER_TARGET)
     if private and "account.plist" in private:
         account.install(data, private)
     write_settings(data, private)
@@ -187,6 +196,17 @@ def check_system(tool, image, size, files, group, system_id, cache, free=None, *
         require((file.uid, file.gid, file.mode) == (0, 0, fs.IFREG | mode) and file.contents() == content,
                 f"Data read-back failed for {path}")
     check_settings(fs, data, private)
+    if manager.EXECUTABLE in files:
+        shortcuts = [(MANAGER_DESKTOP, 0, 0)]
+        if private and "account.plist" in private:
+            _, user, _ = account.identity(private)
+            shortcuts.append((f"Users/{user}/Desktop/Pectin Manager.app", 501, 20))
+        for name, uid, gid in shortcuts:
+            link = read(data, name)
+            require((link.uid, link.gid, link.mode) == (uid, gid, fs.IFLNK | 0o755)
+                    and link.xattrs.get(SYMLINK) == (6, MANAGER_TARGET.encode() + b"\0"),
+                    f"Incorrect Pectin Manager shortcut at {name}")
+        print("Verified Pectin Manager desktop shortcut", flush=True)
     for vol, name, target in (
         (data, payload.DRIVER, "/" + DRIVER),
         (data, "Applications/Safari.app", "../System/Cryptexes/App/System/Applications/Safari.app"),
