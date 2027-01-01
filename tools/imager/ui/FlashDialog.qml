@@ -8,6 +8,7 @@ Dialog {
     id: dialog
     objectName: "flashDialog"
     required property var controller
+    property bool hasManager: false
     readonly property var stateInfo: controller ? controller.view : ({stage: "idle", busy: false, items: [], selected: 0})
     readonly property string stage: stateInfo.stage
     readonly property bool confirm: stage === "confirm"
@@ -222,6 +223,7 @@ Dialog {
             maximumLineCount: 7
             color: dialog.failed ? Style.raspberryRed : Style.green
             text: dialog.failed ? dialog.stateInfo.message :
+                  dialog.hasManager ? qsTr("Verified. Eject the drive, start your Pi and open Pectin Manager in Applications.") :
                   qsTr("Verified. Safely eject the drive.")
             Accessible.role: Accessible.AlertMessage
         }

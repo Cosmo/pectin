@@ -272,6 +272,19 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.window.property("step"), 4)
         self.assertFalse(self.find("skipCustomisation").isVisible())
 
+    def test_latest_manager_is_visible_and_optional(self):
+        self.open_output()
+        self.click("next")
+        self.click("skipCustomisation")
+        self.assertEqual(self.backend.task["manager"], "latest")
+        self.assertIn("Latest from GitHub", self.find("reviewManager").property("text"))
+        self.click("back")
+        self.click("back")
+        self.click("toggleLatestManager")
+        self.click("next")
+        self.click("skipCustomisation")
+        self.assertNotIn("manager", self.backend.task)
+
     def test_optional_manager_appears_in_image_review_and_can_be_removed(self):
         from engine.filesystem import manager
         self.window.resize(720, 500)
@@ -343,7 +356,7 @@ class DesktopTests(unittest.TestCase):
         self.click("enableSSH")
         self.click("skipCustomisation")
         self.assertEqual(self.window.property("step"), 4)
-        self.assertEqual(self.backend.task, service.plan("build-image"))
+        self.assertEqual(self.backend.task, service.plan("build-image", manager="latest"))
         self.click("back")
         for name in ("accountName", "accountPassword", "accountRepeat", "sshKey"):
             self.assertEqual(self.find(name).property("text"), "")
@@ -418,7 +431,7 @@ class DesktopTests(unittest.TestCase):
             field = self.find("destination")
             self.assertEqual(field.property("text"), "Pectin-26B131.img.xz")
             self.click("next")
-            self.assertEqual(self.backend.task, service.plan("build-image"))
+            self.assertEqual(self.backend.task, service.plan("build-image", manager="latest"))
 
     def test_image_validation_and_review(self):
         self.open_output()

@@ -11,7 +11,7 @@ ColumnLayout {
     readonly property bool ready: destination.text.trim().length > 0
     readonly property string outputName: destination.text.trim()
     property alias archive: ipsw.text
-    property string managerZip: ""
+    property string managerZip: "latest"
     property string folder
     spacing: 12
 
@@ -83,12 +83,24 @@ ColumnLayout {
             Layout.minimumWidth: 0
             color: Style.muted
             elide: Text.ElideMiddle
-            text: options.managerZip ? options.managerZip.split(/[\\/]/).pop() : qsTr("Optional")
+            text: options.managerZip === "latest" ? qsTr("Latest from GitHub") :
+                  options.managerZip ? options.managerZip.split(/[\\/]/).pop() : qsTr("Not included")
         }
         ImButton {
             objectName: "chooseManager"
-            text: options.managerZip ? qsTr("REMOVE") : qsTr("ADD APP")
-            onClicked: options.managerZip = options.managerZip ? "" : options.backend.browse("manager", "")
+            text: options.managerZip && options.managerZip !== "latest" ? qsTr("REMOVE") : qsTr("LOCAL ZIP")
+            onClicked: {
+                if (options.managerZip && options.managerZip !== "latest") options.managerZip = ""
+                else {
+                    const zip = options.backend.browse("manager", "")
+                    if (zip) options.managerZip = zip
+                }
+            }
+        }
+        ImButton {
+            objectName: "toggleLatestManager"
+            text: options.managerZip === "latest" ? qsTr("SKIP") : qsTr("LATEST")
+            onClicked: options.managerZip = options.managerZip === "latest" ? "" : "latest"
         }
     }
     Item { Layout.fillHeight: true }

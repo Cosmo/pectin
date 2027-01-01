@@ -206,7 +206,8 @@ class Backend(QObject):
             path = Path(folder) / name
             self.task = service.plan(action, output=path, ipsw=ipsw, revision=self.revision,
                                      **({"manager": manager} if manager else {}))
-            return {"file": path.name, "folder": str(path.parent), "manager": Path(manager).name,
+            return {"file": path.name, "folder": str(path.parent),
+                    "manager": "Pectin Manager · Latest from GitHub" if manager == "latest" else Path(manager).name,
                     "source": self.revision.label if self.revision else "",
                     "commit": self.revision.commit if self.revision else "",
                     "ipsw": self.task["ipsw"] or "Automatic", "image": action == "build-image",

@@ -53,7 +53,11 @@ def parser():
                              help="Compile Metal from scratch without reading or updating local build products")
             cmd.add_argument("--ipsw", type=Path, help="Complete local 26B131 IPSW")
         if action == "build-image":
-            cmd.add_argument("--manager", type=Path, help="Install a trusted Pectin Manager ARM64 ZIP in Applications")
+            app = cmd.add_mutually_exclusive_group()
+            app.add_argument("--manager", default="latest", metavar="latest|ZIP",
+                             help="Include the latest Manager ARM64 release (default) or a verified local ZIP")
+            app.add_argument("--no-manager", dest="manager", action="store_const", const=None,
+                             help="Build without Pectin Manager")
             cmd.add_argument("--account", help="Create the first macOS administrator")
             cmd.add_argument("--ssh", action="store_true", help="Enable Remote Login")
             cmd.add_argument("--ssh-key", type=Path, help="Public key for the new account")
@@ -195,13 +199,15 @@ def menu(p):
                     values["ipsw"] = ask("Local IPSW path or Enter for automatic") or None
                     default = service.suggest(kind)
                     values["output"] = ask(f"Output or Enter for {default}") or None
+                if kind == "build-image":
+                    values["manager"] = "latest"
                 task = service.plan(kind, **values)
                 console.section("Review  /  " + service.TITLES[kind])
                 if sys.platform == "darwin" and service.HOST.endswith("arm64") and kind != "download":
                     print("  Setup may install missing formulas in /opt/homebrew.")
                 if task.get("previous"):
                     print("  The previous image will be replaced after verification.")
-                for name in ("output", "ipsw", "download_dir", "cache", "toolchain"):
+                for name in ("output", "ipsw", "manager", "download_dir", "cache", "toolchain"):
                     if task.get(name):
                         print(f"  {name:15} {task[name]}")
                 if ask("Continue? [y/N]").lower() == "y":

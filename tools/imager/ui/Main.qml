@@ -152,7 +152,10 @@ ApplicationWindow {
         }
     }
     function flash(existing) {
-        if (backend.openFlash(existing)) flashDialog.open()
+        if (backend.openFlash(existing)) {
+            flashDialog.hasManager = !existing && !!plan.manager
+            flashDialog.open()
+        }
     }
     onClosing: close => {
         if (flasher.view.busy || sourceDialog.busy || busy || maintenance.busy) close.accepted = false

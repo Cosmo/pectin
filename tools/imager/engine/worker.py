@@ -61,7 +61,10 @@ def run(options):
         applications = None
         if getattr(args, "manager", None):
             from tools.installer.filesystem import manager
-            approved, applications = manager.read(args.manager["path"], args.manager["sha256"])
+            if args.manager == "latest":
+                approved, applications = manager.latest(work)
+            else:
+                approved, applications = manager.read(args.manager["path"], args.manager["sha256"])
             print("Pectin Manager ARM64 SHA-256 " + approved["sha256"], flush=True)
         builder.preflight(args.cache, work, args.output, args.size)
         ipsw = media(args)
@@ -71,6 +74,13 @@ def run(options):
             digest = builder.build(runtime, args.cache, args.size, args.output, archive, fast=True, tfa=tfa,
                                    threads=args.threads, work_dir=work, private=getattr(args, "private", None),
                                    applications=applications)
+            if applications:
+                from tools.installer.core import boot_package, payload
+                # A fresh device-tree seed makes even two builds of one commit distinct.
+                # Preserve the exact input bytes for the next signed OTA transition.
+                original = Path(args.baselines) / (payload.sha(runtime[payload.KERNEL]) + ".boot.zip")
+                boot_package.build(runtime, args.cache, tfa, original)
+                print(f"Private OTA baseline  {original}", flush=True)
             # This digest was checked against the uncompressed stream on read-back.
             (tree / "verified-image.sha256").write_text(digest, encoding="ascii")
 

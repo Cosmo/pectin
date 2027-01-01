@@ -27,7 +27,8 @@ class InterfaceTests(unittest.TestCase):
     def test_only_one_pinned_build(self):
         self.assertEqual(set(service.SUFFIX), {"build-image", "build-update", "build-boot"})
         self.assertEqual(self.command("build-update"), service.plan("build-update"))
-        self.assertEqual(self.command("build-image"), service.plan("build-image"))
+        self.assertEqual(self.command("build-image"), service.plan("build-image", manager="latest"))
+        self.assertEqual(self.command("build-image", "--no-manager"), service.plan("build-image"))
 
     def test_compiled_cache_is_private_and_can_be_bypassed(self):
         for args in [("build-image",), ("build-update",)]:

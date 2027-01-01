@@ -54,7 +54,10 @@ def plan(action, *, output=None, ipsw=None, threads=None, folders=None, revision
         if action != "build-image":
             raise ValueError("Pectin Manager requires an image build.")
         from engine.filesystem import manager
-        result["manager"], _ = manager.read(result["manager"])
+        if str(result["manager"]) == "latest":
+            result["manager"] = "latest"
+        else:
+            result["manager"], _ = manager.read(result["manager"])
     if revision is not None:
         if action not in SUFFIX:
             raise ValueError("A custom revision is only available for image and update builds.")
@@ -151,6 +154,8 @@ def execute(options, emit=print):
         scratch = Path(options["work_dir"])
         with source.sandbox(scratch, settings.HOME / "sources", revision) as tree, \
                 artifacts.destination(options) as worker_options:
+            if action == "build-image" and options.get("manager"):
+                worker_options["baselines"] = str(settings.HOME / "baselines")
             worker = tree / "tools/installer/worker.py"
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             with subprocess.Popen([sys.executable, "-IBu", "-X", "utf8", worker], cwd=tree,

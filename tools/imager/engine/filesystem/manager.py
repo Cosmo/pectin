@@ -1,5 +1,10 @@
-"""Accept only the local, reviewed ARM64 Manager bundle layout. Never extract a ZIP on the host."""
+"""Accept only the reviewed ARM64 Manager bundle layout. Never extract a ZIP on the host."""
 import hashlib
+import http.client
+import json
+import re
+import urllib.parse
+import urllib.request
 import io
 from pathlib import Path
 import plistlib
@@ -23,7 +28,7 @@ DIRECTORIES = {str(parent).replace("\\", "/") + "/" for name in MEMBERS
 
 def require(condition):
     if not condition:
-        raise ValueError("Expected a complete, signed Pectin Manager dev4 ARM64 ZIP from a trusted local build.")
+        raise ValueError("Expected a complete, signed Pectin Manager ARM64 ZIP from a trusted local build.")
 
 
 def read(path, approved=None):
@@ -54,7 +59,9 @@ def read(path, approved=None):
             files = {"Applications/" + n: archive.read(n) for n in sorted(MEMBERS)}
         info = plistlib.loads(files["Applications/" + BASE + "Info.plist"])
         require(isinstance(info, dict) and info.get("CFBundleIdentifier") == "io.github.vietnhatthai.pectin.manager"
-                and info.get("CFBundleExecutable") == "PectinManager" and info.get("CFBundleVersion") == "4"
+                and info.get("CFBundleExecutable") == "PectinManager" and isinstance(info.get("CFBundleVersion"), str)
+                and re.fullmatch(r"[1-9][0-9]{0,8}", info["CFBundleVersion"])
+                and int(info["CFBundleVersion"]) >= 4
                 and info.get("CFBundleIconFile") == "Pectin.icns")
         binary = files[EXECUTABLE]
         magic, cpu, _, kind, count, size = struct.unpack_from("<6I", binary)
@@ -73,3 +80,72 @@ def read(path, approved=None):
     except (zipfile.BadZipFile, struct.error, plistlib.InvalidFileException, NotImplementedError) as exc:
         raise ValueError("Invalid Pectin Manager ZIP.") from exc
     return {"path": str(path), "sha256": digest}, files
+
+
+REPO = "vietnhatthai/pectin"
+API = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
+DOWNLOAD = f"https://github.com/{REPO}/releases/download/"
+
+
+def select_release(releases):
+    versions = {}
+    for release in releases:
+        tag = release.get("tag_name", "")
+        match = re.fullmatch(r"manager-v((?:0|[1-9][0-9]{0,7})(?:\.(?:0|[1-9][0-9]{0,7})){2})", tag)
+        if not match or release.get("draft", True) or release.get("prerelease", True):
+            continue
+        version = match[1]
+        name = f"PectinManager-{version}-arm64.zip"
+        assets = {a["name"]: a for a in release["assets"] if a.get("state") == "uploaded"}
+        if name in assets and name + ".sha256" in assets:
+            versions[tuple(map(int, version.split(".")))] = (version, name, assets)
+    if not versions:
+        raise ValueError("No published Pectin Manager ARM64 release found.")
+    version, name, assets = versions[max(versions)]
+    for key in (name, name + ".sha256"):
+        asset = assets[key]
+        if (asset["browser_download_url"] != f"{DOWNLOAD}manager-v{version}/{key}"
+                or not re.fullmatch("sha256:[0-9a-f]{64}", asset.get("digest") or "")
+                or not 0 < asset["size"] <= (LIMIT if key == name else 1023)):
+            raise ValueError("Invalid Manager release metadata.")
+    return version, name, assets
+
+
+class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dest = urllib.parse.urlsplit(newurl)
+        if dest.scheme != "https" or dest.netloc not in ("github.com", "release-assets.githubusercontent.com",
+                                                         "objects.githubusercontent.com"):
+            raise ValueError("Unexpected Manager release redirect.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, limit):
+    request = urllib.request.Request(url, headers={"User-Agent": "Pectin-Installer"})
+    with urllib.request.build_opener(ReleaseRedirect).open(request, timeout=45) as response:
+        raw = response.read(limit + 1)
+        if response.status != 200 or not 0 < len(raw) <= limit:
+            raise ValueError("Invalid response from the Manager release server.")
+        return raw
+
+
+def latest(work):
+    """Resolve once per image, within its private scratch directory. Do not silently omit the app."""
+    try:
+        version, name, assets = select_release(json.loads(fetch(API, 8 << 20)))
+        print(f"Downloading Pectin Manager {version} for ARM64 from {REPO}", flush=True)
+        for key in (name + ".sha256", name):
+            asset = assets[key]
+            raw = fetch(asset["browser_download_url"], asset["size"])
+            if len(raw) != asset["size"] or "sha256:" + hashlib.sha256(raw).hexdigest() != asset["digest"]:
+                raise ValueError(f"GitHub digest mismatch for {key}")
+            with (work / key).open("xb") as handle:
+                handle.write(raw)
+        approved, files = read(work / name, assets[name]["digest"][7:])
+        info = plistlib.loads(files["Applications/" + BASE + "Info.plist"])
+        if info.get("CFBundleShortVersionString") != version:
+            raise ValueError("Manager version does not match its release tag.")
+        return approved, files
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as exc:
+        raise ValueError(f"Could not verify the latest Pectin Manager. Retry, supply a verified local ZIP "
+                         f"or choose --no-manager. {exc}") from exc

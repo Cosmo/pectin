@@ -77,13 +77,13 @@ Check **Workspace** and **Free** in the `doctor` output. [Choose another workspa
 ## Build a disk image
 
 1. Choose **Create a disk image**, then **Raspberry Pi 5** and **macOS 27.2.1**. The default **Local checkout** includes saved edits. Only build code you trust. [Use a fork, commit or PR](docs/custom-source.md).
-2. In **Output**, keep `Pectin-26B131.img.xz` or enter a different name. Optionally change the folder or supply a local IPSW. To include [Pectin Manager](../manager/README.md), choose **Add App** and select a trusted `PectinManager-dev4-arm64.zip` with its matching `.zip.sha256` beside it.
+2. In **Output**, keep `Pectin-26B131.img.xz` or enter a different name. Optionally change the folder or supply a local IPSW. The image includes [Pectin Manager](../manager/README.md) by default. Keep **Latest from GitHub**, select **Local ZIP** with its matching `.zip.sha256` beside it, or choose **Skip**.
 3. For a local build, choose **Skip customisation** to use Setup Assistant with SSH off. To personalise the image, enter a username and password in [**User**](docs/images/user-ssh.png), then choose **Next**. In [**Remote access**](docs/images/remote-access.png), you can enable SSH and choose a public key. Keep personalised images private.
 4. Review your settings and choose **Build**. Leave the drive disconnected until you are ready to flash.
 
 <p align="center"><img src="docs/images/output.png" width="620" alt="Choosing a file name and output folder"></p>
 
-**Add App** is optional. Check the application on the review screen. Imager checks the ZIP digest, ARM64 executable and bundle layout, then verifies the app files and executable permissions on the new APFS Data volume. Use only a trusted local build. The macOS packaging step verifies the signature. On first boot, open Pectin Manager from Applications. To add it to an existing installation, copy the app there on the Pi without flashing.
+Check the application on the review screen. The build worker selects the highest stable `manager-vX.Y.Z` release with both ARM64 assets from [the fork](https://github.com/vietnhatthai/pectin/releases). It verifies the GitHub asset digests, ZIP checksum and version. A failed download stops the build. Use a local ZIP for offline or reproducible builds, or explicitly skip Manager. Imager checks the ZIP digest, ARM64 executable and bundle layout, then verifies the app files and executable permissions on the new APFS Data volume. The macOS packaging step verifies the signature. Imager saves a private paired ZIP in `build/baselines/<kernel SHA-256>.boot.zip` under the Imager home for future OTA signing. Preserve the file matching the kernel hash in the build log. A fresh kernel includes a new device-tree seed, even when rebuilding the same commit. Never redistribute these archives. On first boot, open Pectin Manager from Applications. To add it to an existing installation, copy the app there on the Pi without flashing.
 
 [Device picker](docs/images/device.png) · [App options](docs/images/options.png) · [Review screen](docs/images/review.png)
 
@@ -111,8 +111,10 @@ Run from `tools/imager`. Use `python3` on Ubuntu or `python3.13` on macOS. Run `
 # Reuse the default name
 python -B pectin-imager build-image
 
-# Include Pectin Manager in a new image
-python -B pectin-imager build-image --manager ../manager/build/arm64/PectinManager-dev4-arm64.zip
+# Latest from GitHub (default), a pinned local release, or a build without the app
+python -B pectin-imager build-image --manager latest
+python -B pectin-imager build-image --manager ../manager/build/arm64/PectinManager-0.2.0-arm64.zip
+python -B pectin-imager build-image --no-manager
 
 # Optional new administrator and Remote Login. Enter the password at the prompt.
 python -B pectin-imager build-image --account piuser --ssh --ssh-key PATH_TO_KEY.pub
