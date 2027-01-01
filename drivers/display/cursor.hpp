@@ -12,7 +12,9 @@ namespace pectin::display::cursor {
 // IOMFBSupportsGPLite selects this layer, the same one as on Apple silicon.
 constexpr unsigned layer = 3;
 constexpr uint32_t mask = 1u << layer;
-constexpr unsigned source_side = 128;
+// The pointer has 128 pixels. When the desktop is enlarged more than max_scale
+// times, as 640 x 480 is on a 4K display, macOS doubles its picture first.
+constexpr unsigned source_side = 256;
 constexpr unsigned source_bytes = source_side * source_side * sizeof(uint32_t);
 constexpr unsigned max_scale = 4;
 constexpr unsigned output_side = source_side * max_scale;

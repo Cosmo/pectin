@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace pectin {
 std::string log_line[2], dma_timeout[2];
@@ -12,7 +13,7 @@ template<class... Args> void capture(unsigned index, const char *format, Args...
     if constexpr (sizeof...(args)) std::snprintf(text, sizeof(text), format, args...);
     else std::snprintf(text, sizeof(text), "%s", format);
     log_line[index] = text;
-    if (log_line[index].find("DMA10 did not start") != std::string::npos) dma_timeout[index] = text;
+    if (log_line[index].find("did not start") != std::string::npos) dma_timeout[index] = text;
 }
 template<class... Args> void klog(const char *format, Args... args) { capture(0, format, args...); }
 namespace uartlog {
@@ -50,11 +51,26 @@ using namespace pectin;
 using namespace pectin::hdmi_audio;
 namespace {
 // Most cases are about the packet and the link, so they play 16-bit stereo.
+Port *t = &g_ports[0]; // The port of the case
+bool start(const StreamFormat &format) { return start(*t, format); }
 bool start(uint32_t hz) { return start(StreamFormat{hz, 2, 16}); }
+bool stop() { return stop(*t); }
+bool stop_transport() { return stop_transport(*t); }
+bool prepare() { return prepare(*t); }
+bool link_ok() { return link_ok(*t); }
+bool link_clock_unchanged() { return link_clock_unchanged(*t); }
+bool offered_rates(LpcmRates &rates) { return offered_rates(*t, rates); }
+bool dma_frame(uint32_t &frame) { return dma_frame(*t, frame); }
+void write_frame(uint32_t frame, const int32_t *samples) { write_frame(*t, frame, samples); }
+void log_transport_state(bool active) { log_transport_state(*t, active); }
+std::string dma_fault() { return t->number ? "DMA9 fault" : "DMA10 fault"; }
+uint32_t *ring() { return reinterpret_cast<uint32_t *>(t->buffer.uncached_va); }
 constexpr LpcmRates kEverything{{{0x7f, 0x7f, 0x7f}, {0x7f, 0x7f, 0x7f}, {0x7f, 0x7f, 0x7f}}};
 constexpr uint32_t kHotplug = 0x1c8; // The driver must not depend on it.
-constexpr uint64_t expected_dma_base = 0x1000010a00ULL;
-static_assert(hdmi_dma::registers.address == expected_dma_base);
+constexpr uint64_t kDmaBases[] = {0x1000010a00ULL, 0x1000010900ULL}; // Channels 10 and 9
+static_assert(hdmi_dma::registers(0).address == kDmaBases[0] && hdmi_dma::registers(1).address == kDmaBases[1]);
+static_assert(hdmi_dma::interrupt(10) == 122 && hdmi_dma::interrupt(9) == 121); // GIC SPI 90 and 89
+static_assert(hdmi_dma::available(1, 0x7c0) && !hdmi_dma::available(1, 0x400) && hdmi_dma::available(0, 0x400));
 enum class Event {
     none, status, config, packet, saved_word, clock, gate, delay, setup, descriptor, activate, confirmation, pause, fault
 };
@@ -78,9 +94,9 @@ IOLock sink_lock; // Not the lock of the registers
 void signal(Event event) {
     if (trial.change != event || ++trial.hits != trial.occurrence) return;
     trial.changed = true;
-    invalidate_link(g_sink_port);
-    if (trial.reconnect) reconnect_sink(g_sink_port, g_boot_edid, g_boot_edid_length, "Test");
-    assert(!same_stream_link());
+    invalidate_link(t->number);
+    if (trial.reconnect) reconnect_sink(t->number, t->edid, t->edid_length, "Test");
+    assert(!same_stream_link(*t));
 }
 
 void prepare_case(unsigned port, unsigned chip, bool armed) {
@@ -97,17 +113,16 @@ void prepare_case(unsigned port, unsigned chip, bool armed) {
     regs[h.hdmi.base + kHorizontalA] = 88u << 16 | 1920; // 1080p at 60 Hz
     regs[h.hdmi.base + kHorizontalB] = 148u << 16 | 44;
     for (unsigned i = 0; i < 9; ++i) regs[h.packet.base + kAudioSlotOffset + 4*i] = 123 + i;
-    g_sink_state = port << kSinkPortShift | kSinkReady;
-    g_connection = ++g_connections;
-    g_boot_edid_length = 128;
-    g_sink_port = port;
+    t = &g_ports[port];
+    t->sink_state = kSinkReady;
+    t->connection = ++g_connections;
+    t->edid_length = 128;
     g_hvs_version = chip;
     g_sink_lock = &sink_lock;
-    g_waiting.length = 0;
-    g_sink_rates = kEverything;
-    g_owned = g_ungated = g_dma_stuck = g_mai_ours[0] = g_mai_ours[1] = false;
-    g_packet_return = {};
-    g_enable_only = g_armed = g_quiesced = false;
+    t->rates = kEverything;
+    t->owned = t->ungated = t->dma_stuck = t->mai_ours = false;
+    t->packet_return = {};
+    t->enable_only = t->armed = t->quiesced = false;
     trial = {};
     assert(prepare());
 }
@@ -115,34 +130,34 @@ void prepare_case(unsigned port, unsigned chip, bool armed) {
 
 uint32_t MmioRegion::rd32(uint32_t offset) const noexcept {
     assert(offset % 4 == 0 && offset + 4 <= bytes);
-    if (trial.changed && this != &g_dma) ++trial.stale;
+    if (trial.changed && this != &t->dma) ++trial.stale;
     uint32_t value = regs[base + offset];
-    if (this == &g_dma && trial.transient) {
+    if (this == &t->dma && trial.transient) {
         ++trial.dma_reads;
         regs[base + offset] = 0; // Simulate a transient status that clears on read.
     }
-    if (this == &g_dma && offset == kDmaCs && trial.fail_dma && (value & kDmaActive))
+    if (this == &t->dma && offset == kDmaCs && trial.fail_dma && (value & kDmaActive))
         value = ++trial.dma_reads <= 100 ? kDmaError : kDmaActive;
-    if (this == &g_dma && offset == kDmaCs && (regs[base + offset] & kDmaActive))
+    if (this == &t->dma && offset == kDmaCs && (regs[base + offset] & kDmaActive))
         signal(Event::confirmation);
-    if (this == &g_hdmi && offset == kPacketStatus) {
-        if (trial.change_clock_on_acquire && trial.polls == 0) regs[g_rm.base + kRmOffset] ^= 1;
+    if (this == &t->hdmi && offset == kPacketStatus) {
+        if (trial.change_clock_on_acquire && trial.polls == 0) regs[t->rm.base + kRmOffset] ^= 1;
         ++trial.polls;
         value = regs[base + kPacketConfig] & 0xffff;
         if (trial.refuse_active) value &= ~kAudioSlotMask;
-        if (trial.change_on_poll == trial.polls) regs[g_packet.base + kAudioSlotOffset + 32] ^= 1;
+        if (trial.change_on_poll == trial.polls) regs[t->packet.base + kAudioSlotOffset + 32] ^= 1;
         if (trial.busy) {
             --trial.busy;
             value |= kAudioSlotMask;
         }
         signal(Event::status);
     }
-    if (this == &g_packet) {
-        if (++trial.packet_reads == trial.clock_on_read) regs[g_phy.base + kPhyVco] ^= 1;
+    if (this == &t->packet) {
+        if (++trial.packet_reads == trial.clock_on_read) regs[t->phy.base + kPhyVco] ^= 1;
         signal(Event::saved_word);
     }
-    if (this == &g_hdmi && offset == kPacketConfig) signal(Event::config);
-    if (this == &g_phy && offset == kPhyVco) signal(Event::clock);
+    if (this == &t->hdmi && offset == kPacketConfig) signal(Event::config);
+    if (this == &t->phy && offset == kPhyVco) signal(Event::clock);
     if (this == &g_clock) signal(Event::gate);
     signal(Event::fault);
     return value;
@@ -150,23 +165,23 @@ uint32_t MmioRegion::rd32(uint32_t offset) const noexcept {
 
 void MmioRegion::wr32(uint32_t offset, uint32_t value) const noexcept {
     assert(offset % 4 == 0 && offset + 4 <= bytes);
-    if (trial.changed && this != &g_dma) ++trial.stale;
+    if (trial.changed && this != &t->dma) ++trial.stale;
     assert(mock_lock.held);
-    if (this != &g_dma) ++trial.other_writes;
-    if (this == &g_hdmi && offset == kPacketConfig) {
+    if (this != &t->dma) ++trial.other_writes;
+    if (this == &t->hdmi && offset == kPacketConfig) {
         if (++trial.configs == trial.drop_config) return;
         if (value & kAudioSlotMask) ++trial.arms;
     }
-    if (this == &g_packet) {
-        assert(!(regs[g_hdmi.base + kPacketConfig] & kAudioSlotMask));
-        assert(regs[g_hdmi.base + kPacketConfig] & kPacketEnable);
+    if (this == &t->packet) {
+        assert(!(regs[t->hdmi.base + kPacketConfig] & kAudioSlotMask));
+        assert(regs[t->hdmi.base + kPacketConfig] & kPacketEnable);
         if (++trial.words == trial.drop_word) return;
         if (trial.words == trial.corrupt_after) regs[base + kAudioSlotOffset] ^= 1;
     }
     regs[base + offset] = value;
-    if (this == &g_packet) signal(Event::packet);
-    if (this == &g_mai || (this == &g_hdmi && offset != kPacketConfig)) signal(Event::setup);
-    if (this != &g_dma) return;
+    if (this == &t->packet) signal(Event::packet);
+    if (this == &t->mai || (this == &t->hdmi && offset != kPacketConfig)) signal(Event::setup);
+    if (this != &t->dma) return;
     if (offset == kDmaCb) {
         assert(!trial.changed);
         signal(Event::descriptor);
@@ -175,7 +190,7 @@ void MmioRegion::wr32(uint32_t offset, uint32_t value) const noexcept {
         ++trial.starts;
         signal(Event::activate);
     } else if (offset == kDmaCs) {
-        assert(value == (trial.shutdown_writes == 0 ? g_dma_config : kDmaProtection));
+        assert(value == (trial.shutdown_writes == 0 ? t->dma_config : kDmaProtection));
         ++trial.shutdown_writes;
     } else {
         assert(offset == kDmaDebug && (value & kDmaReset) && trial.shutdown_writes == 2);
@@ -198,6 +213,14 @@ void pectin::kpi_IODelay(uint32_t us) {
 }
 
 namespace {
+void prepare_both(unsigned chip) {
+    prepare_case(1, chip, false);
+    const auto other = regs;
+    prepare_case(0, chip, false);
+    regs.insert(other.begin(), other.end());
+    regs[kDvpClock + kDvpGateReg] = kPorts[0].clock_gate | kPorts[1].clock_gate;
+}
+
 // Decode all seven rates independently of the driver encoder.
 void check_pcm_ring() {
     struct Rate { uint32_t hz; uint8_t status; };
@@ -205,10 +228,9 @@ void check_pcm_ring() {
         {32000, 3}, {44100, 0}, {48000, 2}, {88200, 8}, {96000, 10}, {176400, 12}, {192000, 14}
     };
     static_assert(kRingFrames % 192 == 0);
-    using platform::ring;
     for (unsigned port : {0, 1}) for (unsigned chip : {0x53, 0x54}) {
         prepare_case(port, chip, false);
-        const auto descriptor = ring + 8 * kRingFrames;
+        const auto descriptor = ring() + 8 * kRingFrames;
         unsigned char saved[sizeof(DmaControlBlock)];
         for (const auto rate : rates) {
             trial = {};
@@ -219,7 +241,7 @@ void check_pcm_ring() {
             const auto check = [&](unsigned frame, int16_t left, int16_t right) {
                 const auto index = frame % 192;
                 stereo_reader::Pair pair{};
-                assert(stereo_reader::decode(ring[2 * frame], ring[2 * frame + 1], index, pair));
+                assert(stereo_reader::decode(ring()[2 * frame], ring()[2 * frame + 1], index, pair));
                 assert(pair.left == left && pair.right == right);
                 const bool expected = (status[index / 8] >> (index % 8)) & 1;
                 assert(pair.left_status == expected && pair.right_status == expected);
@@ -234,7 +256,7 @@ void check_pcm_ring() {
                 check(frame, left, right);
             }
             assert(std::memcmp(saved, descriptor, sizeof saved) == 0);
-            assert(stop() && !g_owned && !g_dma_stuck && trial.resets == 1);
+            assert(stop() && !t->owned && !t->dma_stuck && trial.resets == 1);
             assert(std::memcmp(saved, descriptor, sizeof saved) == 0);
         }
     }
@@ -255,25 +277,24 @@ void check_surround() {
         {8, 0x3088, 0xff, 0x76543210, {0x000a0184, 0x0757, 0x13}},
     };
     constexpr unsigned slots[] = {0, 1, 3, 2, 4, 5, 6, 7}; // Center and LFE change places.
-    using platform::ring;
     for (unsigned port : {0, 1}) for (const auto &layout : layouts) for (const auto size : sizes) {
         prepare_case(port, 0x54, true);
         const auto n = layout.channels;
         for (uint32_t hz : {48000, 192000}) {
             trial = {};
             assert(start(StreamFormat{hz, n, size.bits}));
-            assert(ring[8 * kRingFrames + 5] == kRingFrames * n * 4);
-            assert(regs[g_mai.base + kMaiCtl] == layout.control);
-            assert(regs[g_mai.base + kMaiFmt] == (2u << 16 | (hz == 48000 ? 9u : 15u) << 8));
-            assert(regs[g_hdmi.base + kMaiConfig] == (0x0c000000 | layout.mask));
-            assert(regs[g_hdmi.base + kAudioPacket] == (0x21002000 | layout.mask));
-            assert(regs[g_hdmi.base + kChannelMap] == layout.map);
+            assert(ring()[8 * kRingFrames + 5] == kRingFrames * n * 4);
+            assert(regs[t->mai.base + kMaiCtl] == layout.control);
+            assert(regs[t->mai.base + kMaiFmt] == (2u << 16 | (hz == 48000 ? 9u : 15u) << 8));
+            assert(regs[t->hdmi.base + kMaiConfig] == (0x0c000000 | layout.mask));
+            assert(regs[t->hdmi.base + kAudioPacket] == (0x21002000 | layout.mask));
+            assert(regs[t->hdmi.base + kChannelMap] == layout.map);
             for (unsigned i = 0; i < 9; ++i)
-                assert(regs[g_packet.base + kAudioSlotOffset + 4 * i] == (i < 3 ? layout.info[i] : 0));
+                assert(regs[t->packet.base + kAudioSlotOffset + 4 * i] == (i < 3 ? layout.info[i] : 0));
             const uint8_t status[24]{4, 0, 0, uint8_t(hz == 48000 ? 2 : 14), size.status};
             const auto check = [&](unsigned frame, unsigned channel, int32_t sample) {
                 const unsigned slot = n > 2 ? slots[channel] : channel;
-                const uint32_t word = ring[frame * n + slot];
+                const uint32_t word = ring()[frame * n + slot];
                 const unsigned index = frame % 192;
                 assert((word & 15) == (slot ? 4u : index ? 2u : 8u));
                 assert((word >> 4 & 0xffffff) == (uint32_t(sample) & 0xffffff));
@@ -291,9 +312,9 @@ void check_surround() {
                 for (unsigned channel = 0; channel < n; ++channel) check(frame, channel, samples[channel]);
             }
             for (unsigned frame : {0u, 1u, kRingFrames - 1, kRingFrames}) {
-                const uint64_t at = g_buffer.phys + uint64_t{frame} * n * 4;
-                regs[g_dma.base + kDmaSrc] = uint32_t(at);
-                regs[g_dma.base + kDmaSrcInfo] = uint32_t(at >> 32);
+                const uint64_t at = t->buffer.phys + uint64_t{frame} * n * 4;
+                regs[t->dma.base + kDmaSrc] = uint32_t(at);
+                regs[t->dma.base + kDmaSrcInfo] = uint32_t(at >> 32);
                 uint32_t position;
                 assert(dma_frame(position) && position == (frame == kRingFrames ? kRingFrames - 1 : frame));
             }
@@ -305,28 +326,28 @@ void check_surround() {
     prepare_case(0, 0x54, true);
     LpcmRates rates;
     assert(offered_rates(rates) && rates == kEverything);
-    regs[g_hdmi.base + kHorizontalA] = 8u << 16 | 2560;
-    regs[g_hdmi.base + kHorizontalB] = 40u << 16 | 32;
+    regs[t->hdmi.base + kHorizontalA] = 8u << 16 | 2560;
+    regs[t->hdmi.base + kHorizontalB] = 40u << 16 | 32;
     trial = {};
     assert(offered_rates(rates) && rates == (LpcmRates{{{0x7f, 0x7f, 0x7f}}}));
-    assert(!start(StreamFormat{48000, 8, 24}) && !trial.other_writes && !g_owned);
+    assert(!start(StreamFormat{48000, 8, 24}) && !trial.other_writes && !t->owned);
     assert(start(StreamFormat{192000, 2, 24}) && stop());
-    regs[g_hdmi.base + kScheduler] = 0;
+    regs[t->hdmi.base + kScheduler] = 0;
     assert(!offered_rates(rates));
 
     // Only formats that the monitor lists.
     prepare_case(0, 0x54, true);
-    g_sink_rates = {{{0x04, 0, 0x04}, {0x04, 0, 0}}};
+    t->rates = {{{0x04, 0, 0x04}, {0x04, 0, 0}}};
     assert(!start(StreamFormat{48000, 2, 20}) && !start(StreamFormat{48000, 8, 16}) && !start(StreamFormat{48000, 6, 24}) && !start(StreamFormat{0, 2, 16}));
     assert(!start(StreamFormat{48000, 4, 16}) && !start(StreamFormat{96000, 6, 16}) && !trial.other_writes);
     assert(start(StreamFormat{48000, 6, 16}) && stop());
 
     set_sink_callback(count_sink_change, nullptr);
-    reconnect_sink(0, g_boot_edid, g_boot_edid_length, "Test");
+    reconnect_sink(0, t->edid, t->edid_length, "Test");
     assert(g_sink_changes == 0);
-    invalidate_link(g_sink_port);
+    invalidate_link(t->number);
     assert(g_sink_changes == 0);
-    reconnect_sink(0, g_boot_edid, g_boot_edid_length, "Test");
+    reconnect_sink(0, t->edid, t->edid_length, "Test");
     assert(g_sink_changes == 1);
     set_sink_callback(nullptr, nullptr);
     std::puts("PASS stereo, 5.1 and 7.1 at 16, 20 and 24 bits, and modes without room for them");
@@ -362,119 +383,148 @@ void check_connections() {
         step();
         return g_sink_changes;
     };
+    const auto name = [](unsigned port) { return std::string(sink_name(g_ports[port])); };
+    const auto connected = [](unsigned port) { return connected_sink(g_ports[port]); };
     const auto plays = [](unsigned port) {
         trial = {};
+        t = &g_ports[port];
         LpcmRates rates;
-        return prepare() && g_sink_port == port && link_ok() && offered_rates(rates) &&
-               rates == LpcmRates{{{0x04, 0, 0}}} && start(48000) && stop();
+        return prepare() && link_ok() && offered_rates(rates) && rates == LpcmRates{{{0x04, 0, 0}}} && start(48000) && stop();
     };
     for (unsigned port : {0, 1}) {
-        prepare_case(port ^ 1, 0x54, false);
-        const auto unplugged = regs;
-        prepare_case(port, 0x54, false);
-        regs.insert(unplugged.begin(), unplugged.end());
-        for (unsigned p : {0, 1}) regs[kDvpClock + kDvpGateReg] |= kPorts[p].clock_gate;
-        // As after a start without a monitor. The display driver then assumes HDMI0.
-        g_sink_state = g_connection = 0;
-        g_boot_edid_length = 0;
-        g_sink_port = 0;
+        prepare_both(0x54);
+        t = &g_ports[port];
+        // As after a start without a monitor
+        for (auto &p : g_ports) p.sink_state = p.connection = 0, p.edid_length = 0;
         set_sink_callback(count_sink_change, nullptr);
         trial.changed = true; // Counts any access except to the DMA channel.
         LpcmRates rates;
-        assert(!connected_sink() && !link_ok() && !offered_rates(rates) && !start(48000));
+        assert(!connected(port) && !link_ok() && !offered_rates(rates) && !start(48000));
         assert(changed([&] { reconnect_sink(port, silent, sizeof silent, "Silent"); }) == 0);
-        assert(!connected_sink() && !link_ok() && !start(48000) && !trial.stale);
+        assert(!connected(port) && !link_ok() && !start(48000) && !trial.stale);
 
         trial = {};
         assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 1);
-        const uint32_t first = connected_sink();
-        assert(first && std::string(sink_name()) == "First" && plays(port));
+        const uint32_t first = connected(port);
+        assert(first && name(port) == "First" && plays(port));
+        assert(std::memcmp(sink_identity(*t), sound + 8, 16) == 0);
 
         // Another video mode on the same monitor
-        invalidate_link(g_sink_port);
-        assert(connected_sink() == first && !link_ok());
+        invalidate_link(port);
+        assert(connected(port) == first && !link_ok());
         assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 1);
-        assert(connected_sink() == first && plays(port));
+        assert(connected(port) == first && plays(port));
         assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 0);
 
         // Unplugged, and the same monitor again
-        assert(changed([] { remove_sink(g_sink_port); }) == 1 && !connected_sink() && !link_ok());
-        assert(changed([] { remove_sink(g_sink_port); }) == 0);
+        assert(changed([&] { remove_sink(port); }) == 1 && !connected(port) && !link_ok());
+        assert(changed([&] { remove_sink(port); }) == 0);
         reconnect_sink(port, sound, sizeof sound, "First");
-        const uint32_t second = connected_sink();
+        const uint32_t second = connected(port);
         assert(second && second != first && plays(port));
 
-        // Another monitor, one without sound, and one on the other port
+        // Another monitor, and one without sound
         reconnect_sink(port, other, sizeof other, "");
-        assert(connected_sink() != second && std::string(sink_name()) == "HDMI" && plays(port));
-        assert(changed([&] { reconnect_sink(port, silent, sizeof silent, "Silent"); }) == 1 && !connected_sink());
-        reconnect_sink(port, sound, sizeof sound, "First");
-        assert(plays(port));
-        const uint32_t third = connected_sink();
-        remove_sink(port);
-        reconnect_sink(port ^ 1, sound, sizeof sound, "First");
-        assert(connected_sink() && connected_sink() != third);
-        assert(!link_ok() && !start(48000)); // Not before the registers are those of the new port
-        assert(plays(port ^ 1));
+        assert(connected(port) != second && name(port) == "HDMI" && plays(port));
+        assert(changed([&] { reconnect_sink(port, silent, sizeof silent, "Silent"); }) == 1 && !connected(port));
 
-        // Pulled while an app plays, then the other port, and back. The first sound unit still runs.
-        remove_sink(port ^ 1);
+        // A monitor on the other port changes nothing here, whatever happens to it.
         reconnect_sink(port, sound, sizeof sound, "First");
-        assert(plays(port));
+        const uint32_t kept = connected(port);
+        const unsigned second_port = port ^ 1;
+        assert(changed([&] { reconnect_sink(second_port, other, sizeof other, "Second"); }) == 1);
+        const uint32_t beside = connected(second_port);
+        assert(beside && beside != kept && name(second_port) == "Second" && plays(second_port) && plays(port));
+        invalidate_link(second_port);
+        assert(link_ok(g_ports[port]) && !link_ok(g_ports[second_port]) && plays(port));
+        assert(changed([&] { reconnect_sink(second_port, other, sizeof other, "Second"); }) == 1 && plays(second_port));
+        assert(changed([&] { remove_sink(second_port); }) == 1 && !connected(second_port));
+        assert(connected(port) == kept && name(port) == "First" && plays(port));
+
+        // Pulled while an app plays, and back. The sound unit still runs.
+        t = &g_ports[port];
         trial = {};
         assert(start(48000));
-        remove_sink(g_sink_port);
+        remove_sink(port);
         assert(stop_transport());
-        reconnect_sink(port ^ 1, sound, sizeof sound, "First");
-        assert(plays(port ^ 1));
         regs[kPorts[port].hdmi + kPacketConfig] = kPacketEnable | 4u; // As the mode setter leaves it
-        remove_sink(port ^ 1);
-        reconnect_sink(port, sound, sizeof sound, "First");
-        assert(plays(port));
-
-        // Two monitors. The output stays with the first one until that one goes.
-        const uint32_t kept = connected_sink();
-        assert(changed([&] { reconnect_sink(port ^ 1, other, sizeof other, "Second"); }) == 0);
-        assert(changed([&] { invalidate_link(port ^ 1); }) == 0);
-        assert(changed([&] { reconnect_sink(port ^ 1, other, sizeof other, "Second"); }) == 0);
-        assert(connected_sink() == kept && std::string(sink_name()) == "First" && plays(port));
-        assert(changed([&] { remove_sink(port); }) == 1);
-        const uint32_t moved = connected_sink();
-        assert(moved && moved != kept && std::string(sink_name()) == "Second" && !link_ok() && plays(port ^ 1));
-        // The first one comes back, and leaves again. Nothing changes.
-        assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 0);
-        assert(changed([&] { remove_sink(port); }) == 0 && connected_sink() == moved && plays(port ^ 1));
-        assert(changed([&] { remove_sink(port ^ 1); }) == 1 && !connected_sink());
-        // A second monitor without sound never gets it, nor one in the middle of a new video mode.
-        reconnect_sink(port, sound, sizeof sound, "First");
-        reconnect_sink(port ^ 1, silent, sizeof silent, "Silent");
-        assert(changed([&] { remove_sink(port); }) == 1 && !connected_sink());
-        reconnect_sink(port, sound, sizeof sound, "First");
-        reconnect_sink(port ^ 1, other, sizeof other, "Second");
-        invalidate_link(port ^ 1);
-        assert(changed([&] { remove_sink(port); }) == 1 && !connected_sink());
-        assert(changed([&] { reconnect_sink(port ^ 1, other, sizeof other, "Second"); }) == 1 && plays(port ^ 1));
-        // A monitor without sound takes the place of the first one, which gives way to the second.
-        remove_sink(port ^ 1);
-        reconnect_sink(port, sound, sizeof sound, "First");
-        reconnect_sink(port ^ 1, other, sizeof other, "Second");
-        assert(changed([&] { reconnect_sink(port, silent, sizeof silent, "Silent"); }) == 1);
-        assert(std::string(sink_name()) == "Second" && plays(port ^ 1));
-        remove_sink(port ^ 1);
         reconnect_sink(port, sound, sizeof sound, "First");
         assert(plays(port));
         set_sink_callback(nullptr, nullptr);
 
         // A link without packets, as for DVI, carries no sound.
-        regs[g_hdmi.base + kPacketConfig] &= ~kPacketEnable;
+        regs[t->hdmi.base + kPacketConfig] &= ~kPacketEnable;
         assert(!link_ok());
     }
     // Without known display hardware there is no output.
     g_hvs_version = 0;
-    g_sink_state = g_connection = 0;
+    for (auto &p : g_ports) p.sink_state = p.connection = 0;
     reconnect_sink(1, sound, sizeof sound, "First");
-    assert(!prepare() && !connected_sink() && g_sink_state == 0);
+    assert(!prepare() && !connected(1) && g_ports[1].sink_state == 0);
     std::puts("PASS monitors that come and go on both ports");
+}
+
+// Both ports play different formats. Starting, stopping and losing one leaves the other alone.
+void check_both_ports() {
+    const auto snapshot = [](unsigned port) {
+        std::map<uint64_t, uint32_t> own;
+        const auto &p = g_ports[port];
+        for (const MmioRegion *region : {&p.hdmi, &p.mai, &p.packet, &p.dma})
+            for (auto at = regs.lower_bound(region->base); at != regs.end() && at->first < region->base + region->bytes; ++at) own.insert(*at);
+        return own;
+    };
+    constexpr StreamFormat formats[] = {{48000, 2, 16}, {192000, 8, 24}};
+    for (unsigned chip : {0x53, 0x54}) for (unsigned first : {0, 1}) {
+        prepare_both(chip);
+        const auto idle = regs;
+        Port &a = g_ports[first], &b = g_ports[first ^ 1];
+        assert(a.buffer.uncached_va != b.buffer.uncached_va && a.buffer.phys != b.buffer.phys && a.dma_request != b.dma_request);
+        t = &a;
+        trial = {};
+        assert(start(formats[first]));
+        const auto a_plays = snapshot(first);
+        assert(a_plays.at(kDmaBases[first] + kDmaCb) && !regs[kDmaBases[first ^ 1] + kDmaCb]);
+        t = &b;
+        trial = {};
+        assert(start(formats[first ^ 1]) && snapshot(first) == a_plays);
+        const auto b_plays = snapshot(first ^ 1);
+        assert(b_plays.at(kDmaBases[first ^ 1] + kDmaCb) != a_plays.at(kDmaBases[first] + kDmaCb));
+        assert(!(regs[kDvpClock + kDvpGateReg] & (kPorts[0].clock_gate | kPorts[1].clock_gate)));
+
+        // Samples go to the ring of their own port.
+        const auto words = [](const Port &p) {
+            const auto *at = reinterpret_cast<const uint32_t *>(p.buffer.uncached_va);
+            return std::vector<uint32_t>(at, at + kMaxDmaBytes / 4 + sizeof(DmaControlBlock) / 4);
+        };
+        const auto silence = words(b);
+        constexpr int32_t samples[8]{0x123400, 0x234500, 0x345600, 0x456700, 0x567800, 0x678900, 0x789a00, 0x012300};
+        for (unsigned frame = 0; frame < kRingFrames; ++frame) write_frame(a, frame, samples);
+        assert(words(b) == silence);
+
+        // The first port loses its monitor, and gets it back. The second plays on.
+        const uint32_t kept = connected_sink(b);
+        remove_sink(first);
+        t = &a;
+        trial = {};
+        assert(stop_transport());
+        assert(snapshot(first ^ 1) == b_plays && link_clock_unchanged(b) && connected_sink(b) == kept);
+        regs[a.hdmi.base + kPacketConfig] = kPacketEnable | 4u;
+        // The empty EDID of this case lists no sound, so connect by hand.
+        a.sink_state = (a.sink_state & ~kSinkFlags) + kSinkGenerationStep + kSinkReady;
+        a.connection = ++g_connections;
+        trial = {};
+        assert(start(formats[first]) && snapshot(first ^ 1) == b_plays);
+
+        // The clock of the port that plays on stays.
+        trial = {};
+        assert(stop() && snapshot(first ^ 1) == b_plays);
+        assert(!(regs[kDvpClock + kDvpGateReg] & kPorts[first ^ 1].clock_gate));
+        t = &b;
+        trial = {};
+        assert(stop() && !regs[kDmaBases[first ^ 1] + kDmaCb]);
+        assert(regs[kPorts[first ^ 1].hdmi + kPacketConfig] == idle.at(kPorts[first ^ 1].hdmi + kPacketConfig));
+    }
+    std::puts("PASS both ports at once, each with its own format, ring and monitor");
 }
 }
 
@@ -485,25 +535,25 @@ void check_same_monitor_returns() {
     for (unsigned port : {0, 1}) for (unsigned chip : {0x53, 0x54}) for (uint32_t hotplug : {1u, 0u}) {
         prepare_case(port, chip, false);
         assert(link_ok() && start(48000));
-        regs[g_hdmi.base + kHotplug] = 0;
+        regs[t->hdmi.base + kHotplug] = 0;
         assert(link_ok() && link_clock_unchanged());
-        invalidate_link(g_sink_port);
+        invalidate_link(t->number);
         assert(!link_ok() && !link_clock_unchanged() && stop_transport());
-        assert(regs[g_mai.base + kMaiCtl] & kMaiEnable); // Out of reach without a link.
+        assert(regs[t->mai.base + kMaiCtl] & kMaiEnable); // Out of reach without a link.
         assert(!start(48000));
-        regs[g_hdmi.base + kPacketConfig] = kPacketEnable | 4u; // As the mode setter leaves it.
-        regs[g_hdmi.base + kHotplug] = hotplug;
-        reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
+        regs[t->hdmi.base + kPacketConfig] = kPacketEnable | 4u; // As the mode setter leaves it.
+        regs[t->hdmi.base + kHotplug] = hotplug;
+        reconnect_sink(port, t->edid, t->edid_length, "Test");
         trial = {};
         LpcmRates rates;
         assert(link_ok() && offered_rates(rates) && rates == kEverything);
         assert(start(48000) && trial.starts == 1 && link_clock_unchanged());
-        assert(stop() && !(regs[g_mai.base + kMaiCtl] & kMaiEnable));
+        assert(stop() && !(regs[t->mai.base + kMaiCtl] & kMaiEnable));
 
         // A sound unit that something else runs stays untouched.
-        regs[g_mai.base + kMaiCtl] = kMaiEnable;
+        regs[t->mai.base + kMaiCtl] = kMaiEnable;
         trial = {};
-        assert(!start(48000) && !trial.starts && regs[g_mai.base + kMaiCtl] == kMaiEnable);
+        assert(!start(48000) && !trial.starts && regs[t->mai.base + kMaiCtl] == kMaiEnable);
     }
     std::puts("PASS the same monitor again after a cable pulled during playback");
 }
@@ -519,6 +569,7 @@ int main() {
     check_pcm_ring();
     check_surround();
     check_connections();
+    check_both_ports();
     check_same_monitor_returns();
     unsigned cases = 0;
     for (unsigned port : {0, 1}) for (unsigned chip : {0x53, 0x54})
@@ -533,8 +584,8 @@ int main() {
                 if (restoring) assert(stop());
                 else assert(!start(rate.hz));
                 assert(trial.changed && !trial.stale && !trial.starts);
-                assert(!g_owned && !g_dma_stuck && g_buffer.valid());
-                assert(!regs[expected_dma_base + kDmaCb]);
+                assert(!t->owned && !t->dma_stuck && t->buffer.valid());
+                assert(!regs[kDmaBases[t->number] + kDmaCb]);
                 ++cases;
             };
             // Disconnect after each link or transmitter read. Even an
@@ -591,12 +642,12 @@ int main() {
                 assert(trial.starts == unsigned(event != Event::descriptor));
                 assert(trial.resets == 1 && trial.shutdown_writes == 2);
                 assert(trial.pauses == unsigned(event == Event::pause) + (trial.stuck ? 100u : 0u));
-                assert(!g_owned && g_dma_stuck == bool(failure) && g_buffer.valid());
-                assert(bool(regs[expected_dma_base + kDmaCb]) == trial.stuck);
+                assert(!t->owned && t->dma_stuck == bool(failure) && t->buffer.valid());
+                assert(bool(regs[kDmaBases[t->number] + kDmaCb]) == trial.stuck);
                 // A failed DMA cleanup blocks retry even if MAI has since become idle.
                 // On a healthy channel, the next start resets the MAI that this one left on.
-                if (!reconnect) reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
-                if (failure) regs[g_mai.base + kMaiCtl] = 0;
+                if (!reconnect) reconnect_sink(port, t->edid, t->edid_length, "Test");
+                if (failure) regs[t->mai.base + kMaiCtl] = 0;
                 trial = {};
                 if (failure) assert(!start(rate.hz) && !trial.starts && !trial.resets && !trial.words);
                 else assert(start(rate.hz) && trial.starts == 1 && stop());
@@ -609,7 +660,7 @@ int main() {
                 trial = {Event::fault, step, reconnect};
                 log_transport_state(true);
                 assert(trial.changed && !trial.stale && trial.hits == (step < 8 ? 8 : step));
-                assert(log_line[0] == log_line[1] && log_line[0].find("DMA10 fault") != std::string::npos);
+                assert(log_line[0] == log_line[1] && log_line[0].find(dma_fault()) != std::string::npos);
                 assert(stop() && !trial.stale);
                 ++cases;
             }
@@ -621,14 +672,14 @@ int main() {
             log_transport_state(active);
             assert(!trial.changed && trial.hits == (active ? 14u : 8u));
             assert(log_line[0] == log_line[1]);
-            assert(log_line[0].find(active ? "fault MAI_CTL=" : "DMA10 fault") != std::string::npos);
+            assert(log_line[0].find(active ? "fault MAI_CTL=" : dma_fault()) != std::string::npos);
             trial = {};
             assert(stop());
             ++cases;
         }
         for (auto offset : {kDmaCb, kDmaCs}) {
             init();
-            regs[expected_dma_base + offset] = 1;
+            regs[kDmaBases[t->number] + offset] = 1;
             trial.transient = true;
             assert(!start(rate.hz) && !trial.starts && !trial.words && trial.dma_reads == 3);
             assert(log_line[0] == log_line[1]);
@@ -639,19 +690,19 @@ int main() {
         dma_timeout[0].clear();
         dma_timeout[1].clear();
         trial.fail_dma = true;
-        assert(!start(rate.hz) && trial.starts == 1 && !g_owned && !g_dma_stuck);
+        assert(!start(rate.hz) && trial.starts == 1 && !t->owned && !t->dma_stuck);
         assert(trial.dma_reads == 100 && trial.pauses == 100);
         assert(dma_timeout[0] == dma_timeout[1] && dma_timeout[0].find("CS=0x00000400") != std::string::npos);
         assert(log_line[0] == log_line[1]);
         ++cases;
         auto original_packet = [&] {
             for (unsigned i = 0; i < 9; ++i)
-                assert(regs[g_packet.base + kAudioSlotOffset + 4*i] == 123 + i);
-            assert(bool(regs[g_hdmi.base + kPacketConfig] & kAudioSlotMask) == armed);
+                assert(regs[t->packet.base + kAudioSlotOffset + 4*i] == 123 + i);
+            assert(bool(regs[t->hdmi.base + kPacketConfig] & kAudioSlotMask) == armed);
         };
         init();
-        assert(start(rate.hz) && g_packet_return.pending());
-        assert(stop_transport() && !mock_lock.held && !g_packet_return.pending());
+        assert(start(rate.hz) && t->packet_return.pending());
+        assert(stop_transport() && !mock_lock.held && !t->packet_return.pending());
         original_packet();
         ++cases;
 
@@ -659,7 +710,7 @@ int main() {
         for (unsigned word = 1; word <= 9; ++word) {
             init();
             trial.drop_word = word;
-            assert(!start(rate.hz) && !trial.starts && !g_packet_return.pending());
+            assert(!start(rate.hz) && !trial.starts && !t->packet_return.pending());
             assert(trial.words == word + 9 && trial.arms == unsigned(armed));
             original_packet();
             ++cases;
@@ -668,55 +719,55 @@ int main() {
             assert(start(rate.hz));
             trial = {};
             trial.drop_word = word;
-            assert(!stop() && g_packet_return.pending() && trial.words == word && !trial.arms);
-            assert(!(regs[g_hdmi.base + kPacketConfig] & kAudioSlotMask));
+            assert(!stop() && t->packet_return.pending() && trial.words == word && !trial.arms);
+            assert(!(regs[t->hdmi.base + kPacketConfig] & kAudioSlotMask));
             trial = {};
-            assert(stop() && !trial.resets && trial.words == 9 && !g_packet_return.pending());
+            assert(stop() && !trial.resets && trial.words == 9 && !t->packet_return.pending());
             original_packet();
             ++cases;
 
             // Interference before the first return must not even clear the flag.
             init();
             assert(start(rate.hz));
-            regs[g_packet.base + kAudioSlotOffset + (word - 1) * 4] ^= 1;
+            regs[t->packet.base + kAudioSlotOffset + (word - 1) * 4] ^= 1;
             trial = {};
             assert(!stop_transport() && !trial.other_writes && trial.resets == 1);
             assert(!stop() && !start(rate.hz) && !trial.other_writes);
-            invalidate_link(g_sink_port);
-            reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
-            assert(stop() && !trial.other_writes && !g_packet_return.pending());
+            invalidate_link(t->number);
+            reconnect_sink(port, t->edid, t->edid_length, "Test");
+            assert(stop() && !trial.other_writes && !t->packet_return.pending());
             ++cases;
 
             // The clock moved during the parked snapshot, without a generation change.
             init();
             trial.clock_on_read = word + 9;
             assert(!start(rate.hz) && !trial.words && !trial.starts && !trial.arms);
-            assert(g_packet_return.pending() == armed);
-            invalidate_link(g_sink_port);
-            assert(stop() && !g_packet_return.pending());
+            assert(t->packet_return.pending() == armed);
+            invalidate_link(t->number);
+            assert(stop() && !t->packet_return.pending());
             ++cases;
         }
         for (unsigned foreign = 0; foreign < 4; ++foreign) {
             init();
             assert(start(rate.hz));
-            if (foreign == 0) regs[g_hdmi.base + kPacketConfig] &= ~kAudioSlotMask;
-            if (foreign == 1) regs[g_hdmi.base + kPacketConfig] &= ~kPacketEnable;
-            if (foreign == 2) regs[g_rm.base + kRmOffset] ^= 1;
-            if (foreign == 3) regs[g_phy.base + kPhyVco] ^= 1;
+            if (foreign == 0) regs[t->hdmi.base + kPacketConfig] &= ~kAudioSlotMask;
+            if (foreign == 1) regs[t->hdmi.base + kPacketConfig] &= ~kPacketEnable;
+            if (foreign == 2) regs[t->rm.base + kRmOffset] ^= 1;
+            if (foreign == 3) regs[t->phy.base + kPhyVco] ^= 1;
             trial = {};
-            assert(!stop_transport() && !trial.other_writes && g_packet_return.pending());
+            assert(!stop_transport() && !trial.other_writes && t->packet_return.pending());
             assert(!start(rate.hz) && !trial.other_writes && !trial.starts);
-            invalidate_link(g_sink_port);
-            assert(stop() && !trial.other_writes && !g_packet_return.pending());
+            invalidate_link(t->number);
+            assert(stop() && !trial.other_writes && !t->packet_return.pending());
             ++cases;
         }
         for (unsigned poll : {1, 2}) {
             init();
             trial.change_on_poll = poll;
             assert(!start(rate.hz) && !trial.words && !trial.arms && !trial.starts);
-            assert(g_packet_return.pending() == (poll == 2 || armed));
-            invalidate_link(g_sink_port);
-            assert(stop() && !g_packet_return.pending());
+            assert(t->packet_return.pending() == (poll == 2 || armed));
+            invalidate_link(t->number);
+            assert(stop() && !t->packet_return.pending());
             ++cases;
         }
         for (bool during_stop : {false, true}) {
@@ -725,17 +776,17 @@ int main() {
             trial = {};
             trial.corrupt_after = 9; // Earlier verified word changed beneath us.
             assert(!(during_stop ? stop() : start(rate.hz)));
-            assert(!trial.arms && !trial.starts && g_packet_return.pending());
+            assert(!trial.arms && !trial.starts && t->packet_return.pending());
             trial = {};
             assert(!start(rate.hz) && !trial.other_writes);
-            invalidate_link(g_sink_port);
+            invalidate_link(t->number);
             assert(stop() && !trial.other_writes);
             ++cases;
         }
 
         init();
         trial.drop_config = 2;
-        assert(!start(rate.hz) && !trial.starts && !g_packet_return.pending());
+        assert(!start(rate.hz) && !trial.starts && !t->packet_return.pending());
         original_packet();
         ++cases;
 
@@ -743,10 +794,10 @@ int main() {
         assert(start(rate.hz));
         trial = {};
         trial.drop_config = 1;
-        assert(!stop_transport() && !trial.words && !g_quiesced && g_packet_return.pending());
+        assert(!stop_transport() && !trial.words && !t->quiesced && t->packet_return.pending());
         assert(!start(rate.hz) && trial.configs == 1 && trial.resets == 1);
-        invalidate_link(g_sink_port);
-        assert(stop() && !g_packet_return.pending());
+        invalidate_link(t->number);
+        assert(stop() && !t->packet_return.pending());
         ++cases;
 
         if (armed) {
@@ -760,9 +811,9 @@ int main() {
             assert(start(rate.hz));
             trial = {};
             trial.drop_config = 2;
-            assert(!stop() && trial.words == 9 && g_packet_return.pending() && !trial.arms);
+            assert(!stop() && trial.words == 9 && t->packet_return.pending() && !trial.arms);
             trial = {};
-            assert(stop() && !trial.resets && !g_packet_return.pending());
+            assert(stop() && !trial.resets && !t->packet_return.pending());
             original_packet();
             ++cases;
         }
@@ -778,26 +829,26 @@ int main() {
         trial = {};
         trial.change_on_poll = 1;
         assert(!stop() && !trial.words && !trial.arms);
-        invalidate_link(g_sink_port);
+        invalidate_link(t->number);
         assert(stop() && !trial.words);
         ++cases;
 
         init();
         trial.busy = 101;
-        assert(!start(rate.hz) && !trial.words && !g_owned);
+        assert(!start(rate.hz) && !trial.words && !t->owned);
         original_packet();
         ++cases;
 
         init();
         trial.change_clock_on_acquire = true;
-        assert(!start(rate.hz) && !trial.words && !g_owned);
-        assert(g_packet_return.pending() == armed);
-        regs[g_rm.base + kRmOffset] ^= 1;
+        assert(!start(rate.hz) && !trial.words && !t->owned);
+        assert(t->packet_return.pending() == armed);
+        regs[t->rm.base + kRmOffset] ^= 1;
         if (armed) {
-            regs[g_packet.base + kAudioSlotOffset] ^= 1;
+            regs[t->packet.base + kAudioSlotOffset] ^= 1;
             const auto changed = regs;
             assert(!stop() && !start(rate.hz) && regs == changed);
-            regs[g_hdmi.base + kPacketConfig] |= kAudioSlotMask;
+            regs[t->hdmi.base + kPacketConfig] |= kAudioSlotMask;
             const auto rearmed = regs;
             assert(stop() && !trial.words && regs == rearmed);
         } else {
@@ -809,15 +860,15 @@ int main() {
         {
             init();
             assert(start(rate.hz));
-            const auto saved = regs[g_hdmi.base + kScheduler];
-            regs[g_hdmi.base + kScheduler] = 0;
-            assert(stop_transport() && !g_quiesced && g_packet_return.pending());
-            regs[g_hdmi.base + kScheduler] = saved;
-            regs[g_packet.base + kAudioSlotOffset] ^= 1;
+            const auto saved = regs[t->hdmi.base + kScheduler];
+            regs[t->hdmi.base + kScheduler] = 0;
+            assert(stop_transport() && !t->quiesced && t->packet_return.pending());
+            regs[t->hdmi.base + kScheduler] = saved;
+            regs[t->packet.base + kAudioSlotOffset] ^= 1;
             const auto changed = regs;
             trial = {};
             assert(!stop() && !start(rate.hz) && !trial.words && !trial.resets && regs == changed);
-            invalidate_link(g_sink_port);
+            invalidate_link(t->number);
             assert(stop() && regs == changed);
             ++cases;
         }
@@ -825,7 +876,7 @@ int main() {
         init();
         trial.fail_dma = true;
         trial.busy_on_dma_error = 100;
-        assert(!start(rate.hz) && g_packet_return.pending() && !g_owned);
+        assert(!start(rate.hz) && t->packet_return.pending() && !t->owned);
         trial = {};
         assert(stop() && !trial.resets && trial.words == 9);
         original_packet();
@@ -835,7 +886,7 @@ int main() {
         assert(start(rate.hz));
         trial = {};
         trial.busy = 100;
-        assert(!stop() && g_packet_return.pending());
+        assert(!stop() && t->packet_return.pending());
         trial = {};
         assert(start(rate.hz) && trial.starts == 1 && trial.words == 18);
         assert(stop());
@@ -850,25 +901,25 @@ int main() {
             trial = {};
             trial.busy = 100;
             assert(!stop());
-            if (change < 9) regs[g_packet.base + kAudioSlotOffset + 4*change] ^= 1;
-            if (change == 9) regs[g_hdmi.base + kPacketConfig] |= kAudioSlotMask;
-            if (change == 10) regs[g_hdmi.base + kPacketConfig] &= ~kPacketEnable;
-            if (change == 11) regs[g_rm.base + kRmOffset] ^= 1;
+            if (change < 9) regs[t->packet.base + kAudioSlotOffset + 4*change] ^= 1;
+            if (change == 9) regs[t->hdmi.base + kPacketConfig] |= kAudioSlotMask;
+            if (change == 10) regs[t->hdmi.base + kPacketConfig] &= ~kPacketEnable;
+            if (change == 11) regs[t->rm.base + kRmOffset] ^= 1;
             const auto snapshot = regs;
             trial = {};
-            assert(!stop() && !start(rate.hz) && g_packet_return.pending());
+            assert(!stop() && !start(rate.hz) && t->packet_return.pending());
             assert(!trial.words && !trial.resets && !trial.starts && regs == snapshot);
-            invalidate_link(g_sink_port);
-            assert(stop() && !g_packet_return.pending() && regs == snapshot);
+            invalidate_link(t->number);
+            assert(stop() && !t->packet_return.pending() && regs == snapshot);
             ++cases;
         }
         init();
         assert(start(rate.hz));
         trial = {};
         trial.busy = 100;
-        assert(stop_transport() && !g_owned && !g_dma_stuck && g_packet_return.pending());
+        assert(stop_transport() && !t->owned && !t->dma_stuck && t->packet_return.pending());
         trial = {};
-        assert(start(rate.hz) && stop_transport() && !g_packet_return.pending());
+        assert(start(rate.hz) && stop_transport() && !t->packet_return.pending());
         original_packet();
         ++cases;
 
@@ -877,9 +928,9 @@ int main() {
         trial = {};
         trial.stuck = true;
         trial.busy = 100;
-        assert(!stop_transport() && g_dma_stuck && g_packet_return.pending());
+        assert(!stop_transport() && t->dma_stuck && t->packet_return.pending());
         trial = {};
-        assert(!stop_transport() && !g_packet_return.pending() && !start(rate.hz));
+        assert(!stop_transport() && !t->packet_return.pending() && !start(rate.hz));
         original_packet();
         ++cases;
 
@@ -892,7 +943,7 @@ int main() {
             assert(!stop());
             trial = {Event::saved_word, word, true};
             assert(stop() && trial.changed && !trial.stale && !trial.words);
-            assert(!g_packet_return.pending());
+            assert(!t->packet_return.pending());
             ++cases;
         }
 
@@ -902,13 +953,13 @@ int main() {
             assert(start(rate.hz));
             trial = {};
             trial.busy = 100;
-            assert(!stop() && g_packet_return.pending());
-            invalidate_link(g_sink_port);
-            if (reconnect) reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
+            assert(!stop() && t->packet_return.pending());
+            invalidate_link(t->number);
+            if (reconnect) reconnect_sink(port, t->edid, t->edid_length, "Test");
             const auto snapshot = regs;
             trial = {};
             trial.changed = true;
-            assert(stop() && !g_packet_return.pending());
+            assert(stop() && !t->packet_return.pending());
             assert(!trial.stale && !trial.words && !trial.polls && regs == snapshot);
             ++cases;
         }
@@ -918,15 +969,15 @@ int main() {
             trial = {};
             trial.busy = busy;
             assert(stop() == (busy < 100));
-            assert(g_packet_return.pending() == (busy >= 100));
+            assert(t->packet_return.pending() == (busy >= 100));
             assert(log_line[0] == log_line[1]);
             assert(trial.polls == (busy < 100 ? busy + 1 : 100));
             assert(trial.sleeps == (busy < 100 ? busy : 100));
             if (busy < 100) {
                 assert(trial.words == 9);
                 for (unsigned i = 0; i < 9; ++i)
-                    assert(regs[g_packet.base + kAudioSlotOffset + 4*i] == 123 + i);
-                assert(bool(regs[g_hdmi.base + kPacketConfig] & kAudioSlotMask) == armed);
+                    assert(regs[t->packet.base + kAudioSlotOffset + 4*i] == 123 + i);
+                assert(bool(regs[t->hdmi.base + kPacketConfig] & kAudioSlotMask) == armed);
             } else {
                 assert(!trial.words);
                 assert(log_line[0].find("restore timed out, status=0x00000014") != std::string::npos);
@@ -934,13 +985,13 @@ int main() {
                 trial.busy = 200;
                 assert(!stop() && !start(rate.hz));
                 assert(!trial.words && !trial.starts && !trial.resets && trial.polls == 200);
-                assert(g_packet_return.pending() && !g_owned);
+                assert(t->packet_return.pending() && !t->owned);
                 trial = {};
-                assert(stop() && !g_packet_return.pending());
+                assert(stop() && !t->packet_return.pending());
                 assert(trial.words == 9 && !trial.resets && !trial.starts);
                 for (unsigned i = 0; i < 9; ++i)
-                    assert(regs[g_packet.base + kAudioSlotOffset + 4*i] == 123 + i);
-                assert(bool(regs[g_hdmi.base + kPacketConfig] & kAudioSlotMask) == armed);
+                    assert(regs[t->packet.base + kAudioSlotOffset + 4*i] == 123 + i);
+                assert(bool(regs[t->hdmi.base + kPacketConfig] & kAudioSlotMask) == armed);
                 assert(stop() && trial.words == 9);
                 trial = {};
                 assert(start(rate.hz) && stop());

@@ -32,4 +32,4 @@ fdtput -t s "$dtb" /axi/pcie@1000120000/rp1/gpio@d0000/rp1_pwm1_gpio45 pins gpio
 "$work/fan" "$dtb" external
 fdtput -r "$dtb" /cooling_fan
 "$work/fan" "$dtb" unknown
-echo 'PASS firmware fan discovery, thermal steps, tach, SMC directory and ownership'
+echo 'PASS firmware fan discovery, thermal steps, tach, SMC directory and control'

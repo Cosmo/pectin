@@ -21,6 +21,9 @@ def runtime_notices(project=PROJECT):
         ("Trusted Firmware-A build dependencies", licenses / "tf-a-runtime.txt"),
         ("IMX219 settings adapted from Zephyr\nCopyright (c) 2022-2023 Circuit Valley\n"
          "Copyright (c) 2024-2025 tinyVision.ai Inc.", licenses / "zephyr.txt"),
+        ("OV5647 settings adapted from Espressif\n"
+         "Copyright (c) 2025 Espressif Systems (Shanghai) CO LTD", licenses / "espressif.txt"),
+        ("Camera colors from libcamera", licenses / "libcamera.txt"),
         ("Raspberry Pi 5 model in the picture for About This Mac", licenses / "raspberry-pi.txt"),
     ]
     blocks = []

@@ -159,10 +159,13 @@ void isr(OSObject *,void *,IOService *nub,int source) noexcept {
     kpi_IOSimpleLockUnlock(line.lock);
 }
 bool bind() noexcept {
-    auto *entry=kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/hevc");
-    if (!entry) return false;
-    line.nub=static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry,"IOService"));
-    line.lock=kpi_IOSimpleLockAlloc();
+    const bool bound=line.nub;      // before a sleep
+    if (!bound) {
+        auto *entry=kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/hevc");
+        if (!entry) return false;
+        line.nub=static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry,"IOService"));
+        line.lock=kpi_IOSimpleLockAlloc();
+    }
     if (!line.nub || !line.lock || !irqbus::map_once()) return false;
     // Exact C0 startup word, then the two-way mask test. No source is foreign.
     if (irqbus::read()!=0x444444u || irqbus::read()!=0x444444u) return false;
@@ -173,8 +176,9 @@ bool bind() noexcept {
     irqbus::write(0);
     if (on!=enabled_hevc || irqbus::read()) return false;
     // The handler and its state are static and stay registered until reboot.
-    return kpi_IOService_registerInterrupt(line.nub,0,reinterpret_cast<OSObject *>(line.nub),isr,nullptr)==kIOReturnSuccess &&
-        kpi_IOService_enableInterrupt(line.nub,0)==kIOReturnSuccess && irqbus::relay(130,true);
+    return bound ||
+        (kpi_IOService_registerInterrupt(line.nub,0,reinterpret_cast<OSObject *>(line.nub),isr,nullptr)==kIOReturnSuccess &&
+         kpi_IOService_enableInterrupt(line.nub,0)==kIOReturnSuccess && irqbus::relay(130,true));
 }
 // Writes one phase, starts it and sleeps until its interrupt.
 bool phase(const hfe_write *w,unsigned n,uint32_t wanted) noexcept {
@@ -228,7 +232,7 @@ bool suitable() noexcept {
 bool healthy() noexcept {
     mbox::Telemetry t;
     mbox::query_telemetry(t);
-    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u && !(t.throttled&0xffffu);
+    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u;
 }
 bool start() noexcept {
     if (!usable()) return false;
@@ -266,6 +270,14 @@ bool start() noexcept {
     klog("[pectin:hevc] service ready\n");
     return true;
 }
+void system_wake() noexcept {
+    if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return;
+    if (current) current->reachable=false;
+    current=nullptr;
+    asked=0;
+    __atomic_store_n(&life,cold,__ATOMIC_RELEASE);
+    if (!start()) klog("[pectin:hevc] decoder not ready after sleep\n");
+}
 bool isolate(Space &s) noexcept {
     if (!s.reachable) return true;
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running || current!=&s) return false;
@@ -289,7 +301,7 @@ Ran run(Space &s,const hfe_write (&one)[HFE_PHASE1_WRITES],const hfe_write (&two
         uint32_t commands,Took &t) noexcept {
     t={0,0,0,0};
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return Ran::dead;
-    // Heat, under-voltage or throttling only refuse this job. A lost clock is final.
+    // Heat only refuses this job. A lost clock is final.
     if (!mbox::hevc_clocks_live() || !fit()) { MUST(mbox::hevc_clocks_owned()); return Ran::refused; }
     {
         Gate g;
@@ -312,7 +324,8 @@ Ran run(Space &s,const hfe_write (&one)[HFE_PHASE1_WRITES],const hfe_write (&two
     MUST(mbox::hevc_clocks_owned() && sound());
     return Ran::done;
 }
-Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
+namespace {
+template<class AnyJob> Ran camera_processor(Space &s,const AnyJob &j,uint32_t &us) noexcept {
     us=0;
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return Ran::dead;
     {
@@ -326,6 +339,9 @@ Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
     MUST(sound());
     return Ran::done;
 }
+}
+Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept { return camera_processor(s,j,us); }
+Ran convert(Space &s,const isp::RawJob &j,uint32_t &us) noexcept { return camera_processor(s,j,us); }
 #undef MUST
 bool forget(Space &s) noexcept {
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return false;

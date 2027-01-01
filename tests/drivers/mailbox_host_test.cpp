@@ -140,7 +140,7 @@ static void power() {
 
 static void test_clock_policy() {
     using namespace clock_policy;
-    Policy p{{600000000, 2800000000u}, {400000000, 950000000}, {}};
+    Policy p{{600000000, 2800000000u}, {400000000, 950000000}, {}, false};
     p.start({});
     assert(p.requested.arm == 2800000000u && p.requested.v3d == 950000000);
     assert(!Policy::throttled(false, 81999) && Policy::throttled(false, 82000));
@@ -156,6 +156,13 @@ static void test_clock_policy() {
     assert(p.limits(true).arm == 600000000 && p.limits(true).v3d == 650000000);
     p.update({UINT32_MAX, UINT32_MAX});
     assert(p.requested.arm == 2800000000u && p.requested.v3d == 950000000);
+    // Asleep, both clocks stay at their lowest rate, whatever is requested meanwhile.
+    p.asleep = true;
+    assert(p.limits(false).arm == 600000000 && p.limits(true).v3d == 400000000);
+    p.update({1500, 700});
+    assert(p.writes(false, false, true, true).arm == 600000000 && p.writes(false, true, true, true).v3d == 400000000);
+    p.asleep = false;
+    assert(p.limits(false).arm == 1500000000 && p.limits(false).v3d == 700000000);
     p.start({1800, 780});
     assert(p.limits(true).arm == 1800000000u && p.limits(true).v3d == 780000000);
     Policy missing{};

@@ -13,6 +13,8 @@ bool raw_sync_cache(const storage::RawDiskRef &) noexcept;
 
 bool register_service() noexcept;
 bool is_online() noexcept;
+void system_sleep() noexcept; // keeps the driver's lock until system_wake()
+void system_wake() noexcept;
 /* Called once IOFindBSDRoot has resolved the root device: publishes any boot-time data card
  * that was held back so the boot disk keeps disk0, and starts the SD_CDET_N hot-plug monitor. */
 void root_device_resolved() noexcept;

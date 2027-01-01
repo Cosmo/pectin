@@ -1,5 +1,7 @@
 #include "a76.h"
+#include "firmware_tree.h"
 #include "gic.h"
+#include "gic_state.h"
 #include "lanes.h"
 #include "power.h"
 #include "sampling.h"
@@ -65,7 +67,7 @@ static void firmware(void) {
         {SYSTEM_SUSPEND64, Suspend}, {0x84000003, Unknown}, {0x84000012, Unknown},
     };
     for (unsigned i = 0; i < sizeof calls / sizeof *calls; ++i) {
-        struct power_call f = power_request(0x8400000a, calls[i].id, 4);
+        struct power_call f = power_request(PSCI_FEATURES, calls[i].id, 4);
         assert(f.action == Reply && f.value == (calls[i].action == Unknown ? UINT64_MAX : 0));
         assert(power_request(calls[i].id, 0, 4).action == calls[i].action);
     }
@@ -73,6 +75,84 @@ static void firmware(void) {
     for (unsigned i = 1; i < 100000; ++i)
         assert(should_report(&cnt) == (i <= 256 && !(i & (i-1))));
     assert(cnt == 256);
+}
+
+static void sleep_interrupts(void) {
+    static struct gic_state state;
+    uint32_t bank[1024], woken[1024] = {0};
+    for (unsigned i = 0; i < 1024; ++i) bank[i] = 0x9e3779b9u * (i + 1);
+    gic_save(&state, bank);
+    gic_restore(&state, woken);
+    for (unsigned i = 0; i < 1024; ++i) {
+        const int kept = (i >= Enable && i < Enable + 16) || (i >= Priority && i < Priority + 128) ||
+                         (i >= Targets + 8 && i < Targets + 128) || (i > GicConfig && i < GicConfig + 32);
+        assert(woken[i] == (kept ? bank[i] : 0));
+    }
+}
+
+struct tree { _Alignas(8) uint8_t bytes[512]; uint32_t size; };
+
+static void word(struct tree *t, uint32_t value) {
+    value = __builtin_bswap32(value);
+    memcpy(t->bytes + t->size, &value, 4);
+    t->size += 4;
+}
+
+static void text(struct tree *t, const char *value) {
+    const uint32_t bytes = (uint32_t)strlen(value) + 1;
+    memcpy(t->bytes + t->size, value, bytes);
+    t->size += (bytes + 3) & ~3u;
+}
+
+static void node(struct tree *t, const char *name) { word(t, 1); text(t, name); }
+static void property(struct tree *t, uint32_t name, uint32_t value) {
+    word(t, 3); word(t, 4); word(t, name); word(t, value);
+}
+
+// Strings: "other" at 0, "suspend-to-ram" at 8.
+static struct tree bootloader_tree(const char *outer, const char *inner, uint32_t decoy, int present, uint32_t value) {
+    struct tree t = {.size = 40};
+    node(&t, "");
+    property(&t, 8, decoy);
+    node(&t, "soc"); node(&t, "bootloader"); property(&t, 8, decoy); word(&t, 2); word(&t, 2);
+    node(&t, outer);
+    word(&t, 4);
+    property(&t, 8, decoy);
+    node(&t, "before"); node(&t, "bootloader"); property(&t, 8, decoy); word(&t, 2); word(&t, 2);
+    node(&t, inner);
+    property(&t, 0, decoy);
+    node(&t, "deeper"); property(&t, 8, decoy); word(&t, 2);
+    if (present) property(&t, 8, value);
+    word(&t, 2); word(&t, 2); word(&t, 2); word(&t, 9);
+    const uint32_t strings = t.size;
+    memcpy(t.bytes + t.size, "other\0\0\0suspend-to-ram", 23);
+    t.size += 23;
+    const uint32_t total = t.size, header[] = {0xd00dfeed, total, 40, strings};
+    t.size = 0;
+    for (unsigned i = 0; i < 4; ++i) word(&t, header[i]);
+    t.size = total;
+    return t;
+}
+
+static void sleep_permission(void) {
+    struct tree t = bootloader_tree("chosen", "bootloader", 0, 1, 1);
+    assert(tree_allows_sleep(t.bytes, t.size) == 1);
+    assert(!tree_allows_sleep(t.bytes, t.size - 1));
+    for (uint32_t cut = 0; cut < t.size; ++cut) {
+        struct tree part = t;
+        const uint32_t size = __builtin_bswap32(cut);
+        memcpy(part.bytes + 4, &size, 4);
+        memset(part.bytes + cut, 0xff, sizeof part.bytes - cut);
+        assert(!tree_allows_sleep(part.bytes, cut));
+    }
+    const struct { const char *outer, *inner; int present; uint32_t value; } refused[] = {
+        {"chosen", "bootloader", 1, 0}, {"chosen", "bootloader", 1, 2}, {"chosen", "bootloader", 1, 0x01000000},
+        {"chosen", "bootloader", 0, 0}, {"chosen", "bootloaders", 1, 1}, {"chose", "bootloader", 1, 1},
+    };
+    for (unsigned i = 0; i < sizeof refused / sizeof *refused; ++i) {
+        t = bootloader_tree(refused[i].outer, refused[i].inner, 1, refused[i].present, refused[i].value);
+        assert(!tree_allows_sleep(t.bytes, t.size));
+    }
 }
 
 // Results of an Apple M5 Max. With the instructions, the host checks more values itself.
@@ -185,6 +265,8 @@ int main(void) {
     scalars();
     interrupts();
     firmware();
+    sleep_interrupts();
+    sleep_permission();
     instructions();
     puts("PASS CPU services, IRQ ownership and instruction semantics");
 }

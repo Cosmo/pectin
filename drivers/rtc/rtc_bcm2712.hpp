@@ -284,4 +284,10 @@ bool register_rtc() noexcept;
 // monotonic clock back the start that a scheduled start moved to that disk.
 void resume_start() noexcept;
 
+// When macOS wants to wake from the sleep that begins now, as a value of the timer's counter, or zero.
+uint64_t wake_ticks() noexcept;
+
+// After each sleep, before the kernel has left it. Tells macOS if it was the clock that ended it.
+void slept(bool time_was_up) noexcept;
+
 } // namespace pectin::rtc

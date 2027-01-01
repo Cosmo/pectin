@@ -64,7 +64,8 @@ static int rv_gpu_fmt(NSUInteger pf, int isDst) {
  * and CPU-only textures pass cpu != NULL for staging upload in mfws.c. */
 static int rv_gpu_describe(struct mfws_surface *s, PectinV3DTexture *t, int isDst, uint32_t *why) {
     memset(s, 0, sizeof(*s));
-    if (!t || !t->_contents) { if (why) *why = 1u; return 0; }
+    /* WindowServer also has surfaces that only the GPU can reach. */
+    if (!t || (!t->_contents && !(t->_iosurface && t->_boHandle && t->_gpuVa))) { if (why) *why = 1u; return 0; }
     if (!t->_width || !t->_height || !t->_pitch || !t->_bytesLen) { if (why) *why = 3u; return 0; }
     int fmt = rv_gpu_fmt(t->_pixelFormat, isDst);
     if (fmt < 0) { if (why) *why = 4u; return 0; }
@@ -645,9 +646,9 @@ static BOOL rv_gpu_take_clear(PectinV3DTexture *t) {
 static int rv_gpu_copy_quad_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
                                int dx, int dy, int w, int h,
                                float u0, float v0, float u1, float v1,
-                               const float copy_rc[4], int copy_edge, int blend) {
+                               const float copy_rc[4], int copy_edge, int blend, const int *clip, uint64_t *seq) {
     if (!mfws_enabled() || !gDev.conn || !src || !dst || src == dst ||
-        src->_contents == dst->_contents || dst->_ioLockOpts == 1u) return 0;
+        (src->_contents && src->_contents == dst->_contents) || dst->_ioLockOpts == 1u) return 0;
     if (w <= 0 || h <= 0) return 1;
     struct mfws_draw d;
     memset(&d, 0, sizeof(d));
@@ -664,7 +665,10 @@ static int rv_gpu_copy_quad_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
     d.write_mask = 15;
     memcpy(d.copy_rc, copy_rc, sizeof(d.copy_rc));
     d.copy_edge = copy_edge;
-    d.clip_x0 = dx; d.clip_y0 = dy; d.clip_x1 = dx + w; d.clip_y1 = dy + h;
+    d.clip_x0 = clip ? clip[0] : dx;
+    d.clip_y0 = clip ? clip[1] : dy;
+    d.clip_x1 = clip ? clip[2] : dx + w;
+    d.clip_y1 = clip ? clip[3] : dy + h;
     float x0 = (float)dx, y0 = (float)dy, x1 = (float)(dx + w), y1 = (float)(dy + h);
     const struct mfws_vertex verts[6] = {
         { x0, y0, u0, v0, 0, 0, 1, 1, 1, 1 },
@@ -676,6 +680,7 @@ static int rv_gpu_copy_quad_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
     };
     d.verts = verts;
     d.count = 6;
+    if (seq) return mfws_draw_alone((uint32_t)gDev.conn, &d, seq);
     if (mfws_draw((uint32_t)gDev.conn, &d)) {
         rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
         return 1;
@@ -762,7 +767,7 @@ static int rv_gpu_copy_quad(PectinV3DTexture *src, PectinV3DTexture *dst,
                             int dx, int dy, int w, int h,
                             float u0, float v0, float u1, float v1,
                             const float copy_rc[4], int copy_edge) {
-    return rv_gpu_copy_quad_ex(src, dst, dx, dy, w, h, u0, v0, u1, v1, copy_rc, copy_edge, MFWS_BLEND_NONE);
+    return rv_gpu_copy_quad_ex(src, dst, dx, dy, w, h, u0, v0, u1, v1, copy_rc, copy_edge, MFWS_BLEND_NONE, NULL, NULL);
 }
 
 __attribute__((unused))
@@ -841,7 +846,7 @@ static int rv_gpu_cs_capture_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
         edge = 4;
     }
     return rv_gpu_copy_quad_ex(src, dst, x0, y0, x1 - x0, y1 - y0, u0, v0, u1, v1, rc, edge,
-                               blendOver ? MFWS_BLEND_SOVER : MFWS_BLEND_NONE);
+                               blendOver ? MFWS_BLEND_SOVER : MFWS_BLEND_NONE, NULL, NULL);
 }
 
 __attribute__((unused))

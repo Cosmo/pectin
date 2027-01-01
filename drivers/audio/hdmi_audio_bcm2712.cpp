@@ -107,52 +107,66 @@ constexpr uint32_t kDmaReset = 1u << 23;
 constexpr uint32_t kDmaProtection = 3u << 8;
 constexpr uint32_t kDmaRequestCsFlags = dma4_channel::persistent_policy(~0u);
 
-struct PortRegions {
-    MmioRegion hdmi, mai, packet, phy, rm;
-};
-MmioRegion g_hdmi, g_mai, g_packet, g_clock, g_dma, g_phy, g_rm;
-// Pinned for the boot. In particular, a failed DMA reset can never release an active ring.
-platform::UncachedDmaRegion g_buffer;
-uint32_t g_hvs_version;
-IOLock *g_sink_lock; // Each display reports its own monitor, from its own thread.
-uint32_t g_sink_state;
-uint32_t g_sink_port;
-uint32_t g_dma_config, g_dma_request;
-const char *g_controller_compatible;
-uint8_t g_boot_edid[512];
-size_t g_boot_edid_length;
-char g_sink_name[32];
-LpcmRates g_sink_rates;
-uint8_t g_iec_rate = 2, g_word_length = 2;
-uint8_t g_channels;
-uint32_t g_running_rm, g_running_vco, g_running_sink_state;
-restoration::RecordLoan<pectin::packet::words_per_group> g_packet_return;
-bool g_quiesced, g_enable_only, g_armed;
-
 constexpr uint32_t kSinkReady = 1u;
 constexpr uint32_t kSinkInvalidated = 2u;
 constexpr uint32_t kSinkFlags = kSinkReady | kSinkInvalidated;
-constexpr uint32_t kSinkPortShift = 2;
-constexpr uint32_t kSinkGenerationStep = 1u << (kSinkPortShift + 1);
-bool g_owned, g_ungated, g_dma_stuck;
-// The sound unit (MAI) still runs for a stream of ours. It stays on if the link goes first, and the
-// setup of the next stream resets it.
-bool g_mai_ours[2]; // By port
+constexpr uint32_t kSinkGenerationStep = 4u;
 
-constexpr uint32_t sink_port(uint32_t state) noexcept { return state >> kSinkPortShift & 1u; }
+MmioRegion g_clock;
+uint32_t g_hvs_version;
+IOLock *g_sink_lock; // Each display reports its own monitor, from its own thread.
+uint32_t g_connections;
+void (*g_sink_cb)(void *) noexcept;
+void *g_sink_ctx;
 
-// The registers are those of g_sink_port.
-bool sink_ready(uint32_t state) noexcept {
-    return (state & kSinkFlags) == kSinkReady && sink_port(state) == g_sink_port;
-}
+} // namespace
 
-bool current_sink(uint32_t state) noexcept {
-    return __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE) == state;
-}
+// Each port has its own monitor, sound unit, DMA channel and ring, so both can play at once.
+struct Port {
+    uint32_t number;
 
-bool same_stream_link() noexcept {
-    return current_sink(g_running_sink_state);
-}
+    // The monitor
+    uint32_t sink_state{};
+    uint32_t connection{}; // 0 without a monitor that takes sound
+    uint8_t edid[512]{};
+    size_t edid_length{};
+    char name[32]{};
+    LpcmRates rates{};
+
+    // The hardware
+    MmioRegion hdmi{}, mai{}, packet{}, phy{}, rm{}, dma{};
+    // Pinned for the boot. In particular, a failed DMA reset can never release an active ring.
+    platform::UncachedDmaRegion buffer{};
+    uint32_t dma_config{}, dma_request{};
+    const char *controller_compatible{};
+    void (*wrap_cb)(void *, uint64_t) noexcept = nullptr;
+    void *wrap_ctx{};
+    bool irq_enabled{};
+
+    // The stream
+    uint8_t iec_rate{}, word_length{}, channels{};
+    uint32_t running_rm{}, running_vco{}, running_sink_state{};
+    restoration::RecordLoan<pectin::packet::words_per_group> packet_return{};
+    bool quiesced{}, enable_only{}, armed{};
+    bool owned{}, ungated{}, dma_stuck{};
+    // The sound unit (MAI) still runs for a stream of ours. It stays on if the link goes first, and the
+    // setup of the next stream resets it.
+    bool mai_ours{};
+};
+
+namespace {
+
+constinit Port g_ports[kPortCount]{{.number = 0}, {.number = 1}};
+static_assert(sizeof(kPorts) / sizeof(kPorts[0]) == kPortCount);
+
+bool sink_ready(uint32_t state) noexcept { return (state & kSinkFlags) == kSinkReady; }
+
+struct Current {
+    const Port &p;
+    bool operator()(uint32_t state) const noexcept { return __atomic_load_n(&p.sink_state, __ATOMIC_ACQUIRE) == state; }
+};
+
+bool same_stream_link(const Port &p) noexcept { return Current{p}(p.running_sink_state); }
 
 // Defer MMIO until the sink generation matches.
 struct Sample {
@@ -163,23 +177,23 @@ struct Sample {
 
 // The display driver finds monitors over DDC. The hot-plug bit can stay low with a picture on
 // screen, so it does not count here either.
-bool active_link(uint32_t state) noexcept {
+bool active_link(const Port &p, uint32_t state) noexcept {
     using generation_sample::observation;
-    return sink_ready(state) && generation_sample::observe(state, current_sink,
-        observation{Sample{g_hdmi, kScheduler}, [](uint32_t word) noexcept {
+    return sink_ready(state) && generation_sample::observe(state, Current{p},
+        observation{Sample{p.hdmi, kScheduler}, [](uint32_t word) noexcept {
             return (word & pectin::scheduler::mode_active) != 0;
         }});
 }
 
-bool idle_dma(bool report_busy = false) noexcept {
-    const auto cb = g_dma.rd32(kDmaCb);
+bool idle_dma(const Port &p, bool report_busy = false) noexcept {
+    const auto cb = p.dma.rd32(kDmaCb);
     if (cb != 0 && !report_busy) return false;
-    const auto cs = g_dma.rd32(kDmaCs);
+    const auto cs = p.dma.rd32(kDmaCs);
     if (cb == 0 && (cs & (kDmaActive | kDmaOutstanding | kDmaError)) == 0) return true;
     if (report_busy) {
-        const auto debug = g_dma.rd32(kDmaDebug);
-        vlog("[pectin:audio] start rejected: DMA10 busy or faulted, CS=0x%08x CB=0x%08x DEBUG=0x%08x\n",
-             cs, cb, debug);
+        const auto debug = p.dma.rd32(kDmaDebug);
+        vlog("[pectin:audio] start rejected: DMA%u busy or faulted, CS=0x%08x CB=0x%08x DEBUG=0x%08x\n",
+             hdmi_dma::channels[p.number], cs, cb, debug);
     }
     return false;
 }
@@ -190,9 +204,9 @@ enum class WaitScope { stream, shutdown };
 using bounded_sample::outcome;
 using bounded_sample::sampling_result;
 
-sampling_result wait_bits(WaitScope scope, const MmioRegion &reg, uint32_t offset,
+sampling_result wait_bits(const Port &p, WaitScope scope, const MmioRegion &reg, uint32_t offset,
                           uint32_t mask, uint32_t expected, unsigned delay_us) noexcept {
-    const auto current = [scope] { return scope == WaitScope::shutdown || same_stream_link(); };
+    const auto current = [&p, scope] { return scope == WaitScope::shutdown || same_stream_link(p); };
     auto result = bounded_sample::run_while(100, bounded_sample::pause_policy::after_each_mismatch,
         [&] { return reg.rd32(offset); },
         [=](uint32_t value) { return (value & mask) == expected; },
@@ -205,103 +219,103 @@ sampling_result wait_bits(WaitScope scope, const MmioRegion &reg, uint32_t offse
     return result;
 }
 
-bool enable_audio_clock() noexcept {
+bool enable_audio_clock(Port &p) noexcept {
     const uint32_t gate = g_clock.rd32(kDvpGateReg);
-    if (!same_stream_link()) return false;
-    const uint32_t mask = kPorts[g_sink_port].clock_gate;
-    g_ungated = (gate & mask) != 0; // Active low
-    if (g_ungated) g_clock.wr32(kDvpGateReg, gate & ~mask);
-    if (same_stream_link()) return true;
-    g_ungated = false;
+    if (!same_stream_link(p)) return false;
+    const uint32_t mask = kPorts[p.number].clock_gate;
+    p.ungated = (gate & mask) != 0; // Active low
+    if (p.ungated) g_clock.wr32(kDvpGateReg, gate & ~mask);
+    if (same_stream_link(p)) return true;
+    p.ungated = false;
     return false;
 }
 
-void restore_audio_clock() noexcept {
-    if (g_ungated && active_link(g_running_sink_state)) {
+void restore_audio_clock(Port &p) noexcept {
+    if (p.ungated && active_link(p, p.running_sink_state)) {
         const auto gate = g_clock.rd32(kDvpGateReg);
-        if (same_stream_link()) g_clock.wr32(kDvpGateReg, gate | kPorts[g_sink_port].clock_gate);
+        if (same_stream_link(p)) g_clock.wr32(kDvpGateReg, gate | kPorts[p.number].clock_gate);
     }
-    g_ungated = false;
+    p.ungated = false;
 }
 
 // All mutating paths hold the same lock as the mode setter. Notifications
 // may still invalidate the generation between any two observations.
-bool packet_link() noexcept {
-    return active_link(g_running_sink_state) && link_clock_unchanged();
+bool packet_link(const Port &p) noexcept {
+    return active_link(p, p.running_sink_state) && link_clock_unchanged(p);
 }
 
-bool slot_config(bool enabled, uint32_t &config) noexcept {
-    if (!same_stream_link()) return false;
-    config = g_hdmi.rd32(kPacketConfig);
-    return same_stream_link() && (config & kPacketEnable) &&
+bool slot_config(const Port &p, bool enabled, uint32_t &config) noexcept {
+    if (!same_stream_link(p)) return false;
+    config = p.hdmi.rd32(kPacketConfig);
+    return same_stream_link(p) && (config & kPacketEnable) &&
            bool(config & kAudioSlotMask) == enabled;
 }
 
-bool change_slot(bool before, bool after) noexcept {
+bool change_slot(Port &p, bool before, bool after) noexcept {
     uint32_t config;
-    if (!packet_link() || !slot_config(before, config)) return false;
-    g_hdmi.wr32(kPacketConfig, after ? AudioLocation::enable(config) : AudioLocation::disable(config));
-    return slot_config(after, config);
+    if (!packet_link(p) || !slot_config(p, before, config)) return false;
+    p.hdmi.wr32(kPacketConfig, after ? AudioLocation::enable(config) : AudioLocation::disable(config));
+    return slot_config(p, after, config);
 }
 
 // Read the complete opaque record, including unused bytes. A control bit
 // alone cannot distinguish an audio packet from the prior owner's data.
-bool read_packet(bool enabled, AudioInfoFrame &info) noexcept {
+bool read_packet(Port &p, bool enabled, AudioInfoFrame &info) noexcept {
     uint32_t config;
-    if (!packet_link() || !slot_config(enabled, config)) return false;
+    if (!packet_link(p) || !slot_config(p, enabled, config)) return false;
     for (unsigned i = 0; i < pectin::packet::words_per_group; ++i) {
-        if (!same_stream_link()) return false;
-        info.words[i] = g_packet.rd32(kAudioSlotOffset + i * sizeof(uint32_t));
+        if (!same_stream_link(p)) return false;
+        info.words[i] = p.packet.rd32(kAudioSlotOffset + i * sizeof(uint32_t));
     }
-    return slot_config(enabled, config) && packet_link();
+    return slot_config(p, enabled, config) && packet_link(p);
 }
 
-bool expected_packet(AudioInfoFrame &info) noexcept {
-    return read_packet(g_armed, info) &&
-           g_packet_return.matches(g_running_sink_state, info.words, g_armed);
+bool expected_packet(Port &p, AudioInfoFrame &info) noexcept {
+    return read_packet(p, p.armed, info) &&
+           p.packet_return.matches(p.running_sink_state, info.words, p.armed);
 }
 
-bool set_loan_enabled(bool enabled) noexcept {
-    if (!change_slot(g_armed, enabled)) return false;
-    g_armed = enabled;
-    return g_packet_return.report_enabled(g_running_sink_state, enabled);
+bool set_loan_enabled(Port &p, bool enabled) noexcept {
+    if (!change_slot(p, p.armed, enabled)) return false;
+    p.armed = enabled;
+    return p.packet_return.report_enabled(p.running_sink_state, enabled);
 }
 
-bool take_audio_slot() noexcept {
-    if (!same_stream_link()) return false;
-    const auto config = g_hdmi.rd32(kPacketConfig);
+bool take_audio_slot(Port &p) noexcept {
+    if (!same_stream_link(p)) return false;
+    const auto config = p.hdmi.rd32(kPacketConfig);
     const bool armed = (config & kAudioSlotMask) != 0;
     AudioInfoFrame before, parked;
-    if (!(config & kPacketEnable) || !read_packet(armed, before) ||
-        !change_slot(armed, false)) return false;
-    const auto idle = wait_bits(WaitScope::stream, g_hdmi, kPacketStatus, kAudioSlotMask, 0, 1000);
-    bool unchanged = read_packet(false, parked);
+    if (!(config & kPacketEnable) || !read_packet(p, armed, before) ||
+        !change_slot(p, armed, false)) return false;
+    const auto idle = wait_bits(p, WaitScope::stream, p.hdmi, kPacketStatus, kAudioSlotMask, 0, 1000);
+    bool unchanged = read_packet(p, false, parked);
     for (unsigned i = 0; unchanged && i < pectin::packet::words_per_group; ++i)
         unchanged = before.words[i] == parked.words[i];
     if (!unchanged || idle.status != outcome::matched) {
         // Only undo the flag change if the packet is intact. Never rearm on retry.
-        if (armed && !(unchanged && change_slot(false, true)) && same_stream_link()) {
-            g_enable_only = g_packet_return.note_missing(g_running_sink_state);
+        if (armed && !(unchanged && change_slot(p, false, true)) && same_stream_link(p)) {
+            p.enable_only = p.packet_return.note_missing(p.running_sink_state);
         }
         return false;
     }
-    return g_packet_return.capture(g_running_sink_state, parked.words, armed);
+    return p.packet_return.capture(p.running_sink_state, parked.words, armed);
 }
 
 // Track only confirmed writes so a retry can detect a change of ownership.
-bool write_packet(const AudioInfoFrame &info) noexcept {
+bool write_packet(Port &p, const AudioInfoFrame &info) noexcept {
     AudioInfoFrame observed;
-    if (g_armed || !expected_packet(observed)) return false;
+    if (p.armed || !expected_packet(p, observed)) return false;
     for (unsigned i = 0; i < pectin::packet::words_per_group; ++i) {
         uint32_t config;
-        if (!slot_config(false, config)) return false;
+        if (!slot_config(p, false, config)) return false;
         const auto offset = kAudioSlotOffset + i * sizeof(uint32_t);
-        g_packet.wr32(offset, info.words[i]);
-        if (!same_stream_link() || g_packet.rd32(offset) != info.words[i] ||
-            !same_stream_link() || !g_packet_return.report_word(g_running_sink_state, i, info.words[i]))
+        p.packet.wr32(offset, info.words[i]);
+        if (!same_stream_link(p) || p.packet.rd32(offset) != info.words[i] ||
+            !same_stream_link(p) || !p.packet_return.report_word(p.running_sink_state, i, info.words[i]))
             return false;
     }
-    return expected_packet(observed);
+    return expected_packet(p, observed);
 }
 
 namespace transaction = pectin::audio::stream_transaction;
@@ -313,60 +327,60 @@ constexpr transaction::Endpoints stream_registers{
     .packet = {1, kAudioPacket}, .recovery = {1, kCrp}, .cts0 = {1, kCts0}, .cts1 = {1, kCts1},
 };
 
-bool restore_audio_info_frame() noexcept {
+bool restore_audio_info_frame(Port &p) noexcept {
     AudioInfoFrame original, observed;
-    if (!g_packet_return.saved(g_running_sink_state, original.words)) return false;
-    if (!g_quiesced) {
+    if (!p.packet_return.saved(p.running_sink_state, original.words)) return false;
+    if (!p.quiesced) {
         // The slot can change owners without a generation change. Never disable a foreign packet.
-        if (!g_owned || !expected_packet(observed) || !set_loan_enabled(false)) return false;
+        if (!p.owned || !expected_packet(p, observed) || !set_loan_enabled(p, false)) return false;
         const auto stopped = transaction::quiesce<kMaiBytes, kAudioCoreBytes, stream_registers>(
-            g_mai, g_hdmi, same_stream_link, kMai.reset, kEndRecovery);
+            p.mai, p.hdmi, [&p] { return same_stream_link(p); }, kMai.reset, kEndRecovery);
         // Retirement after the final store must not repeat the shutdown.
         if (stopped.step != 2) return false;
-        g_mai_ours[g_sink_port] = false;
-        g_quiesced = true;
+        p.mai_ours = false;
+        p.quiesced = true;
     }
-    if (!packet_link()) return false;
+    if (!packet_link(p)) return false;
     // A retry may find the flag already restored. Do not disable it again.
-    if (!g_armed) {
+    if (!p.armed) {
         uint32_t config;
-        if (!slot_config(false, config)) return false;
-        const auto idle = wait_bits(WaitScope::stream, g_hdmi, kPacketStatus, kAudioSlotMask, 0, 1000);
+        if (!slot_config(p, false, config)) return false;
+        const auto idle = wait_bits(p, WaitScope::stream, p.hdmi, kPacketStatus, kAudioSlotMask, 0, 1000);
         if (idle.status == outcome::exhausted) {
             vlog("[pectin:audio] firmware audio InfoFrame restore timed out, status=0x%08x\n",
                  idle.sample);
             return false;
         }
-        if (idle.status != outcome::matched || !write_packet(original)) return false;
-        if (g_packet_return.original_enabled(g_running_sink_state) && !set_loan_enabled(true)) return false;
+        if (idle.status != outcome::matched || !write_packet(p, original)) return false;
+        if (p.packet_return.original_enabled(p.running_sink_state) && !set_loan_enabled(p, true)) return false;
     }
-    if (!expected_packet(observed) ||
-        !g_packet_return.finish(g_running_sink_state, observed.words, g_armed)) return false;
+    if (!expected_packet(p, observed) ||
+        !p.packet_return.finish(p.running_sink_state, observed.words, p.armed)) return false;
     return true;
 }
 
-bool finish_packet_return() noexcept {
-    if (!g_packet_return.pending()) return true;
-    if (g_enable_only) {
+bool finish_packet_return(Port &p) noexcept {
+    if (!p.packet_return.pending()) return true;
+    if (p.enable_only) {
         uint32_t config;
-        if (packet_link() && slot_config(true, config))
-            (void)g_packet_return.finish_missing(g_running_sink_state, true);
+        if (packet_link(p) && slot_config(p, true, config))
+            (void)p.packet_return.finish_missing(p.running_sink_state, true);
     } else {
-        (void)restore_audio_info_frame();
+        (void)restore_audio_info_frame(p);
     }
-    (void)g_packet_return.retire_if_changed(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE));
-    if (g_packet_return.pending()) return false;
-    restore_audio_clock();
+    (void)p.packet_return.retire_if_changed(__atomic_load_n(&p.sink_state, __ATOMIC_ACQUIRE));
+    if (p.packet_return.pending()) return false;
+    restore_audio_clock(p);
     return true;
 }
 
-bool enable_audio_info_frame(uint32_t channels) noexcept {
-    const auto idle = wait_bits(WaitScope::stream, g_hdmi, kPacketStatus, kAudioSlotMask, 0, 1000);
-    if (idle.status != outcome::matched || !write_packet(info_frame(channels)) ||
-        !set_loan_enabled(true)) return false;
-    const auto started = wait_bits(WaitScope::stream, g_hdmi, kPacketStatus, kAudioSlotMask, kAudioSlotMask, 1000);
+bool enable_audio_info_frame(Port &p, uint32_t channels) noexcept {
+    const auto idle = wait_bits(p, WaitScope::stream, p.hdmi, kPacketStatus, kAudioSlotMask, 0, 1000);
+    if (idle.status != outcome::matched || !write_packet(p, info_frame(channels)) ||
+        !set_loan_enabled(p, true)) return false;
+    const auto started = wait_bits(p, WaitScope::stream, p.hdmi, kPacketStatus, kAudioSlotMask, kAudioSlotMask, 1000);
     AudioInfoFrame observed;
-    return started.status == outcome::matched && expected_packet(observed);
+    return started.status == outcome::matched && expected_packet(p, observed);
 }
 
 uint32_t mai_thresholds() noexcept {
@@ -393,27 +407,17 @@ bool enabled() noexcept {
     return kpi_PE_parse_boot_argn("pectin_pi5", &pi, sizeof(pi)) && pi == 1 && audio != 0;
 }
 
-void select_port(uint32_t port, uint32_t hvs_version) noexcept {
-    if (!enabled() || port >= sizeof(kPorts) / sizeof(kPorts[0])) return;
+Port &hdmi_port(uint32_t number) noexcept { return g_ports[number]; }
+
+void use_display(uint32_t hvs_version) noexcept {
+    if (!enabled()) return;
     if (hvs_version != 0x53 && hvs_version != 0x54) {
         klog("[pectin:audio] HVS revision 0x%x unsupported\n", hvs_version);
         return;
     }
     if (!g_sink_lock && !(g_sink_lock = kpi_IOLockAlloc())) return;
-    g_sink_port = port;
     g_hvs_version = hvs_version;
 }
-
-static void (*g_sink_cb)(void *) noexcept = nullptr;
-static void *g_sink_ctx = nullptr;
-static uint32_t g_connection, g_connections;
-
-// There is one output for both ports. It stays with its monitor until that one goes, and then moves here.
-static struct {
-    uint8_t edid[sizeof(g_boot_edid)];
-    size_t length; // 0 without a second monitor that takes sound
-    char name[sizeof(g_sink_name)];
-} g_waiting;
 
 namespace {
 struct SinkGuard {
@@ -424,271 +428,211 @@ struct SinkGuard {
 };
 }
 
-uint32_t connected_sink() noexcept { return __atomic_load_n(&g_connection, __ATOMIC_ACQUIRE); }
+uint32_t connected_sink(const Port &p) noexcept { return __atomic_load_n(&p.connection, __ATOMIC_ACQUIRE); }
 
 static void report_sink() noexcept {
     if (auto *cb = __atomic_load_n(&g_sink_cb, __ATOMIC_ACQUIRE)) cb(__atomic_load_n(&g_sink_ctx, __ATOMIC_RELAXED));
 }
 
-static void copy_name(char (&out)[sizeof(g_sink_name)], const char *name) noexcept {
-    size_t n = 0;
-    for (; n + 1 < sizeof(out) && name[n]; ++n) out[n] = name[n];
-    out[n] = 0;
-}
-
-static bool takes_sound(uint32_t port, const LpcmRates &rates) noexcept {
-    if (!(rates == LpcmRates{})) return true;
-    klog("[pectin:audio] the monitor on HDMI%u takes no PCM sound\n", port);
-    return false;
-}
-
-static void keep_sink(const uint8_t *edid, size_t length, const LpcmRates &rates, const char *monitor) noexcept {
-    g_sink_rates = rates;
-    mem_copy(g_boot_edid, edid, length);
-    g_boot_edid_length = length;
-    copy_name(g_sink_name, monitor);
-}
-
-static void connect_sink() noexcept {
-    if (!++g_connections) ++g_connections;
-    __atomic_store_n(&g_connection, g_connections, __ATOMIC_RELEASE);
-}
-
-void capture_boot_sink(const uint8_t *edid, size_t length, const char *monitor) noexcept {
-    if (!g_hvs_version || length > sizeof(g_boot_edid)) return;
-    const LpcmRates rates = hdmi_packets::lpcm_rates(edid, length);
-    if (!takes_sound(g_sink_port, rates)) return;
-    keep_sink(edid, length, rates, monitor);
-    __atomic_store_n(&g_sink_state, g_sink_port << kSinkPortShift | kSinkReady, __ATOMIC_RELEASE);
-    connect_sink();
-}
-
-const char *sink_name() noexcept { return g_sink_name[0] ? g_sink_name : "HDMI"; }
-const char *controller_compatible() noexcept { return g_controller_compatible; }
+const char *sink_name(const Port &p) noexcept { return p.name[0] ? p.name : "HDMI"; }
+const uint8_t *sink_identity(const Port &p) noexcept { return p.edid + 8; }
+const char *controller_compatible(const Port &p) noexcept { return p.controller_compatible; }
 
 void set_sink_callback(void (*cb)(void *) noexcept, void *ctx) noexcept {
     __atomic_store_n(&g_sink_ctx, ctx, __ATOMIC_RELAXED);
     __atomic_store_n(&g_sink_cb, cb, __ATOMIC_RELEASE);
 }
 
-// Whether the output belongs to the monitor on the other port.
-static bool output_elsewhere(uint32_t port) noexcept {
-    return connected_sink() && port != sink_port(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE));
+static void invalidate_locked(Port &p) noexcept {
+    const uint32_t previous = __atomic_fetch_or(&p.sink_state, kSinkInvalidated, __ATOMIC_RELEASE);
+    if (sink_ready(previous)) vlog("[pectin:audio] HDMI%u link down\n", p.number);
 }
 
-static void invalidate_locked() noexcept {
-    const uint32_t previous = __atomic_fetch_or(&g_sink_state, kSinkInvalidated, __ATOMIC_RELEASE);
-    if (sink_ready(previous)) vlog("[pectin:audio] HDMI%u link down\n", sink_port(previous));
+static void remove_locked(Port &p) noexcept {
+    invalidate_locked(p);
+    if (__atomic_exchange_n(&p.connection, 0, __ATOMIC_ACQ_REL)) report_sink();
 }
 
-static void reconnect_locked(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept;
-
-static void remove_locked() noexcept {
-    invalidate_locked();
-    if (!__atomic_exchange_n(&g_connection, 0, __ATOMIC_ACQ_REL)) return;
-    if (g_waiting.length) {
-        const uint32_t other = sink_port(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE)) ^ 1u;
-        reconnect_locked(other, g_waiting.edid, g_waiting.length, g_waiting.name);
-        g_waiting.length = 0;
-    } else {
-        report_sink();
-    }
-}
-
-static void wait_for_output(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept {
-    g_waiting.length = 0;
-    if (!takes_sound(port, hdmi_packets::lpcm_rates(edid, length))) return;
-    mem_copy(g_waiting.edid, edid, length);
-    copy_name(g_waiting.name, monitor);
-    g_waiting.length = length;
-    vlog("[pectin:audio] HDMI%u link up, HDMI%u keeps the sound\n", port, port ^ 1u);
-}
-
-static void reconnect_locked(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept {
-    const uint32_t before = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
-    bool same = connected_sink() && port == sink_port(before) && length == g_boot_edid_length;
-    for (size_t i = 0; same && i < length; ++i) same = edid[i] == g_boot_edid[i];
+static void reconnect_locked(Port &p, const uint8_t *edid, size_t length, const char *monitor) noexcept {
+    const uint32_t before = __atomic_load_n(&p.sink_state, __ATOMIC_ACQUIRE);
+    bool same = connected_sink(p) && length == p.edid_length;
+    for (size_t i = 0; same && i < length; ++i) same = edid[i] == p.edid[i];
     if (same && sink_ready(before)) return;
     if (!same) {
-        if (!output_elsewhere(port)) remove_locked();
-        if (output_elsewhere(port)) return wait_for_output(port, edid, length, monitor);
+        remove_locked(p);
         const LpcmRates rates = hdmi_packets::lpcm_rates(edid, length);
-        if (!takes_sound(port, rates)) return;
-        keep_sink(edid, length, rates, monitor);
+        if (rates == LpcmRates{}) {
+            klog("[pectin:audio] the monitor on HDMI%u takes no PCM sound\n", p.number);
+            return;
+        }
+        p.rates = rates;
+        mem_copy(p.edid, edid, length);
+        p.edid_length = length;
+        size_t n = 0;
+        for (; n + 1 < sizeof(p.name) && monitor[n]; ++n) p.name[n] = monitor[n];
+        p.name[n] = 0;
     }
-    const uint32_t previous = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
-    const uint32_t generation = (previous & ~(kSinkGenerationStep - 1)) + kSinkGenerationStep;
-    __atomic_store_n(&g_sink_state, generation | port << kSinkPortShift | kSinkReady, __ATOMIC_RELEASE);
-    vlog("[pectin:audio] HDMI%u link up, %s monitor\n", port, same ? "same" : "new");
-    if (!same) connect_sink();
+    const uint32_t previous = __atomic_load_n(&p.sink_state, __ATOMIC_ACQUIRE);
+    const uint32_t generation = (previous & ~kSinkFlags) + kSinkGenerationStep;
+    __atomic_store_n(&p.sink_state, generation | kSinkReady, __ATOMIC_RELEASE);
+    vlog("[pectin:audio] HDMI%u link up, %s monitor\n", p.number, same ? "same" : "new");
+    if (!same) {
+        if (!++g_connections) ++g_connections;
+        __atomic_store_n(&p.connection, g_connections, __ATOMIC_RELEASE);
+    }
     report_sink();
 }
 
 void invalidate_link(uint32_t port) noexcept {
     if (!g_hvs_version) return;
     SinkGuard guard;
-    // Every new video mode reports the monitor again.
-    if (output_elsewhere(port)) g_waiting.length = 0;
-    else invalidate_locked();
+    invalidate_locked(g_ports[port]);
 }
 
 void remove_sink(uint32_t port) noexcept {
     if (!g_hvs_version) return;
     SinkGuard guard;
-    if (output_elsewhere(port)) g_waiting.length = 0;
-    else remove_locked();
+    remove_locked(g_ports[port]);
 }
 
 void reconnect_sink(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept {
-    if (!g_hvs_version || port >= sizeof(kPorts) / sizeof(kPorts[0])) return; // No supported display hardware
-    if (!edid || length == 0 || length > sizeof(g_boot_edid)) return remove_sink(port);
+    if (!g_hvs_version || port >= kPortCount) return; // No supported display hardware
+    if (!edid || length == 0 || length > sizeof(Port::edid)) return remove_sink(port);
     SinkGuard guard;
-    reconnect_locked(port, edid, length, monitor);
+    reconnect_locked(g_ports[port], edid, length, monitor);
 }
 
-bool link_ok() noexcept {
+bool link_ok(const Port &p) noexcept {
     using generation_sample::observation;
-    const uint32_t state = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
-    return active_link(state) && generation_sample::observe(state, current_sink,
-        observation{Sample{g_hdmi, kPacketConfig}, [](uint32_t word) noexcept { return (word & kPacketEnable) != 0; }});
+    const uint32_t state = __atomic_load_n(&p.sink_state, __ATOMIC_ACQUIRE);
+    return active_link(p, state) && generation_sample::observe(state, Current{p},
+        observation{Sample{p.hdmi, kPacketConfig}, [](uint32_t word) noexcept { return (word & kPacketEnable) != 0; }});
 }
 
-bool link_clock_unchanged() noexcept {
+bool link_clock_unchanged(const Port &p) noexcept {
     using generation_sample::observation;
-    return generation_sample::observe(g_running_sink_state, current_sink,
-        observation{Sample{g_rm, kRmOffset}, [](uint32_t word) noexcept { return word == g_running_rm; }},
-        observation{Sample{g_phy, kPhyVco}, [](uint32_t word) noexcept { return word == g_running_vco; }});
+    return generation_sample::observe(p.running_sink_state, Current{p},
+        observation{Sample{p.rm, kRmOffset}, [&p](uint32_t word) noexcept { return word == p.running_rm; }},
+        observation{Sample{p.phy, kPhyVco}, [&p](uint32_t word) noexcept { return word == p.running_vco; }});
 }
 
-static void (*g_wrap_cb)(void *, uint64_t) noexcept = nullptr;
-static void *g_wrap_ctx = nullptr;
-static bool g_dma_irq_enabled = false;
 #ifndef PECTIN_HDMI_AUDIO_HOST_TEST
-static IOService *g_dma_irq_nub = nullptr;
-static constexpr unsigned kDma10IntId = 122u; /* BCM2712 DMA40 ch10 GIC SPI 90 */
 static constexpr uint32_t kDmaInt = 1u << 2;
 
-static int64_t dma10_relay(bool enable) noexcept {
+static int64_t dma_relay(uint32_t intid, bool enable) noexcept {
     register uint64_t x0 __asm__("x0") = 0x77770008ULL;
-    register uint64_t x1 __asm__("x1") = kDma10IntId;
+    register uint64_t x1 __asm__("x1") = intid;
     register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
     __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
     return static_cast<int64_t>(x0);
 }
 
-static void dma10_irq_handler(OSObject *, void *, IOService *, int) noexcept {
-    const uint32_t cs = g_dma.rd32(kDmaCs);
+static void dma_irq_handler(OSObject *, void *port, IOService *, int) noexcept {
+    const Port &p = *static_cast<const Port *>(port);
+    const uint32_t cs = p.dma.rd32(kDmaCs);
     if ((cs & kDmaInt) != 0u) {
-        g_dma.wr32(kDmaCs, (cs & ~kDmaError) | kDmaInt);
+        p.dma.wr32(kDmaCs, (cs & ~kDmaError) | kDmaInt);
         const uint64_t ts = kpi_mach_absolute_time();
-        if (auto *cb = __atomic_load_n(&g_wrap_cb, __ATOMIC_ACQUIRE)) {
-            cb(__atomic_load_n(&g_wrap_ctx, __ATOMIC_RELAXED), ts);
+        if (auto *cb = __atomic_load_n(&p.wrap_cb, __ATOMIC_ACQUIRE)) {
+            cb(__atomic_load_n(&p.wrap_ctx, __ATOMIC_RELAXED), ts);
         }
     }
 }
 
-static void setup_dma10_irq() noexcept {
-    if (g_dma_irq_enabled) return;
-    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/dma10");
+static void setup_dma_irq(Port &p) noexcept {
+    if (p.irq_enabled) return;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree(hdmi_dma::nodes[p.number]);
     if (!entry) return;
-    g_dma_irq_nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
-    if (!g_dma_irq_nub) {
+    auto *nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
+    if (!nub) {
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
         return;
     }
-    auto *owner = reinterpret_cast<OSObject *>(g_dma_irq_nub);
-    if (kpi_IOService_registerInterrupt(g_dma_irq_nub, 0, owner, dma10_irq_handler, nullptr) != kIOReturnSuccess) return;
-    if (kpi_IOService_enableInterrupt(g_dma_irq_nub, 0) != kIOReturnSuccess || dma10_relay(true) != 0) {
-        (void)kpi_IOService_unregisterInterrupt(g_dma_irq_nub, 0);
+    const uint32_t channel = hdmi_dma::channels[p.number], intid = hdmi_dma::interrupt(channel);
+    if (kpi_IOService_registerInterrupt(nub, 0, reinterpret_cast<OSObject *>(nub), dma_irq_handler, &p) != kIOReturnSuccess) return;
+    if (kpi_IOService_enableInterrupt(nub, 0) != kIOReturnSuccess || dma_relay(intid, true) != 0) {
+        (void)kpi_IOService_unregisterInterrupt(nub, 0);
         return;
     }
-    g_dma_irq_enabled = true;
-    klog("[pectin:audio] DMA10 wrap interrupt enabled (GIC INTID=%u)\n", kDma10IntId);
+    p.irq_enabled = true;
+    klog("[pectin:audio] DMA%u wrap interrupt enabled (GIC INTID=%u)\n", channel, intid);
 }
 #else
-static void setup_dma10_irq() noexcept {}
+static void setup_dma_irq(Port &) noexcept {}
 #endif
 
-void set_wrap_callback(void (*cb)(void *, uint64_t) noexcept, void *ctx) noexcept {
-    __atomic_store_n(&g_wrap_ctx, ctx, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_wrap_cb, cb, __ATOMIC_RELEASE);
+void set_wrap_callback(Port &p, void (*cb)(void *, uint64_t) noexcept, void *ctx) noexcept {
+    __atomic_store_n(&p.wrap_ctx, ctx, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.wrap_cb, cb, __ATOMIC_RELEASE);
 }
 
-bool irq_active() noexcept { return g_dma_irq_enabled; }
+bool irq_active(const Port &p) noexcept { return p.irq_enabled; }
 
-static uint64_t ring_fifo() noexcept { return kHdAudio + kPorts[g_sink_port].mai_offset + kMaiData; }
+static uint64_t ring_fifo(const Port &p) noexcept { return kHdAudio + kPorts[p.number].mai_offset + kMaiData; }
 
 // Fill the ring with silence and point the descriptor behind it at the part that these channels use.
-static bool describe_ring() noexcept {
+static bool describe_ring(Port &p) noexcept {
     DmaControlBlock block{};
-    const uint64_t at = g_buffer.phys + kMaxDmaBytes;
-    if (!dma_block(g_buffer.phys, at, ring_fifo(), g_dma_request, dma_bytes(g_channels), block, g_dma_irq_enabled))
+    const uint64_t at = p.buffer.phys + kMaxDmaBytes;
+    if (!dma_block(p.buffer.phys, at, ring_fifo(p), p.dma_request, dma_bytes(p.channels), block, p.irq_enabled))
         return false;
-    mem_copy(reinterpret_cast<void *>(g_buffer.uncached_va + kMaxDmaBytes), &block, sizeof(block));
+    mem_copy(reinterpret_cast<void *>(p.buffer.uncached_va + kMaxDmaBytes), &block, sizeof(block));
     constexpr int32_t silence[kMaxChannels]{};
-    for (uint32_t i = 0; i < kRingFrames; ++i) write_frame(i, silence);
+    for (uint32_t i = 0; i < kRingFrames; ++i) write_frame(p, i, silence);
     write_barrier();
     return true;
 }
 
-bool prepare() noexcept {
+bool prepare(Port &p) noexcept {
     if (!g_hvs_version) return false;
-    const uint32_t selected = sink_port(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE));
     uint32_t dma_request = 0;
-    g_controller_compatible = bootdev::hdmi_audio_route(selected, dma_request);
-    if (!g_controller_compatible) {
-        klog("[pectin:audio] HDMI%u DMA40 route unavailable in firmware device tree\n", selected);
+    p.controller_compatible = bootdev::hdmi_audio_route(p.number, dma_request);
+    if (!p.controller_compatible) {
+        klog("[pectin:audio] HDMI%u DMA40 route unavailable in firmware device tree\n", p.number);
         return false;
     }
-    static PortRegions mapped[2];
-    const PortRegisters &port = kPorts[selected];
-    PortRegions &regions = mapped[selected];
-    if (!regions.rm.valid() &&
-        !(regions.hdmi.map(port.hdmi, kAudioCoreBytes) && regions.mai.map(kHdAudio + port.mai_offset, kMaiBytes) &&
-          regions.packet.map(port.packets, kAudioSlotOffset + sizeof(AudioInfoFrame)) &&
-          regions.phy.map(port.phy, kPhyVco + sizeof(uint32_t)) &&
-          regions.rm.map(port.rate_manager, kRmOffset + sizeof(uint32_t)))) return false;
+    const PortRegisters &at = kPorts[p.number];
+    const auto dma = hdmi_dma::registers(p.number);
+    if (!p.rm.valid() &&
+        !(p.hdmi.map(at.hdmi, kAudioCoreBytes) && p.mai.map(kHdAudio + at.mai_offset, kMaiBytes) &&
+          p.packet.map(at.packets, kAudioSlotOffset + sizeof(AudioInfoFrame)) &&
+          p.phy.map(at.phy, kPhyVco + sizeof(uint32_t)) &&
+          p.rm.map(at.rate_manager, kRmOffset + sizeof(uint32_t)))) return false;
     if ((!g_clock.valid() && !g_clock.map(kDvpClock, 0x0c)) ||
-        (!g_dma.valid() &&
-         !g_dma.map(hdmi_dma::registers.address, static_cast<uint32_t>(hdmi_dma::registers.size))) ||
-        !idle_dma() ||
-        (!g_buffer.valid() && !g_buffer.alloc(kMaxDmaBytes + sizeof(DmaControlBlock), kHostPageSize))) return false;
-    g_hdmi = regions.hdmi;
-    g_mai = regions.mai;
-    g_packet = regions.packet;
-    g_phy = regions.phy;
-    g_rm = regions.rm;
-    g_sink_port = selected;
-    setup_dma10_irq();
+        (!p.dma.valid() && !p.dma.map(dma.address, static_cast<uint32_t>(dma.size))) ||
+        !idle_dma(p) ||
+        (!p.buffer.valid() && !p.buffer.alloc(kMaxDmaBytes + sizeof(DmaControlBlock), kHostPageSize))) return false;
+    setup_dma_irq(p);
     const uint32_t fdt_dreq = dma_request & 31u;
-    const uint32_t dreq = resolve_dreq(g_sink_port, g_hvs_version, fdt_dreq);
+    const uint32_t dreq = resolve_dreq(p.number, g_hvs_version, fdt_dreq);
     if (dreq != fdt_dreq) {
         klog("[pectin:audio] HDMI%u BCM2712 D0 silicon overriding C0 FDT DREQ %u -> %u\n",
-             g_sink_port, fdt_dreq, dreq);
+             p.number, fdt_dreq, dreq);
     }
-    g_dma_request = dreq;
-    g_channels = kMaxChannels; // Checks the ring at its largest size.
-    if (!describe_ring()) return false;
-    g_dma_config = kDmaProtection | (dma_request & kDmaRequestCsFlags);
-    klog("[pectin:audio] HDMI%u %s: DMA10 DREQ=%u FIFO=0x%llx\n",
-         g_sink_port, g_controller_compatible, dreq, static_cast<unsigned long long>(ring_fifo()));
+    p.dma_request = dreq;
+    p.channels = kMaxChannels; // Checks the ring at its largest size.
+    if (!describe_ring(p)) return false;
+    p.dma_config = kDmaProtection | (dma_request & kDmaRequestCsFlags);
+    klog("[pectin:audio] HDMI%u %s: DMA%u DREQ=%u FIFO=0x%llx\n",
+         p.number, p.controller_compatible, hdmi_dma::channels[p.number], dreq, static_cast<unsigned long long>(ring_fifo(p)));
     return true;
 }
 
-static bool stop_locked() noexcept;
+static bool stop_locked(Port &p) noexcept;
 
 namespace {
 struct StreamStart {
+    Port &p;
     const PcmRate &rate;
     const StreamFormat &format;
     uint32_t cts, tmds;
     bool configured = false;
 
-    bool current() const noexcept { return same_stream_link(); }
+    bool current() const noexcept { return same_stream_link(p); }
     bool link_matches() const noexcept {
-        if (active_link(g_running_sink_state) && link_clock_unchanged()) return true;
+        if (active_link(p, p.running_sink_state) && link_clock_unchanged(p)) return true;
         vlog("[pectin:audio] start rejected: HDMI%u link or clock changed before %s\n",
-             g_sink_port, configured ? "DMA" : "MAI setup");
+             p.number, configured ? "DMA" : "MAI setup");
         return false;
     }
     bool program() noexcept {
@@ -698,89 +642,89 @@ struct StreamStart {
             .config = kMaiChannels | channel_mask(format.channels), .mapping = channel_map(format.channels),
             .packet = kPacketChannels | channel_mask(format.channels), .recovery_n = recovery_request(rate), .cts = cts,
         };
-        g_mai_ours[g_sink_port] = true;
+        p.mai_ours = true;
         const auto result = transaction::setup<kMaiBytes, kAudioCoreBytes, stream_registers>(
-            g_mai, g_hdmi, same_stream_link, settings);
+            p.mai, p.hdmi, [this] { return current(); }, settings);
         configured = result.status == operations::Status::complete;
         return configured;
     }
-    bool verify_packet() const noexcept { return enable_audio_info_frame(format.channels); }
+    bool verify_packet() const noexcept { return enable_audio_info_frame(p, format.channels); }
     bool publish() const noexcept {
-        g_dma.wr32(kDmaCb, static_cast<uint32_t>((g_buffer.phys + kMaxDmaBytes) >> 5));
+        p.dma.wr32(kDmaCb, static_cast<uint32_t>((p.buffer.phys + kMaxDmaBytes) >> 5));
         return true;
     }
     bool enable() const noexcept {
-        g_dma.wr32(kDmaCs, g_dma_config | kDmaActive);
+        p.dma.wr32(kDmaCs, p.dma_config | kDmaActive);
         return true;
     }
     bool poll_active() const noexcept {
-        const auto state = wait_bits(WaitScope::stream, g_dma, kDmaCs,
+        const auto state = wait_bits(p, WaitScope::stream, p.dma, kDmaCs,
                                      kDmaError | kDmaActive, kDmaActive, 10);
         if (state.status == outcome::exhausted) {
-            const auto cb = g_dma.rd32(kDmaCb);
-            const auto debug = g_dma.rd32(kDmaDebug);
-            vlog("[pectin:audio] start rejected: DMA10 did not start, CS=0x%08x CB=0x%08x DEBUG=0x%08x\n",
-                 state.sample, cb, debug);
+            const auto cb = p.dma.rd32(kDmaCb);
+            const auto debug = p.dma.rd32(kDmaDebug);
+            vlog("[pectin:audio] start rejected: DMA%u did not start, CS=0x%08x CB=0x%08x DEBUG=0x%08x\n",
+                 hdmi_dma::channels[p.number], state.sample, cb, debug);
         }
         return state.status == outcome::matched;
     }
     void report() const noexcept {
-        vlog("[pectin:audio] HDMI%u DMA channel 10 started, PCM=%u Hz %u ch %u bit TMDS=%u Hz\n",
-             g_sink_port, rate.hz, format.channels, format.bits, tmds);
+        vlog("[pectin:audio] HDMI%u DMA channel %u started, PCM=%u Hz %u ch %u bit TMDS=%u Hz\n",
+             p.number, hdmi_dma::channels[p.number], rate.hz, format.channels, format.bits, tmds);
     }
-    void cleanup() const noexcept { (void)stop_locked(); }
+    void cleanup() const noexcept { (void)stop_locked(p); }
 };
 } // namespace
 
-bool offered_rates(LpcmRates &out) noexcept {
+bool offered_rates(const Port &p, LpcmRates &out) noexcept {
     hdmi_access::Guard lock;
-    const uint32_t state = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
+    const uint32_t state = __atomic_load_n(&p.sink_state, __ATOMIC_ACQUIRE);
     uint32_t mode[7];
-    if (!lock || !active_link(state) ||
-        !generation_sample::collect(state, current_sink, mode,
-            Sample{g_rm, kRmOffset}, Sample{g_phy, kPhyRef}, Sample{g_phy, kPhyPost}, Sample{g_phy, kPhyVco},
-            Sample{g_hdmi, kHorizontalA}, Sample{g_hdmi, kHorizontalB}, Sample{g_hdmi, kColorDepth})) return false;
+    if (!lock || !active_link(p, state) ||
+        !generation_sample::collect(state, Current{p}, mode,
+            Sample{p.rm, kRmOffset}, Sample{p.phy, kPhyRef}, Sample{p.phy, kPhyPost}, Sample{p.phy, kPhyVco},
+            Sample{p.hdmi, kHorizontalA}, Sample{p.hdmi, kHorizontalB}, Sample{p.hdmi, kColorDepth})) return false;
     const auto &[rm, ref, post, vco, line_a, line_b, depth] = mode;
-    out = fitting_rates(g_sink_rates, packets_per_second(tmds_clock(rm, vco, ref, post), line_a, line_b, depth));
+    out = fitting_rates(p.rates, packets_per_second(tmds_clock(rm, vco, ref, post), line_a, line_b, depth));
     return true;
 }
 
-bool start(const StreamFormat &format) noexcept {
+bool start(Port &p, const StreamFormat &format) noexcept {
     hdmi_access::Guard lock;
     if (!lock) return false;
-    const uint32_t sink_state = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
-    if (g_owned || g_dma_stuck || !g_buffer.valid()) {
+    const uint32_t sink_state = __atomic_load_n(&p.sink_state, __ATOMIC_ACQUIRE);
+    if (p.owned || p.dma_stuck || !p.buffer.valid()) {
         vlog("[pectin:audio] start rejected: owned=%u dma_stuck=%u ring=%u\n",
-             g_owned ? 1u : 0u, g_dma_stuck ? 1u : 0u, g_buffer.valid() ? 1u : 0u);
+             p.owned ? 1u : 0u, p.dma_stuck ? 1u : 0u, p.buffer.valid() ? 1u : 0u);
         return false;
     }
     // Resolve the previous loan before replacing its generation or saved bytes.
-    if (!finish_packet_return()) return false;
-    g_enable_only = g_quiesced = g_armed = false;
+    if (!finish_packet_return(p)) return false;
+    p.enable_only = p.quiesced = p.armed = false;
     if (!sink_ready(sink_state)) {
-        vlog("[pectin:audio] start rejected: HDMI%u sink state=0x%x\n", g_sink_port, sink_state);
+        vlog("[pectin:audio] start rejected: HDMI%u sink state=0x%x\n", p.number, sink_state);
         return false;
     }
     uint32_t link[1];
-    if (!generation_sample::collect(sink_state, current_sink, link, Sample{g_hdmi, kScheduler})) return false;
+    if (!generation_sample::collect(sink_state, Current{p}, link, Sample{p.hdmi, kScheduler})) return false;
     if ((link[0] & pectin::scheduler::mode_active) == 0) {
-        vlog("[pectin:audio] start rejected: inactive HDMI%u link, SCHED=0x%08x\n", g_sink_port, link[0]);
+        vlog("[pectin:audio] start rejected: inactive HDMI%u link, SCHED=0x%08x\n", p.number, link[0]);
         return false;
     }
 
     uint32_t transmitter[8];
-    if (!generation_sample::collect(sink_state, current_sink, transmitter,
-            Sample{g_hdmi, kPacketConfig}, Sample{g_rm, kRmOffset},
-            Sample{g_phy, kPhyRef}, Sample{g_phy, kPhyPost}, Sample{g_phy, kPhyVco},
-            Sample{g_hdmi, kHorizontalA}, Sample{g_hdmi, kHorizontalB}, Sample{g_hdmi, kColorDepth})) return false;
+    if (!generation_sample::collect(sink_state, Current{p}, transmitter,
+            Sample{p.hdmi, kPacketConfig}, Sample{p.rm, kRmOffset},
+            Sample{p.phy, kPhyRef}, Sample{p.phy, kPhyPost}, Sample{p.phy, kPhyVco},
+            Sample{p.hdmi, kHorizontalA}, Sample{p.hdmi, kHorizontalB}, Sample{p.hdmi, kColorDepth})) return false;
     const auto &[config, rm, ref, post, vco, line_a, line_b, depth] = transmitter;
     const uint32_t tmds = tmds_clock(rm, vco, ref, post);
-    if (!idle_dma(/*report_busy=*/true)) return false;
+    if (!idle_dma(p, /*report_busy=*/true)) return false;
     if ((config & kPacketEnable) == 0) {
-        vlog("[pectin:audio] start rejected: HDMI%u packet RAM disabled\n", g_sink_port);
+        vlog("[pectin:audio] start rejected: HDMI%u packet RAM disabled\n", p.number);
         return false;
     }
-    const PcmRate *rate = supported_format(g_sink_rates, format);
+    const PcmRate *rate = supported_format(p.rates, format);
     if (!rate || !fits_link(format.channels, format.hz, packets_per_second(tmds, line_a, line_b, depth))) {
         vlog("[pectin:audio] start rejected: PCM %u Hz %u ch %u bit unavailable\n",
              format.hz, format.channels, format.bits);
@@ -788,114 +732,114 @@ bool start(const StreamFormat &format) noexcept {
     }
     uint32_t cts = 0;
     if (!hdmi_packets::nearest_cts(tmds, rate->hz, rate->n, cts)) {
-        vlog("[pectin:audio] start rejected: invalid HDMI%u clock for audio\n", g_sink_port);
+        vlog("[pectin:audio] start rejected: invalid HDMI%u clock for audio\n", p.number);
         return false;
     }
-    g_running_sink_state = sink_state;
-    g_running_rm = rm;
-    g_running_vco = vco;
-    if (!active_link(g_running_sink_state) || !link_clock_unchanged()) {
-        vlog("[pectin:audio] start rejected: HDMI%u link or clock changed during probe\n", g_sink_port);
+    p.running_sink_state = sink_state;
+    p.running_rm = rm;
+    p.running_vco = vco;
+    if (!active_link(p, p.running_sink_state) || !link_clock_unchanged(p)) {
+        vlog("[pectin:audio] start rejected: HDMI%u link or clock changed during probe\n", p.number);
         return false;
     }
-    if (!enable_audio_clock()) return false;
-    const uint32_t mai = g_mai.rd32(kMaiCtl);
-    if ((mai & kMaiEnable) != 0 && !g_mai_ours[g_sink_port]) {
-        vlog("[pectin:audio] start rejected: HDMI%u MAI already enabled, CTL=0x%08x\n", g_sink_port, mai);
-        restore_audio_clock();
+    if (!enable_audio_clock(p)) return false;
+    const uint32_t mai = p.mai.rd32(kMaiCtl);
+    if ((mai & kMaiEnable) != 0 && !p.mai_ours) {
+        vlog("[pectin:audio] start rejected: HDMI%u MAI already enabled, CTL=0x%08x\n", p.number, mai);
+        restore_audio_clock(p);
         return false;
     }
-    if (!take_audio_slot()) {
-        restore_audio_clock();
+    if (!take_audio_slot(p)) {
+        restore_audio_clock(p);
         return false;
     }
-    g_owned = true;
-    __atomic_store_n(&g_iec_rate, rate->iec_code, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_word_length, iec_word_length(format.bits), __ATOMIC_RELAXED);
-    __atomic_store_n(&g_channels, format.channels, __ATOMIC_RELAXED);
-    if (!describe_ring()) {
-        (void)stop_locked();
+    p.owned = true;
+    __atomic_store_n(&p.iec_rate, rate->iec_code, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.word_length, iec_word_length(format.bits), __ATOMIC_RELAXED);
+    __atomic_store_n(&p.channels, format.channels, __ATOMIC_RELAXED);
+    if (!describe_ring(p)) {
+        (void)stop_locked(p);
         return false;
     }
-    StreamStart stream{*rate, format, cts, tmds};
+    StreamStart stream{p, *rate, format, cts, tmds};
     return transaction::start(stream);
 }
 
-static bool stop_locked() noexcept {
-    if (!g_owned) return finish_packet_return() && !g_dma_stuck;
-    if (g_dma.rd32(kDmaCb) != 0 || !idle_dma()) {
-        g_dma.wr32(kDmaCs, g_dma_config);
-        (void)wait_bits(WaitScope::shutdown, g_dma, kDmaCs, kDmaOutstanding, 0, 10);
-        g_dma.wr32(kDmaCs, kDmaProtection);
-        g_dma.wr32(kDmaDebug, g_dma.rd32(kDmaDebug) | kDmaReset);
+static bool stop_locked(Port &p) noexcept {
+    if (!p.owned) return finish_packet_return(p) && !p.dma_stuck;
+    if (p.dma.rd32(kDmaCb) != 0 || !idle_dma(p)) {
+        p.dma.wr32(kDmaCs, p.dma_config);
+        (void)wait_bits(p, WaitScope::shutdown, p.dma, kDmaCs, kDmaOutstanding, 0, 10);
+        p.dma.wr32(kDmaCs, kDmaProtection);
+        p.dma.wr32(kDmaDebug, p.dma.rd32(kDmaDebug) | kDmaReset);
         const bool cb_cleared =
-            wait_bits(WaitScope::shutdown, g_dma, kDmaCb, ~0u, 0, 10).status == outcome::matched;
-        g_dma_stuck = !cb_cleared || !idle_dma();
+            wait_bits(p, WaitScope::shutdown, p.dma, kDmaCb, ~0u, 0, 10).status == outcome::matched;
+        p.dma_stuck = !cb_cleared || !idle_dma(p);
     }
-    const bool returned = finish_packet_return();
-    g_owned = false;
-    if (g_dma_stuck) vlog("[pectin:audio] DMA stop failed, keeping ring pinned\n");
-    return returned && !g_dma_stuck;
+    const bool returned = finish_packet_return(p);
+    p.owned = false;
+    if (p.dma_stuck) vlog("[pectin:audio] DMA stop failed, keeping ring pinned\n");
+    return returned && !p.dma_stuck;
 }
 
-bool stop() noexcept {
+bool stop(Port &p) noexcept {
     hdmi_access::Guard lock;
-    return lock && stop_locked();
+    return lock && stop_locked(p);
 }
 
-bool stop_transport() noexcept {
+bool stop_transport(Port &p) noexcept {
     hdmi_access::Guard lock;
     if (!lock) return false;
-    if (stop_locked()) return true;
+    if (stop_locked(p)) return true;
     // The timer is already cancelled. Let the engine leave its running state
     // when the transport is down, even if a packet still needs a retry.
     // Without a link nothing plays, and the packet cannot be reached.
-    if (g_dma_stuck || g_owned || !g_packet_return.pending() ||
-        (!g_enable_only && !g_quiesced && active_link(g_running_sink_state))) return false;
+    if (p.dma_stuck || p.owned || !p.packet_return.pending() ||
+        (!p.enable_only && !p.quiesced && active_link(p, p.running_sink_state))) return false;
     vlog("[pectin:audio] transport stopped, packet return pending\n");
     return true;
 }
 
-bool dma_frame(uint32_t &frame) noexcept {
-    if ((g_dma.rd32(kDmaCs) & (kDmaActive | kDmaError)) != kDmaActive) return false;
-    const uint32_t source = g_dma.rd32(kDmaSrc);
-    const uint32_t info = g_dma.rd32(kDmaSrcInfo);
+bool dma_frame(const Port &p, uint32_t &frame) noexcept {
+    if ((p.dma.rd32(kDmaCs) & (kDmaActive | kDmaError)) != kDmaActive) return false;
+    const uint32_t source = p.dma.rd32(kDmaSrc);
+    const uint32_t info = p.dma.rd32(kDmaSrcInfo);
     const uint64_t pos = dma4_channel::source_address(source, info);
-    if (pos < g_buffer.phys || pos > g_buffer.phys + dma_bytes(g_channels)) return false;
+    if (pos < p.buffer.phys || pos > p.buffer.phys + dma_bytes(p.channels)) return false;
     // An end-of-descriptor read before reload still belongs to the old loop.
-    const uint64_t index = (pos - g_buffer.phys) / (g_channels * sizeof(uint32_t));
+    const uint64_t index = (pos - p.buffer.phys) / (p.channels * sizeof(uint32_t));
     frame = index == kRingFrames ? kRingFrames - 1 : static_cast<uint32_t>(index);
     return true;
 }
 
-void log_transport_state(bool hdmi_active) noexcept {
-    const uint32_t cs = g_dma.rd32(kDmaCs);
-    const uint32_t cb = g_dma.rd32(kDmaCb);
-    const uint32_t debug = g_dma.rd32(kDmaDebug);
-    const uint32_t ti = g_dma.rd32(kDmaTi);
-    const uint32_t src = g_dma.rd32(kDmaSrc);
-    const uint32_t srci = g_dma.rd32(kDmaSrcInfo);
-    const uint32_t length = g_dma.rd32(kDmaLen);
-    const uint32_t next = g_dma.rd32(kDmaNext);
+void log_transport_state(const Port &p, bool hdmi_active) noexcept {
+    const uint32_t cs = p.dma.rd32(kDmaCs);
+    const uint32_t cb = p.dma.rd32(kDmaCb);
+    const uint32_t debug = p.dma.rd32(kDmaDebug);
+    const uint32_t ti = p.dma.rd32(kDmaTi);
+    const uint32_t src = p.dma.rd32(kDmaSrc);
+    const uint32_t srci = p.dma.rd32(kDmaSrcInfo);
+    const uint32_t length = p.dma.rd32(kDmaLen);
+    const uint32_t next = p.dma.rd32(kDmaNext);
     // DMA belongs to the channel. The MAI snapshot belongs to this stream only.
     uint32_t stream[5];
-    const bool read_mai = hdmi_active && active_link(g_running_sink_state) &&
-        generation_sample::collect(g_running_sink_state, current_sink, stream,
-            Sample{g_mai, kMaiCtl}, Sample{g_mai, kMaiThr}, Sample{g_mai, kMaiFmt},
-            Sample{g_mai, kMaiSmp}, Sample{g_hdmi, kPacketStatus});
-    vlog("[pectin:audio] DMA10 fault CS=%08x CB=%08x DEBUG=%08x TI=%08x SRC=%08x SRCI=%08x LEN=%08x NEXT=%08x\n",
-         cs, cb, debug, ti, src, srci, length, next);
-    if (!read_mai || !same_stream_link()) return;
+    const bool read_mai = hdmi_active && active_link(p, p.running_sink_state) &&
+        generation_sample::collect(p.running_sink_state, Current{p}, stream,
+            Sample{p.mai, kMaiCtl}, Sample{p.mai, kMaiThr}, Sample{p.mai, kMaiFmt},
+            Sample{p.mai, kMaiSmp}, Sample{p.hdmi, kPacketStatus});
+    vlog("[pectin:audio] DMA%u fault CS=%08x CB=%08x DEBUG=%08x TI=%08x SRC=%08x SRCI=%08x LEN=%08x NEXT=%08x\n",
+         hdmi_dma::channels[p.number], cs, cb, debug, ti, src, srci, length, next);
+    if (!read_mai || !same_stream_link(p)) return;
     const auto &[ctl, threshold, format, divider, packets] = stream;
-    vlog("[pectin:audio] HDMI%u fault MAI_CTL=%08x THR=%08x FMT=%08x SMP=%08x PACKET_STATUS=%08x\n", g_sink_port,
+    vlog("[pectin:audio] HDMI%u fault MAI_CTL=%08x THR=%08x FMT=%08x SMP=%08x PACKET_STATUS=%08x\n", p.number,
          ctl, threshold, format, divider, packets);
 }
 
-void write_frame(uint32_t frame, const int32_t *samples) noexcept {
-    auto *ring = reinterpret_cast<volatile uint32_t *>(g_buffer.uncached_va);
-    const uint8_t iec_rate = __atomic_load_n(&g_iec_rate, __ATOMIC_RELAXED);
-    const uint8_t word_length = __atomic_load_n(&g_word_length, __ATOMIC_RELAXED);
-    const uint32_t channels = __atomic_load_n(&g_channels, __ATOMIC_RELAXED);
+void write_frame(const Port &p, uint32_t frame, const int32_t *samples) noexcept {
+    auto *ring = reinterpret_cast<volatile uint32_t *>(p.buffer.uncached_va);
+    const uint8_t iec_rate = __atomic_load_n(&p.iec_rate, __ATOMIC_RELAXED);
+    const uint8_t word_length = __atomic_load_n(&p.word_length, __ATOMIC_RELAXED);
+    const uint32_t channels = __atomic_load_n(&p.channels, __ATOMIC_RELAXED);
     for (uint32_t channel = 0; channel < channels; ++channel) {
         const uint32_t slot = hdmi_slot(channel);
         ring[frame * channels + slot] = subframe(samples[channel], frame, slot, iec_rate, word_length);

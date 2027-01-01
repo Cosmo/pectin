@@ -163,10 +163,10 @@ unsigned submit_tx_packets(OSObject *, IOSkywalkTxSubmissionQueue *queue, IOSkyw
     if (category == kQueueCount) return 0;
     auto &ring = station.tx_rings.categories[category];
     unsigned accepted = 0;
+    // Also while the firmware restarts: a queue whose packets are refused stops until one completes, so with none
+    // accepted it would never send again. The worker drops what it can't send.
     kpi_IOLockLock(station.lock);
-    if (station.accepting) {
-        while (accepted < count && ring.push(packets[accepted])) ++accepted;
-    }
+    while (accepted < count && ring.push(packets[accepted])) ++accepted;
     kpi_IOLockUnlock(station.lock);
     if (accepted) station.wake();
     return accepted;

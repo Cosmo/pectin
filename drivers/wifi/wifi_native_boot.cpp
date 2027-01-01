@@ -52,7 +52,13 @@ struct NativeStation {
     uint64_t reported_tx{};
     uint64_t reported_rx{};
     StationEndpoint endpoint;
+    bool sleep_requested{};     // endpoint.lock protects these
+    bool loses_firmware{};
+    bool asleep{};
 };
+
+// Set while the worker runs.
+NativeStation *running_station;
 
 struct ScanDelivery {
     ScanEvents &events;
@@ -378,7 +384,7 @@ void service_roam(NativeStation &station, ControlLink::Station &prev_state) noex
     prev_state = ControlLink::Station::Idle;
 }
 
-void service_leave_and_abort(NativeStation &station, ControlLink::Station &prev_state) noexcept {
+void service_leave_and_abort(NativeStation &station, ControlLink::Station &prev_state, bool slept = false) noexcept {
     auto &endpoint = station.endpoint;
     kpi_IOLockLock(endpoint.lock);
     const bool leave = endpoint.leave_pending;
@@ -412,7 +418,9 @@ void service_leave_and_abort(NativeStation &station, ControlLink::Station &prev_
     mem_zero(&endpoint.active_bss, sizeof(endpoint.active_bss));
     kpi_IOLockUnlock(endpoint.lock);
     prev_state = ControlLink::Station::Idle;
-    if (abort && was_joining) post_assoc_failure(endpoint, 1, 1, bssid);
+    if ((abort || slept) && was_joining) post_assoc_failure(endpoint, 1, 1, bssid);
+    // macOS didn't ask to leave, so it hears of a lost connection and joins again.
+    else if (slept && was_up) post_deauth(endpoint, 1, bssid, true);
     else if (leave && was_up) post_link_status(endpoint, bssid, false, 0);
     klog("[pectin:wifi] native station disconnected (leave=%u abort=%u)\n", leave, abort);
 }
@@ -789,11 +797,10 @@ bool start_firmware(NativeStation &station) noexcept {
     return true;
 }
 
-// The firmware halted or the bus stopped answering. Tells macOS that the connection is gone, starts the
+// The firmware halted, the bus stopped answering or the chip was off. Tells macOS that the connection is gone, starts the
 // firmware again with the settings macOS chose, and reports the driver as available, so that macOS can rejoin.
 bool restart_firmware(NativeStation &station, bool irq_ok, ControlLink::Station &prev_state) noexcept {
     auto &endpoint = station.endpoint;
-    klog("[pectin:wifi] native firmware transport stopped, restarting\n");
     stop_mac80211_requests(endpoint);
     kpi_IOLockLock(endpoint.lock);
     const bool joining = prev_state == ControlLink::Station::Joining ||
@@ -858,6 +865,56 @@ bool restart_firmware(NativeStation &station, bool irq_ok, ControlLink::Station 
     return true;
 }
 
+enum class Slept : uint8_t { no, yes, without_firmware };
+
+// Parks the worker with the radio off until the board wakes. The firmware stays loaded, except in a deep sleep.
+// macOS hears of the lost connection only afterwards, because parts of its Wi-Fi stack may have stopped already.
+Slept service_sleep(NativeStation &station, ControlLink::Station &prev_state) noexcept {
+    auto &endpoint = station.endpoint;
+    kpi_IOLockLock(endpoint.lock);
+    const bool requested = station.sleep_requested;
+    const bool turn_off = station.loses_firmware;
+    const bool radio_up = endpoint.radio_up;
+    kpi_IOLockUnlock(endpoint.lock);
+    if (!requested) return Slept::no;
+    if (radio_up) {
+        (void)station.radio.disconnect();
+        const bool ok = station.radio.set_radio_power(false);
+        klog("[pectin:wifi] radio off for sleep ok=%u\n", ok);
+    }
+    if (turn_off) {
+        station.irq.pause();
+        station.host.turn_off();
+    }
+    kpi_IOLockLock(endpoint.lock);
+    station.asleep = true;
+    kpi_IOLockWakeup(endpoint.lock, &station.asleep, false);
+    while (station.sleep_requested) kpi_IOLockSleep(endpoint.lock, &station.sleep_requested, kThreadUnint);
+    station.asleep = false;
+    if (turn_off) {
+        kpi_IOLockUnlock(endpoint.lock);
+        return Slept::without_firmware;
+    }
+    if (radio_up) {
+        endpoint.leave_pending = true;
+        endpoint.power_target = endpoint.radio_up;
+        endpoint.power_pending = true;
+        endpoint.announce_pending = endpoint.radio_up;
+    }
+    kpi_IOLockUnlock(endpoint.lock);
+    if (radio_up) service_leave_and_abort(station, prev_state, true);
+    return Slept::yes;
+}
+
+// The worker is about to end, so nobody may wait for it any more.
+void retire(NativeStation &station) noexcept {
+    kpi_IOLockLock(station.endpoint.lock);
+    station.endpoint.radio_up = false;
+    __atomic_store_n(&running_station, nullptr, __ATOMIC_RELEASE);
+    kpi_IOLockWakeup(station.endpoint.lock, &station.asleep, false);
+    kpi_IOLockUnlock(station.endpoint.lock);
+}
+
 void wake_native_station(void *context) noexcept {
     if (context) static_cast<sdio::Dat1Interrupt *>(context)->wake();
 }
@@ -882,20 +939,24 @@ void worker(void *context) noexcept {
     }
     auto prev_state = ControlLink::Station::Idle;
     uint64_t last_telemetry_us = 0;
+    __atomic_store_n(&running_station, station, __ATOMIC_RELEASE);
     for (;;) {
         station->host.begin_firmware_probe();
         service_leave_and_abort(*station, prev_state);
         service_power(*station);
-        service_mac_address(*station);
-        service_cipher_keys(*station);
-        service_join(*station, prev_state);
+        const Slept slept = service_sleep(*station, prev_state);
+        if (slept == Slept::yes) continue;
+        if (slept == Slept::no) {
+            service_mac_address(*station);
+            service_cipher_keys(*station);
+            service_join(*station, prev_state);
+        }
         const uint64_t rx_before = station->rx_ok;
         const uint64_t tx_before = station->tx_ok;
-        if (!station->radio.service()) {
+        if (slept == Slept::without_firmware || !station->radio.service()) {
+            if (slept == Slept::no) klog("[pectin:wifi] native firmware transport stopped, restarting\n");
             if (restart_firmware(*station, irq_ok, prev_state)) continue;
-            kpi_IOLockLock(station->endpoint.lock);
-            station->endpoint.radio_up = false;
-            kpi_IOLockUnlock(station->endpoint.lock);
+            retire(*station);
             klog("[pectin:wifi] native firmware restart failed, Wi-Fi stays off\n");
             break;
         }
@@ -960,6 +1021,23 @@ void worker(void *context) noexcept {
 }
 
 } // namespace
+
+void set_asleep(bool asleep, bool deep) noexcept {
+    auto *station = __atomic_load_n(&running_station, __ATOMIC_ACQUIRE);
+    if (!station) return;
+    auto &endpoint = station->endpoint;
+    kpi_IOLockLock(endpoint.lock);
+    station->sleep_requested = asleep;
+    if (asleep) station->loses_firmware = deep;
+    if (!asleep) kpi_IOLockWakeup(endpoint.lock, &station->sleep_requested, false);
+    kpi_IOLockUnlock(endpoint.lock);
+    if (!asleep) return;
+    endpoint.wake();
+    kpi_IOLockLock(endpoint.lock);
+    while (!station->asleep && __atomic_load_n(&running_station, __ATOMIC_ACQUIRE))
+        kpi_IOLockSleep(endpoint.lock, &station->asleep, kThreadUnint);
+    kpi_IOLockUnlock(endpoint.lock);
+}
 
 void service_mac80211_scan(StationEndpoint &station, sdio::Dat1Interrupt *dat1) noexcept {
     kpi_IOLockLock(station.lock);

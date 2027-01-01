@@ -36,6 +36,7 @@ struct ActiveHost {
     uint32_t usbsts;
     unsigned interrupters;
     bool online;
+    xhci::host::Tuning tuning;
 };
 constinit ActiveHost hosts[kFunctions]{};
 
@@ -50,7 +51,8 @@ bool bring_up() {
         const auto &host = kControllers[i];
         auto &active = hosts[i];
         if (!active.mmio.map(base + host.offset, 0x10000)) continue;
-        const auto caps = xhci::host::probe(active.mmio, tuning[i]);
+        active.tuning = tuning[i];
+        const auto caps = xhci::host::probe(active.mmio, active.tuning);
         if (!caps.valid() || !caps.dwc3() || caps.runtime > 0xffdc || !(active.mmio.rd32(0x10) & 1) ||
             !caps.interrupters || caps.interrupters > rp1::msi::usbLines)
             continue;
@@ -116,6 +118,19 @@ bool publish_interrupt(void *provider, uint32_t vector) {
 }
 
 } // namespace
+
+// The controllers lose their setup while the machine sleeps. Prepare them as
+// at startup before Apple's driver, which runs after this, resets them.
+void system_wake() noexcept {
+    for (unsigned i = 0; i < kFunctions; ++i) {
+        auto &host = hosts[i];
+        if (!host.online) continue;
+        const auto caps = xhci::host::probe(host.mmio, host.tuning);
+        const bool ok = caps.valid() && caps.dwc3() &&
+                        xhci::host::Controller{host.mmio, caps, kpi_IODelay}.prepareHandoff();
+        if (!ok) klog("[pectin:apple-usb] xHCI%u is not ready after sleep\n", i);
+    }
+}
 
 // Shared by the GIC MSI region and PCI bridge in the device tree.
 extern "C" __attribute__((section(".rodata.apple_usb_msi_frame"), aligned(4096), used))

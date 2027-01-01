@@ -121,20 +121,27 @@ bool save(Queue &queue, Host &host, Registers performance, Cache &cache) noexcep
     return !cache.lost && !cache.unsaved;
 }
 
+// Save everything and announce that the power goes off. The queue is halted.
+template<class Host>
+bool power_down(Host &host, const Functions &functions, Cache &cache) noexcept {
+    if (cache.unsaved && !cache.flush(host, functions.performance)) return false;
+    // Best effort: everything is saved already.
+    (void)write(host, functions.power, power_setting, 1);
+    (void)shows(host, functions.power, power_status, 1, off_limit);
+    return true;
+}
+
 // Get the card ready to lose its power. Tasks that run may finish, waiting
 // requests fail. Returns whether every finished write is saved. If not, the
 // power has to stay on.
 template<class Queue, class Host>
 bool retire(Queue &queue, Host &host, const Functions &functions, Cache &cache) noexcept {
     if (queue.pause()) {
-        if (cache.unsaved && !cache.flush(host, functions.performance)) {
+        if (power_down(host, functions, cache)) {
+            queue.close();
+        } else {
             queue.fail();
             queue.recover();
-        } else {
-            // Best effort: everything is saved already.
-            (void)write(host, functions.power, power_setting, 1);
-            (void)shows(host, functions.power, power_status, 1, off_limit);
-            queue.close();
         }
     }
     return !cache.lost && !cache.unsaved;

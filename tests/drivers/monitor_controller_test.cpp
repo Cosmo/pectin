@@ -187,9 +187,70 @@ void scdc_write() {
     }
 }
 
+// A brightness change as a DDC/CI message, 7 bytes after the address.
+void control_message() {
+    const uint8_t bytes[] = {0x51, 0x84, 0x03, 0x10, 0x00, 0x32, 0x9a};
+    for (uint32_t status : {3u, 7u}) {
+        Bus bus;
+        bus.samples = {status};
+        assert(send(bus, 0x37, bytes, sizeof bytes, clock_word, bus.now(), bus.delay()) == (status == 3));
+        const std::vector<Access> expected{
+            {'w', 0x2c, 0}, {'w', 0x50, 0x40}, {'w', 0, 0x6e}, {'w', 4, 0x10038451}, {'w', 8, 0x009a3200},
+            {'w', 0x24, 7}, {'w', 0x28, clock_word}, {'w', 0x2c, 1}, {'r', 0x2c, status}, {'w', 0x2c, 0},
+        };
+        assert(bus.trace == expected);
+    }
+}
+
+// The answer comes without an offset. A part of the capabilities has 38 bytes.
+void control_answer() {
+    uint8_t out[40] = {};
+    Bus bus;
+    bus.samples = {3};
+    assert(receive(bus, 0x37, out, 11, clock_word, bus.now(), bus.delay()));
+    const std::vector<Access> single{
+        {'w', 0x2c, 0}, {'w', 0x50, 0x40}, {'w', 0, 0x6f}, {'w', 0x24, 11}, {'w', 0x28, clock_word | 1},
+        {'w', 0x2c, 1}, {'r', 0x2c, 3},
+        {'r', 0x30, 0x83828180}, {'r', 0x34, 0x87868584}, {'r', 0x38, 0x8b8a8988}, {'w', 0x2c, 0},
+    };
+    assert(bus.trace == single);
+    for (unsigned i = 0; i < sizeof out; ++i)
+        assert(out[i] == (i < 11 ? 0x80 + i : 0));
+
+    Bus longer;
+    longer.samples = {0x13, 0x23};
+    assert(receive(longer, 0x37, out, 38, clock_word, longer.now(), longer.delay()));
+    std::vector<Access> sizes, starts;
+    for (const auto& access : longer.trace) {
+        if (access.op == 'w' && access.offset == 0x24) sizes.push_back(access);
+        if (access.op == 'w' && access.offset == 0x2c && access.value) starts.push_back(access);
+    }
+    assert((sizes == std::vector<Access>{{'w', 0x24, 32}, {'w', 0x24, 6}}));
+    assert((starts == std::vector<Access>{{'w', 0x2c, 0x11}, {'w', 0x2c, 0x21}}));
+    assert(out[31] == 0x9f && out[32] == 0x80 && out[37] == 0x85 && out[38] == 0);
+}
+
+void control_limits() {
+    uint8_t bytes[129] = {};
+    Bus bus;
+    for (uint32_t count : {0u, 33u}) assert(!send(bus, 0x37, bytes, count, clock_word, bus.now(), bus.delay()));
+    for (uint32_t count : {0u, 129u}) assert(!receive(bus, 0x37, bytes, count, clock_word, bus.now(), bus.delay()));
+    assert(!send(bus, 0x37, nullptr, 1, clock_word, bus.now(), bus.delay()));
+    assert(!receive(bus, 0x37, nullptr, 1, clock_word, bus.now(), bus.delay()));
+    assert(bus.trace.empty());
+
+    // A monitor that refuses the first part is not asked for the second.
+    bus.samples = {7};
+    assert(!receive(bus, 0x37, bytes, 38, clock_word, bus.now(), bus.delay()));
+    assert(bus.polls == 1 && (bus.trace.back() == Access{'w', 0x2c, 0}));
+}
+
 } // namespace
 
 int main() {
+    control_message();
+    control_answer();
+    control_limits();
     combined_read();
     segment_read();
     boundaries();

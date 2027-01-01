@@ -455,6 +455,7 @@ struct mf_surface {
    enum mf_format format;
    uint32_t levels;               /* mip levels the TMU may sample (0 or 1: level 0 only); the
                                    * smaller levels sit below level 0 as mf_miptree_layout puts them */
+   uint32_t layer_stride;         /* a cube map: bytes from one of its 6 faces to the next, else 0 */
 };
 
 /* A sampled mip chain laid out as the TMU walks it from level 0 (v3dv_image.c:
@@ -463,6 +464,7 @@ struct mf_surface {
 #define MF_MAX_LEVELS 15
 struct mf_miptree {
    uint32_t levels, size;
+   uint32_t layer_stride;         /* bytes from one chain to the next in a cube map (its cube_map_stride) */
    struct {
       uint32_t offset, width, height;
       uint32_t stride;            /* bytes per row of the padded level */
@@ -696,6 +698,7 @@ struct mf_texture_binding {
    uint8_t max_aniso;
 };
 #define MF_MAX_DRAW_TEXTURES 24
+#define MF_MAX_VERTEX_BUFFERS 16   /* one for each of V3D's 16 vertex attributes */
 
 struct mf_draw {
    const struct mf_render_pipeline *pipeline;
@@ -756,8 +759,8 @@ struct mf_draw {
    uint32_t instance_count;       /* 0 or 1 -> single instance; > 1 -> instanced */
    uint32_t first_instance;
    /* optional multi-VB / typed attributes / instanced divisors (0 = vb[0], FLOAT, divisor 0) */
-   struct mf_vertex_buffer extra_vbs[4]; /* vb slots 1..4 */
-   uint8_t attr_vb[16];           /* 0 = draw->vb, 1..4 = extra_vbs[slot-1] */
+   struct mf_vertex_buffer extra_vbs[MF_MAX_VERTEX_BUFFERS - 1]; /* vb slots 1.. */
+   uint8_t attr_vb[16];           /* 0 = draw->vb, else extra_vbs[slot-1] */
    uint8_t attr_type[16];         /* enum mf_attr_type (0 = FLOAT) */
    uint32_t attr_divisor[16];     /* 0 = per-vertex, >0 = per-instance divisor */
    /* --- general passes ---

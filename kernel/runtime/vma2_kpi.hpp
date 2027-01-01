@@ -55,6 +55,18 @@ inline uint64_t now_usec() noexcept {
     return ns / 1000ULL;
 }
 
+/* The timer's counter. It goes on while the board sleeps, and kernel/shim/el2.c reads the same one. */
+inline uint64_t counter() noexcept {
+    uint64_t ticks;
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+}
+inline uint64_t counter_frequency() noexcept {
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency;
+}
+
 /* Sub-millisecond hardware timer spin via ARM Generic Timer (CNTVCT_EL0 / CNTFRQ_EL0).
  * Deterministic across all cores without triggering a sleeping timer callout. */
 inline void udelay(uint32_t us) noexcept {

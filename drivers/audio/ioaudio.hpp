@@ -148,8 +148,9 @@ bool make_classes(const char *device, const char *engine) noexcept {
 
 // Creates and publishes a device. The caller releases it.
 AudioDevice *publish(Classes &classes, const char *name, const char *compatible) noexcept;
-// Creates the engine of a device, from the device's initHardware.
-AudioEngine *add_engine(Classes &classes, AudioDevice *device) noexcept;
+// Creates the engine of a device, from the device's initHardware. IOAudioFamily makes its ID from the names of
+// the class and the location, so engines of one class need a location each.
+AudioEngine *add_engine(Classes &classes, AudioDevice *device, const char *location = nullptr) noexcept;
 
 IOReturn add_timer(AudioEngine *engine, TimerAction action, IOTimerEventSource *&out) noexcept;
 void remove_timer(AudioEngine *engine, IOTimerEventSource *&timer) noexcept;

@@ -135,6 +135,39 @@ bool define_classes() noexcept {
     });
 }
 
+/* Whether stage 1 found the marker of the hardware watchdog (kernel/image.py). */
+bool reset_by_watchdog() noexcept {
+    IORegistryEntry *chosen = kpi_IOBSDRegistryEntryForDeviceTree("/chosen");
+    if (!chosen) return false;
+    OSObject *property = kpi_IORegistryEntry_copyProperty(chosen, "pectin-watchdog-reset");
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(chosen));
+    if (!property) return false;
+    uint32_t found = 0;
+    if (kpi_OSMetaClassBase_metaCast(property, "OSData")) {
+        const auto *data = reinterpret_cast<const OSData *>(property);
+        if (kpi_OSData_getLength(data) == sizeof found) mem_copy(&found, kpi_OSData_getBytesNoCopy(data), sizeof found);
+    }
+    kpi_OSObject_release(property);
+    return found;
+}
+
+/* What Apple's DumpPanic expects from a Mac's power chip after such a reset: one failure, no panic, the
+ * fault "wdog" and a stage after startup. It then writes a ResetCounter report and one that names the
+ * watchdog. */
+void report_reset(IOService *node) noexcept {
+    auto *faults = kpi_OSArray_withCapacity(1u);
+    auto *fault = kpi_OSString_withCString("wdog");
+    if (faults && fault && kpi_OSArray_setObject(faults, fault))
+        kpi_IORegistryEntry_setPropObj(node, "IOPMUBootFaultInfo", reinterpret_cast<OSObject *>(faults));
+    if (fault) kpi_OSObject_release(fault);
+    if (faults) kpi_OSObject_release(reinterpret_cast<const OSObject *>(faults));
+    kpi_IORegistryEntry_setPropU64(node, "IOPMUBootErrorPanicCount", 0u, 32u);
+    kpi_IORegistryEntry_setPropU64(node, "IOPMUBootErrorFailCount", 1u, 32u);
+    kpi_IORegistryEntry_setPropU64(node, "IOPMUBootErrorStage", 0xfeu, 32u);
+    kpi_IORegistryEntry_setPropU64(node, "IOPMUBootErrorAppName", 0u, 32u);
+    klog("[pectin:watchdog] restarted the Pi after macOS froze: macOS saves a report\n");
+}
+
 }  // namespace
 
 void publish_service() noexcept {
@@ -148,6 +181,7 @@ void publish_service() noexcept {
     /* watchdogd aborts without an entry for the chip that controls a Mac's power. On the Pi, the
      * same block does both. */
     kpi_IORegistryEntry_setPropU64(node, "IOPMUPrimary", 1u, 32u);
+    if (reset_by_watchdog()) report_reset(node);
     if (kpi_IOService_attach(node, resources) && kpi_IOService_start(node, resources))
         kpi_IOService_registerService(node, 0);
 }

@@ -16,6 +16,7 @@ DEVICE_TREES = (
     "bcm2712-rpi-cm5l-cm5io.dtb",
     "overlays/bcm2712d0.dtbo",
     "overlays/dwc2.dtbo",
+    "overlays/vc4-kms-dsi-generic.dtbo",
 )
 
 
@@ -23,6 +24,8 @@ def verify_boot_files(boot):
     """Check the shared firmware payload before selecting any drive."""
     if (boot / "cmdline.txt").exists():
         raise ValueError("A universal runtime must not select a particular disk")
+    if (boot / "nvram.bin").exists():
+        raise ValueError("A universal runtime must not replace a drive's NVRAM")
     if (boot / "config.txt").read_bytes() != (Path(__file__).resolve().parents[1] / "config/config.txt").read_bytes():
         raise ValueError("Unexpected boot configuration. Rebuild the runtime")
     for name in ("armstub8-2712.bin", *DEVICE_TREES):
@@ -98,30 +101,53 @@ class BootArguments:
         ).ljust(4096, b"\0")
 
 
-def keep_panic_log(pram_reg, record, copy, size):
+WATCHDOG_MARKER = b"PectinWatchdogOn"     # kMarker in platform/bcm2712/watchdog.hpp
+
+
+def keep_panic_log(pram_reg, record, copy, size, reset):
     """Stage 1: move a panic log out of /pram, which macOS clears when it starts. record is the
-    /chosen property that says where the copy lies. Its 16 bytes stay zero without a log."""
-    if pram_reg % 4 or record % 4 or copy % 64 or size % 64:
+    /chosen property that says where the copy lies. Its 16 bytes stay zero without a log.
+    A freeze leaves no log, only the watchdog's marker at the end of /pram. reset is the /chosen
+    property that becomes 1 then."""
+    if pram_reg % 4 or record % 4 or copy % 64 or size % 64 or reset % 4:
         raise ValueError("Unaligned panic log")
+    marker = [int.from_bytes(WATCHDOG_MARKER[i:i + 8], "little") for i in (0, 8)]
     return f"""
     ldr     x9, ={pram_reg:#x}
     ldp     w13, w10, [x9]
     orr     x13, x13, x10, lsl #32
+    ldr     x14, ={size - len(WATCHDOG_MARKER):#x}
+    add     x14, x13, x14
     ldr     w11, [x13]
     ldr     w12, =0x46554e4b          /* embedded_panic_header magic */
     cmp     w11, w12
-    b.ne    panic_log_done
+    b.ne    no_panic_log
     mov     x0, x13
     ldr     x1, ={copy:#x}
     ldr     x2, ={size:#x}
     bl      copy64
     str     wzr, [x13]
+    stp     xzr, xzr, [x14]
     ldr     x9, ={record:#x}
     ldr     w10, ={copy:#x}
     str     w10, [x9]
     ldr     w10, ={size:#x}
     str     w10, [x9, #8]
     adr     x0, msg_panic_log
+    bl      puts
+    b       panic_log_done
+no_panic_log:
+    ldp     x10, x11, [x14]
+    ldr     x12, ={marker[0]:#x}
+    ldr     x9, ={marker[1]:#x}
+    cmp     x10, x12
+    ccmp    x11, x9, #0, eq
+    b.ne    panic_log_done
+    stp     xzr, xzr, [x14]
+    ldr     x9, ={reset:#x}
+    mov     w10, #1
+    str     w10, [x9]
+    adr     x0, msg_watchdog_reset
     bl      puts
 panic_log_done:
 """

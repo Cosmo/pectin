@@ -1,5 +1,5 @@
 #include "packets.hpp"
-#include "queue_memory.hpp"
+#include "wake.hpp"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -288,7 +288,52 @@ static void queues() {
     }
 }
 
+// A GEM that keeps its events until they are read, or until their bits are written.
+struct Sleeper {
+    uint32_t regs[0x140]{};
+    bool clears_on_read;
+    uint32_t enabled = 0x486;
+    void event(uint32_t bits) { regs[wake::events / 4] |= bits; }
+    bool interrupts() const { return regs[wake::events / 4] & enabled; }
+    uint32_t rd32(uint32_t offset) {
+        const uint32_t value = regs[offset / 4];
+        if (offset == wake::events && clears_on_read) regs[offset / 4] = 0;
+        return value;
+    }
+    void wr32(uint32_t offset, uint32_t value) {
+        const bool receives = regs[wake::control / 4] & wake::receiver;
+        // The receiver would go on in the old ring, and a match without its interrupt would be lost.
+        if (offset == rx_base || offset == rx_upper) assert(!receives);
+        if (offset == wake::filter && value) assert(receives && enabled == wake::matched);
+        if (offset == wake::events) regs[offset / 4] &= ~value;
+        else if (offset == wake::enable) enabled |= value;
+        else if (offset == wake::disable) enabled &= ~value;
+        else regs[offset / 4] = value;
+    }
+};
+
+static void wake_on_lan() {
+    for (const bool clears_on_read : {false, true}) {
+        Sleeper gem{};
+        gem.clears_on_read = clears_on_read;
+        gem.event(0x482 | wake::matched);   // left from before
+        wake::arm(gem, 0x1400060000ull);
+        assert(gem.regs[rx_base / 4] == 0x60000 && gem.regs[rx_upper / 4] == 0x14);
+        assert(gem.regs[wake::control / 4] == 0x14 && !gem.interrupts());
+        gem.event(0x406);                   // ordinary frames without a free buffer
+        assert(!gem.interrupts() && !wake::take_match(gem));
+        wake::disarm(gem);                  // the next sleep
+        wake::arm(gem, 0x1400060000ull);
+        gem.event(wake::matched);
+        assert(gem.interrupts() && wake::take_match(gem) && !gem.interrupts() && !wake::take_match(gem));
+        wake::disarm(gem);
+        gem.event(wake::matched);
+        assert(!gem.interrupts() && !gem.regs[wake::filter / 4] && gem.regs[wake::control / 4] == 0x10);
+    }
+}
+
 int main() {
+    wake_on_lan();
     queues();
     receive_packets();
     jumbo_packets();

@@ -152,6 +152,7 @@ namespace pectin::hevc::isp {
 bool untouched() noexcept { return true; }
 bool start() noexcept { return true; }
 bool run(const Job &,uint32_t &us) noexcept { us=1; std::this_thread::sleep_for(std::chrono::microseconds(30)); return true; }
+bool run(const RawJob &,uint32_t &us) noexcept { us=1; return true; }
 }
 namespace pectin::mbox {
 void query_telemetry(Telemetry &t) noexcept { t={}; t.board_rev=1u<<23|4u<<12; t.temp_millic=50000; }

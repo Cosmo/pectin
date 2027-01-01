@@ -25,8 +25,8 @@ static struct Chip {
     static constexpr size_t kFifo = 32;
     std::deque<uint8_t> waiting, fifo;
     Bytes command;
-    unsigned resets, queries, confused;
-    bool cts = true;
+    unsigned resets, queries, confused, records;
+    bool cts = true, on = true, loaded = true, restarted = false, divisor = false;
 
     void send(const Bytes &b) { waiting.insert(waiting.end(), b.begin(), b.end()); }
     void refill() {
@@ -35,19 +35,50 @@ static struct Chip {
             waiting.pop_front();
         }
     }
+    void power(bool enabled) {
+        if (!enabled) {
+            waiting.clear();
+            fifo.clear();
+            command.clear();
+            loaded = false;
+            records = 0;
+        }
+        on = restarted = enabled;
+    }
     void receive(uint8_t b) {
+        assert(on);
         command.push_back(b);
         if (command[0] != 1) { ++confused; command.clear(); return; }
         if (command.size() < 4 || command.size() < 4u + command[3]) return;
         if (command == reset) { ++resets; send(reset_reply); }
         if (command == query) { ++queries; send(query_reply); }
+        if (restarted && command[2] == 0xfc && command != query) {
+            if (command[1] == 0x4c) ++records;
+            if (records == kRecords) loaded = true;
+            send({4, 14, 4, 1, command[1], command[2], 0});
+        }
         command.clear();
     }
+    // The firmware file: 251 records with 251 bytes each, and a shorter one.
+    static constexpr unsigned kRecords = 252;
 } chip;
+static const MmioRegion *gio, *hcd;
+
+static uint8_t firmware_byte(uint32_t offset) {
+    const uint32_t record = offset / 254, at = offset % 254;
+    return at == 0 ? 0x4c : at == 1 ? 0xfc : at == 2 ? (record == 251 ? 49 : 251) : uint8_t(offset);
+}
 
 void pectin::time_passes() { chip.refill(); clock_ns += 100000; }
 
 uint32_t MmioRegion::rd32(uint32_t offset) const noexcept {
+    if (this == gio) return 0;
+    if (this == hcd) {
+        uint32_t word = 0;
+        for (unsigned i = 0; i < 4; ++i) word |= uint32_t(firmware_byte(offset + i)) << 8 * i;
+        return word;
+    }
+    if (offset == kUartLsr) chip.refill();
     if (offset == kUartLsr) return (chip.fifo.empty() ? 0 : kLsrDr) | (chip.cts ? kLsrThre | kLsrTemt : 0);
     if (offset != kUartRbrThrDll || chip.fifo.empty()) return 0;
     const auto b = chip.fifo.front();
@@ -55,7 +86,12 @@ uint32_t MmioRegion::rd32(uint32_t offset) const noexcept {
     return b;
 }
 void MmioRegion::wr32(uint32_t offset, uint32_t value) const noexcept {
-    if (offset == kUartRbrThrDll) chip.receive(uint8_t(value));
+    if (this == gio) {
+        if (offset == kGioData) chip.power(value & kBtOnBit);
+        return;
+    }
+    if (offset == kUartLcr) chip.divisor = value & kLcrDlab;
+    if (offset == kUartRbrThrDll && !chip.divisor) chip.receive(uint8_t(value));
 }
 
 struct Port {
@@ -72,6 +108,8 @@ struct Port {
         s.rx_buf = rx.data();
         s.tx_buf = tx.data();
         s.port_state = kPdSTxqEmpty | kPdSTxqLowWater | kPdSRxqEmpty;
+        gio = &s.gio;
+        hcd = &s.hcd;
     }
     // Run the worker until it has nothing left to do.
     void work() {
@@ -204,6 +242,39 @@ static bool bluetool() {
     return own.size() == 22 && !chip.resets && p.read() == mapped_reply;
 }
 
+// The chip loses its firmware while the system sleeps. The driver loads it again and
+// tells bluetoothd, also when a packet was cut short in both directions.
+static Port *sleeper;
+static bool was_off;
+static bool sleeps(bool open) {
+    Port p;
+    sleeper = &p;
+    was_off = false;
+    if (open) p.open();
+    chip.send({2, 0x0b, 0x20, 0xff, 0x03, 1, 2, 3});
+    p.work();
+    if (open) p.write({1, 9, 0x10, 0});
+    p.s.sleep_requested = true;
+    while_asleep = [] {
+        was_off = !chip.on && sleeper->s.asleep;
+        sleeper->s.sleep_requested = false;
+    };
+    p.work();
+    while_asleep = nullptr;
+    if (!was_off || !chip.on || !chip.loaded || chip.confused || p.s.asleep) return false;
+    if (!open) {
+        p.open();
+    } else if (p.read() != Bytes{4, 0x10, 1, 1}) {
+        return false;
+    }
+    p.write(reset);
+    p.write(query);
+    p.work();
+    Bytes expected = reset_reply;
+    expected.insert(expected.end(), mapped_reply.begin(), mapped_reply.end());
+    return p.read() == expected;
+}
+
 int main() {
     unsigned failed = 0;
     const auto check = [&](const char *name, bool ok) {
@@ -216,5 +287,7 @@ int main() {
     check("wakeup after a full ring", wakes_after_full_ring());
     check("recovery from a truncated packet", recovers());
     check("BlueTool session", bluetool());
+    check("sleep with the port open", sleeps(true));
+    check("sleep with the port closed", sleeps(false));
     return failed != 0;
 }

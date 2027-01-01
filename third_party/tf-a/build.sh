@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the BCM2712 24 MHz timebase helper from a pinned TF-A git archive.
+# Build the BCM2712 startup code, with a 24 MHz timebase and sleep, from a pinned TF-A git archive.
 set -euo pipefail
 project="$(cd "$(dirname "$0")/../.." && pwd)"
 archive="${PECTIN_INPUTS:-$project/inputs}/tf-a-2.16.0.tar.gz"
@@ -8,8 +8,8 @@ stamp=$(gzip -dc "$archive" | (git get-tar-commit-id; cat >/dev/null))
 test "$stamp" = "$revision" || { echo "Expected TF-A v2.16.0 git archive" >&2; exit 1; }
 work="$project/build/tf-a"
 mkdir -p "$work"
-patch="$project/third_party/tf-a/timebase.patch"
-key=$(cat "$archive" "$patch" | shasum -a256 | cut -d' ' -f1)
+patches=("$project/third_party/tf-a/timebase.patch" "$project/third_party/tf-a/suspend.patch")
+key=$(cat "$archive" "${patches[@]}" | shasum -a256 | cut -d' ' -f1)
 if [[ ! -f "$work/.revision" || "$(cat "$work/.revision")" != "$key" ]]; then
     tmp=$(mktemp -d "$project/build/.tfa.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
@@ -18,7 +18,7 @@ if [[ ! -f "$work/.revision" || "$(cat "$work/.revision")" != "$key" ]]; then
     else
         tar -xf "$archive" -C "$tmp"
     fi
-    (cd "$tmp" && patch -s -p1 --fuzz=0 < "$patch")
+    for patch in "${patches[@]}"; do (cd "$tmp" && patch -s -p1 --fuzz=0 < "$patch"); done
     echo "$key" > "$tmp/.revision"
     rm -rf "$work"
     mv "$tmp" "$work"

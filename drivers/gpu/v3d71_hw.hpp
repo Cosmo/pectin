@@ -31,6 +31,8 @@ struct BoCreateResult {
 
 bool init() noexcept;
 bool is_online() noexcept;
+void system_sleep() noexcept; // waits for the running job, and starts none until system_wake()
+void system_wake() noexcept;
 
 struct PerfStats {
     uint64_t cl_us;
@@ -53,6 +55,7 @@ void query_perf_stats(PerfStats &out) noexcept;
  * so a submitted control list can reach any mapped GPU VA; this is not a security boundary. */
 inline constexpr uintptr_t kKernelOwner = 0u;
 bool create_bo(size_t req_size, uintptr_t owner, BoCreateResult &out) noexcept;
+IOSurfaceRoot *surface_root() noexcept;
 bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreateResult &out) noexcept;
 /* one of the two buffers of a display */
 bool map_screen_buffer(uint32_t display, uint32_t index, uint64_t phys_addr, size_t size_bytes,

@@ -63,9 +63,14 @@ Group code by responsibility and lifetime. Separate build-time work from runtime
 | [drivers/](drivers/) | Kernel drivers grouped by hardware subsystem |
 | [graphics/](graphics/) and [media/](media/) | User-space graphics, shader compilation, compositing and video decoding |
 | [tools/](tools/README.md) | Installer and utilities grouped by subsystem. Document where each runs, what it changes and required privileges. |
-| [tests/](tests/) and [docs/](docs/) | Regression tests, hardware probes, guides and measured limitations |
+| [tests/](tests/) and [docs/](docs/) | Regression tests, hardware probes, guides and [what works](docs/status.md) |
 
 Follow the language's filename conventions and nearby examples, such as `snake_case` for C++ and `UpperCamelCase` for Swift types and their files. When a custom identifier is genuinely needed, use `pectin` for the project and C++ namespace, `Pectin` for globally registered classes, `PECTIN_` for environment variables and `pectin_` for boot arguments. Trace callers and persistent identifiers before renaming inherited symbols.
+
+## Documentation
+
+- **Describe how Pectin works now.** Who did what, when, and how it was tested belongs in Git: in the authors, the history and the commit messages.
+- **[docs/status.md](docs/status.md) says what works and what doesn't, by feature.** Don't add results of single apps, tests or frame rates. If a test changes what is known about a feature, change the line of that feature.
 
 ## Third-party work and licenses
 
@@ -74,7 +79,7 @@ The [MIT license](LICENSE) covers original Pectin code and documentation. Third-
 - **Dependencies.** Discuss new dependencies with maintainers before adopting them in place of independent work. Keep upstream archives external. Pin and verify inputs, track patches and build scripts in [third_party/](third_party/), and keep manual builds and [installer downloads](tools/prepare/sources.py) in sync.
 - **Adaptations.** Record the upstream path and revision or digest, Pectin destination, retained material and modifications. Link both implementations when comparing them. Review mixed files function by function. Renaming or translating code leaves its origin unchanged. Preserve credit when authorship is uncertain.
 - **Independent implementations.** Design from verified interfaces and observable requirements. Credit a source when code, a full routine or the key idea came from it.
-- **Attribution.** Preserve copyright, license and modification notices alongside adapted material. Update `ACKNOWLEDGMENTS.md` for significant contributions and required credits. Retain Cam396's Project Malum credit for the kernelcache approach and reused work.
+- **Attribution.** Preserve the copyright, license and modification notices that a license requires alongside adapted material. `ACKNOWLEDGMENTS.md` lists the other projects whose code Pectin contains or builds on. Facts such as register values need no entry there: name the source in a code comment.
 - **Packaged notices.** Recheck generated data, headers and statically linked components when dependencies or build options change. Add notice texts to [third_party/licenses/](third_party/licenses/) and register them in [graphics/metal/notices.py](graphics/metal/notices.py). Run `make test-notices`, then rebuild and verify affected bundles. Never edit a signed bundle in place.
 
 Keep Apple media, firmware blobs, local inputs, build outputs, credentials and lab data out of Git. Build and signature checks grant no redistribution rights.

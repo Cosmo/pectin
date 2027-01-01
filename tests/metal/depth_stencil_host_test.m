@@ -53,9 +53,47 @@ static NSString *run(id<MTLCommandQueue> q, Enc enc) {
   [c waitUntilCompleted];
   return c.error.localizedDescription ?: @"";
 }
+@protocol Uses
+- (BOOL)readsDepth;
+- (BOOL)writesDepth;
+- (BOOL)readsStencil;
+- (BOOL)writesStencil;
+@end
+// OpenGL asks these of every depth stencil state. Each kind of state gets the answers of Apple's driver.
+static void uses(id<MTLDevice> dev, id<MTLDevice> apple) {
+  int different = 0;
+  for (NSUInteger i = 0; i < 8 * 2 * 8 * 27 * 4 * 3; ++i) {
+    NSUInteger n = i;
+#define PICK(count) ({ NSUInteger v = n % (count); n /= (count); v; })
+    MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+    MTLStencilDescriptor *s = [MTLStencilDescriptor new];
+    d.depthCompareFunction = PICK(8);
+    d.depthWriteEnabled = PICK(2);
+    s.stencilCompareFunction = PICK(8);
+    s.stencilFailureOperation = PICK(3);
+    s.depthFailureOperation = PICK(3);
+    s.depthStencilPassOperation = PICK(3);
+    s.readMask = PICK(2) ? 0xff : 0;
+    s.writeMask = PICK(2) ? 0xff : 0;
+    const NSUInteger faces = PICK(3);
+    if (faces != 1) d.frontFaceStencil = s;
+    if (faces != 0) d.backFaceStencil = s;
+    id<Uses> a = (id)[dev newDepthStencilStateWithDescriptor:d], b = (id)[apple newDepthStencilStateWithDescriptor:d];
+    // Apple's driver answers an Intel app with a bit other than 1.
+    different += !a.readsDepth != !b.readsDepth || !a.writesDepth != !b.writesDepth ||
+                 !a.readsStencil != !b.readsStencil || !a.writesStencil != !b.writesStencil;
+  }
+  CHECK(!different, "depth stencil states say what they read and write (%d differ)", different);
+  BOOL same = YES;
+  for (NSUInteger mode = 0; mode < 3; ++mode)
+    same &= [dev newBufferWithLength:4096 options:mode << MTLResourceStorageModeShift].storageMode == mode;
+  CHECK(same, "a buffer has the storage mode it was made with");
+}
 int main(int argc, char **argv) { setbuf(stdout, NULL); @autoreleasepool {
   if (argc < 2 || !dlopen(argv[1], RTLD_NOW)) { printf("dlopen failed: %s\n", dlerror()); return 2; }
   id dev = (__bridge id)CFBridgingRetain(class_createInstance(objc_getClass(PECTIN_DEVICE_CLASS), 0));
+  id<MTLDevice> apple = MTLCreateSystemDefaultDevice();
+  if (apple) uses(dev, apple);
   const MTLPixelFormat both = MTLPixelFormatDepth32Float_Stencil8, only = MTLPixelFormatX32_Stencil8;
   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:both width:5 height:3 mipmapped:NO];
   id<MTLTexture> t = [dev newTextureWithDescriptor:td], s = [t newTextureViewWithPixelFormat:only];

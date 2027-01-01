@@ -148,6 +148,12 @@ def main():
         raise ValueError("Install Python 3.11 or newer with Homebrew.")
     if args.runtime is None and any(c in str(ROOT) for c in " ,"):
         raise ValueError("Use a checkout path without commas or spaces for the runtime compiler")
+    # Ask for the password before the slow steps, but keep it off the disk until the image needs it.
+    private = {}
+    if args.ssh_key:
+        private["authorized_keys"] = layout.authorized_keys(args.ssh_key)
+    if args.account:
+        private |= layout.account(args.account, auto_login=args.auto_login)
     directory = ROOT / "build/prepare" / args.build
     directory.mkdir(exist_ok=True, parents=True)
     with (directory / "building.lock").open("a") as lock:
@@ -162,9 +168,8 @@ def main():
         if args.size:
             print("Preparing a direct-boot macOS drive image…", flush=True)
             sources.helper(directory)
-            layout.assemble(args.work, directory, runtime, args.size, args.account,
-                            auto_login=args.auto_login, ssh=args.ssh, ssh_key=args.ssh_key,
-                            hdmi_boot=args.hdmi_boot, uart_log=args.uart_log,
+            layout.assemble(args.work, directory, runtime, args.size, private,
+                            ssh=args.ssh, hdmi_boot=args.hdmi_boot, uart_log=args.uart_log,
                             uart_console=args.uart_console, fan_curve=args.fan_curve, intel=args.intel_apps)
 
 
@@ -173,3 +178,5 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, BadZipFile, subprocess.CalledProcessError) as error:
         sys.exit(f"Preparation failed: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)

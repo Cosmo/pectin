@@ -1632,10 +1632,9 @@ bool setup_queue_memory() noexcept {
     constexpr uint32_t pages = 1u + queue::slots / tables_per_page;
     auto *tables = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, pages * kHostPageSize, kHostPageSize);
     auto *bounce = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, kDmaBufBytes, kHostPageSize);
-    port.guard = port.guard ? port.guard : kpi_IOLockAlloc();
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(tables);
     port.bounce = reinterpret_cast<IOMemoryDescriptor *>(bounce);
-    bool ok = tables && bounce && port.guard &&
+    bool ok = tables && bounce &&
               kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess &&
               kpi_IOGeneralMemoryDescriptor_prepare(port.bounce, kIODirectionInOut) == kIOReturnSuccess;
     if (ok) {
@@ -2398,7 +2397,8 @@ bool register_service() noexcept {
     }
 
     g_ctl.lock = kpi_IOLockAlloc();
-    if (!g_ctl.lock || !setup_dma_buffers()) {
+    g_queue_port.guard = kpi_IOLockAlloc();   // for a card that doesn't queue as well
+    if (!g_ctl.lock || !g_queue_port.guard || !setup_dma_buffers()) {
         klog("[pectin:sd] failed to allocate lock/DMA buffers\n");
         return false;
     }
@@ -2593,6 +2593,49 @@ void root_device_resolved() noexcept {
     if (!__atomic_exchange_n(&g_ctl.monitor_started, true, __ATOMIC_ACQ_REL)) {
         kpi_IOCreateThread(hotplug_monitor_thread, nullptr);
     }
+}
+
+// The card loses power while the machine sleeps. Running tasks finish and the
+// cache is saved. Requests wait in the queue or for the lock.
+void system_sleep() noexcept {
+    if (!g_ctl.hw_ready) return;
+    kpi_IOLockLock(g_ctl.lock);
+    CardPort port;
+    if (g_queue.pause() && !card::power_down(port, g_ctl.functions, g_ctl.cache)) {
+        g_queue.fail();
+        g_queue.recover();
+    }
+    power_off_slot_locked();
+}
+
+void system_wake() noexcept {
+    if (!g_ctl.hw_ready) return;
+    const bool back = is_online() && restart_card_locked();
+    if (g_ctl.irq_enabled) {
+        // An empty slot has to report a new card as well.
+        g_ctl.mmio.wr32(kRegIntStsEn, 0xFFFFFFFFu);
+        g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    }
+    if (g_queue.queueing()) {
+        CardPort port;
+        if (!back) {
+            g_queue.close();
+        } else if (card::enter(port, g_ctl.functions.performance, g_ctl.cache)) {
+            (void)QueuePort::errors();   // from before
+            g_queue.resume();
+        } else {
+            g_queue.fail();
+            g_queue.recover();
+        }
+    }
+    kpi_IOLockUnlock(g_ctl.lock);
+    if (!g_ctl.irq_lock) return;
+    const bool irq = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(g_ctl.irq_lock);
+    g_ctl.cd_pending = true;
+    (void)kpi_thread_wakeup_prim(&g_ctl.cd_chan, false, kThreadAwakened);
+    kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+    kpi_ml_set_interrupts_enabled(irq);
 }
 
 bool is_online() noexcept { return __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE); }

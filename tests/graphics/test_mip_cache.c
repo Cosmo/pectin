@@ -617,6 +617,17 @@ int main(void)
    copies(7); /* the pinned copy must not be modified */
    rp_pass_free_locked(reader);
    shadow_cache_clear_locked();
+   /* A frame that samples 300 textures copies each of them once, however often it is drawn. */
+   start = gpu.tfu_count;
+   for (unsigned frame = 0; frame < 3; ++frame)
+      for (unsigned i = 0; i < 300; ++i) {
+         struct mfcs_texture many = { .handle = 5000 + i, .va = src->offset, .width = 64, .height = 32, .pitch = 256,
+                                      .pixel_format = 70, .gen = 1, .levels = 1 };
+         CHECK(shadow_acquire_and_copy_locked(&many, fmt, &cs, err, sizeof(err)));
+         shadow_ref_release_locked(&cs);
+      }
+   CHECK(gpu.tfu_count == start + 300);
+   shadow_cache_clear_locked();
    mf_bo_destroy(&g_dev, src);
    mf_device_finish(&g_dev);
    puts("PASS queue dependencies, shared readers, writers, failure, mip transfers, aliases and abort");

@@ -93,7 +93,8 @@ public struct Drive: Equatable {
         }
     }
 
-    func recheck() throws {
+    // Writing changes the volume names, so compare only the identity of the drive.
+    public func recheck() throws {
         guard try registryID(name) == id else { throw SetupError("Drive changed. Start over.") }
     }
 
@@ -129,7 +130,10 @@ public struct Drive: Equatable {
         try target.close()
         try drive.recheck()
         print("Ejecting \(drive.name)…")
-        try Command.run(diskutil, ["eject", drive.name])
+        do { try Command.run(diskutil, ["eject", drive.name]) } catch {
+            print("The drive is ready but could not be ejected. Eject it in Finder before unplugging it.")
+            return
+        }
         print(verified ? "Verified and ejected." : "Ejected. Drive verification was skipped.")
     }
 }

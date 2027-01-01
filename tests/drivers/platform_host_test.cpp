@@ -1,5 +1,6 @@
 #include "platform.hpp"
 
+#include <initializer_list>
 #include <cassert>
 #include <cstdio>
 
@@ -62,7 +63,7 @@ static IOBufferMemoryDescriptor backing;
 enum class Fault { none, allocation, preparation, missing, fragmented, mapping };
 static Fault fault;
 static unsigned releases, completions, allocations, locks;
-static uint64_t ticks, segment = 0x8000;
+static uint64_t ticks, segment = 0x8000, asked;
 pectin::task_t kpi_kernel_task;
 
 extern "C" {
@@ -74,11 +75,13 @@ void kpi_IOLockUnlock(IOLock *) { assert(locks == 1); --locks; }
 IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(IOOptionBits flags, size_t n, size_t align) {
     ++allocations;
     assert(flags == 0x413 && n == 8192 && align == 16384);   // contiguous, write-combined
+    asked = n;
     return fault == Fault::allocation ? nullptr : &backing;
 }
 IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(task_t task, IOOptionBits flags,
                                                                              uint64_t n, uint64_t mask) {
-    assert(task == kpi_kernel_task && flags == 0x413 && n == 8192 && mask == 0xffffffff);
+    assert(task == kpi_kernel_task && flags == 0x413 && mask == 0xffffffff);
+    asked = n;
     return &backing;
 }
 IOReturn kpi_IOGeneralMemoryDescriptor_prepare(IOMemoryDescriptor *, IODirection dir) {
@@ -92,10 +95,11 @@ IOReturn kpi_IOGeneralMemoryDescriptor_complete(IOMemoryDescriptor *, IODirectio
 addr64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(IOMemoryDescriptor *, IOByteCount offset,
                                                          IOByteCount *length, IOOptionBits options) {
     assert(offset == 0 && options == 0);
-    *length = fault == Fault::fragmented ? 8191 : 8192;
-    return fault == Fault::missing ? 0 : segment;
+    *length = fault == Fault::fragmented ? asked - 1 : asked;
+    // macOS keeps to the mask only for more than one page.
+    return fault == Fault::missing ? 0 : asked == 8192 || asked > kHostPageSize ? segment : 0x180000000;
 }
-alignas(16) static uint8_t mapped[8192];
+alignas(16) static uint8_t mapped[2 * kHostPageSize];
 void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(IOBufferMemoryDescriptor *) {
     return fault == Fault::mapping ? nullptr : mapped;
 }
@@ -126,8 +130,9 @@ static void verify_buffers() {
         assert(completions == (fault != Fault::allocation && fault != Fault::preparation));
     }
     // A 32-bit device gets nothing that ends beyond its reach.
-    segment = 0xffffe000;
-    assert(region.alloc(8192, 4096, 0xffffffff) && region.phys == segment);
+    segment = 0xffff8000;
+    for (const size_t bytes : {size_t(1), size_t(4096), kHostPageSize, 2 * kHostPageSize})
+        assert(region.alloc(bytes, 4096, 0xffffffff) && region.phys == segment);
     segment = 0xfffff000;
     assert(!region.alloc(8192, 4096, 0xffffffff) && !region.valid());
 }

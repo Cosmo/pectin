@@ -6,7 +6,7 @@ One bootloader setting makes memory up to 70% faster in macOS. It lives in the P
 SDRAM_BANKLOW=3
 ```
 
-Since December 2024, the Raspberry Pi 5 bootloader arranges memory for kernels that treat it as several NUMA regions, as Raspberry Pi’s Linux kernel does. macOS doesn’t. For kernels without NUMA, [Raspberry Pi suggests](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#SDRAM_BANKLOW) the value 3. **Raspberry Pi OS is fastest with the default**, so restore it if you go back.
+Since December 2024, the Raspberry Pi 5 bootloader arranges memory for kernels that treat it as several NUMA regions, as Raspberry Pi’s Linux kernel does. macOS doesn’t. For kernels without NUMA, [Raspberry Pi suggests](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#SDRAM_BANKLOW) the value 3. **Raspberry Pi OS is fastest with the default**, so restore it if you go back. [Deep sleep](sleep.md#requirements-and-limits) needs the default as well.
 
 ## Results
 

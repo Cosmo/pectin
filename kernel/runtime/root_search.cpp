@@ -22,9 +22,11 @@
 #include "act_led.hpp"
 #include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
+#include "sleep.hpp"
 #include "smc_pi5.hpp"
 #include "sysinfo_pi5.hpp"
 #include "usb_device.hpp"
+#include "usb_host.hpp"
 #include "v3d71_hw.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -40,10 +42,15 @@ extern "C" uint64_t *volatile pectin_kept_sites;
 namespace pectin {
 namespace {
 
-int addon_view(addon_scanout *out) { return display::addon_view(*out); }
+int addon_view(addon_scanout *out) { return display::addon_view(0, *out); }
+int addon_display_view(uint32_t display, addon_scanout *out) { return display::addon_view(display, *out); }
+void addon_monitor(const uint8_t *edid) { display::addon_monitor(0, edid, false); }
+void addon_display_monitor(uint32_t display, const uint8_t *edid, const addon_mode *modes, uint32_t count) {
+    display::addon_monitor(display, edid, !edid, modes, count);
+}
 
-int32_t addon_target(uintptr_t owner, addon_scanout *out) {
-    switch (display::addon_target(owner, *out)) {
+int32_t addon_display_target(uint32_t display, uintptr_t owner, addon_scanout *out) {
+    switch (display::addon_target(display, owner, *out)) {
         case display::ScanoutResult::kOk: return kIOReturnSuccess;
         case display::ScanoutResult::kUnavailable: return kIOReturnNotReady;
         case display::ScanoutResult::kBadState: return kIOReturnBusy;
@@ -51,11 +58,11 @@ int32_t addon_target(uintptr_t owner, addon_scanout *out) {
     }
 }
 
-int addon_flip(uintptr_t owner, uint32_t index) {
-    return owner && display::scanout_flip(owner, index, nullptr) == display::ScanoutResult::kOk;
-}
+int addon_display_flip(uint32_t display, uintptr_t owner, uint32_t index) { return display::addon_flip(display, owner, index); }
+int32_t addon_target(uintptr_t owner, addon_scanout *out) { return addon_display_target(0, owner, out); }
+int addon_flip(uintptr_t owner, uint32_t index) { return addon_display_flip(0, owner, index); }
 
-const addon_host kAddonHost = {
+addon_host g_addon_host = {
     .bytes = sizeof(addon_host),
     .reserved = 0,
     .name = "pectin",
@@ -63,13 +70,19 @@ const addon_host kAddonHost = {
     .scanout_view = addon_view,
     .scanout_target = addon_target,
     .scanout_flip = addon_flip,
-    .scanout_release = display::scanout_release,
-    .monitor = display::addon_monitor,
+    .scanout_release = display::addon_release,
+    .monitor = addon_monitor,
+    .display_view = addon_display_view,
+    .display_monitor = addon_display_monitor,
+    .display_target = addon_display_target,
+    .display_flip = addon_display_flip,
+    .displays = 2, // until they are registered
+    .displays_in_ram = 2,
 };
 
 void start_addon() {
     const uint32_t entry = pectin_addon_slot.entry;
-    if (entry) reinterpret_cast<addon_entry_t>(reinterpret_cast<uintptr_t>(&pectin_addon_slot) + entry)(&kAddonHost);
+    if (entry) reinterpret_cast<addon_entry_t>(reinterpret_cast<uintptr_t>(&pectin_addon_slot) + entry)(&g_addon_host);
 }
 
 void start_flag_sites() {
@@ -105,11 +118,12 @@ void discover_board() {
     mbox::init();
     watchdog::take_over(bootdev::watchdog_open_timeout());
     sysinfo::publish();
+    // Before the store, which looks for the startup drive and then for nvram.bin on it.
+    nvram::register_controller();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
-    nvram::register_controller();
     sdhci::register_service();
     nvme::register_nvme();
     start_addon();
@@ -119,6 +133,9 @@ void connect_peripherals() {
     klog("[pectin:platform] attaching display and peripherals\n");
     if (v3d::init()) v3d_svc::register_service();
     display::register_display();
+    const uint32_t displays = display::addon_displays();
+    g_addon_host.displays_in_ram = displays < 2u ? displays : 2u;
+    __atomic_store_n(&g_addon_host.displays, displays, __ATOMIC_RELEASE);
     header::start();
     eth::register_ethernet();
     fan::init();
@@ -153,6 +170,7 @@ void finish_search(bool selected) {
         // Not earlier, unless config.txt asks for it: a freeze during startup would restart the Pi
         // forever instead of showing where it stopped.
         watchdog::start();
+        sleep::start();
     }
 
     // Release deferred SD devices once startup disk numbering is settled.
@@ -164,6 +182,7 @@ void finish_search(bool selected) {
     hdmi_audio::register_device();
     cam::init();
     usb::port::start();
+    usb::host::start();
     supply::publish();
 }
 

@@ -8,4 +8,8 @@ namespace pectin::sysinfo {
 /* Needs pectin::mbox::init() first. Safe to call once; failures only leave fields unset. */
 void publish() noexcept;
 
+/* The bootloader's SDRAM_BANKLOW, as far as publish() could read its settings. */
+enum class MemoryLayout : unsigned char { unknown, standard, changed };
+extern MemoryLayout memory_layout;
+
 }  // namespace pectin::sysinfo

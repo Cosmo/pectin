@@ -171,4 +171,10 @@ void probe() noexcept {
     }
 }
 
+void set_asleep([[maybe_unused]] bool asleep, [[maybe_unused]] bool deep) noexcept {
+#if PECTIN_WIFI_NATIVE_RUNTIME
+    native::set_asleep(asleep, deep);
+#endif
+}
+
 }  // namespace pectin::wifi

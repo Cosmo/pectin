@@ -97,9 +97,13 @@ void Bcm2712Host::stop_controller() noexcept {
     if (!reset(1u)) klog("[pectin:wifi] SDHCI reset failed during cleanup\n");
 }
 
-bool Bcm2712Host::restart() noexcept {
+void Bcm2712Host::turn_off() noexcept {
     stop_controller();
     replace_bits(gpio_, 0x04, kWlOn, 0);
+}
+
+bool Bcm2712Host::restart() noexcept {
+    turn_off();
     kpi_IOSleep(50);
     replace_bits(gpio_, 0x04, kWlOn, kWlOn);
     deadline_us_ = now_usec() + kProbeTimeoutUs;

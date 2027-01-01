@@ -27,6 +27,12 @@ struct Picture {
     uint32_t stride[2];                 // of the linear planes, with 10 bits in the high end of 16
 };
 inline constexpr uint32_t max_tiles=16;     // of 64, enough for 4096x4096
+// What a camera sensor sends, 16 bits for each pixel, as interleaved 4:2:2 video.
+struct Raw {
+    uint32_t width, height;
+    uint32_t input_stride, output_stride;
+};
 // The number of tiles, or 0 if the hardware cannot do it.
 [[nodiscard]] uint32_t split(const Picture &,Tile (&)[max_tiles]) noexcept;
+[[nodiscard]] uint32_t split(const Raw &,Tile (&)[max_tiles]) noexcept;
 }

@@ -83,6 +83,7 @@ struct alignas(8) BtUartService {
     MmioRegion pinctrl;
     MmioRegion gio;
     MmioRegion uarta;
+    MmioRegion hcd;
 
     uint8_t *rx_buf;
     uint32_t rx_head;
@@ -109,6 +110,9 @@ struct alignas(8) BtUartService {
     bool hw_ready;
     bool irq_enabled;
     bool irq_pending;
+    bool pumping; /* the worker runs */
+    bool sleep_requested;
+    bool asleep;
     IOSimpleLock *irq_lock;
     IOService *irq_nub;
 
@@ -131,6 +135,7 @@ struct alignas(8) BtUartService {
     uint32_t rx_chan;
     uint32_t tx_chan;
     uint32_t worker_chan;
+    uint32_t sleep_chan;
 
     uint64_t total_tx_bytes;
     uint64_t total_rx_bytes;
@@ -634,6 +639,40 @@ void setup_uarta_irq(BtUartService *s) noexcept {
     klog("[pectin:bluetooth] UARTA interrupt enabled (GIC INTID=%u)\n", kUartaIntId);
 }
 
+bool start_chip(BtUartService *s) noexcept {
+    for (unsigned attempt = 0; attempt < 2u; ++attempt) {
+        power_cycle_cyw43455(s->gio);
+        uarta_set_baud(s->uarta, kBaudInit);
+        if (upload_cyw43455_firmware(s->uarta, s->hcd)) return true;
+    }
+    return false;
+}
+
+/* The chip loses its firmware and everything macOS told it. The lock stays taken while
+ * the firmware loads, because nobody else may read the UART then. */
+void sleep_locked(BtUartService *s) {
+    s->uarta.wr32(kUartIerDlh, 0x00u);
+    rwm32(s->gio, kGioData, kBtOnBit, 0u);
+    s->asleep = true;
+    kpi_IOLockWakeup(s->lock, &s->sleep_chan, false);
+    while (s->sleep_requested) kpi_IOLockSleep(s->lock, &s->worker_chan, kThreadUnint);
+    s->asleep = false;
+
+    s->receiver = {};
+    s->sent = {};
+    rx_discard_locked(s);
+    tx_discard_locked(s);
+    if (!start_chip(s)) {
+        klog("[pectin:bluetooth] CYW43455 did not start after sleep\n");
+        return;
+    }
+    /* Bluetooth Core, Vol 4, Part E, 7.7.16 Hardware Error. bluetoothd restarts itself on it and
+     * sets the chip up from the start. It treats code 1 as an unknown error. A failed read would
+     * only end its reader thread. */
+    static constexpr uint8_t kHardwareError[] = {0x04u, 0x10u, 0x01u, 0x01u};
+    if (s->acquired && s->active && !s->is_bluetool) rx_push_locked(s, kHardwareError, sizeof(kHardwareError));
+}
+
 /* --------------------------------------------------------------------------
  * Background UART I/O pump thread (interrupt-driven). It keeps reading while the port is
  * closed. Otherwise RTS stops the chip in the middle of a packet, and the rest of it
@@ -645,6 +684,7 @@ void bt_io_worker(void *arg) {
 
     for (;;) {
         kpi_IOLockLock(s->lock);
+        if (s->sleep_requested) sleep_locked(s);
         bool did_work = false;
         const auto before = s->reports;
 
@@ -1141,8 +1181,7 @@ IOReturn bt_dequeue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
  * -------------------------------------------------------------------------- */
 void bt_bringup_thread(void *arg) {
     auto *s = static_cast<BtUartService *>(arg);
-    MmioRegion hcd;
-    if (!map_hcd(hcd)) {
+    if (!map_hcd(s->hcd)) {
         klog("[pectin:bluetooth] HCD handoff missing or invalid\n");
         return;
     }
@@ -1154,13 +1193,7 @@ void bt_bringup_thread(void *arg) {
          is_d0 ? "D0" : "C0", tel.board_rev);
 
     configure_pinctrl(s->pinctrl, is_d0);
-    bool fw_ok = false;
-    for (unsigned attempt = 0; attempt < 2u && !fw_ok; ++attempt) {
-        power_cycle_cyw43455(s->gio);
-        uarta_set_baud(s->uarta, kBaudInit);
-        fw_ok = upload_cyw43455_firmware(s->uarta, hcd);
-    }
-    if (!fw_ok) {
+    if (!start_chip(s)) {
         klog("[pectin:bluetooth] CYW43455 bringup failed; BLTH serial port not registered\n");
         return;
     }
@@ -1175,12 +1208,31 @@ void bt_bringup_thread(void *arg) {
     }
 
     /* Start UART RX/TX pump thread before publishing BLTH to IOSerialBSDClient */
-    kpi_IOCreateThread(bt_io_worker, s);
+    s->pumping = kpi_IOCreateThread(bt_io_worker, s) != nullptr;
     kpi_IOService_registerService(svc, 0u);
     klog("[pectin:bluetooth] Registered IORS232SerialStreamSync 'BLTH' -> /dev/cu.BLTH ready\n");
 }
 
 }  // namespace
+
+void system_sleep() noexcept {
+    auto *s = g_bt;
+    if (!s || !s->pumping) return;
+    kpi_IOLockLock(s->lock);
+    s->sleep_requested = true;
+    bt_wake_worker_locked(s);
+    while (!s->asleep) kpi_IOLockSleep(s->lock, &s->sleep_chan, kThreadUnint);
+    kpi_IOLockUnlock(s->lock);
+}
+
+void system_wake() noexcept {
+    auto *s = g_bt;
+    if (!s || !s->pumping) return;
+    kpi_IOLockLock(s->lock);
+    s->sleep_requested = false;
+    kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
+    kpi_IOLockUnlock(s->lock);
+}
 
 bool register_bluetooth() noexcept {
     if (g_bt) return true;

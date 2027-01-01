@@ -643,6 +643,32 @@ bool reset_after_fault_locked() noexcept {
     return ok;
 }
 
+bool power_up(uint32_t &hz) noexcept {
+    /* 1. Power & clock V3D via VideoCore Mailbox */
+    mbox::set_clock_state(mbox::kClkV3d, 1u);
+    hz = mbox::restore_v3d_clock();
+    udelay(2000u);
+
+    /* 2. Deassert PM_V3DRSTN */
+    if (g.pm.valid()) {
+        const uint32_t old = g.pm.rd32(kPmGrafx2712);
+        if ((old & kPmV3dRstn) == 0u) {
+            udelay(5u);
+            g.pm.wr32(kPmGrafx2712, kPmPassword | old | kPmV3dRstn);
+            udelay(10u);
+        }
+    }
+
+    /* 3. Power up & reset V3D 7.1 SMS */
+    const bool sms_up = transition(g.sms, Transition::Power, udelay);
+    const bool sms_out = transition(g.sms, Transition::Reset, udelay);
+    if (!sms_up || !sms_out) {   /* HUB and CORE0 are off limits while the block is in reset */
+        vlog("[pectin:gpu] SMS power-on timeout (powered %d, out of reset %d)\n", sms_up ? 1 : 0, sms_out ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
 inline bool hw_usable_locked() noexcept {
     return g.recovery.ready(now_usec, reset_after_fault_locked);
 }
@@ -694,7 +720,7 @@ IOBufferMemoryDescriptor *alloc_bo_memory(size_t req_size, void **out_kv) noexce
     if (req_size == 0u || req_size > kMaxBoBytes) return nullptr;
     const size_t size = (req_size + kHostPageSize - 1u) & ~(kHostPageSize - 1u);
     auto *mem = kpi_IOBufferMemoryDescriptor_withOptions(
-        kIOMemoryKernelUserShared | kIODirectionInOut, size, kHostPageSize);
+        kIOMapInhibitCache | kIODirectionInOut, size, kHostPageSize);
     if (!mem) return nullptr;
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(mem);
     if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) {
@@ -1192,29 +1218,10 @@ bool init() noexcept {
     g.pages.reset(holes);
     g.next_handle = 1u;
 
-    /* 1. Power & clock V3D via VideoCore Mailbox */
-    mbox::set_clock_state(mbox::kClkV3d, 1u);
-    const uint32_t v3d_actual = mbox::restore_v3d_clock();
-    udelay(2000u);
-
-    /* 2. Deassert PM_V3DRSTN */
-    if (g.pm.map(kPmBasePhys, 0x1000u)) {
-        const uint32_t old = g.pm.rd32(kPmGrafx2712);
-        if ((old & kPmV3dRstn) == 0u) {
-            udelay(5u);
-            g.pm.wr32(kPmGrafx2712, kPmPassword | old | kPmV3dRstn);
-            udelay(10u);
-        }
-    }
-
-    /* 3. Power up & reset V3D 7.1 SMS */
-    if (!g.sms.map(kV3dSmsPhys, 0x1000u)) return false;
-    const bool sms_up = transition(g.sms, Transition::Power, udelay);
-    const bool sms_out = transition(g.sms, Transition::Reset, udelay);
-    if (!sms_up || !sms_out) {   /* HUB and CORE0 are off limits while the block is in reset */
-        vlog("[pectin:gpu] SMS power-on timeout (powered %d, out of reset %d)\n", sms_up ? 1 : 0, sms_out ? 1 : 0);
-        return false;
-    }
+    /* 1 to 3. Power, clock and reset */
+    (void)g.pm.map(kPmBasePhys, 0x1000u);
+    uint32_t v3d_actual = 0;
+    if (!g.sms.map(kV3dSmsPhys, 0x1000u) || !power_up(v3d_actual)) return false;
 
     /* 4. Map HUB & CORE0 and identify silicon */
     if (!g.hub.map(kV3dHubPhys, 0x4000u) || !g.core0.map(kV3dCore0Phys, 0x6000u)) {
@@ -1299,6 +1306,19 @@ bool init() noexcept {
 
 bool is_online() noexcept { return g.online; }
 
+void system_sleep() noexcept {
+    if (g.online) kpi_IOLockLock(g.hw_lock);
+}
+
+// Buffers and the page table are in memory, so only the block itself starts again.
+void system_wake() noexcept {
+    if (!g.online) return;
+    uint32_t hz = 0;
+    const bool ok = g.recovery.attempt([&] { return power_up(hz); }, program_mmu_and_irqs, now_usec);
+    if (!ok) klog("[pectin:gpu] not ready after sleep\n");
+    kpi_IOLockUnlock(g.hw_lock);
+}
+
 void query_info(DeviceInfo &out) noexcept {
     mem_zero(&out, sizeof(out));
     out.hub_ident0 = g.hub_ident0;
@@ -1351,6 +1371,13 @@ bool create_bo(size_t req_size, uintptr_t owner, BoCreateResult &out) noexcept {
     kpi_IOLockUnlock(g.lock);
     if (!ok) free_bo_memory(mem);
     return ok;
+}
+
+IOSurfaceRoot *surface_root() noexcept {
+    kpi_IOLockLock(g.lock);
+    IOSurfaceRoot *root = get_surface_root_locked();
+    kpi_IOLockUnlock(g.lock);
+    return root;
 }
 
 bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreateResult &out) noexcept {

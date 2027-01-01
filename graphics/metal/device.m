@@ -71,6 +71,7 @@ extern kern_return_t IOServiceOpen(mach_port_t svc, mach_port_t task, uint32_t t
 extern kern_return_t IOServiceClose(mach_port_t conn);
 extern void *IOServiceMatching(const char *name);
 extern mach_port_t IOServiceGetMatchingService(mach_port_t mainPort, void *matching);
+extern kern_return_t IOObjectRelease(mach_port_t object);
 extern kern_return_t IORegistryEntryGetRegistryEntryID(mach_port_t entry, uint64_t *entryID);
 extern void *IORegistryEntryCreateCFProperty(mach_port_t entry, void *key, void *allocator, uint32_t options);
 extern uint64_t mach_absolute_time(void);
@@ -166,6 +167,7 @@ extern int dladdr(const void *addr, PectinDlInfo *info);
 static int gIsWindowServer = 0;
 #include "diagnostics.h"
 #include "heap_cache.h"
+#include "callers.h"
 
 static void pectin_public_log(const char *msg) {
     struct __attribute__((packed)) {
@@ -504,6 +506,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     PectinV3DHeap *_rvHeap;
     NSUInteger _rvHeapOff;
     BOOL _rvNoMap, _rvAliasable;
+    uint8_t _storageMode;   /* MTLStorageMode, as asked for */
 }
 - (instancetype)initWithDevice:(PectinV3DDevice *)dev conn:(mach_port_t)conn length:(NSUInteger)len;
 - (instancetype)initWithDevice:(PectinV3DDevice *)dev conn:(mach_port_t)conn length:(NSUInteger)len noMap:(BOOL)noMap;
@@ -788,8 +791,14 @@ static inline void rv_tex_sync_for_cpu(PectinV3DTexture *t) {
         r->_gpuNeedsCpuSync = 0;
     }
 }
+/* Whether the CPU caches can stay as they are after the GPU wrote t: the CPU reaches the memory only through
+ * rv_tex_sync_for_cpu. In an application that is a texture with memory of its own. */
+static inline int rv_tex_syncs_late(PectinV3DTexture *t) {
+    PectinV3DTexture *r = rv_tex_root(t);
+    return gIsWindowServer || (r && r->_ownedBoMap && r->_boHandle && !r->_iosurface && !r->_parentBuf);
+}
 static inline int rv_tex_is_gpu_clean(PectinV3DTexture *t) {
-    if (!gIsWindowServer || !t) return 0;
+    if (!t || !rv_tex_syncs_late(t)) return 0;
     PectinV3DTexture *r = rv_tex_root(t);
     if (!r || r->_parentBuf) return 0;
     rv_tex_refresh_iosurf(r);
@@ -1079,7 +1088,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     uint64_t _sigVal[16];
     int _sigCount;
     PectinV3DTexture *_presentTex;
-    int _presentRank; /* pectin_present_rank() of _presentTex: 2 = exact FB size, 1 = same-aspect >= FB */
+    int _presentRank; /* pectin_present_rank() of _presentTex */
     BOOL _cpuWrotePresent;
     id _userDict;
     struct rv_handlers _committed;
@@ -1102,6 +1111,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     BOOL _aheadUsed, _aheadLeft;   /* it has such encoders; and work that ran at once */
     uint32_t _aheadSurface;        /* the display surface they draw to */
     BOOL _aheadGoesOn;             /* its picture is not shown: WindowServer draws on before it swaps */
+    PectinV3DTexture *_rvCapture;  /* the picture of a window or screen that it draws */
     void **_rvHeld;                /* IOSurfaces its recorded work uses, in use until it completes */
     int _rvHeldCount, _rvHeldCap;
     struct rv_cb_op *_rvOps;
@@ -1274,6 +1284,7 @@ static struct {
     PectinClearState clear;
     int isWindowServer;
     int displayDirectedSwaps;
+    int nativeRaster;   /* the display cannot scale a non-native back buffer */
     int useHwBo;
     uint64_t flips;
     PectinRenderer hwCtx;
@@ -1490,6 +1501,7 @@ static inline int pectin_is_std_display_mode(NSUInteger w, NSUInteger h) {
  * Only the full-screen display surface may be presented. Window backing stores, glass/backdrop
  * and shadow intermediates and other offscreen IOSurfaces (anything that is not screen-sized)
  * are rejected.
+ *   5:   named QuartzCore framebuffer, including during a mode change
  *   4/3: active logical/canvas/swap display size from AppleCLCD2 when != physical fb (4=BGRA8, 3=other)
  *   3/2: exact physical framebuffer size (3=BGRA8, 2=other like RGBA16F)
  *   1:   standard macOS display mode (scaled swapchain like 1280x720) or same-aspect >= fb HiDPI;
@@ -1503,9 +1515,9 @@ static inline int pectin_is_std_display_mode(NSUInteger w, NSUInteger h) {
  * that WindowServer never swapped on the screen. */
 static int gRvSeenCaFramebuffer = 0;
 static int pectin_surface_kind(PectinV3DTexture *t) {
-    if (!t || !t->_iosurface) return 3;
-    if (t->_rvSurfKind == 1 || t->_rvSurfKind == 2 || t->_rvSurfKind == 4) return t->_rvSurfKind;
-    if (t->_rvSurfKind == 3 && (t->_rvSurfTries > 64 || (++t->_rvSurfTries & 7) != 0)) return 3;
+    if (!t || !t->_iosurface) return PectinUnnamed;
+    if (t->_rvSurfKind == PectinFramebuffer || t->_rvSurfKind == PectinIntermediate || t->_rvSurfKind == PectinOtherSurface) return t->_rvSurfKind;
+    if (t->_rvSurfKind == PectinUnnamed && (t->_rvSurfTries > 64 || (++t->_rvSurfTries & 7) != 0)) return PectinUnnamed;
     t->_rvSurfName[0] = 0;
     id v = (id)IOSurfaceCopyValue(t->_iosurface, (void *)@"IOSurfaceName");
     const char *n = (v && [v isKindOfClass:[NSString class]]) ? [(NSString *)v UTF8String] : NULL;
@@ -1513,66 +1525,35 @@ static int pectin_surface_kind(PectinV3DTexture *t) {
         size_t k = 0;
         for (; n[k] && k < sizeof(t->_rvSurfName) - 1; ++k) t->_rvSurfName[k] = n[k];
         t->_rvSurfName[k] = 0;
-        /* "CA Framebuffer" / "CA Transient Framebuffer": scanout. Known QuartzCore intermediates
-         * (deny list, names from QuartzCore): never scanout. Any other name keeps the size ranking,
-         * so an unexpected swap-chain name can never turn the screen off. */
-        static const char *const kIntermediates[] = {
-            "CA Snapshot", "CA Flipbook Intermediate Clone Frame", "CA Assembly Buffer", "CA Clone Surface",
-            "CA Cloning Terminator Surface", "CA Backdrops", "CA Estimate Surface", "CA PSE Surface",
-            "CA Virtual Surface", "CA Virtual IOSurface", "CA Image Slot", "CA Layer", "CA Test Framebuffer",
-        };
-        int kind = 4;
-        if (strcmp(n, "CA Framebuffer") == 0 || strcmp(n, "CA Transient Framebuffer") == 0) kind = 1;
-        for (size_t i = 0; kind == 4 && i < sizeof(kIntermediates) / sizeof(kIntermediates[0]); ++i)
-            if (strcmp(n, kIntermediates[i]) == 0) kind = 2;
-        /* SkyLight names screen-capture targets with the SL.<decimal>:CaptureSurface format.
-         * Their BGRA8 size rank can exceed that of the actual CA framebuffer. */
-        if (kind == 4 && n[0] == 'S' && n[1] == 'L' && n[2] == '.') {
-            const char *suffix = n + 3;
-            while (*suffix >= '0' && *suffix <= '9') ++suffix;
-            if (suffix != n + 3 && strcmp(suffix, ":CaptureSurface") == 0) kind = 2;
-        }
-        t->_rvSurfKind = kind;
-        if (t->_rvSurfKind == 1) gRvSeenCaFramebuffer = 1;
+        t->_rvSurfKind = pectin_surface_name(n);
+        if (t->_rvSurfKind == PectinFramebuffer) __atomic_store_n(&gRvSeenCaFramebuffer, 1, __ATOMIC_RELAXED);
         if (gIsWindowServer)
             PECTIN_PRESENT_LOG("surface sid=%u %lux%lu pf=%lu name=\"%s\" -> %s", (unsigned)IOSurfaceGetID(t->_iosurface),
                               (unsigned long)t->_width, (unsigned long)t->_height, (unsigned long)t->_pixelFormat,
-                              t->_rvSurfName, t->_rvSurfKind == 1 ? "scanout" : t->_rvSurfKind == 2 ? "intermediate" : "unknown name, size rank kept");
+                              t->_rvSurfName, t->_rvSurfKind == PectinFramebuffer ? "scanout" : t->_rvSurfKind == PectinIntermediate ? "intermediate" : "unknown name, size rank kept");
     } else {
-        t->_rvSurfKind = 3;
+        t->_rvSurfKind = PectinUnnamed;
         ++t->_rvSurfTries;
     }
     if (v) CFRelease((void *)v);
     return t->_rvSurfKind;
 }
 
+/* The picture that WindowServer takes of a window or a screen for another process. */
+static BOOL rv_tex_is_capture(PectinV3DTexture *t) {
+    return gIsWindowServer && pectin_surface_kind(t) == PectinIntermediate && t->_rvSurfName[0] == 'S';
+}
+
 static int pectin_present_rank_size(PectinV3DTexture *t);
 static int pectin_present_rank(PectinV3DTexture *t) {
-    int r = pectin_present_rank_size(t);
-    if (!gIsWindowServer) return r;
-    if (!t || !t->_iosurface || !t->_contents || t->_width < 640 || t->_height < 400) return r;
-    const int kind = pectin_surface_kind(t);
-    /* Always accept WindowServer's real "CA Framebuffer" swapchain surfaces — even at
-     * macOS-synthesized scaled/HiDPI sizes like 1920x810 or 3072x1296. */
-    if (kind == 1) {
-        NSUInteger bpp = pectin_bpp(t->_pixelFormat);
-        if (bpp == 4 || bpp == 8) return (r > 0) ? r : 2;
+    if (gIsWindowServer && t && t->_iosurface && t->_contents && t->_width >= 640 && t->_height >= 400) {
+        const NSUInteger bpp = pectin_bpp(t->_pixelFormat);
+        if (bpp != 4 && bpp != 8) return 0;
+        const int kind = pectin_surface_kind(t);
+        const int rank = pectin_surface_rank(kind, __atomic_load_n(&gRvSeenCaFramebuffer, __ATOMIC_RELAXED));
+        if (rank >= 0) return rank;
     }
-    if (r <= 0) return r;
-    /* A known offscreen surface is never the screen; once the swap chain has been identified
-     * by name, unnamed screen-sized surfaces are not either */
-    if (kind == 2 || (kind == 3 && gRvSeenCaFramebuffer)) {
-        static int sNotFbLogs = 0;
-        if (sNotFbLogs < 32) {
-            ++sNotFbLogs;
-            PECTIN_PRESENT_LOG("not presented: sid=%u %lux%lu pf=%lu name=\"%s\" (size rank %d) is not a CA framebuffer",
-                              (unsigned)IOSurfaceGetID(t->_iosurface), (unsigned long)t->_width,
-                              (unsigned long)t->_height, (unsigned long)t->_pixelFormat,
-                              kind == 2 ? t->_rvSurfName : "", r);
-        }
-        return 0;
-    }
-    return r;
+    return pectin_present_rank_size(t);
 }
 
 static int pectin_present_rank_size(PectinV3DTexture *t) {
@@ -1654,14 +1635,14 @@ static BOOL pectin_tex_level(PectinV3DTexture *t, NSUInteger level, uint8_t **p,
 }
 /* Keep texture type values in sync with MFCS_TEX_*. */
 enum { RV_TEX_2D = 0, RV_TEX_1D = 1, RV_TEX_1D_ARRAY = 2, RV_TEX_2D_ARRAY = 3, RV_TEX_3D = 4, RV_TEX_CUBE = 5,
-       RV_TEX_2D_MS = 6 /* 4x */, RV_TEX_CUBE_ARRAY = 7 /* 6 images per cube */ };
+       RV_TEX_2D_MS = 6 /* 4x */, RV_TEX_CUBE_ARRAY = 7 /* 6 images per cube */, RV_TEX_BUFFER = 8 };
 static const char *rv_kind_name(uint8_t k) {
-    static const char *n[8] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array" };
-    return k < 8 ? n[k] : "unknown";
+    static const char *n[9] = { "2D", "1D", "1D array", "2D array", "3D", "cube", "2D multisample", "cube array", "buffer" };
+    return k < 9 ? n[k] : "unknown";
 }
 static NSUInteger rv_kind_mtl(uint8_t k) {
-    static const NSUInteger m[8] = { 2u, 0u, 1u, 3u, 7u, 5u, 4u, 6u };   /* MTLTextureType */
-    return k < 8 ? m[k] : 2u;
+    static const NSUInteger m[9] = { 2u, 0u, 1u, 3u, 7u, 5u, 4u, 6u, 9u };   /* MTLTextureType */
+    return k < 9 ? m[k] : 2u;
 }
 /* A Stencil8 texture the driver allocated holds UIF S8 images (mfrp_s8_pitch), not rows. So does the
  * stencil of a Depth32Float_Stencil8 texture (rv_tex_zs_part). */
@@ -1718,7 +1699,7 @@ static void rv_tex_s8_move(PectinV3DTexture *t, NSUInteger level, NSUInteger x, 
 static BOOL rv_blocks_kind(NSUInteger pf, int kind) {
     return kind == RV_TEX_2D || kind == RV_TEX_CUBE || (!pectin_pvrtc(pf) && (kind == RV_TEX_2D_ARRAY || kind == RV_TEX_CUBE_ARRAY));
 }
-/* RV_TEX_* of a MTLTextureType; -1: multisample array, texture buffer or unknown */
+/* RV_TEX_* of a MTLTextureType; -1: multisample array or unknown */
 static int rv_mtl_kind(NSUInteger tt) {
     switch (tt) {
         case 0: return RV_TEX_1D;
@@ -1729,6 +1710,7 @@ static int rv_mtl_kind(NSUInteger tt) {
         case 5: return RV_TEX_CUBE;
         case 6: return RV_TEX_CUBE_ARRAY;
         case 7: return RV_TEX_3D;
+        case 9: return RV_TEX_BUFFER;
         default: return -1;
     }
 }
@@ -4276,11 +4258,14 @@ PECTIN_RESOLVE_FALLBACK
     rv_heap_release_range(_rvHeap, _rvHeapOff);
 }
 - (NSUInteger)allocatedSize { return _length; }
-- (NSUInteger)storageMode { return 0; }
+/* OpenGL sorts the buffers it uses again by this */
+- (NSUInteger)storageMode { return _storageMode; }
 - (NSUInteger)cpuCacheMode { return 0; }
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (NSUInteger)setPurgeableState:(NSUInteger)s { return s; }
+/* Whether the GPU is done with it: OpenGL then writes into it, else into a new one */
+- (BOOL)isComplete { return mfrp_resource_idle(_boHandle ? _boHandle : _mirHandle); }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
 - (id)newLinearTextureWithDescriptor:(id)desc offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
@@ -4294,11 +4279,13 @@ PECTIN_RESOLVE_FALLBACK
     if (!w) w = 1; if (!h) h = 1;
     NSUInteger bpp = pectin_bpp(pf);
     if (pectin_compressed(pf)) return nil; // no linear Metal buffer view
-    NSUInteger pitch = bpr ? bpr : ((w * bpp + 63) & ~63UL);
+    const BOOL texels = desc && [desc textureType] == 9u;   /* a texture buffer: one row, as long as its texels */
+    NSUInteger pitch = texels ? w * bpp : bpr ? bpr : ((w * bpp + 63) & ~63UL);
     rv_buf_cpu(self);
     PectinV3DTexture *tex = [[PectinV3DTexture alloc] init];
     tex->_device = _device; tex->_conn = _conn;
     tex->_width = w; tex->_height = h; tex->_pitch = pitch; tex->_pixelFormat = pf;
+    if (texels) tex->_rvKind = RV_TEX_BUFFER;
     tex->_bytesLen = (off < _length) ? (_length - off) : 0;
     if (_contents && off < _length && pitch * h <= tex->_bytesLen) {
         tex->_parentBuf = [self retain];
@@ -4347,6 +4334,10 @@ static inline void rv_mir_unlock(void) { os_unfair_lock_unlock(&gMirLock); }
 // surfaces can have multiple handles and a mirror upload is a CPU write.
 static BOOL rv_owned_buffer(PectinV3DBuffer *b) {
     return b && b->_boHandle && b->_gpuVa && !b->_isNoCopy && !b->_iosurface && !b->_rvHeap;
+}
+/* The same for the copy an application's buffer has in GPU memory. An upload waits for the passes that read it. */
+static BOOL rv_stable_buffer(PectinV3DBuffer *b) {
+    return rv_owned_buffer(b) || (!gIsWindowServer && b && b->_mirHandle && !(b->_boHandle && b->_gpuVa));
 }
 static BOOL rv_owned_texture(PectinV3DTexture *t) {
     PectinV3DTexture *root = rv_tex_root(t);
@@ -4420,8 +4411,21 @@ static void rv_mirror_note(struct rv_mirror_set *ms, PectinV3DBuffer *b) {
     }
     ms->b[ms->n++] = [b retain];
 }
+static BOOL rv_buf_changed(PectinV3DBuffer *b) {
+    if (!b || !b->_mirHandle || (b->_boHandle && b->_gpuVa)) return NO;
+    rv_mir_lock();
+    const BOOL changed = memcmp(b->_mirMap, b->_contents, b->_length) != 0;
+    rv_mir_unlock();
+    return changed;
+}
+/* Passes that still run can read the same mirrors, so only new contents are copied, and only once those are done. */
 static void rv_mirror_upload(struct rv_mirror_set *ms) {
-    for (NSUInteger i = 0; i < ms->n; ++i) rv_buf_upload(ms->b[i]);
+    for (; ms->uploaded < ms->n; ++ms->uploaded) {
+        PectinV3DBuffer *b = ms->b[ms->uploaded];
+        if (!rv_buf_changed(b)) continue;
+        mfrp_wait_resource(b->_mirHandle);
+        rv_buf_upload(b);
+    }
 }
 /* Render passes can submit during a draw as well as at barriers. Prepare only
  * newly retained mirrors: uploading again could overwrite a prior GPU store.
@@ -4430,6 +4434,14 @@ static void rv_mirror_upload(struct rv_mirror_set *ms) {
 static void rv_mirror_prepare_render(void *ctx) {
     struct rv_mirror_set *ms = ctx;
     for (; ms->uploaded < ms->n; ++ms->uploaded) rv_buf_upload(ms->b[ms->uploaded]);
+}
+static int rv_mirror_prepare_split(void *ctx, int idle) {
+    const struct rv_mirror_set *ms = ctx;
+    BOOL changed = gIsWindowServer;
+    for (NSUInteger i = ms->uploaded; !idle && !changed && i < ms->n; ++i) changed = rv_buf_changed(ms->b[i]);
+    if (changed && !idle) return 0;
+    rv_mirror_prepare_render(ctx);
+    return 1;
 }
 static void rv_mirror_writeback(struct rv_mirror_set *ms) {
     for (NSUInteger i = 0; i < ms->n; ++i) rv_buf_writeback(ms->b[i]);
@@ -4467,7 +4479,7 @@ static PectinV3DBuffer *rv_used_note(struct rv_used_set *us, id res) {
         us->b = nb;
         us->cap = cap;
     }
-    us->gpu[us->n] = (struct mfcs_buffer){ .handle = bh, .va = bva, .owned_bo = rv_owned_buffer(b) };
+    us->gpu[us->n] = (struct mfcs_buffer){ .handle = bh, .va = bva, .owned_bo = rv_stable_buffer(b) };
     us->b[us->n++] = [b retain];
     return b;
 }
@@ -4583,8 +4595,9 @@ PECTIN_RESOLVE_FALLBACK
 - (BOOL)isComplete { return mfrp_resource_idle(_boHandle); }
 - (BOOL)isWriteComplete { return mfrp_resource_idle(_boHandle); }
 - (void)waitUntilComplete { mfrp_wait_resource(_boHandle); }
+- (uint32_t)swizzleKey { return _rvSwizzle ? _rvSwizzle : RV_SWIZZLE_IDENTITY; }
 - (RvSwizzleChannels)swizzle {
-    const uint32_t sw = _rvSwizzle ? _rvSwizzle : RV_SWIZZLE_IDENTITY;
+    const uint32_t sw = [self swizzleKey];
     const RvSwizzleChannels c = { (uint8_t)sw, (uint8_t)(sw >> 8), (uint8_t)(sw >> 16), (uint8_t)(sw >> 24) };
     return c;
 }
@@ -4665,6 +4678,15 @@ PECTIN_RESOLVE_FALLBACK
     v->_pixelFormat = pf;
     v->_rvSwizzle = rv_swz_norm(sw);
     rv_ycc_describe(v);
+    /* A view of a two-plane image reads both planes, as on Apple's GPUs: the chroma of video or the
+     * alpha of RGB10A8_2P_XR10. Only an IOSurface has them, with one level and one slice. */
+    if (v->_rvYccOrder == 3 || pf == 550u || pf == 551u) {
+        v->_alphaContents = root->_alphaContents;
+        v->_alphaPitch = root->_alphaPitch;
+        v->_alphaLen = root->_alphaLen;
+        v->_rvCw = root->_rvCw;
+        v->_rvCh = root->_rvCh;
+    }
     v->_rvBaseLevel = absBase;
     v->_rvViewBaseOff = baseOff;
     v->_rvLevels = lv.length > 1 ? lv.length : 1;
@@ -5272,6 +5294,17 @@ PECTIN_RESOLVE_FALLBACK
 @implementation PectinV3DDepthStencilState
 PECTIN_RESOLVE_FALLBACK
 - (id)device { return _device; }
+/* OpenGL asks for every state it sets. The same answers as Apple's drivers give. */
+- (BOOL)writesDepth { return _depthWrite; }
+- (BOOL)readsDepth { return _depthWrite || (_depthCompare != 0 && _depthCompare != 7); }
+- (BOOL)writesStencil {
+    for (int f = 0; f < 2; ++f) if (_st[f][5] && (_st[f][1] || _st[f][2] || _st[f][3])) return YES;
+    return NO;
+}
+- (BOOL)readsStencil {
+    for (int f = 0; f < 2; ++f) if (_st[f][4] && _st[f][0] != 0 && _st[f][0] != 7) return YES;
+    return [self writesStencil];
+}
 @end
 
 @implementation PectinV3DSamplerState
@@ -5414,7 +5447,7 @@ static id rv_heap_buffer(PectinV3DHeap *h, NSUInteger length, BOOL placed, NSUIn
         b = [[PectinV3DBuffer alloc] init];
         b->_device = h->_device; b->_conn = back->_conn; b->_length = length ? length : 4;
         b->_boHandle = back->_boHandle; b->_gpuVa = back->_gpuVa + (uint32_t)off;
-        b->_rvHeap = [h retain]; b->_rvHeapOff = off;
+        b->_rvHeap = [h retain]; b->_rvHeapOff = off; b->_storageMode = (uint8_t)h->_storageMode;
         /* a new BO is zero; memory of a heap holds whatever was there, as Metal says */
     }
     rv_heap_unlock(&h->_lock);
@@ -6424,7 +6457,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
             }
             rv_mirror_note(&mir, bb);
             b->buffers[i].handle = bh;
-            b->buffers[i].owned_bo = rv_owned_buffer(bb);
+            b->buffers[i].owned_bo = rv_stable_buffer(bb);
             b->buffers[i].va = bva;
             b->buffers[i].offset = (uint32_t)_boundOffs[i];
             b->buffers[i].size = _boundOffs[i] < bb->_length ? (uint32_t)(bb->_length - _boundOffs[i]) : 0;
@@ -6476,7 +6509,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
             mt->gen = rv_tex_gen(t);
             mt->owned_bo = rv_owned_texture(t);
             mt->gpu_clean = (uint8_t)rv_tex_is_gpu_clean(t);
-            mt->no_post_sync = gIsWindowServer ? 1 : 0;
+            mt->no_post_sync = (uint8_t)rv_tex_syncs_late(t);
         }
         if (t->_rvLevels > 1 && !(texMir & (1u << i))) {
             mt->levels = (uint32_t)t->_rvLevels;
@@ -6544,7 +6577,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
                         rv_cs_tex_writeback(t);
                         rv_tex_mark_cpu_wrote(t);
                     } else {
-                        rv_tex_mark_gpu_wrote(t, gIsWindowServer ? 1 : 0);
+                        rv_tex_mark_gpu_wrote(t, rv_tex_syncs_late(t));
                     }
                     if (gIsWindowServer && t->_contents) rv_cs_mark(t->_contents, 0);
                     if (gIsWindowServer && t->_viewOf && t->_viewOf->_contents) rv_cs_mark(t->_viewOf->_contents, 0);
@@ -9111,6 +9144,9 @@ static int gPectinPresentSeq = 0;
     struct rv_used_set _used;
     PectinV3DBuffer *_bufs[2][MFCS_MAX_BUFFERS];   /* the bound buffers (kept by rvKeep:) */
     PectinV3DTexture *_blockTexs[2][MFCS_MAX_TEXTURES];   /* bound with their blocks (kept by rvKeep:), see rvTexels */
+    PectinV3DTexture *_fragTexs[MFCS_MAX_TEXTURES];   /* the fragment function's textures (kept by rvKeep:) */
+    PectinV3DTexture **_wrote;   /* what the pass's fragment functions wrote (kept by rvKeep:) */
+    NSUInteger _nwrote;
     PectinV3DTexture *_colorTexs[MFRP_MAX_RTS];
     PectinV3DTexture *_zsTexs[2];
     PectinV3DTexture *_resolveTexs[MFRP_MAX_RTS];   /* 4x: the resolve textures (kept by rvKeep:) */
@@ -9128,6 +9164,7 @@ static int gPectinPresentSeq = 0;
     PectinV3DComputeCommandEncoder *_tileCE;
 }
 - (void)rvResetDrawState;
+- (BOOL)rvQueues;   /* its passes can end before the GPU has done them */
 @end
 
 static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mir) {
@@ -9163,7 +9200,7 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
         mt->gen = rv_tex_gen(t);
         mt->owned_bo = rv_owned_texture(t);
         mt->gpu_clean = (uint8_t)rv_tex_is_gpu_clean(t);
-        mt->no_post_sync = gIsWindowServer ? 1 : 0;
+        mt->no_post_sync = (uint8_t)rv_tex_syncs_late(t);
     }
     /* a mipmapped texture's levels live in its own BO after level 0 */
     if (t->_rvLevels > 1 && !t->_parentBuf && !t->_iosurface && t->_boHandle) {
@@ -9343,6 +9380,11 @@ static const char *rv_app_attachment(struct mfrp_attachment *ma, id att, BOOL co
     return NULL;
 }
 
+/* Whether a pass that draws to t can end before the GPU has done it. The readers of a surface are told of its new
+ * contents when the pass ends, so the GPU must be done with those. */
+static BOOL rv_target_queues(PectinV3DTexture *t) {
+    return !t || (rv_tex_syncs_late(t) && !rv_tex_surface(t) && !rv_tex_root(t)->_parentBuf);
+}
 @implementation PectinV3DAppRenderEncoder
 PECTIN_APP_FALLBACK("render command encoder")
 - (void)rvUnsupported:(const char *)m { [self rvFail:m]; }
@@ -9483,7 +9525,8 @@ PECTIN_APP_FALLBACK("render command encoder")
         [self rvFail:"render pass: V3D back end unavailable"];
     } else {
         _pass = mfrp_pass_begin(&pd, err, sizeof(err));
-        if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_render, &_mir);
+        if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_split, &_mir);
+        if (_pass && [self rvQueues]) mfrp_enqueue(_pass, &_cb->_renderTicket);
         if (_pass && _visBuf) mfrp_pass_set_visibility(_pass, rv_buf_cpu(_visBuf), _visBuf->_length,
                                                             rv_msg_u(desc, @selector(visibilityResultType), 0) == 1 /* accumulate */);
         if (!_pass) {
@@ -9509,6 +9552,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     }
     _st.viewport[2] = _rtW; _st.viewport[3] = _rtH; _st.viewport[5] = 1.0;
     _tilePso = nil;   /* (kept by rvKeep:) */
+    memset(_fragTexs, 0, sizeof(_fragTexs));
     if (_tileCE) { [_tileCE release]; _tileCE = nil; }
 }
 - (void)dealloc {
@@ -9517,6 +9561,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     for (int s = 0; s < 2; ++s)
         for (int i = 0; i < MFCS_MAX_BUFFERS; ++i) free(_bytes[s][i]);
     for (NSUInteger i = 0; i < _nkeep; ++i) [_keep[i] release];
+    free(_wrote);
     free(_keep);
     rv_used_free(&_used);
     rv_mirror_free(&_mir);
@@ -9575,6 +9620,9 @@ PECTIN_APP_FALLBACK("render command encoder")
 - (void)setCullMode:(NSUInteger)mode { _st.cull_mode = (uint8_t)mode; }
 - (void)setFrontFacingWinding:(NSUInteger)w { _st.winding = (uint8_t)w; }
 - (void)setTriangleFillMode:(NSUInteger)m { _st.fill_mode = (uint8_t)m; }
+/* OpenGL: the next draw clears all of the depth or stencil. A hint for Apple's GPUs. */
+- (void)setDepthCleared { }
+- (void)setStencilCleared { }
 /* OpenGL's settings (AppleMetalOpenGLRenderer) */
 - (void)setLineWidth:(float)w { _st.line_width = w; }
 - (void)setPointSize:(float)s { _st.point_size = s; }
@@ -9625,7 +9673,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
     rv_mirror_note(&_mir, b);
     _bufs[s][idx] = b;
     mb->handle = bh;
-    mb->owned_bo = rv_owned_buffer(b);
+    mb->owned_bo = rv_stable_buffer(b);
     mb->va = bva;
     mb->offset = (uint32_t)off;
     mb->size = off < b->_length ? (uint32_t)(b->_length - off) : 0;
@@ -9665,6 +9713,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
     if (idx >= MFCS_MAX_TEXTURES) return;
     if (t) [self rvKeep:t];
     rv_app_shader_tex(&rv_stage(self, s)->textures[idx], t, &_mir);
+    if (s) _fragTexs[idx] = t && pectin_is_cls(t, "PectinV3DTexture") ? t : nil;
     const BOOL blocks = t && pectin_is_cls(t, "PectinV3DTexture") && pectin_texel_format(((PectinV3DTexture *)t)->_pixelFormat);
     _blockTexs[s][idx] = blocks ? t : nil;
     _blocks[s] = (_blocks[s] & ~(1u << idx)) | (uint32_t)blocks << idx;
@@ -9783,14 +9832,12 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
 - (void)useHeaps:(const id *)h count:(NSUInteger)c stages:(NSUInteger)st {
     (void)st; for (NSUInteger i = 0; h && i < c; ++i) [self rvUse:h[i]];
 }
-/* Render pass barriers. What a pass's functions write here is its attachments
- * (fragment and tile stages): vertex and fragment functions' buffer stores and texture writes are
- * refused when the pipeline is made. A barrier after the fragment or tile stage over textures or
+/* Render pass barriers. A barrier after the fragment or tile stage over textures or
  * render targets - a later draw reads an attachment as a texture; the deprecated -textureBarrier -
  * needs those writes in memory, while V3D keeps a job's attachments in the tile buffer until the job
  * ends: the pass's job ends there and the pass goes on in a new job that loads them
- * (mfrp_pass_barrier). Barriers after the vertex, object or mesh stage, or over buffers only, order
- * writes these stages cannot make here: nothing to do. (Apple's GPUs have no fragment-stage barriers
+ * (mfrp_pass_barrier). The same goes for buffers once a draw of the pass has written to memory. Before that, a
+ * barrier over buffers has nothing to order. (Apple's GPUs have no fragment-stage barriers
  * at all; Metal's validation layer refuses them on the host Mac.) */
 enum { RV_SCOPE_BUFFERS = 1, RV_SCOPE_TEXTURES = 2, RV_SCOPE_RTS = 4 };
 enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
@@ -9805,13 +9852,17 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
 }
 - (void)textureBarrier { [self rvBarrier:"textureBarrier"]; }
 - (void)memoryBarrierWithScope:(NSUInteger)s afterStages:(NSUInteger)a beforeStages:(NSUInteger)b {
-    if ((s & (RV_SCOPE_TEXTURES | RV_SCOPE_RTS)) && (a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) && b)
+    if (((s & (RV_SCOPE_TEXTURES | RV_SCOPE_RTS)) && (a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) && b) ||
+        ((s & RV_SCOPE_BUFFERS) && a && b && _pass && mfrp_pass_writes_memory(_pass)))
         [self rvBarrier:"memoryBarrierWithScope:afterStages:beforeStages:"];
 }
 - (void)memoryBarrierWithResources:(const id *)r count:(NSUInteger)c afterStages:(NSUInteger)a beforeStages:(NSUInteger)b {
-    if (!(a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) || !b) return;
+    if (!a || !b) return;
+    const BOOL textures = (a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) != 0;
+    const BOOL buffers = _pass && mfrp_pass_writes_memory(_pass);
     for (NSUInteger i = 0; r && i < c; ++i)
-        if (r[i] && pectin_is_cls(r[i], "PectinV3DTexture")) {
+        if (r[i] && ((textures && pectin_is_cls(r[i], "PectinV3DTexture")) ||
+                     (buffers && pectin_is_cls(r[i], "PectinV3DBuffer")))) {
             [self rvBarrier:"memoryBarrierWithResources:count:afterStages:beforeStages:"];
             return;
         }
@@ -9870,8 +9921,9 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     [self rvFail:m];
 }
 /* ---- draws ---- */
-/* The draw state, or a copy with the textures and samplers that the functions read from argument buffers. */
-- (const struct mfrp_draw_state *)rvArgumentResources:(struct mfrp_draw_state *)copy {
+/* The draw state, or a copy with the textures and samplers that the functions read from argument buffers. 'frag'
+ * gets the fragment function's textures. */
+- (const struct mfrp_draw_state *)rvArgumentResources:(struct mfrp_draw_state *)copy textures:(PectinV3DTexture **)frag {
     const struct mfrp_draw_state *st = &_st;
     struct mfcs_arg_resource r;
     for (int s = 0; s < 2; ++s) {
@@ -9883,6 +9935,7 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
             if (r.sampler) { rv_arg_sampler(&b->samplers[r.slot], word); continue; }
             PectinV3DTexture *t = retain_texture(word);
             if (t) [self rvKeep:t];
+            if (s) frag[r.slot] = t;
             PectinV3DTexture *read = t;
             if (t && pectin_texel_format(t->_pixelFormat) &&
                 rv_needs_texels(t, mfrp_pipeline_unsampled_textures(_st.pipeline, s) & (1u << r.slot))) {
@@ -9914,8 +9967,37 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     }
     char err[360];
     struct mfrp_draw_state args;
-    if (!mfrp_draw(_pass, [self rvArgumentResources:&args], dr, err, sizeof(err))) { [self rvFail:err]; return; }
+    PectinV3DTexture *frag[MFCS_MAX_TEXTURES];
+    memcpy(frag, _fragTexs, sizeof(frag));
+    if (!mfrp_draw(_pass, [self rvArgumentResources:&args textures:frag], dr, err, sizeof(err))) { [self rvFail:err]; return; }
+    if (mfrp_pass_writes_memory(_pass)) [self rvNoteWritten:frag];
     ++_draws;
+}
+- (void)rvNoteWritten:(PectinV3DTexture **)frag {
+    for (uint32_t left = mfrp_pipeline_written_textures(_st.pipeline); left; left &= left - 1) {
+        PectinV3DTexture *t = frag[__builtin_ctz(left)];
+        NSUInteger i = 0;
+        while (i < _nwrote && _wrote[i] != t) ++i;
+        if (!t || i < _nwrote) continue;
+        PectinV3DTexture **more = realloc(_wrote, (_nwrote + 1) * sizeof(*more));
+        if (!more) { [self rvFail:"out of memory"]; return; }
+        _wrote = more;
+        _wrote[_nwrote++] = t;
+    }
+}
+/* The pass has run: its fragment functions' textures have new contents. */
+- (void)rvPublishWritten {
+    for (NSUInteger i = 0; i < _nwrote; ++i) {
+        PectinV3DTexture *t = _wrote[i];
+        if (rv_tex_root(t)->_boHandle) rv_tex_mark_gpu_wrote(t, rv_tex_syncs_late(t));
+        else rv_tex_mark_cpu_wrote(t);   /* from its mirror */
+    }
+    /* the pass can go on after a tile function, with the same bindings */
+    for (NSUInteger w = 0; w < _nwrote; ++w)
+        for (int i = 0; i < MFCS_MAX_TEXTURES; ++i)
+            if (_fragTexs[i] && !_fragTexs[i]->_parentBuf && rv_tex_root(_fragTexs[i]) == rv_tex_root(_wrote[w]))
+                _st.fs.textures[i].gen = rv_tex_gen(_fragTexs[i]);
+    _nwrote = 0;
 }
 - (void)drawPrimitives:(NSUInteger)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc
          instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi {
@@ -9944,7 +10026,7 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
         uint32_t bh = 0, bva = 0;
         if (rv_buf_gpu(b, &bh, &bva)) rv_mirror_note(&_mir, b);
         dr.index.handle = bh;
-        dr.index.owned_bo = rv_owned_buffer(b);
+        dr.index.owned_bo = rv_stable_buffer(b);
         dr.index.va = bva;
         dr.index.offset = (uint32_t)ibo;
         dr.index.size = ibo < b->_length ? (uint32_t)(b->_length - ibo) : 0;
@@ -10083,7 +10165,8 @@ RV_TILE_SETTERS
         if (pd.color[i].pixel_format) pd.color[i].load = 1;   /* MTLLoadActionLoad */
     char err[360];
     _pass = mfrp_pass_begin(&pd, err, sizeof(err));
-    if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_render, &_mir);
+    if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_split, &_mir);
+    if (_pass && [self rvQueues]) mfrp_enqueue(_pass, &_cb->_renderTicket);
     if (!_pass) {
         char m[420];
         snprintf(m, sizeof(m), "render pass after the tile dispatch: %s", err);
@@ -10112,6 +10195,12 @@ RV_TILE_SETTERS
     [ce release];
     [view release];
 }
+- (BOOL)rvQueues {
+    BOOL queues = _cb != nil;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) queues &= rv_target_queues(_colorTexs[i]) && !_resolveTexs[i];
+    for (unsigned i = 0; i < 2; ++i) queues &= rv_target_queues(_zsTexs[i]);
+    return queues;
+}
 /* run the pass recorded so far (NO: it failed, with the reason recorded) */
 - (BOOL)rvRunPass {
     struct mfrp_pass *p = _pass;
@@ -10122,17 +10211,14 @@ RV_TILE_SETTERS
     uint64_t us = 0;
     /* the results are written when the pass ends: earlier work that uses the buffer has to be done */
     if (_visBuf) (void)rv_buf_cpu(_visBuf);
-    rv_mirror_prepare_render(&_mir);
+    rv_mirror_upload(&_mir);
     _mir.uploaded = 0;
     const double t0 = rv_host_seconds();
-    // Mirrors require CPU writeback now. A private target can keep the
+    // Stores to mirrors require CPU writeback now. A private target can keep the
     // tile lists, constants and texture copies alive until its last use.
     PectinV3DTexture *root = rv_tex_root(_colorTexs[0]);
-    BOOL surface = NO;   // its readers are told below, so the GPU must be done
-    for (unsigned i = 1; i < MFRP_MAX_RTS; ++i) surface |= rv_tex_surface(_colorTexs[i]) != NULL;
-    if (!_mir.n && !surface && !_visBuf && !mfrp_pass_writes_memory(p) && _cb && root && !root->_parentBuf && !root->_iosurface &&
-        !_resolveTexs[0] && _pd.color[0].store)
-        mfrp_enqueue(p, &_cb->_renderTicket);
+    // OpenGL gives every pass a buffer for occlusion counts. Only a pass that counts has to be done now.
+    if (mfrp_pass_writes_memory(p) || mfrp_pass_counts(p)) mfrp_enqueue(p, NULL);
     uint64_t stored;
     const BOOL writes = mfrp_pass_writes_memory(p) != 0;
     const int ok = rv_end_color_pass(p, root, &stored, &us, err, sizeof(err));
@@ -10142,6 +10228,7 @@ RV_TILE_SETTERS
         // stores only the attachments changed, so leave the other mirrors alone.
         if (writes) {
             rv_mirror_writeback(&_mir);
+            [self rvPublishWritten];
         } else {
             for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) {
                 if (_pd.color[i].store) rv_attachment_writeback(_colorTexs[i]);
@@ -10151,16 +10238,16 @@ RV_TILE_SETTERS
             if (_pd.stencil.store && _zsTexs[1] != _zsTexs[0]) rv_attachment_writeback(_zsTexs[1]);
         }
         if (_pd.depth.store)
-            rv_tex_mark_gpu_wrote(_zsTexs[0], gIsWindowServer ? 1 : 0);
+            rv_tex_mark_gpu_wrote(_zsTexs[0], rv_tex_syncs_late(_zsTexs[0]));
         if (_pd.stencil.store && (!_pd.depth.store || _zsTexs[1] != _zsTexs[0]))
-            rv_tex_mark_gpu_wrote(_zsTexs[1], gIsWindowServer ? 1 : 0);
+            rv_tex_mark_gpu_wrote(_zsTexs[1], rv_tex_syncs_late(_zsTexs[1]));
         for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) {
             if (_colorTexs[i]) {
-                rv_tex_finish_gpu_draw(_colorTexs[i], gIsWindowServer ? 1 : 0, i ? ++gPectinTexGen : stored);
+                rv_tex_finish_gpu_draw(_colorTexs[i], rv_tex_syncs_late(_colorTexs[i]), i ? ++gPectinTexGen : stored);
                 rv_tex_damage_all(_colorTexs[i]);
             }
             if (_resolveTexs[i] && _pd.color[i].resolve)
-                rv_tex_mark_gpu_wrote(_resolveTexs[i], gIsWindowServer ? 1 : 0);
+                rv_tex_mark_gpu_wrote(_resolveTexs[i], rv_tex_syncs_late(_resolveTexs[i]));
         }
     }
     if (!ok) {
@@ -10964,7 +11051,8 @@ static void rv_cb_release_held(PectinV3DCommandBuffer *cb) {
     cb->_aheadUsed = YES;
     rv_cb_hold(cb, start->target);
     PectinV3DTexture *t = start->target;
-    if (t && t->_iosurface && pectin_surface_kind(t) == 1) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
+    if (t && t->_iosurface && pectin_surface_kind(t) == PectinFramebuffer) cb->_aheadSurface = IOSurfaceGetID(t->_iosurface);
+    if (!cb->_rvCapture && rv_tex_is_capture(t)) cb->_rvCapture = [t retain];
     *(struct rv_pass_start *)mf_stream_begin(RV_AHEAD_BEGIN, _h, sizeof(*start)) = *start;
     mf_stream_end(YES);
     return self;
@@ -11183,6 +11271,7 @@ PECTIN_APP_FALLBACK("command buffer")
     free(_rvDrawables);
     for (int i = 0; i < _rvNops; ++i) if (_rvOps[i].obj) [_rvOps[i].obj release];
     free(_rvOps);
+    [_rvCapture release];
     rv_cb_undefer_count(self); /* recorded but never committed */
     rv_cb_release_held(self);
     if (_rvCompletedGroup) {
@@ -11293,6 +11382,7 @@ static int gPectinCommitLog = 0;
     e->_cb = self;
     e->_tileW = start->tileW;
     e->_tileH = start->tileH;
+    if (!_aheadUsed && !_rvCapture && rv_tex_is_capture(start->target)) _rvCapture = [start->target retain];
     {
         {
             PectinV3DTexture *tex = e->_colorTex = start->target;
@@ -11596,7 +11686,7 @@ static uint32_t gScanoutStagesLock;
 
 /* The conversion goes straight into the back buffer of the surface's display (V3D user-client selector 21)
  * and the swap only flips to it, instead of into a stage that the swap then copies (8 MB, 5.7 ms per frame at
- * 1080p). The display hardware scales a surface of another size. nil: use the stage, for a surface whose display is
+ * 1080p). The HVS can scale on HDMI. For DSI, V3D scales before the swap. On HDMI, use a stage if the display is
  * not known yet or that both displays show, one that is larger than the display's frame, or the word "directdisplay"
  * in /private/tmp/pectin_off. */
 static void pectin_follow(PectinDisplay *display, BOOL sizeMismatch);
@@ -11630,13 +11720,20 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
     uint64_t out[15] = {0};
     if (rv_off_word("directdisplay")) return none;
     if (again >= 0) out[0] = (uint64_t)again;
-    else if (rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u) return none;
+    // The native-raster route has only display zero. The acquire below
+    // still checks the owner and connection for every frame.
+    else if (!gDev.nativeRaster && (rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u)) return none;
     const unsigned which = none.which = (unsigned)out[0];
     PectinDisplay *display = which ? &gSecondDisplay : &gDisplay;
-    pectin_follow(display, w != display->mode.width || h != display->mode.height);
+    // A larger logical desktop on the fixed panel is not a mode change.
+    pectin_follow(display, !gDev.nativeRaster && (w != display->mode.width || h != display->mode.height));
     const PectinDisplayMode mode = display->mode;
     none.white = mode.white;
     const double now = rv_host_seconds();
+    if (gDev.nativeRaster) {
+        w = mode.width;
+        h = mode.height;
+    }
     const BOOL native = w == mode.width && h == mode.height;
     const uint32_t pitch = native ? mode.pitch : (w * 4u + 63u) & ~63u;   /* Raster::for_copy */
     const uint64_t bytes = (uint64_t)mode.pitch * mode.height;
@@ -11730,6 +11827,7 @@ struct Conversion {
 static struct Conversion gConversions[2][2];   /* what each display's buffers hold, under gScanoutStagesLock */
 
 #include "renderer/tint.h"
+#include "renderer/scaler.h"
 /* ---- A still desktop during a fade ----
  * macOS changes a display's color matrix, for Night Shift every few moments, and draws nothing: on Apple hardware the
  * display applies it. Here the matrix is part of the conversion, so this thread converts the picture on the screen
@@ -11747,6 +11845,44 @@ static void rv_again_release(struct Stage *s) {
     t->_contents = NULL;
     [t release];
 }
+static inline void pectin_present_fit_rect(NSUInteger srcW, NSUInteger srcH, uint32_t fbW, uint32_t fbH,
+                                          uint32_t *outX, uint32_t *outY, uint32_t *outW, uint32_t *outH) {
+    uint32_t dx = 0u, dy = 0u, dw = fbW, dh = fbH;
+    if (srcW && srcH && fbW && fbH) {
+        uint64_t lhs = (uint64_t)srcW * (uint64_t)fbH;
+        uint64_t rhs = (uint64_t)srcH * (uint64_t)fbW;
+        if (lhs < rhs) {
+            /* Narrower than physical FB (e.g. 4:3, 5:4, 16:10 on 16:9): centered pillarbox */
+            dw = (uint32_t)((lhs + (uint64_t)(srcH >> 1)) / (uint64_t)srcH);
+            if (dw < 1u) dw = 1u;
+            if (dw > fbW) dw = fbW;
+            dx = (fbW - dw) >> 1;
+        } else if (lhs > rhs) {
+            /* Wider than physical FB: centered letterbox */
+            dh = (uint32_t)((rhs + (uint64_t)(srcW >> 1)) / (uint64_t)srcW);
+            if (dh < 1u) dh = 1u;
+            if (dh > fbH) dh = fbH;
+            dy = (fbH - dh) >> 1;
+        }
+    }
+    *outX = dx; *outY = dy; *outW = dw; *outH = dh;
+}
+
+// The panel has one plane and no scaler. For a partial update scissor
+// the full-size quad. A fresh buffer also needs black borders.
+static int rv_scale_scanout(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n, uint64_t *seq) {
+    if (!n) return 1;
+    uint32_t x, y, w, h;
+    pectin_present_fit_rect(src->_width, src->_height, dst->_width, dst->_height, &x, &y, &w, &h);
+    const float rc[4] = {0.5f, 0.5f, (float)src->_width - 0.5f, (float)src->_height - 0.5f};
+    int clip[4];
+    const bool partial = w == dst->_width && h == dst->_height &&
+                         rv_sd_scaled_bounds(rects, n, src->_width, src->_height, w, h, clip);
+    if (!partial && !seq && !rv_gpu_clear(dst, 0.0f, 0.0f, 0.0f, 1.0f)) return 0;
+    return rv_gpu_copy_quad_ex(src, dst, x, y, w, h, 0, 0, src->_width, src->_height,
+                               rc, 4, MFWS_BLEND_NONE, partial ? clip : NULL, seq);
+}
+
 static enum rv_again rv_tint_convert_locked(PectinV3DDevice *dev, PectinV3DTexture *source, unsigned which, uint32_t sid) {
     const uint32_t w = (uint32_t)source->_width, h = (uint32_t)source->_height;
     uint64_t seq = 0;
@@ -11755,11 +11891,14 @@ static enum rv_again rv_tint_convert_locked(PectinV3DDevice *dev, PectinV3DTextu
     if (target.busy) return RV_AGAIN_LATER;
     if (target.texture) {
         target.texture->_tint = target.tint.id ? &target.tint.colors : NULL;
-        const int drawn = rv_gpu_copy_alone(source, target.texture, &seq);
+        const int drawn = w == target.texture->_width && h == target.texture->_height
+            ? rv_gpu_copy_alone(source, target.texture, &seq)
+            : rv_scale_scanout(source, target.texture, NULL, -1, &seq);
         target.texture->_tint = NULL;
         /* rv_sd_take is left to the next picture of macOS. */
         return pectin_end_tint(gDev.conn, drawn, sid, (uint32_t)target.buffer, seq, which, &gConversions[which][target.buffer].sid);
     }
+    if (gDev.nativeRaster) return RV_AGAIN_FAILED;
     /* The surface has no direct way to this display: the kernel copies it, or its conversion. */
     const struct rv_tint tint = rv_tint_of(which);
     uint64_t in[6] = {11, sid, 0, 0, tint.id, which};
@@ -11785,35 +11924,46 @@ static enum rv_again rv_tint_convert_locked(PectinV3DDevice *dev, PectinV3DTextu
     const kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 6u, NULL, NULL);
     return kr == KERN_SUCCESS ? RV_AGAIN_DONE : kr == (kern_return_t)0xe00002d5 ? RV_AGAIN_LATER : RV_AGAIN_FAILED;
 }
+/* A surface of the desktop for a thread beside the one that draws it, with an import of its own, so that WindowServer
+ * can release its texture meanwhile. Nil for a format that no display surface has. The surface has to be locked. */
+static PectinV3DTexture *rv_own_texture(PectinV3DDevice *dev, void *surface) {
+    const uint32_t kind = IOSurfaceGetPixelFormat(surface);
+    uint32_t handle = 0, va = 0;
+    if ((kind != 0x42475241u && kind != 0x52476841u) || !pectin_import(gDev.conn, IOSurfaceGetID(surface), &handle, &va)) return nil;
+    PectinV3DTexture *t = [[PectinV3DTexture alloc] init];
+    t->_device = dev; t->_conn = gDev.conn;
+    t->_pixelFormat = kind == 0x42475241u ? 80u : 115u;
+    t->_width = IOSurfaceGetWidth(surface); t->_height = IOSurfaceGetHeight(surface);
+    t->_pitch = IOSurfaceGetBytesPerRow(surface);
+    t->_bytesLen = IOSurfaceGetAllocSize(surface);
+    t->_contents = IOSurfaceGetBaseAddress(surface);
+    t->_iosurface = surface;
+    t->_lastIosurfSeed = IOSurfaceGetSeed(surface);
+    t->_cpuDirty = 1;
+    t->_boHandle = handle; t->_gpuVa = va;
+    return t;
+}
+/* Without the flush of -dealloc. The kernel keeps the import, and with it the surface, for a job that uses it. */
+static void rv_own_release(PectinV3DTexture *t) {
+    if (!t) return;
+    rv_release_bo(gDev.conn, t->_boHandle);
+    t->_iosurface = NULL; t->_contents = NULL;
+    t->_boHandle = t->_gpuVa = 0;
+    [t release];
+}
 static enum rv_again rv_tint_convert(PectinV3DDevice *dev, unsigned which, uint32_t sid) {
     void *surface = IOSurfaceLookup(sid);
     if (!surface) return RV_AGAIN_FAILED;
     enum rv_again result = RV_AGAIN_FAILED;
-    const uint32_t kind = IOSurfaceGetPixelFormat(surface);
-    uint32_t handle = 0, va = 0;
-    if ((kind == 0x42475241u || kind == 0x52476841u) && IOSurfaceLock(surface, 1u, NULL) == KERN_SUCCESS) {
-        /* An import of its own, so that WindowServer can release its texture meanwhile. */
-        if (pectin_import(gDev.conn, sid, &handle, &va)) {
-            PectinV3DTexture *source = [[PectinV3DTexture alloc] init];
-            source->_device = dev; source->_conn = gDev.conn;
-            source->_pixelFormat = kind == 0x42475241u ? 80u : 115u;
-            source->_width = IOSurfaceGetWidth(surface); source->_height = IOSurfaceGetHeight(surface);
-            source->_pitch = IOSurfaceGetBytesPerRow(surface);
-            source->_bytesLen = IOSurfaceGetAllocSize(surface);
-            source->_contents = IOSurfaceGetBaseAddress(surface);
-            source->_iosurface = surface;
-            source->_lastIosurfSeed = IOSurfaceGetSeed(surface);
-            source->_cpuDirty = 1;
-            source->_boHandle = handle; source->_gpuVa = va;
+    if (IOSurfaceLock(surface, 1u, NULL) == KERN_SUCCESS) {
+        PectinV3DTexture *source = rv_own_texture(dev, surface);
+        if (source) {
             if (source->_width <= 4096u && source->_height <= 2160u) {
                 os_unfair_lock_lock(&gScanoutStagesLock);
                 result = rv_tint_convert_locked(dev, source, which, sid);
                 os_unfair_lock_unlock(&gScanoutStagesLock);
             }
-            rv_release_bo(gDev.conn, handle);   /* as above, and it holds the surface */
-            source->_iosurface = NULL; source->_contents = NULL;
-            source->_boHandle = source->_gpuVa = 0;
-            [source release];
+            rv_own_release(source);
         }
         IOSurfaceUnlock(surface, 1u, NULL);
     }
@@ -11827,7 +11977,7 @@ static enum rv_again rv_tint_draw(void *device, unsigned which, uint32_t sid) {
     return result;
 }
 static void *rv_tint_main(void *device) {
-    rv_films_follow(true);
+    rv_films_follow(!gDev.nativeRaster);   /* such a display has one plane */
     const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device, rv_film_refused);
     rv_films_follow(false);
     PECTIN_PRESENT_LOG("a still desktop keeps its colors from now on: 0x%x", (unsigned)kr);
@@ -11848,7 +11998,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     const BOOL bgra = source && (source->_pixelFormat == 80u || source->_pixelFormat == 81u);
     if (!source || !source->_iosurface ||
         (source->_pixelFormat != 115u && !bgra) ||
-        source->_width > 4096u || source->_height > 2160u || pectin_surface_kind(source) != 1) return;
+        source->_width > 4096u || source->_height > 2160u || pectin_surface_kind(source) != PectinFramebuffer) return;
     const uint32_t sid = IOSurfaceGetID(source->_iosurface);
     const uint32_t width = (uint32_t)source->_width, height = (uint32_t)source->_height;
     if (!sid || !width || !height) return;
@@ -11879,9 +12029,9 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     struct Conversion *held = direct ? &gConversions[which][directIndex] : NULL;
     const uint64_t acquireTime = rv_uptime_ns() - acquireStart;
     if (lost || !direct) memset(gConversions, 0, sizeof(gConversions));
-    const struct rv_tint tint = direct ? target.tint : rv_tint_of(target.which);
+    const struct rv_tint tint = direct || gDev.nativeRaster ? target.tint : rv_tint_of(target.which);
     const BOOL plain = !target.white && !tint.id;
-    if (bgra && !direct && plain) {
+    if (!direct && (gDev.nativeRaster || (bgra && plain))) {
         rv_direct_call(3, sid, 0, 0, 0, NULL);
         os_unfair_lock_unlock(&gScanoutStagesLock);
         return;
@@ -11937,11 +12087,15 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (rv_off_word("stagedamage")) nrects = -1;
         int converted;
         /* onepass: in the job that is still open, or (0) as its own job */
-        const bool fused = !fresh && plain && rv_gpu_onepass(source, stage, rects, nrects);
+        const bool scale = stage->_width != width || stage->_height != height;
+        const bool fused = !scale && !fresh && plain && rv_gpu_onepass(source, stage, rects, nrects);
         mfcs_perf_scanout(acquireTime, direct ? directIndex : -1, fresh, nrects < 0, fused,
                           lastSource == sid, otherSlot, lost, remapped);
         lastSource = sid;
-        if (fused) {
+        if (scale) {
+            mfws_submit();
+            converted = rv_scale_scanout(source, stage, rects, nrects, NULL);
+        } else if (fused) {
             converted = 1;
         } else if (mfws_submit(), nrects >= 0) {
             converted = (plain && rv_gpu_copy_tiles(source, stage, rects, nrects)) ||
@@ -11956,7 +12110,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (converted) {
             const uint64_t seq = direct && mayOverlap && !rv_off_word("overlap") && rv_overlap_queue() ? mfws_submit_nowait() : 0;
             if (!seq) mfws_flush();
-            if (plain) rv_gpu_onepass_pair(source, stage);
+            if (!scale && plain) rv_gpu_onepass_pair(source, stage);
             if (direct) {
                 const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, which, NULL);
                 if (seq && rc != KERN_SUCCESS) mfws_flush();
@@ -11989,6 +12143,112 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         }
     }
     os_unfair_lock_unlock(&gScanoutStagesLock);
+}
+
+/* ---- The scaler that QuartzCore copies mirrored displays with (renderer/scaler.h) ----
+ * Unlike Apple: it filters bilinearly, reads and writes only the two formats of the desktop, and clears the rest of
+ * the destination itself. */
+static kern_return_t rv_scale_draw(PectinV3DTexture *src, PectinV3DTexture *dst, const PectinScalerRequest *r) {
+    const float w = (float)src->_width, h = (float)src->_height, unit = 1.0f / 65536.0f;
+    float x0 = 0.0f, y0 = 0.0f, x1 = w, y1 = h;
+    int x = 0, y = 0, dw = (int)dst->_width, dh = (int)dst->_height;
+    if (r->from[2] && r->from[3]) {
+        x0 = (float)r->from[0] * unit; y0 = (float)r->from[1] * unit;
+        x1 = x0 + (float)r->from[2] * unit; y1 = y0 + (float)r->from[3] * unit;
+    }
+    if (r->to[2] && r->to[3]) {
+        x = (int)r->to[0]; y = (int)r->to[1];
+        dw = (int)r->to[2]; dh = (int)r->to[3];
+    }
+    if (!(x0 >= 0.0f && y0 >= 0.0f && x1 <= w && y1 <= h) || x < 0 || y < 0 || dw <= 0 || dh <= 0 ||
+        dw > (int)dst->_width - x || dh > (int)dst->_height - y) return (kern_return_t)0xe00002c2;   /* kIOReturnBadArgument */
+    const float clamp[4] = {x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f};
+    const BOOL flipX = (r->options & PECTIN_SCALER_FLIP_X) != 0, flipY = (r->options & PECTIN_SCALER_FLIP_Y) != 0;
+    uint64_t seq = 0;
+    for (int tries = 0; tries < 200; ++tries) {
+        mfws_submit();   /* the picture to copy may still be in the open job */
+        const int drawn = rv_gpu_copy_quad_ex(src, dst, x, y, dw, dh, flipX ? x1 : x0, flipY ? y1 : y0, flipX ? x0 : x1,
+                                              flipY ? y0 : y1, clamp, 4, MFWS_BLEND_NONE, NULL, &seq);
+        if (drawn == MFWS_OPEN) { usleep(100); continue; }
+        return drawn && (!seq || mfws_wait_job(seq, NULL)) ? KERN_SUCCESS : (kern_return_t)0xe00002ca;   /* kIOReturnIOError */
+    }
+    return (kern_return_t)0xe00002d5;   /* kIOReturnBusy */
+}
+static kern_return_t rv_scale_surfaces(PectinV3DDevice *dev, void *from, void *to, const PectinScalerRequest *r) {
+    const BOOL fill = (r->options & PECTIN_SCALER_FILL) != 0;
+    /* The borders around a picture, just before it is copied: rv_scale_draw clears them. */
+    if (fill && (r->to[2] < IOSurfaceGetWidth(to) || r->to[3] < IOSurfaceGetHeight(to))) return KERN_SUCCESS;
+    PectinV3DTexture *dst = rv_own_texture(dev, to), *src = fill ? nil : rv_own_texture(dev, from);
+    kern_return_t kr = (kern_return_t)0xe00002c7;   /* kIOReturnUnsupported */
+    if (dst && fill) {
+        const float s = 1.0f / 255.0f;
+        if (rv_gpu_clear(dst, r->fill[1] * s, r->fill[2] * s, r->fill[3] * s, r->fill[0] * s)) kr = KERN_SUCCESS;
+        mfws_flush();
+    } else if (dst && src) {
+        kr = rv_scale_draw(src, dst, r);
+    }
+    if (kr == KERN_SUCCESS) {
+        rv_tex_mark_gpu_wrote(dst, 1);
+        dst->_rvSurfTries = 7;   /* ask for the name at once */
+        if (gDev.displayDirectedSwaps && pectin_surface_kind(dst) == PectinFramebuffer) {
+            uint64_t job = 0;
+            pectin_stage_dual_scanout(dev, dst, YES, NO, &job);
+        } else {
+            rv_tex_sync_for_cpu(dst);   /* another process may read it */
+        }
+    }
+    rv_own_release(src);
+    rv_own_release(dst);
+    return kr;
+}
+/* QuartzCore counts on events when a surface has been read or written. There is no need to wait for them: the GPU does
+ * the work of WindowServer in its order. */
+static void rv_scale_signal(const PectinScalerEvent *e) {
+    if (!e->port) return;
+    id event = [[objc_getClass("IOSurfaceSharedEvent") alloc] initWithMachPort:e->port];
+    if (event && [event signaledValue] < e->signal) [event setSignaledValue:e->signal];
+    [event release];
+}
+/* No device: an add-on's card draws the desktop, and the pictures may be in its memory only. Nothing is copied then. */
+static kern_return_t rv_scale_request(void *device, const PectinScalerRequest *r) {
+    kern_return_t kr = (kern_return_t)0xe00002c7;   /* kIOReturnUnsupported */
+    const uint64_t start = rv_uptime_ns();
+    void *from = IOSurfaceLookup(r->source), *to = IOSurfaceLookup(r->destination);
+    if (device && from && to && !(r->options & PECTIN_SCALER_ROTATE)) {
+        @autoreleasepool {
+            if (IOSurfaceLock(from, 1u, NULL) == KERN_SUCCESS) {
+                if (IOSurfaceLock(to, 0u, NULL) == KERN_SUCCESS) {
+                    kr = rv_scale_surfaces((PectinV3DDevice *)device, from, to, r);
+                    IOSurfaceUnlock(to, 0u, NULL);
+                }
+                IOSurfaceUnlock(from, 1u, NULL);
+            }
+        }
+    }
+    @autoreleasepool {
+        rv_scale_signal(&r->sourceEvent);
+        rv_scale_signal(&r->destinationEvent);
+    }
+    static unsigned told;
+    if ((told < 10u || (kr != KERN_SUCCESS && told < 40u)) && ++told)
+        PECTIN_PRESENT_LOG("scaler: surface %u %zux%zu %08x -> %u %zux%zu %08x options=0x%llx in %llu us rc=0x%x", r->source, from ? IOSurfaceGetWidth(from) : 0,
+                           from ? IOSurfaceGetHeight(from) : 0, from ? IOSurfaceGetPixelFormat(from) : 0, r->destination, to ? IOSurfaceGetWidth(to) : 0,
+                           to ? IOSurfaceGetHeight(to) : 0, to ? IOSurfaceGetPixelFormat(to) : 0, (unsigned long long)r->options,
+                           (unsigned long long)(rv_uptime_ns() - start) / 1000u, (unsigned)kr);
+    if (from) CFRelease(from);
+    if (to) CFRelease(to);
+    return kr;
+}
+static void *rv_scale_main(void *device) {
+    const kern_return_t kr = pectin_follow_scaler(gDev.conn, rv_scale_request, device);
+    PECTIN_PRESENT_LOG("no scaler for mirrored displays: 0x%x", (unsigned)kr);
+    (void)kr;
+    return NULL;
+}
+static void rv_scale_start(PectinV3DDevice *device) {
+    static int started;
+    if (!__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL) &&
+        !mf_thread_start("pectin.graphics.scaler", rv_scale_main, [device retain])) [device release];
 }
 
 /* Persistent non-owning texture wrappers around the two kernel HVS scanout buffers
@@ -12096,28 +12356,6 @@ static int64_t pectin_scanout_flip(int idx) {
     return -1;
 }
 
-static inline void pectin_present_fit_rect(NSUInteger srcW, NSUInteger srcH, uint32_t fbW, uint32_t fbH,
-                                          uint32_t *outX, uint32_t *outY, uint32_t *outW, uint32_t *outH) {
-    uint32_t dx = 0u, dy = 0u, dw = fbW, dh = fbH;
-    if (srcW && srcH && fbW && fbH) {
-        uint64_t lhs = (uint64_t)srcW * (uint64_t)fbH;
-        uint64_t rhs = (uint64_t)srcH * (uint64_t)fbW;
-        if (lhs < rhs) {
-            /* Narrower than physical FB (e.g. 4:3, 5:4, 16:10 on 16:9): centered pillarbox */
-            dw = (uint32_t)((lhs + (uint64_t)(srcH >> 1)) / (uint64_t)srcH);
-            if (dw < 1u) dw = 1u;
-            if (dw > fbW) dw = fbW;
-            dx = (fbW - dw) >> 1;
-        } else if (lhs > rhs) {
-            /* Wider than physical FB: centered letterbox */
-            dh = (uint32_t)((rhs + (uint64_t)(srcW >> 1)) / (uint64_t)srcW);
-            if (dh < 1u) dh = 1u;
-            if (dh > fbH) dh = fbH;
-            dy = (fbH - dh) >> 1;
-        }
-    }
-    *outX = dx; *outY = dy; *outW = dw; *outH = dh;
-}
 /* Sample the opt-in flag between presents, with an independent budget for each capture. */
 static int pectin_present_timing_fd(void) {
     if (!PECTIN_GRAPHICS_DIAGNOSTICS) return -1;
@@ -12142,10 +12380,23 @@ static int pectin_present_timing_fd(void) {
 }
 
 - (void)commit {
-    if (_aheadUsed && !_aheadLeft) { rv_ahead_commit(self); return; }
-    if (gIsWindowServer) mf_stream_drain();
-    [self rvCommit];
+    PectinV3DTexture *capture = _rvCapture;
+    if (capture) [self retain];
+    if (_aheadUsed && !_aheadLeft) {
+        rv_ahead_commit(self);
+    } else {
+        if (gIsWindowServer) mf_stream_drain();
+        [self rvCommit];
+    }
+    if (!capture) return;
+    /* The other process reads the picture as soon as WindowServer answers. Unlike Apple: there IOSurfaceLock waits
+     * for the GPU, which has no fence for the surface here. */
+    mf_stream_drain();   /* not until the handlers ran: they may wait for this thread */
+    rv_tex_sync_for_cpu(capture);
+    [self release];
 }
+/* Apple's driver holds the work back until the next -commit. OpenGL sends its uploads this way. */
+- (void)commitAndHold { [self commit]; }
 - (void)rvCommit {
     /* The job that draws the display's picture is queued behind the passes it depends on. Wait for them
      * here only if the CPU touches the picture, or if no such job is expected. */
@@ -12165,7 +12416,7 @@ static int pectin_present_timing_fd(void) {
     }
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps)
         pectin_fb_follow(_presentTex && (_presentTex->_width != gDisplay.mode.width || _presentTex->_height != gDisplay.mode.height));
-    // With two outputs, IOMobileFramebuffer SwapSubmit carries the
+    // On DSI and dual HDMI, IOMobileFramebuffer SwapSubmit carries the
     // authoritative IOSurface and display ID and performs the hardware flip.
     BOOL doPresent = (!gDev.displayDirectedSwaps && gDisplay.cpu[0] && _presentTex && _presentTex->_contents &&
                       _presentTex->_width && _presentTex->_height);
@@ -12267,7 +12518,7 @@ static int pectin_present_timing_fd(void) {
     if (gDev.displayDirectedSwaps) {
         /* The IOMFB route bypasses doPresent. Count one CA framebuffer
          * per staging commit, excluding captures and offscreen work. */
-        if (gIsWindowServer && _presentTex && _presentTex->_iosurface && pectin_surface_kind(_presentTex) == 1)
+        if (gIsWindowServer && _presentTex && _presentTex->_iosurface && pectin_surface_kind(_presentTex) == PectinFramebuffer)
             mfcs_perf_take(NULL);
     }
     const double timingFlushed = timingFd >= 0 ? rv_host_seconds() : 0.0;
@@ -12852,15 +13103,15 @@ static id rv_addon_device(const char *symbol, mach_port_t port) {
     return make ? make(port) : nil;
 }
 
-/* The kernel announces a scaler that processes HDR, without which QuartzCore offers no HDR modes, but nothing
- * can use it. QuartzCore's own setting makes it adapt HDR videos on the GPU. */
-static void rv_hdr_videos_on_gpu(void) {
+/* QuartzCore adapts HDR videos with the scaler if there is one that processes HDR, and without one it offers no HDR
+ * modes. The kernel announces one for WindowServer only, and its settings make QuartzCore adapt videos on the GPU. */
+static void rv_scale_on_gpu(void) {
     static int done;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
     const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
     const char *(*value)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugValueEnvVariableName");
-    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
     void (*setValue)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugValue");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
     if (!option || !value || !setOption || !setValue) return;
     const unsigned forced = 62, which = 65, gpu = 2;
     const char *a = option(forced), *b = value(which);
@@ -12872,17 +13123,38 @@ static void rv_hdr_videos_on_gpu(void) {
     setOption(forced, 1);
 }
 
+/* Mirrored displays while an add-on's card draws the desktop: the Pi's GPU cannot see the pictures in the card's memory,
+ * so QuartzCore has the card copy them. It does so only if it also scales the picture itself. A virtual display that
+ * mirrors another one copies with the scaler alone. It stays empty, but without a scaler it would stop WindowServer. */
+static void rv_mirror_on_card(void) {
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    const unsigned copies = 183, scales = 195;
+    const char *a = option ? option(copies) : NULL, *b = option ? option(scales) : NULL;
+    if (!setOption || !a || strcmp(a, "CA_FORCE_COPY_SURFACE_GPU") || !b || strcmp(b, "CA_DISABLE_DISPLAY_SCALING")) {
+        pectin_public_log("QuartzCore has no setting for mirroring on the card");
+        return;
+    }
+    setOption(copies, 1);
+    setOption(scales, 1);
+}
+
+#include "window_surface.h"
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port options:(uint64_t)opts {
     (void)opts;
-    rv_hdr_videos_on_gpu();
+    rv_scale_on_gpu();
     const char *prog = getprogname();
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
         id addon = rv_addon_device(ADDON_DESKTOP_SYMBOL, port);
-        if (addon) return addon;
+        if (addon) {
+            rv_mirror_on_card();
+            rv_scale_start(nil);
+            return addon;
+        }
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */
@@ -12926,15 +13198,17 @@ PECTIN_RESOLVE_FALLBACK
     }
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps && gDev.conn &&
         !getenv("PECTIN_CPU_ONLY")) {
-        uint64_t version = 2u, outputs = 0u;
-        uint32_t count = 1u;
-        if (IOConnectCallScalarMethod(gDev.conn, PECTIN_ENABLE_DISPLAY_SWAPS, &version, 1u, &outputs, &count) == KERN_SUCCESS &&
-            count == 1u && outputs == 2u) {
+        uint64_t version = 2u, route[2] = {0};
+        uint32_t count = 2u;
+        if (IOConnectCallScalarMethod(gDev.conn, PECTIN_ENABLE_DISPLAY_SWAPS, &version, 1u, route, &count) == KERN_SUCCESS &&
+            pectin_swap_route(route, count)) {
+            gDev.nativeRaster = route[0] == 1u;
             gDev.displayDirectedSwaps = 1;
             PECTIN_TRACE("IOMFB display-directed hardware swaps enabled");
             if (IOServiceOpen(port, mach_task_self(), 0, &gDev.waitConn) != KERN_SUCCESS) gDev.waitConn = 0;   /* tint.h */
         }
     }
+    if (gDev.isWindowServer && gDev.hwCtx.initialized) rv_scale_start(self);
     if (gDev.isWindowServer && gDev.conn && !gDisplay.cpu[0] &&
         pectin_refresh_display(&gDisplay, gDev.conn) == PectinDisplayReplaced) {
         PECTIN_TRACE("Mapped display %ux%u pitch=%u size=%u gpuVa=0x%x", gDisplay.mode.width,
@@ -13055,17 +13329,34 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)maxComputeTextures { return 16; }
 - (NSUInteger)maxComputeSamplers { return 16; }
 - (NSUInteger)maxComputeThreadgroupMemory { return MFCS_MAX_THREADGROUP_MEMORY; }
-/* whether 'address' is in a library, and there in a function whose name contains 'function' (NULL: any) */
-static BOOL rv_called_by(const void *address, const char *library, const char *function) {
-    PectinDlInfo info;
-    if (!dladdr(address, &info) || !info.dli_fname) return NO;
-    const char *name = info.dli_fname;
+/* whether an address is in a library, and there in a function whose name contains 'function' (NULL: any) */
+static int rv_is_in(const PectinDlInfo *info, const char *library, const char *function) {
+    if (!info->dli_fname) return 0;
+    const char *name = info->dli_fname;
     for (const char *c = name; *c; ++c) if (*c == '/') name = c + 1;
-    if (strcmp(name, library)) return NO;
-    if (!function) return YES;
+    if (strcmp(name, library)) return 0;
+    if (!function) return 1;
     const size_t n = strlen(function);
-    for (const char *c = info.dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return YES;
-    return NO;
+    for (const char *c = info->dli_sname; c && *c; ++c) if (!strncmp(c, function, n)) return 1;
+    return 0;
+}
+static int rv_is_opengl(const PectinDlInfo *info) { return rv_is_in(info, "AppleMetalOpenGLRenderer", NULL); }
+static int rv_is_for_formats(const PectinDlInfo *info) {
+    return rv_is_in(info, "Metal", "MTLPixelFormatGetInfo") || rv_is_in(info, "libANGLE-shared.dylib", NULL);
+}
+static BOOL rv_known_caller(struct callers *callers, const void *address, int (*check)(const PectinDlInfo *)) {
+    const uintptr_t place = (uintptr_t)address;
+    os_unfair_lock_lock(&callers->lock);
+    int answer = callers_find(callers, place);
+    os_unfair_lock_unlock(&callers->lock);
+    if (answer >= 0) return answer != 0;
+    PectinDlInfo info;
+    memset(&info, 0, sizeof(info));
+    answer = dladdr(address, &info) && check(&info);
+    os_unfair_lock_lock(&callers->lock);
+    callers_add(callers, (uintptr_t)info.dli_saddr, place, answer);
+    os_unfair_lock_unlock(&callers->lock);
+    return answer != 0;
 }
 - (BOOL)supportsFamily:(NSInteger)family {
     /* Mac1/Mac2, Common2 and Common3 imply more than this device has (indirect
@@ -13080,11 +13371,10 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
     }
     /* AppleMetalOpenGLRenderer takes the limits of one of Apple's GPUs from this.
      * Unlike Apple: only that caller gets the answer, as the device has not all of Apple7's features. */
-    if (family == 1007) return rv_called_by(__builtin_return_address(0), "AppleMetalOpenGLRenderer", NULL);
+    static struct callers opengl, formats;
+    if (family == 1007) return rv_known_caller(&opengl, __builtin_return_address(0), rv_is_opengl);
     /* Metal's table of pixel formats has the 16-bit and compressed ones only for these families, and so has WebGL. */
-    if (family == 1001 || family == 1002)
-        return rv_called_by(__builtin_return_address(0), "Metal", "MTLPixelFormatGetInfo") ||
-               rv_called_by(__builtin_return_address(0), "libANGLE-shared.dylib", NULL);
+    if (family == 1001 || family == 1002) return rv_known_caller(&formats, __builtin_return_address(0), rv_is_for_formats);
     return family == 3001 ? YES : NO;
 }
 /* the MTLFeatureSet values (iOS, tvOS, macOS GPU families 1/2): all of them imply features this
@@ -13126,8 +13416,10 @@ static BOOL rv_called_by(const void *address, const char *library, const char *f
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options {
     /* private storage (2 << 4): the app gets no pointer, so the CPU maps it only if the driver needs to */
-    return [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length
-                                               noMap:!gIsWindowServer && (options & 0xF0u) == 0x20u];
+    PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length
+                                                           noMap:!gIsWindowServer && (options & 0xF0u) == 0x20u];
+    if (b) b->_storageMode = (options >> 4) & 0xFu;
+    return b;
 }
 - (id)newBufferWithBytes:(const void *)ptr length:(NSUInteger)length options:(NSUInteger)options {
     PectinV3DBuffer *b = [self newBufferWithLength:length options:options];
@@ -13222,13 +13514,14 @@ static const char *rv_tex_desc_refusal(id desc, BOOL iosurface, char *buf, size_
  * MetalPerformanceShaders may retry refused temporary allocations indefinitely. */
 #define RV_MAX_TEX_DIM_2D 7680u
 #define RV_MAX_TEX_DIM_3D 2048u
+#define RV_MAX_TEX_BUFFER (1u << 28)   /* as on Apple's GPUs: the shader reads the texels as memory */
 #define RV_MAX_TEX_LAYERS 2048u
 static const char *rv_tex_size_refusal(id desc, char *buf, size_t n) {
     const NSUInteger tt = [desc respondsToSelector:@selector(textureType)] ? [desc textureType] : 2u;
     const NSUInteger w = [desc width], h = [desc height];
     const NSUInteger d = [desc respondsToSelector:@selector(depth)] ? [desc depth] : 1u;
     const NSUInteger al = [desc respondsToSelector:@selector(arrayLength)] ? [desc arrayLength] : 1u;
-    const NSUInteger lim = rv_mtl_kind(tt) == RV_TEX_3D ? RV_MAX_TEX_DIM_3D : tt == 2u || tt == 3u ? RV_MAX_TEX_DIM_2D : RV_MAX_TEX_DIM;
+    const NSUInteger lim = tt == 9u ? RV_MAX_TEX_BUFFER : rv_mtl_kind(tt) == RV_TEX_3D ? RV_MAX_TEX_DIM_3D : tt == 2u || tt == 3u ? RV_MAX_TEX_DIM_2D : RV_MAX_TEX_DIM;
     if (w > lim || h > lim || (rv_mtl_kind(tt) == RV_TEX_3D && d > lim))
         snprintf(buf, n, "above %lu texels per dimension (the largest texture V3D is known to handle)", (unsigned long)lim);
     else if (al > RV_MAX_TEX_LAYERS) snprintf(buf, n, "array length %lu above %u", (unsigned long)al, RV_MAX_TEX_LAYERS);
@@ -14436,6 +14729,10 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     const int ready = (w->needsShader || dynamicShader) ? 1 : mfrp_draw_ready(&st, err, sizeof(err));
     if (ready < 0) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
     if (ready == 0) { rv_mirror_free(&mir); rv_ws_air_compiling(pso); return NO; }
+    /* nothing here copies writes back to memory that the GPU has a mirror of */
+    if (mfrp_pipeline_fragment_writes(st.pipeline)) {
+        rv_mirror_free(&mir); rv_ws_air_decline(pso, "the fragment function writes to memory"); return NO;
+    }
     /* The compositor's draws run before this pass (this target, the textures it samples). Wait for them
      * only if the CPU has to read or sync the memory. The wait by buffer handle does not cover an
      * IOSurface that was drawn under another handle. */
@@ -14495,7 +14792,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
             memcpy(e->_airShare, &share, sizeof(share));
             static int sHooks;
             if (!__atomic_exchange_n(&sHooks, 1, __ATOMIC_ACQ_REL))
-                mfrp_set_shared_jobs((int (*)(const void *, struct mf_job *, uint64_t *))mfws_call, mfws_submit);
+                mfrp_set_shared_jobs(mfws_call, mfws_submit);
             mfrp_pass_share((struct mfrp_pass *)e->_airPass, e->_airShare);
         }
         if (gIsWindowServer && dst->_iosurface && !dst->_viewOf) {
@@ -14504,7 +14801,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                 (uint32_t)dst->_height, (uint32_t)dst->_pitch, rv_sd_region});
         }
         if (!e->_airMir) e->_airMir = (struct rv_mirror_set *)calloc(1, sizeof(struct rv_mirror_set));
-        if (e->_airMir) mfrp_pass_set_prepare_split(e->_airPass, rv_mirror_prepare_render, e->_airMir);
+        if (e->_airMir) mfrp_pass_set_prepare_split(e->_airPass, rv_mirror_prepare_split, e->_airMir);
     }
     if (!mfrp_draw((struct mfrp_pass *)e->_airPass, &st, &dr, err, sizeof(err))) {
         /* not recorded; the pass's earlier draws stand */
@@ -14553,8 +14850,8 @@ static id rv_new_air_compute_pipeline(PectinV3DDevice *dev, id fn, id desc, NSEr
         snprintf(msg, sizeof(msg), "compute pipeline %s: V3D compute back end unavailable", name);
     } else {
         char emsg[320];
-        struct mfcs_pipeline *mp = rv_opencl(desc)
-            ? mfcs_pipeline_create_opencl(bytes, len, name, emsg, sizeof(emsg))
+        struct mfcs_pipeline *mp = !nlinked || rv_opencl(desc)
+            ? mfcs_pipeline_create_shared(bytes, len, name, rv_opencl(desc), emsg, sizeof(emsg))
             : mfcs_pipeline_create_linked(bytes, len, name, NULL, linked, nlinked, emsg, sizeof(emsg));
         if (mp && mfcs_pipeline_tile_rt_mask(mp)) {
             mfcs_pipeline_destroy(mp);
@@ -14840,6 +15137,13 @@ static void pectin_warn_stub_library(void) {
     f->_device = self;
     return f;
 }
+- (id)newGLDrawable { return [[PectinGLDrawable alloc] init]; }
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)number {
+    RvWindowSurface surface;
+    if (!rv_window_surface(number, PECTIN_WINDOW_SURFACE_BUFFERS, 0, 0, &surface)) return RV_NO_SURFACE;
+    *mode = surface.mode; *width = surface.width; *height = surface.height;
+    return KERN_SUCCESS;
+}
 - (id)newEvent {
     PectinV3DEvent *e = [[PectinV3DEvent alloc] init];
     e->_device = self;
@@ -14916,7 +15220,7 @@ static void pectin_warn_stub_library(void) {
 - (NSUInteger)maxTextureDepth3D { return RV_MAX_TEX_DIM_3D; }
 - (NSUInteger)maxTextureDimensionCube { return RV_MAX_TEX_DIM; }
 - (NSUInteger)maxTextureLayers { return RV_MAX_TEX_LAYERS; }
-- (NSUInteger)maxTextureBufferWidth { return 65536; }
+- (NSUInteger)maxTextureBufferWidth { return RV_MAX_TEX_BUFFER; }
 /* Core Animation reads these limits when it creates a Metal context. */
 - (NSUInteger)maxColorAttachments { return MFRP_MAX_RTS; }
 - (NSUInteger)maxFragmentTextures { return MFCS_MAX_TEXTURES; }

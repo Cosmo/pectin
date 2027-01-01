@@ -19,6 +19,8 @@ public struct Preparation {
         let fm = FileManager.default
         let base = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("build/prepare")
         let scratch = base.appendingPathComponent(UUID().uuidString)
+        let restoreInterrupts = catchInterrupts()
+        defer { restoreInterrupts() }
         try fm.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: scratch) }
         var arguments = ["-B", "tools/prepare/prepare.py", "--build", release.build,
@@ -36,6 +38,19 @@ public struct Preparation {
         if intelApps { arguments.append("--intel-apps") }
         try Command.run("/opt/homebrew/bin/python3", arguments)
         if drive != nil { try use(scratch.appendingPathComponent("writes.json")) }
+    }
+
+    public static func retryWrite(interactive: Bool,
+                                  attempt: () throws -> Void,
+                                  shouldRetry: (Error) throws -> Bool) throws {
+        while true {
+            do {
+                try attempt()
+                return
+            } catch {
+                guard interactive, interrupted == 0, try shouldRetry(error) else { throw error }
+            }
+        }
     }
 }
 

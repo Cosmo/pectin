@@ -13,6 +13,8 @@ public:
     bool initialize(bool is_d0) noexcept;
     // Switches WLAN off and on again, which discards its firmware. The DAT1 interrupt must be paused.
     bool restart() noexcept;
+    // Leaves WLAN off until restart(). The DAT1 interrupt must be paused.
+    void turn_off() noexcept;
     ~Bcm2712Host();
 
     bool read(unsigned function, uint32_t address, uint8_t &value) noexcept;

@@ -108,7 +108,7 @@ static bool prepare_output(uint32_t port, const BootTarget& target,
     return board_mode::prepare({
         calc::raster_input(t), target.address, target.stride, port, target.slot,
         display::hvs::context, profiles, t.link_hz(), t.vic, state.chip == 0x54, target.hdmi, capable,
-        t.hdr_peak != 0
+        t.hdr_peak != 0, t.ycc422
     }, values);
 }
 
@@ -192,9 +192,38 @@ void retain_firmware_clocks() noexcept {
     native::state.firmware[0] = native::state.firmware[1] = true;
 }
 
+void power_lost() noexcept {
+    using namespace native;
+    hdmi_access::Guard lock;
+    if (!lock) return;
+    state.setup.invalidate();
+    for (unsigned port = 0; port < 2; ++port) {
+        state.rate[port] = 0;
+        state.firmware[port] = false;
+        state.sinks[port].detach();
+    }
+    // The firmware counts a clock as on only after a request for a rate. The
+    // next mode asks for the rates it needs.
+    constexpr uint32_t ids[]{clock_ids.first, clock_ids.second, clock_ids.third};
+    for (const auto id : ids) {
+        uint32_t hz = 0;
+        if ((!mbox::get_clock_rate(id, &hz) || !hz) && !mbox::get_max_clock_rate(id, &hz)) continue;
+        (void)mbox::set_clock_rate(id, hz, 0, nullptr);
+        (void)mbox::set_clock_state(id, 1);
+    }
+    // macOS can change the picture or the pointer before an output starts again. While the scaler is off, a write to
+    // its list memory never ends and stops the whole Pi.
+    (void)scaler_on();
+}
+
 void receiver_detached(uint32_t port) noexcept {
     hdmi_access::Guard lock;
     if (lock && port < 2) native::state.sinks[port].detach();
+}
+
+bool offer_scrambling(uint32_t port) noexcept {
+    hdmi_access::Guard lock;
+    return lock && port < 2 && native::state.sinks[port].again(mbox::scdc_write, kpi_IOSleep).success;
 }
 
 bool set_boot_pair(uint32_t primary, const BootTarget (&targets)[2],

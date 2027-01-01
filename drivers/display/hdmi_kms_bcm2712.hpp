@@ -29,7 +29,7 @@ struct ModeSetResult {
     ModeWaits waits;
     uint32_t vco_div;
     uint32_t rm_offset;
-    uint32_t pclk_hz;
+    uint32_t pclk_hz;  // Set once the output runs. Without ok, only the monitor's answer is missing.
     uint32_t hvs_ctrl0;
     uint32_t hvs_primary[8];
 };
@@ -39,8 +39,15 @@ void retain_firmware_clocks() noexcept;
 /* Returns true if BCM2712 VC6 HVS (C0=0x53 or D0=0x54) is present and pi5_kms != 0. */
 bool is_supported() noexcept;
 
+// After a sleep both outputs, the HVS and their clocks are off. Make the
+// registers accessible again, and forget what was programmed.
+void power_lost() noexcept;
+
 // Forget a removed sink's outstanding SCDC state without touching the bus.
 void receiver_detached(uint32_t port) noexcept;
+
+// Offer the scrambling settings once more to a monitor that did not answer at the last set_mode().
+bool offer_scrambling(uint32_t port) noexcept;
 
 /* Cleanly disable PixelValve, HDMI PHY/SCDC, and HVS6 channel for `port` (0 or 1). */
 bool disable_port(uint32_t port, bool *began = nullptr) noexcept;

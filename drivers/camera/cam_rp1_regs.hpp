@@ -1,15 +1,15 @@
 #pragma once
 /* Raspberry Pi 5 (RP1) MIPI CSI-2 Camera register definitions,
- * Synopsys DesignWare I2C polling master, Synopsys D-PHY hsfreqrange & test-bus
- * programming, multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708 + DW9807,
- * IMX477, IMX296), and integer-only Bayer RGGB10 -> YUY2/NV12 debayer engine.
+ * Synopsys DesignWare I2C polling master, Synopsys D-PHY
+ * programming, and multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708 + DW9807,
+ * IMX477, IMX296).
  *
  * Pure freestanding C++20 header with ZERO kernelcache dependencies so identical
  * code compiles in both the ARM64 macOS 27.2.1 kext (-mgeneral-regs-only) and
  * the host ASan/UBSan verification test suite.
  *
- * All register offsets, pinmux funcsel indices, clock offsets, I2C addresses,
- * chip IDs, and D-PHY / CSI-2 bitfields verified against official raspberrypi/linux:
+ * No code comes from Linux. Register offsets, pin functions, clock offsets, I2C addresses,
+ * chip IDs, and D-PHY / CSI-2 bitfields were compared with raspberrypi/linux:
  *   - arch/arm64/boot/dts/broadcom/rp1.dtsi & bcm2712-rpi-5-b.dts
  *   - drivers/pinctrl/pinctrl-rp1.c
  *   - drivers/clk/clk-rp1.c
@@ -50,7 +50,8 @@ inline constexpr uint32_t kRp1Bank2FirstGpio    = 34u;
 inline constexpr uint32_t kRp1Bank2GpioCount    = 20u; /* GPIO 34..53 */
 
 inline constexpr uint32_t kGpioCtrlFuncselMask  = 0x1Fu;
-inline constexpr uint32_t kFuncselI2cBank2      = 3u; /* PIN(38..41): a3 = i2c6 / i2c4 */
+inline constexpr uint32_t kFuncselI2c6          = 3u; /* GPIO 38/39: a3 = i2c6 */
+inline constexpr uint32_t kFuncselI2c4          = 2u; /* GPIO 40/41: a2 = i2c4 (a3 = spi6) */
 inline constexpr uint32_t kFuncselSysRio        = 5u; /* a5 = SYS_RIO (GPIO) */
 
 inline constexpr uint32_t kRioOut               = 0x00u;
@@ -84,7 +85,7 @@ struct CamPortConfig {
     uint32_t power_gpio;       /* cam0_reg=GPIO34, cam1_reg=GPIO46 (enable-active-high) */
     uint32_t i2c_sda_gpio;     /* CAM0=GPIO38 (i2c6), CAM1=GPIO40 (i2c4) */
     uint32_t i2c_scl_gpio;     /* CAM0=GPIO39 (i2c6), CAM1=GPIO41 (i2c4) */
-    uint32_t i2c_funcsel;      /* 3 (a3) */
+    uint32_t i2c_funcsel;      /* i2c6 or i2c4 on these pins */
     uint64_t i2c_offset;       /* rp1_i2c6=0x088000, rp1_i2c4=0x080000 */
     uint64_t csi2_offset;      /* rp1_csi0=0x110000, rp1_csi1=0x128000 */
     uint64_t dphy_offset;      /* rp1_csi0=0x114000, rp1_csi1=0x12c000 */
@@ -99,7 +100,7 @@ struct CamPortConfig {
 inline constexpr CamPortConfig kCamPorts[kNumCamPorts] = {
     {
         0u, "CAM0",
-        34u, 38u, 39u, kFuncselI2cBank2,
+        34u, 38u, 39u, kFuncselI2c6,
         0x088000ULL, /* rp1_i2c6 (i2c_csi_dsi0) */
         0x110000ULL, /* rp1_csi0 CSI2 DMA */
         0x114000ULL, /* rp1_csi0 DW D-PHY / CSI Host */
@@ -110,7 +111,7 @@ inline constexpr CamPortConfig kCamPorts[kNumCamPorts] = {
     },
     {
         1u, "CAM1",
-        46u, 40u, 41u, kFuncselI2cBank2,
+        46u, 40u, 41u, kFuncselI2c4,
         0x080000ULL, /* rp1_i2c4 (i2c_csi_dsi1) */
         0x128000ULL, /* rp1_csi1 CSI2 DMA */
         0x12c000ULL, /* rp1_csi1 DW D-PHY / CSI Host */
@@ -390,51 +391,14 @@ inline constexpr uint32_t kDphyTstCtrl0Clr      = 1u << 0;
 inline constexpr uint32_t kDphyTstCtrl0Clk      = 1u << 1;
 inline constexpr uint32_t kDphyTstCtrl1TestEn   = 1u << 16;
 
-/* D-PHY internal test-bus register addresses */
-inline constexpr uint8_t kDphyTestRegHsRxLane0  = 0x44u; /* hsfreqrange << 1 */
+/* The receiver has to know roughly how fast a lane is. The codes and the way to write them are in
+ * the manual of Microchip's SAMA7D65, which has the same Synopsys receiver ("High-Speed Frequency
+ * Range Control Operation"). */
+inline constexpr uint8_t kDphyLaneSpeed         = 0x44u;
+inline constexpr uint8_t kDphy400To449Mbps      = 0x0cu;
+inline constexpr uint8_t kDphy900To949Mbps      = 0x14u;
 
-struct DphyHsFreqEntry {
-    uint16_t max_mbps;
-    uint8_t code;
-};
-
-/* Synopsys DesignWare MIPI D-PHY 1.5 Gbps hsfreqrange lookup table (80..1500 Mbps).
- * Verified against Synopsys D-PHY Databook Table 5-7 & Linux Synopsys D-PHY / rp1-cfe drivers.
- * Covers all 5 official Pi camera sensors:
- *   OV5647  (280 MHz DDR =  560 Mbps -> 0x37)
- *   IMX708  (450 MHz DDR =  900 Mbps -> 0x29)
- *   IMX477  (450 MHz DDR =  900 Mbps -> 0x29)
- *   IMX219  (456 MHz DDR =  912 Mbps -> 0x29)
- *   IMX296  (594 MHz DDR = 1188 Mbps -> 0x3b)
- */
-inline constexpr DphyHsFreqEntry kDphyHsFreqTable[] = {
-    {  89u, 0x00u }, {  99u, 0x10u }, { 109u, 0x20u }, { 119u, 0x30u },
-    { 129u, 0x01u }, { 139u, 0x11u }, { 149u, 0x21u }, { 159u, 0x31u },
-    { 169u, 0x02u }, { 179u, 0x12u }, { 189u, 0x22u }, { 204u, 0x32u },
-    { 219u, 0x03u }, { 234u, 0x13u }, { 249u, 0x23u }, { 274u, 0x33u },
-    { 299u, 0x04u }, { 324u, 0x14u }, { 349u, 0x25u }, { 399u, 0x35u },
-    { 449u, 0x05u }, { 499u, 0x16u }, { 549u, 0x26u }, { 599u, 0x37u },
-    { 649u, 0x07u }, { 699u, 0x17u }, { 749u, 0x27u }, { 799u, 0x39u },
-    { 849u, 0x09u }, { 899u, 0x19u }, { 949u, 0x29u }, { 999u, 0x3au },
-    {1049u, 0x0au }, {1099u, 0x1au }, {1149u, 0x2au }, {1199u, 0x3bu },
-    {1249u, 0x0bu }, {1299u, 0x1bu }, {1349u, 0x2bu }, {1399u, 0x3cu },
-    {1449u, 0x0cu }, {1499u, 0x1cu }, {1500u, 0x2cu },
-};
-
-/* Look up Synopsys D-PHY hsfreqrange code from per-lane Mbps (2 * link_freq_mhz).
- * Returns false if lane_mbps is outside [80, 1500] Mbps. */
-inline constexpr bool dphy_lookup_hsfreqrange(uint32_t lane_mbps, uint8_t &out_code) noexcept {
-    if (lane_mbps < 80u || lane_mbps > 1500u) return false;
-    for (const auto &e : kDphyHsFreqTable) {
-        if (lane_mbps <= e.max_mbps) {
-            out_code = e.code;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Indirect D-PHY test-bus write transaction (verified against rp1-cfe/dphy.c). */
+/* Write a register behind the test bus of the receiver. */
 template <typename Bus, typename DelayUs>
 inline uint8_t dphy_test_transaction(Bus &dphy, DelayUs delay_us, uint8_t reg, uint8_t data) noexcept {
     /* 1. Drive TESTCLK high, TESTEN low, present address byte */
@@ -458,10 +422,8 @@ inline uint8_t dphy_test_transaction(Bus &dphy, DelayUs delay_us, uint8_t reg, u
 /* Start the receiver from reset, with the sensor still in standby. */
 template <typename Bus, typename DelayUs>
 inline bool dphy_start_rx(Bus &dphy, DelayUs delay_us, uint32_t active_lanes,
-                          uint32_t link_freq_mhz, uint8_t &out_code) noexcept {
+                          uint8_t speed) noexcept {
     if (active_lanes == 0u || active_lanes > 4u) return false;
-    if (link_freq_mhz > 750u || !dphy_lookup_hsfreqrange(link_freq_mhz * 2u, out_code))
-        return false;
 
     /* Keep the receiver isolated while changing lane count and clock range.
      * Each control edge needs its own settling interval before the next edge. */
@@ -475,8 +437,7 @@ inline bool dphy_start_rx(Bus &dphy, DelayUs delay_us, uint32_t active_lanes,
     settle(kDphyPhyTstCtrl0, kDphyTstCtrl0Clr, 5);
     settle(kDphyPhyTstCtrl0, 0, 5);
     dphy.wr32(kDphyNLanes, active_lanes - 1);
-    dphy_test_transaction(dphy, delay_us, kDphyTestRegHsRxLane0,
-                          static_cast<uint8_t>(out_code << 1));
+    dphy_test_transaction(dphy, delay_us, kDphyLaneSpeed, speed);
 
     settle(kDphyPhyShutdownZ, 1, 15);
     settle(kDphyDphyRstZ, 1, 15);
@@ -556,13 +517,15 @@ inline constexpr uint8_t kMipiDtRaw8  = 0x2Au;
 inline constexpr uint8_t kMipiDtRaw10 = 0x2Bu;
 inline constexpr uint8_t kMipiDtRaw12 = 0x2Cu;
 
-/* Only VC0, packed lines and explicit re-arming are used by the capture ring.
- * The CSI-2 packet type occupies bits 12:7. Request the start, end and
- * end-acknowledge events for each DMA buffer. */
+/* Only VC0, packed lines and explicit re-arming are used by the capture ring. Each pixel is
+ * stored in the upper bits of 16, as the camera processor reads it (CSI2_MODE_REMAP in Linux).
+ * The CSI-2 packet type occupies bits 12:7. Request only the end-acknowledge event,
+ * which comes once per picture when all of it is in memory. As in rp1-cfe/csi2.c, the
+ * plain end event doesn't count as a finished picture. */
 inline constexpr uint32_t csi2_capture_word(uint8_t packet_type) noexcept {
-    constexpr uint32_t frame_events = 7u << 13;
-    constexpr uint32_t packed_dma = (1u << 29) | 1u;
-    return packed_dma | frame_events | ((packet_type & 63u) << 7);
+    constexpr uint32_t frame_events = 4u << 13;
+    constexpr uint32_t packed_dma = (1u << 29) | 1u, store_16_bits = 1u << 1;
+    return packed_dma | store_16_bits | frame_events | ((packet_type & 63u) << 7);
 }
 
 /* Program 16-byte aligned 64-bit RP1 DMA address (ADDR1 upper first, ADDR0 lower latches!). */
@@ -634,13 +597,8 @@ struct CamModeSpec {
     uint8_t bpp;             /* 10 or 12 */
 };
 
-/* Compute 64-byte cache-safe line stride for packed CSI-2 RAW10/RAW12. */
-inline constexpr uint32_t compute_csi_packed_stride(uint32_t width, uint8_t bpp) noexcept {
-    const uint32_t raw_bytes = (bpp == 10u) ? ((width * 5u + 3u) / 4u)
-                             : (bpp == 12u) ? ((width * 3u + 1u) / 2u)
-                                            : width;
-    return (raw_bytes + 63u) & ~63u;
-}
+/* Each pixel takes 16 bits, each line a multiple of 64 bytes. */
+inline constexpr uint32_t csi_stride(uint32_t width) noexcept { return (width * 2u + 63u) & ~63u; }
 
 struct SensorProbeEntry {
     SensorId id;
@@ -654,7 +612,8 @@ struct SensorProbeEntry {
     uint16_t expected_id;
     uint8_t vcm_i2c_addr;    /* 0x0c for DW9807 on IMX708, 0 otherwise */
     uint8_t mipi_lanes;
-    uint32_t link_freq_mhz;
+    uint32_t link_freq_mhz;  /* each lane sends two bits per period */
+    uint8_t lane_speed;      /* kDphy..., 0 for sensors without a mode */
     uint8_t default_dt;
     bool full_mode_init_ready;
 };
@@ -663,27 +622,27 @@ inline constexpr SensorProbeEntry kSensorProbeTable[] = {
     {
         SensorId::Imx219, "imx219", "Raspberry Pi Camera Module v2 (IMX219)",
         0x10u, 0x0000u, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x0219u,
-        0x00u, 2u, 456u, kMipiDtRaw10, true,
+        0x00u, 2u, 456u, kDphy900To949Mbps, kMipiDtRaw10, true,
     },
     {
         SensorId::Ov5647, "ov5647", "Raspberry Pi Camera Module v1 (OV5647)",
         0x36u, 0x300Au, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x5647u,
-        0x00u, 2u, 280u, kMipiDtRaw10, false, /* probe + stream/ctrl verified; mode PLL table staged */
+        0x00u, 2u, 221u, kDphy400To449Mbps, kMipiDtRaw10, true,
     },
     {
         SensorId::Imx708, "imx708", "Raspberry Pi Camera Module 3 (IMX708)",
         0x1Au, 0x0016u, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x0708u,
-        0x0Cu /* DW9807 VCM */, 2u, 450u, kMipiDtRaw10, false, /* probe + VCM verified */
+        0x0Cu /* DW9807 VCM */, 2u, 450u, 0u, kMipiDtRaw10, false, /* probe + VCM verified */
     },
     {
         SensorId::Imx477, "imx477", "Raspberry Pi HQ Camera (IMX477)",
         0x1Au, 0x0016u, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x0477u,
-        0x00u, 2u, 450u, kMipiDtRaw12, false, /* probe verified */
+        0x00u, 2u, 450u, 0u, kMipiDtRaw12, false, /* probe verified */
     },
     {
         SensorId::Imx296, "imx296", "Raspberry Pi Global Shutter Camera (IMX296)",
         0x1Au, 0x3148u, SensorReadOrder::LittleEndian16, 0x01FFu, 6u, 296u,
-        0x00u, 1u, 594u, kMipiDtRaw10, false, /* probe verified (BIT(15) = mono flag) */
+        0x00u, 1u, 594u, 0u, kMipiDtRaw10, false, /* probe verified (BIT(15) = mono flag) */
     },
 };
 
@@ -895,6 +854,35 @@ inline I2cStatus imx219_configure_mode(DwI2cMaster<Bus, DelayUs> &i2c, const Cam
     return st;
 }
 
+/* Three buffers: the sensor fills one, one holds the newest picture and the reader keeps
+ * one. So the sensor never writes into the picture that is being converted. */
+struct CamFrameRing {
+    static constexpr uint32_t kBuffers = 3u;
+    static constexpr uint32_t kNone = kBuffers;
+
+    uint32_t filling = 0u;
+    uint32_t newest = kNone;
+    uint32_t reading = kNone;
+
+    /* A reader may still hold a picture of the previous stream. */
+    void start() noexcept {
+        filling = (reading == 0u) ? 1u : 0u;
+        newest = kNone;
+    }
+    /* The sensor finished a picture. Returns the buffer for the next one. */
+    uint32_t complete() noexcept {
+        newest = filling;
+        filling = 0u;
+        while (filling == newest || filling == reading) ++filling;
+        return filling;
+    }
+    /* Hand the newest picture to the reader, who keeps it until the next call. */
+    uint32_t read() noexcept {
+        reading = newest;
+        return reading;
+    }
+};
+
 /* Auto-probe result for a camera port */
 struct SensorProbeResult {
     SensorId id = SensorId::None;
@@ -934,124 +922,131 @@ inline bool probe_known_sensors(DwI2cMaster<Bus, DelayUs> &i2c, SensorProbeResul
 }
 
 /* =========================================================================
- * 7. Fast Integer-Only Bayer RGGB10 -> YUY2 (YUYV 4:2:2) & NV12 (4:2:0)
- *    Safe inside ARM64 kernel (-mgeneral-regs-only, zero FP/NEON registers).
+ * 7. OmniVision OV5647 Mode Table & Exposure/Gain Math (Camera Module 1)
  * ========================================================================= */
-inline constexpr uint8_t clamp_u8(int32_t v) noexcept {
-    return (v < 0) ? 0u : ((v > 255) ? 255u : static_cast<uint8_t>(v));
+inline constexpr uint8_t  kOv5647I2cAddr         = 0x36u;
+inline constexpr uint16_t kOv5647RegStandby      = 0x0100u; /* 0=standby, 1=stream */
+inline constexpr uint16_t kOv5647RegReset        = 0x0103u;
+inline constexpr uint16_t kOv5647RegExposure     = 0x3500u; /* 20 bits, in 1/16 lines */
+inline constexpr uint16_t kOv5647RegManual       = 0x3503u; /* bit0=exposure, bit1=gain */
+inline constexpr uint16_t kOv5647RegGain         = 0x350au; /* 10 bits, 16 = 1.0x */
+inline constexpr uint16_t kOv5647RegYStart       = 0x3802u;
+inline constexpr uint16_t kOv5647RegYEnd         = 0x3806u;
+inline constexpr uint16_t kOv5647RegXOutputSize  = 0x3808u;
+inline constexpr uint16_t kOv5647RegYOutputSize  = 0x380au;
+inline constexpr uint16_t kOv5647RegLineLength   = 0x380cu;
+inline constexpr uint16_t kOv5647RegFrameLength  = 0x380eu;
+inline constexpr uint16_t kOv5647RegYOffset      = 0x3812u;
+inline constexpr uint16_t kOv5647RegFrameOff     = 0x4202u; /* 0x0f = send no frames */
+inline constexpr uint16_t kOv5647RegMipiCtrl     = 0x4800u;
+inline constexpr uint16_t kOv5647RegAwb          = 0x5001u;
+inline constexpr uint16_t kOv5647RegTestPattern  = 0x503du; /* 0x80 = color bars */
+
+/* MIPI_CTRL00: the clock lane rests between lines, and is off while stopped. */
+inline constexpr uint8_t kOv5647MipiStream       = 0x24u;
+inline constexpr uint8_t kOv5647MipiStop         = 0x25u;
+
+inline constexpr uint32_t kOv5647PixelRateHz     = 88333333u; /* 24 MHz input, multiplier 106 */
+
+/* 1280x720 @ 30 fps: 2x2 binned, the middle 1440 of the 1920 rows that the 4:3 mode reads.
+ * 88,333,333 / (1796 * 1639) = 30.008 fps. */
+inline constexpr CamModeSpec kOv5647Mode = {
+    "1280x720@30 (2x2 16:9)",
+    1280u, 720u, 30u,
+    32u, 258u, 2560u, 1440u,
+    1u, 1u, 1796u, 1639u,
+    kMipiDtRaw10, 10u,
+};
+static_assert(kOv5647PixelRateHz / (kOv5647Mode.line_length_pck * kOv5647Mode.vts_default) == kOv5647Mode.fps);
+
+/* Modified from the 1280x960 mode of Espressif's ov5647 driver. The sensor's own
+ * exposure control is left out, because Pectin controls exposure and gain.
+ * Copyright (c) 2025 Espressif Systems (Shanghai) CO LTD
+ * Apache-2.0, see third_party/licenses/espressif.txt. */
+template <class Sensor>
+inline I2cStatus ov5647_tune(Sensor &sensor) noexcept {
+    struct Setting { uint16_t address; uint8_t value; };
+    constexpr Setting settings[] = {
+        /* 10-bit output, PLL, two MIPI lanes */
+        {0x3034, 0x1a}, {0x3035, 0x21}, {0x3036, 0x6a}, {0x303c, 0x11}, {0x3106, 0xf5},
+        {0x3000, 0x00}, {0x3001, 0x00}, {0x3002, 0x00}, {0x3016, 0x08}, {0x3017, 0xe0},
+        {0x3018, 0x44}, {0x301c, 0xf8}, {0x301d, 0xf0}, {0x3b07, 0x0c}, {0x4837, 0x16},
+        /* 2x2 binning, picture upright */
+        {0x3820, 0x01}, {0x3821, 0x03}, {0x3814, 0x31}, {0x3815, 0x31}, {0x3827, 0xec},
+        {0x370c, 0x03}, {0x3612, 0x59}, {0x3618, 0x00}, {0x3212, 0xa0},
+        /* columns */
+        {0x3800, 0x00}, {0x3801, 0x18}, {0x3804, 0x0a}, {0x3805, 0x27}, {0x3811, 0x04},
+        /* no correction of the lens in the sensor, as in Linux, because the values in
+         * cam_tuning.hpp were measured without it. Then the black level. */
+        {0x5000, 0x06}, {0x5003, 0x08}, {0x5a00, 0x08},
+        {0x4000, 0x09}, {0x4001, 0x02}, {0x4004, 0x04},
+        /* analog tuning */
+        {0x3630, 0x2e}, {0x3632, 0xe2}, {0x3633, 0x23}, {0x3634, 0x44}, {0x3636, 0x06},
+        {0x3620, 0x64}, {0x3621, 0xe0}, {0x3600, 0x37}, {0x3704, 0xa0}, {0x3703, 0x5a},
+        {0x3715, 0x78}, {0x3717, 0x01}, {0x3731, 0x02}, {0x370b, 0x60}, {0x3705, 0x1a},
+        {0x3f05, 0x02}, {0x3f06, 0x10}, {0x3f01, 0x0a},
+    };
+    for (auto setting : settings) {
+        auto st = sensor.write_reg16_u8(kOv5647I2cAddr, setting.address, setting.value);
+        if (st != I2cStatus::Ok) return st;
+    }
+    return I2cStatus::Ok;
 }
 
-/* BT.601 studio-range RGB8 -> Y, U, V (integer fixed-point, exact +/-1 LSB). */
-inline constexpr void rgb8_to_bt601(uint8_t r, uint8_t g, uint8_t b,
-                                    uint8_t &y, uint8_t &u, uint8_t &v) noexcept {
-    const int32_t ri = r, gi = g, bi = b;
-    y = clamp_u8((( 66 * ri + 129 * gi +  25 * bi + 128) >> 8) + 16);
-    u = clamp_u8(((-38 * ri -  74 * gi + 112 * bi + 128) >> 8) + 128);
-    v = clamp_u8(((112 * ri -  94 * gi -  18 * bi + 128) >> 8) + 128);
+template <class Sensor>
+inline I2cStatus ov5647_set_exposure(Sensor &sensor, uint32_t lines, uint16_t vts) noexcept {
+    /* The same margin of four lines to the end of the frame as on the IMX219 */
+    const uint32_t value = static_cast<uint32_t>(imx219_clamp_exposure(lines, vts)) << 4;
+    const auto st = sensor.write_reg16_u8(kOv5647I2cAddr, kOv5647RegExposure, static_cast<uint8_t>(value >> 16));
+    if (st != I2cStatus::Ok) return st;
+    return sensor.write_reg16_u16be(kOv5647I2cAddr, kOv5647RegExposure + 1u, static_cast<uint16_t>(value));
 }
 
-/* Unpack a single MIPI CSI-2 RAW10 packed row (5 bytes -> 4 pixels) into 8-bit top bits.
- * For 10-bit CSI-2 packed format, bytes 0..3 hold the MSBs [9:2] of pixels 0..3 directly,
- * and byte 4 holds the 2 LSBs of each pixel — reading MSBs gives zero-cost 8-bit Bayer! */
-inline uint8_t raw10_packed_pixel_msb8(const uint8_t *row, uint32_t x) noexcept {
-    const uint32_t group = x >> 2;
-    const uint32_t lane = x & 3u;
-    return row[group * 5u + lane];
+inline constexpr uint16_t ov5647_gain_x256_to_reg(uint32_t gain_x256) noexcept {
+    const uint32_t reg = gain_x256 / 16u;
+    return static_cast<uint16_t>((reg < 16u) ? 16u : ((reg > 1023u) ? 1023u : reg));
 }
 
-/* Fast 2x2-downsampled RGGB10-packed -> YUY2 (YUYV 4:2:2).
- * Input:  src_w x src_h MIPI CSI-2 RAW10 packed (src_w must be multiple of 4, src_h even).
- * Output: (src_w/2) x (src_h/2) YUY2 (2 bytes/pixel, dst_stride >= dst_w * 2).
- * Example: IMX219 1640x1232 RAW10 -> 820x616 YUY2 (or crop 1280x720 -> 640x360) with zero
- * zipper artifacts and ~4x lower memory bandwidth! */
-inline bool debayer_rggb10_packed_half_to_yuy2(const uint8_t *src, uint32_t src_stride,
-                                               uint32_t src_w, uint32_t src_h,
-                                               uint8_t *dst_yuy2, uint32_t dst_stride) noexcept {
-    if (!src || !dst_yuy2 || (src_w & 3u) != 0u || (src_h & 1u) != 0u || src_w < 4u || src_h < 2u) {
-        return false;
-    }
-    const uint32_t dst_w = src_w >> 1;
-    const uint32_t dst_h = src_h >> 1;
-    if (dst_stride < dst_w * 2u) return false;
-
-    for (uint32_t dy = 0; dy < dst_h; ++dy) {
-        const uint8_t *r0 = src + (dy * 2u) * src_stride;
-        const uint8_t *r1 = src + (dy * 2u + 1u) * src_stride;
-        uint8_t *out = dst_yuy2 + dy * dst_stride;
-
-        for (uint32_t dx = 0; dx < dst_w; dx += 2u) {
-            const uint32_t sx = dx * 2u; /* multiple of 4 -> aligned 5-byte group! */
-            const uint32_t grp = (sx >> 2) * 5u;
-            /* Pixel 0 (2x2 RGGB quad at sx+0..1) */
-            const uint8_t r_a = r0[grp + 0u];
-            const uint8_t g_a = static_cast<uint8_t>((static_cast<uint32_t>(r0[grp + 1u]) +
-                                                      static_cast<uint32_t>(r1[grp + 0u])) >> 1);
-            const uint8_t b_a = r1[grp + 1u];
-            /* Pixel 1 (2x2 RGGB quad at sx+2..3) */
-            const uint8_t r_b = r0[grp + 2u];
-            const uint8_t g_b = static_cast<uint8_t>((static_cast<uint32_t>(r0[grp + 3u]) +
-                                                      static_cast<uint32_t>(r1[grp + 2u])) >> 1);
-            const uint8_t b_b = r1[grp + 3u];
-
-            uint8_t y0, u0, v0, y1, u1, v1;
-            rgb8_to_bt601(r_a, g_a, b_a, y0, u0, v0);
-            rgb8_to_bt601(r_b, g_b, b_b, y1, u1, v1);
-
-            const uint8_t u_avg = static_cast<uint8_t>((static_cast<uint32_t>(u0) + u1) >> 1);
-            const uint8_t v_avg = static_cast<uint8_t>((static_cast<uint32_t>(v0) + v1) >> 1);
-            out[dx * 2u + 0u] = y0;
-            out[dx * 2u + 1u] = u_avg;
-            out[dx * 2u + 2u] = y1;
-            out[dx * 2u + 3u] = v_avg;
-        }
-    }
-    return true;
+/* Program the mode after a reset. The sensor stays in standby with its lanes idle. */
+template <class Sensor>
+inline I2cStatus ov5647_configure_mode(Sensor &sensor, bool test_pattern_bars = false) noexcept {
+    constexpr const CamModeSpec &mode = kOv5647Mode;
+    auto set = [&](uint16_t reg, uint8_t value) {
+        return sensor.write_reg16_u8(kOv5647I2cAddr, reg, value);
+    };
+    auto pair = [&](uint16_t reg, uint16_t value) {
+        return sensor.write_reg16_u16be(kOv5647I2cAddr, reg, value);
+    };
+    /* The 4:3 mode reads rows 12 to 1943. Drop 240 of them at each end. */
+    constexpr uint16_t y_start = 12u + 240u, y_end = 1943u - 240u;
+    auto st = set(kOv5647RegMipiCtrl, kOv5647MipiStop);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegFrameOff, 0x0fu);
+    if (st == I2cStatus::Ok) st = ov5647_tune(sensor);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYStart, y_start);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYEnd, y_end);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegXOutputSize, mode.width);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYOutputSize, mode.height);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegLineLength, mode.line_length_pck);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegFrameLength, mode.vts_default);
+    /* Upright, the sensor sends GBRG at the even offset 2. One row further down it's RGGB. */
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYOffset, 3u);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegManual, 3u);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegAwb, 0u);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegTestPattern, test_pattern_bars ? 0x80u : 0u);
+    if (st == I2cStatus::Ok) st = ov5647_set_exposure(sensor, mode.vts_default / 2u, mode.vts_default);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegGain, ov5647_gain_x256_to_reg(256u));
+    return st;
 }
 
-/* Full-resolution 2x2-quad RGGB10-packed -> NV12 (Y plane + interleaved UV 4:2:0 plane).
- * Output: src_w x src_h NV12 (Y plane: dst_y_stride * src_h, UV plane: dst_uv_stride * (src_h/2)). */
-inline bool debayer_rggb10_packed_to_nv12(const uint8_t *src, uint32_t src_stride,
-                                          uint32_t src_w, uint32_t src_h,
-                                          uint8_t *dst_y, uint32_t dst_y_stride,
-                                          uint8_t *dst_uv, uint32_t dst_uv_stride) noexcept {
-    if (!src || !dst_y || !dst_uv || (src_w & 3u) != 0u || (src_h & 1u) != 0u ||
-        src_w < 4u || src_h < 2u || dst_y_stride < src_w || dst_uv_stride < src_w) {
-        return false;
-    }
-    for (uint32_t y = 0; y < src_h; y += 2u) {
-        const uint8_t *r0 = src + y * src_stride;
-        const uint8_t *r1 = src + (y + 1u) * src_stride;
-        uint8_t *oy0 = dst_y + y * dst_y_stride;
-        uint8_t *oy1 = dst_y + (y + 1u) * dst_y_stride;
-        uint8_t *ouv = dst_uv + (y >> 1) * dst_uv_stride;
-
-        for (uint32_t x = 0; x < src_w; x += 4u) {
-            const uint32_t grp = (x >> 2) * 5u;
-            /* Two adjacent 2x2 RGGB quads per 5-byte group */
-            for (uint32_t q = 0; q < 2u; ++q) {
-                const uint32_t px = x + q * 2u;
-                const uint8_t r  = r0[grp + q * 2u + 0u];
-                const uint8_t gr = r0[grp + q * 2u + 1u];
-                const uint8_t gb = r1[grp + q * 2u + 0u];
-                const uint8_t b  = r1[grp + q * 2u + 1u];
-                const uint8_t g_avg = static_cast<uint8_t>((static_cast<uint32_t>(gr) + gb) >> 1);
-
-                uint8_t y00, u0, v0, y01, u1, v1, y10, u2, v2, y11, u3, v3;
-                rgb8_to_bt601(r, g_avg, b, y00, u0, v0);
-                rgb8_to_bt601(r, gr,    b, y01, u1, v1);
-                rgb8_to_bt601(r, gb,    b, y10, u2, v2);
-                rgb8_to_bt601(r, g_avg, b, y11, u3, v3);
-
-                oy0[px + 0u] = y00;
-                oy0[px + 1u] = y01;
-                oy1[px + 0u] = y10;
-                oy1[px + 1u] = y11;
-                ouv[px + 0u] = static_cast<uint8_t>((static_cast<uint32_t>(u0) + u1 + u2 + u3) >> 2);
-                ouv[px + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(v0) + v1 + v2 + v3) >> 2);
-            }
-        }
-    }
-    return true;
+template <class Sensor>
+inline I2cStatus ov5647_set_stream(Sensor &sensor, bool on) noexcept {
+    auto set = [&](uint16_t reg, uint8_t value) {
+        return sensor.write_reg16_u8(kOv5647I2cAddr, reg, value);
+    };
+    auto st = set(kOv5647RegMipiCtrl, on ? kOv5647MipiStream : kOv5647MipiStop);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegFrameOff, on ? 0u : 0x0fu);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegStandby, on ? 1u : 0u);
+    return st;
 }
 
 }  // namespace pectin::cam

@@ -22,6 +22,7 @@ struct Range {
 struct Policy {
     Range arm, v3d;
     Rates requested;
+    bool asleep;
 
     void start(Rates mhz) noexcept {
         requested = {arm.high, v3d.high};
@@ -34,6 +35,7 @@ struct Policy {
     }
 
     Rates limits(bool hot) const noexcept {
+        if (asleep) return {arm.low, v3d.low};
         Rates hz = requested;
         if (hot && hz.arm > 2400000000u) hz.arm = 2400000000u;
         if (hot && hz.v3d > 800000000u) hz.v3d = 800000000u;

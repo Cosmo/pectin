@@ -54,6 +54,10 @@ for node, keys in (
 if packed.get("/device-tree/defaults", "sleep-disabled") is not None:
     raise SystemExit("The device tree disables sleep")
 
+# Size, maximum size, version, byte order and number of entries, as AppleVirtualPlatform checks them.
+if packed.get("/device-tree/chosen", "syscfg-v2-data") != b"gfCS" + struct.pack("<5I", 24, 24, 0x20002, 0, 0):
+    raise SystemExit("Missing empty factory data table")
+
 # Also reject stale images produced before the packaging check was added.
 prefix = b"debug=0x14a "
 if image.count(prefix) != 1:

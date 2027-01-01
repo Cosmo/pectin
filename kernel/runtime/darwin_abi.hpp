@@ -45,7 +45,8 @@ inline constexpr IOReturn kIOReturnNotFound        = static_cast<IOReturn>(0xe00
 inline constexpr IODirection  kIODirectionIn            = 0x1u;
 inline constexpr IODirection  kIODirectionOut           = 0x2u;
 inline constexpr IODirection  kIODirectionInOut         = 0x3u;
-inline constexpr IOOptionBits kIOMemoryKernelUserShared = 0x00000100u;
+inline constexpr IOOptionBits kIOMapInhibitCache        = 0x00000100u; /* IOTypes.h: uncached, writes must be aligned */
+inline constexpr IOOptionBits kIOMemoryKernelUserShared = 0x00010000u;
 
 inline constexpr size_t kHostPageSize = 16384u;  /* Apple ARM64 16 KiB pages */
 
@@ -256,7 +257,9 @@ struct IOExternalMethodArguments {
     IOMemoryDescriptor *structureOutputDescriptor;
     uint32_t structureOutputMaximumSize;
     uint32_t _pad6;
+    OSObject **structureVariableOutputData;
 };
+static_assert(__builtin_offsetof(IOExternalMethodArguments, structureVariableOutputData) == 0x78);
 
 struct IOExternalMethodDispatch;
 
@@ -369,6 +372,9 @@ extern const int kpi_hz;
 /* What XNU calls to turn the machine off (0) or to restart it (1, after a panic 4). */
 using PlatformHaltFn = int (*)(unsigned int type);
 extern PlatformHaltFn kpi_PE_halt_restart;
+/* Where check_for_panic_log() mapped /pram, uncached, and its size. */
+extern uint64_t kpi_gPanicBase;
+extern uint32_t kpi_gPanicSize;
 bool kpi_IOPMRootDomainGetWillShutdown(void);
 bool kpi_vfs_shutdown_in_progress(void);
 bool kpi_vfs_shutdown_finished(void);
@@ -433,11 +439,13 @@ bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits optio
 void kpi_clock_initialize_calendar(void);
 bool kpi_IOService_terminate(pectin::IOService *self, pectin::IOOptionBits options);
 void kpi_IORegistryEntry_setName(void *self, const char *name, const pectin::IORegistryPlane *plane);
+void kpi_IORegistryEntry_setLocation(void *self, const char *location, const pectin::IORegistryPlane *plane);
 pectin::IORegistryEntry *kpi_IORegistryEntry_alloc(const pectin::OSMetaClass *meta);
 bool kpi_IORegistryEntry_init(pectin::IORegistryEntry *self, pectin::OSDictionary *dict);
 extern const pectin::OSMetaClass kpi_gMetaClass_IORegistryEntry;
 extern const pectin::IORegistryPlane *kpi_gIODTPlane;
 bool kpi_IORegistryEntry_setPropStr(void *self, const char *key, const char *val);
+void kpi_IORegistryEntry_removeProperty(void *self, const char *key);
 bool kpi_IORegistryEntry_setPropU64(void *self, const char *key, uint64_t val, unsigned int bits);
 bool kpi_IORegistryEntry_setPropBool(void *self, const char *key, bool val);
 bool kpi_IORegistryEntry_setPropObj(void *self, const char *key, pectin::OSObject *val);
@@ -480,6 +488,7 @@ void kpi_IOUserClient_setAsyncReference64(uint64_t *asyncRef, void *port, uint64
 pectin::IOReturn kpi_IOUserClient_sendAsyncResult64WithOptions(uint64_t *asyncRef, pectin::IOReturn result,
                                                               uint64_t *args, uint32_t numArgs,
                                                               uint32_t options);
+void kpi_IOUserClient_releaseAsyncReference64(uint64_t *asyncRef);
 void kpi_ipc_port_release_send(void *port);
 void kpi_IOAccelerator_ctor(void *self, const pectin::OSMetaClass *mc);
 void kpi_IOGPU_ctor(void *self, const pectin::OSMetaClass *mc);
@@ -489,6 +498,8 @@ void kpi_IOEthernetInterface_ctor(void *self, const pectin::OSMetaClass *mc);
 
 /* IOSurface */
 pectin::IOSurface *kpi_IOSurfaceRoot_lookupSurface(pectin::IOSurfaceRoot *root, uint32_t surfaceID, pectin::task_t task);
+pectin::IOReturn kpi_IOSurfaceRoot_copyPortNameForSurfaceInTask(pectin::IOSurfaceRoot *root, pectin::task_t task,
+                                                                pectin::IOSurface *surf, uint32_t *name);
 pectin::IOMemoryDescriptor *kpi_IOSurface_getMemoryDescriptor(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getWidth(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getHeight(const pectin::IOSurface *surf);
@@ -561,6 +572,7 @@ void *kpi_ifnet_softc(pectin::ifnet_t interface);
 uint16_t kpi_ifnet_flags(pectin::ifnet_t interface);
 pectin::errno_t kpi_ifnet_set_flags(pectin::ifnet_t interface, uint16_t new_flags, uint16_t mask);
 pectin::errno_t kpi_ifnet_set_eflags(pectin::ifnet_t interface, uint32_t new_flags, uint32_t mask);
+pectin::errno_t kpi_ifnet_set_wake_flags(pectin::ifnet_t interface, uint32_t properties, uint32_t mask);
 pectin::errno_t kpi_ifnet_set_offload(pectin::ifnet_t interface, pectin::ifnet_offload_t offload);
 pectin::errno_t kpi_ifnet_set_mtu(pectin::ifnet_t interface, uint32_t mtu);
 pectin::errno_t kpi_ifnet_set_addrlen(pectin::ifnet_t interface, uint8_t addrlen);
@@ -627,6 +639,7 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOUserClient;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOAccelerator;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOGPU;
+extern const pectin::OSMetaClass kpi_gMetaClass_AppleM2ScalerCSCDriver;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOBootFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebuffer;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOMobileFramebufferLegacy;
@@ -635,11 +648,9 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IORTC;
 extern const pectin::OSMetaClass kpi_gMetaClass_IONVRAMController;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOPolledInterface;
 
-/* Registry planes and USB camera interfaces */
+/* Registry planes and service classes */
 const pectin::IORegistryPlane *kpi_IORegistryEntry_getPlane(const char *name);
 bool kpi_IORegistryEntry_attachToParent(void *self, void *parent, const pectin::IORegistryPlane *plane);
-extern const pectin::OSMetaClass kpi_gMetaClass_AppleUSBHostController;
-extern const pectin::OSMetaClass kpi_gMetaClass_IOUSBHostDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleSDXC;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleSDXCSlot;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOPCIDevice;

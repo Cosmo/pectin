@@ -76,15 +76,16 @@ AudioDevice *publish(Classes &classes, const char *name, const char *compatible)
     return device;
 }
 
-AudioEngine *add_engine(Classes &classes, AudioDevice *device) noexcept {
+AudioEngine *add_engine(Classes &classes, AudioDevice *device, const char *location) noexcept {
     auto *engine = static_cast<AudioEngine *>(kpi_IOMallocData(classes.engine_bytes));
     if (!engine) return nullptr;
     mem_zero(engine, classes.engine_bytes);
     kpi_IOAudioEngine_ctor(engine, classes.engine_meta.as_meta());
     install_vptr(engine, classes.engine_vtable);
     kpi_OSMetaClass_instanceConstructed(classes.engine_meta.as_meta());
-    const bool ok = kpi_IOAudioEngine_init(engine, nullptr) &&
-                    kpi_IOAudioDevice_activateAudioEngine(device, engine) == kIOReturnSuccess;
+    const bool ready = kpi_IOAudioEngine_init(engine, nullptr);
+    if (ready && location) kpi_IORegistryEntry_setLocation(engine, location, nullptr);
+    const bool ok = ready && kpi_IOAudioDevice_activateAudioEngine(device, engine) == kIOReturnSuccess;
     release(engine); // The device keeps it.
     return ok ? engine : nullptr;
 }

@@ -16,7 +16,7 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 
 | Input path | Required contents |
 | --- | --- |
-| `apple/` | Unpacked `vma2_raw.img`, `DeviceTree.vma2macosap.bin` and the four trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
+| `apple/` | Unpacked `vma2_raw.img`, `mac_raw.img` (the kernelcache of a Mac17,7, for [USB serial ports](apple-usb.md#serial-ports)), `DeviceTree.vma2macosap.bin` and the four trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
 | [`apple/RosettaUpdateAuto.pkg`](https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg) | Rosetta 2. Only needed for [Intel apps](rosetta.md) |
 | `firmware/` | The [device trees](#device-trees), `bcm4345c0_fw.hpp` and the `brcmfmac43455-sdio` files ending in `.bin`, `.clm_blob` and `.txt` |
 | [`mesa-26.3.2.tar.xz`](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) | Original Mesa archive, checked by [the Mesa build](../third_party/mesa/build.sh) |
@@ -27,7 +27,7 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 | `reference.json` | Matching installation profile with kernel arguments, configuration, signature records and version 1 persistent storage metadata |
 | `tests/fisheye_coreimage.ci.metal` | Local shader fixture for the Metal host tests |
 
-Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.json`. The installation profile also controls dual HDMI (`pectin_dual_hdmi`), HDMI audio (`pectin_hdmi_audio`) and the [camera](../drivers/camera/cam_rp1_csi.hpp) (`pectin_cam`).
+Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.json`. The installation profile also controls dual HDMI (`pectin_dual_hdmi`), displays for monitors on an add-on's card that also draws them (`pectin_card_displays`, 0 to 4, by default 4), HDMI audio (`pectin_hdmi_audio`) and the [camera](../drivers/camera/cam_rp1_csi.hpp) (`pectin_cam`).
 
 ### Device trees
 
@@ -40,6 +40,7 @@ Every build uses all five device trees and both overlays. For a manual build, pl
 - `bcm2712-rpi-cm5l-cm5io.dtb`
 - [`overlays/bcm2712d0.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/bcm2712d0.dtbo)
 - [`overlays/dwc2.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/dwc2.dtbo) for the [USB-C port](usb-c.md)
+- [`overlays/vc4-kms-dsi-generic.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/vc4-kms-dsi-generic.dtbo) for [displays on CAM/DISP](displays.md#displays-on-camdisp)
 
 Newer boards have the D0 revision of the BCM2712. Their firmware can load the same tree as on older boards, such as `bcm2712-rpi-5-b.dtb`, and then [applies `bcm2712d0.dtbo`](https://github.com/raspberrypi/rpi-eeprom/blob/master/firmware-2712/release-notes.md) from `BOOT/overlays/`. It corrects what differs on D0: the DMA requests of HDMI audio and SPI10, the pin controllers and the UART10 interrupt. Without the file, macOS gets the values of the older chip.
 
@@ -90,7 +91,7 @@ make test
 
 All boards share one kernel, [config.txt](../config/config.txt) and Metal plug-in in `build/output/`. The Pi firmware selects the device tree and applies the matching settings at startup. External PCIe is enabled on all supported boards. NVMe boot on the CM5 requires a controller that accepts 4 KiB memory pages.
 
-The build is independent of the destination drive. The [installer](../tools/prepare/README.md#boot-settings) creates `cmdline.txt` when it prepares a new drive. **When updating an existing drive, keep its own `BOOT/cmdline.txt`.**
+The build is independent of the destination drive. The [installer](../tools/prepare/README.md#boot-settings) creates `cmdline.txt` when it prepares a new drive. **When updating an existing drive, keep its own `BOOT/cmdline.txt` and `BOOT/nvram.bin`.**
 
 Both `make` and `make test` verify the boot files, Apple platform identity, bundle signature, kernel signature records for both architectures and [bundled notices](#runtime-distribution), then regenerate `SHA256SUMS`. Run `make verify` to repeat these checks without rebuilding.
 
@@ -102,7 +103,7 @@ To check the files against an **existing** manifest before regenerating it, run 
 
 | Output | Destination |
 | --- | --- |
-| `BOOT/` | Copy the files into the existing BOOT volume. Keep the drive’s `cmdline.txt` and merge any local `config.txt` settings. Add the files in `overlays/` to the drive’s folder instead of replacing it, because it can hold your own overlays. |
+| `BOOT/` | Copy the files into the existing BOOT volume. Keep the drive’s `cmdline.txt` and `nvram.bin`, and merge any local `config.txt` settings. Add the files in `overlays/` to the drive’s folder instead of replacing it, because it can hold your own overlays. |
 | `Library/GPUBundles/` | `/Library/GPUBundles/` on the macOS Data volume |
 | `Library/Apple/usr/` | `/Library/Apple/usr/` on the macOS Data volume, for [Intel apps](rosetta.md). Present if the build has `apple/RosettaUpdateAuto.pkg`. |
 | `SHA256SUMS` | Keep with the build for checking installed files |
@@ -137,6 +138,21 @@ Each signed Metal bundle includes `Contents/Resources/THIRD_PARTY_NOTICES.txt`. 
 Before updating, confirm that `BOOT/cmdline.txt` contains `root=PARTUUID=<UUID>` for the macOS partition on that drive. The universal kernel has no fixed disk number. If the file contains only the root option, add `console=serial0,115200 quiet` on the same line for the default [UART logging](uart.md).
 
 Preserve the working kernel, matching plug-in, configuration and manifest until the replacement reaches the desktop. Keep the disk’s persistent storage. Saved credentials are tied to the board and may be unavailable if you move a system disk to another Pi.
+
+Drives prepared before Pectin kept NVRAM need the file once. Mount BOOT as described below, then run this from the repository root with the path of the volume. It never replaces an existing file.
+
+```sh
+python3 platform/device-tree/nvram.py /Volumes/BOOT/nvram.bin
+```
+
+Drives prepared before About This Mac showed the Pi need the pictures once. Run this from the repository root on the Pi, then reopen About This Mac. The last command is for the signed-in account, so run it without `sudo`.
+
+```sh
+types=/System/Library/CoreServices/CoreTypes.bundle
+sudo ditto platform/PectinTypes.bundle $types/Contents/Library/PectinTypes.bundle
+sudo chown -R root:wheel $types/Contents/Library/PectinTypes.bundle
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f $types
+```
 
 ### Maintaining the boot volume
 
@@ -192,12 +208,12 @@ without `-v` to check the normal progress screen.
 
 ### Sound without a monitor
 
-An HDMI output appears when a monitor that takes sound is connected, and disappears when it is unplugged. Both ports work, one at a time: with two monitors, the sound stays with the one that has it and moves to the other when that one is unplugged. For apps that need an output at all times, `snd-dummy` in `BOOT/cmdline.txt` adds one named Dummy, which plays nothing. macOS prefers a monitor over it.
+An HDMI output appears when a monitor that takes sound is connected, and disappears when it is unplugged. With two monitors, each has its own, and both can play at once. For apps that need an output at all times, `snd-dummy` in `BOOT/cmdline.txt` adds one named Dummy, which plays nothing. macOS prefers a monitor over it.
 
 As on Raspberry Pi OS, `snd-dummy` is a module in the `modules-load` list. New installations have it on, and removing it turns Dummy off. On an existing drive, add it to the list:
 
 ```text
-modules-load=dwc2,g_ether,snd-dummy
+modules-load=snd-dummy
 ```
 
 ### Checking the boot display
@@ -222,7 +238,7 @@ This identity changes how the desktop is drawn.
 - **Scaled modes.** A desktop smaller than the output is drawn straight into the display's back buffer, as one at full size is. The display hardware scales it. A surface larger than the output is still copied.
 - **Cursor.** The display driver publishes a dedicated cursor plane, as Apple silicon does, and one layer for the desktop.
 - **Color.** The desktop is composited with 8 bits per channel instead of half-float, and extended-range content is clipped when drawn.
-- **HDR.** On an HDR10 display, System Settings > Displays offers High Dynamic Range. It is off by default. When it is on, the desktop is drawn in half-float, and the GPU converts it to the 10-bit HDR10 signal. The modes must fit HDMI's 600 MHz at 10 bits, such as 2560x1440 at 60 Hz, but not 4K at 60 Hz.
+- **HDR.** On an HDR10 display, System Settings > Displays offers High Dynamic Range. It is off by default. When it is on, the desktop is drawn in half-float, and the GPU converts it to the 10-bit HDR10 signal. 10-bit RGB fits through HDMI's 600 MHz up to modes such as 2560x1440 at 60 Hz. Above that, as in 4K at 60 Hz, it goes out as YCbCr 4:2:2 if the display takes it, which has half the horizontal color detail: thin colored text is softer.
 - **Night Shift and Color Filters.** The color matrices of a display are part of the GPU’s [conversion for it](displays.md#night-shift-and-color-filters).
 
 **Set the compression preference on an existing drive before its first start with a kernel that includes this change.** Run this on the Pi while the old kernel is active. It has no effect there.
@@ -241,6 +257,25 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 - **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Without the relay, the Pi 5 and Pi 500+ stayed up with all four cores and the disk busy. The CM5 is untested. A board that loses interrupts has no fallback.
 - **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
 
+### Dispatch queues
+
+Pectin fixes a bug in Apple’s kernel that can stop any app. When a thread waits in `dispatch_sync()`, macOS 27 may guess which thread runs the queue. Apple’s kernel takes that guess even if it has already asked for a thread to run the queue. That thread then gets no work, and the queue can stop for good. The [kernel patch](../kernel/patch.py) (`apply_workloop_guess`) ignores the guess in this case, so only the priority that the waiting thread would pass on is lost. [lost_request.c](../tests/pi/lost_request.c) and [sync_race.c](../tests/pi/sync_race.c) show the bug, also on a Mac.
+
+### NVRAM
+
+macOS keeps a few settings outside its volumes, such as Lockdown Mode and what the `nvram` command sets. A Mac has a flash chip for them. **On the Pi they are in `BOOT/nvram.bin`**, so they stay with the drive when it moves to another board.
+
+macOS reads its variables only once, from memory, before any driver runs. On a Mac, iBoot puts them there. On the Pi, the firmware loads the file (`initramfs` in [config.txt](../config/config.txt)), and [the code before the kernel](../kernel/shim/nvram.cpp) hands it over. The [driver](../drivers/nvram/nvram_controller.cpp) writes changes back. Restoring the values from a driver instead would be too late for settings such as Lockdown Mode.
+
+The file has Apple’s own layout, with two copies written in turn. If the power fails while macOS writes one, the next start uses the other. The [layout and checksums](../drivers/nvram/nvram_bank.hpp) follow Apple’s [xnu](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/iokit/Kernel/IONVRAMCHRPHandler.cpp).
+
+- **Without the file**, or if the firmware loaded the one of another drive, macOS starts with empty NVRAM and changes last until the next restart.
+- **BOOT isn’t encrypted.** Anyone with the drive can read the values, and so can programs with access to BOOT.
+- The driver writes straight to the blocks of the file and never changes the volume’s folders or tables. It stops saving if the file was replaced while macOS runs.
+- Boot arguments and the startup disk in NVRAM have no effect. Use `cmdline.txt` and the Pi’s boot order.
+
+To reset NVRAM, delete the file while the drive is connected to another computer and create a new one.
+
 ### NVMe
 
 - **Requests don't wait for each other.** Reads and writes return at once, as in Apple's driver, so one program can keep several requests at the drive. It holds up to 32 commands, at most 8 of them from one request, so a large copy leaves room for others.
@@ -248,11 +283,25 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 
 ### Sleep
 
-macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. Trusted Firmware-A has no suspend for the Pi 5, so the [EL2 code](../kernel/shim/el2.c) handles both. It parks the cores, masks every interrupt except the wake sources and idles the last core. Memory, clocks and devices keep their power, so this saves less than sleep on a Mac.
+macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. The [EL2 code](../kernel/shim/el2.c) handles both itself, so that more than the power button can wake the Pi. It parks the cores, masks every interrupt except the wake sources and idles the last core. The CPU and GPU run at their lowest clocks meanwhile. Wi-Fi is off and joins its network again after waking. Memory and the other devices keep their power, so this saves less than sleep on a Mac. [Deep sleep](sleep.md) turns those off as well, but only the power button ends it.
 
-- **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. The network and scheduled wakes don't wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
-- **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there.
+- **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. Ethernet is one too if [Wake on LAN](#wake-on-lan) is on. The clock ends a sleep for [scheduled wakes](#scheduled-wakes). A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
+- **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there, or woken with [Wake on LAN](#wake-on-lan).
 - **Watchdog.** The [hardware watchdog](uart.md) is off during sleep, because no core runs to refill it. It starts again with the full 15 seconds before macOS continues. A Pi that hangs while asleep doesn't restart by itself.
+
+#### Scheduled wakes
+
+`sudo pmset schedule wake "12/31/2026 08:00:00"`, `sudo pmset repeat wake MTWRF 08:00:00` and apps can wake a sleeping Pi, as on a Mac. The screen turns on for a wake set with `pmset`.
+
+macOS also wakes the Pi for its own upkeep, such as renewing its network address, with the screen off. A Mac does the same. macOS passes only the earliest of all these wakes to the [clock driver](../drivers/rtc/rtc_bcm2712.cpp), so a driver that ignored the upkeep would miss later wakes set by the user. The [EL2 code](../kernel/shim/el2.c) compares the time with the timer’s counter while the Pi sleeps and needs no alarm of the clock chip. A [deep sleep](sleep.md#requirements-and-limits) doesn’t end that way.
+
+#### Wake on LAN
+
+A magic packet wakes a sleeping Pi through its network cable. It follows **Wake for network access** in System Settings > Energy, or `sudo pmset -a womp 1`. Any Wake on LAN program on the same network can send the packet to the Pi’s Ethernet address.
+
+- **What wakes it.** Only a magic packet with the Pi’s own address. Ordinary traffic, such as an SSH connection, doesn’t. In sleep, the [driver](../drivers/ethernet/wake.hpp) leaves only the receiver of the network chip on, and it writes nothing to memory.
+- **The screen stays off**, as on a Mac. macOS goes back to sleep after a while unless someone uses the Pi. An active SSH session keeps it awake.
+- **Limits.** It works neither over Wi-Fi nor after shutting down. macOS can ask a Bonjour sleep proxy, such as an Apple TV, to send the packet for it. That is untested.
 
 ### Add-on drivers
 
@@ -264,7 +313,8 @@ macOS loads no kernel extensions here, so a driver for external PCIe hardware wo
 - **Trust cache entries.** 32 spare entries match no program. An installer swaps them for the hashes of its own programs. AMFI enforcement stays as it is. Writing to BOOT already requires administrator rights and already decides what the kernel trusts, so this grants nothing new.
 - **Desktop.** WindowServer’s Metal driver asks `/Library/GPUBundles/AddonDesktop.bundle` for a device first, if that bundle is installed.
 - **Apps.** Other programs’ Metal driver asks the same bundle if `/Library/GPUBundles/addon-apps` exists. The add-on keeps that list of the programs it draws, and declines for all others, which then use the Pi’s GPU.
-- **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it. Only one client can flip at a time, WindowServer or an add-on, and it keeps the buffers until it releases them. An add-on never waits. While an add-on reads the primary output, macOS keeps drawing it without a monitor, at 1920 × 1080 when none was plugged in at startup. An add-on can also pass on the EDID of the monitor on its card, and the desktop then takes that size. A monitor plugged in later takes over. The desktop goes away about 30 seconds after the add-on stops reading.
+- **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it. Only one client can flip at a time, WindowServer or an add-on, and it keeps the buffers until it releases them. An add-on never waits. While an add-on reads the primary output, macOS keeps drawing it without a monitor, at 1920 × 1080 when none was plugged in at startup. An add-on can also pass on the EDID of the monitor on its card, and the desktop then takes that size. A monitor plugged in later takes over. The desktop goes away about 30 seconds after the add-on stops reading. A card with two monitors can have a second display as well, without anything in the Pi’s second HDMI port. It exists while the add-on has a monitor for it. When the add-on says that a monitor was unplugged, that display goes away after about 3 seconds, and the other one stays.
+- **Mirroring.** If the Pi’s GPU draws the desktop, mirrored displays work as they do without an add-on. If the add-on’s card draws it, the pictures may be in the card’s memory only, so the card copies them. Two limits remain then: a virtual display that mirrors another one, such as for AirPlay, stays empty, and WindowServer crashes when two mirrored displays swap roles. This case was only simulated, not tested with a card.
 
 Loading a driver from a separate file on BOOT was the alternative. It needs memory, mappings and a loader before the root volume is available. The slot limits an add-on to 64 KiB. A new `kernel_2712.img` has an empty slot, so install the add-on again after each update.
 

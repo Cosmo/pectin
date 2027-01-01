@@ -21,6 +21,8 @@ import progress
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from rosetta import adapt
+sys.path.append(str(Path(__file__).resolve().parents[2] / "platform/device-tree"))
+from nvram import empty_banks
 
 MIB = 1024 * 1024
 SECTOR = 512
@@ -73,13 +75,34 @@ def automatic_login_password(password):
     return bytes(byte ^ mask[i % len(mask)] for i, byte in enumerate(terminated))
 
 
-def account(name, destination, *, auto_login=False):
+def prompt_password(*, auto_login=False):
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    while True:
+        try:
+            secret = getpass.getpass("New administrator password: ")
+        except EOFError as exc:
+            raise ValueError("Cancelled") from exc
+        if not secret:
+            print("Password cannot be empty. Try again.", file=sys.stderr)
+            continue
+        if auto_login and "\0" in secret:
+            print("Automatic login password cannot contain NUL characters. Try again.", file=sys.stderr)
+            continue
+        try:
+            repeat = getpass.getpass("Repeat password: ")
+        except EOFError as exc:
+            raise ValueError("Cancelled") from exc
+        if secret != repeat:
+            print("Passwords did not match. Try again.", file=sys.stderr)
+            continue
+        return secret
+
+
+def account(name, *, auto_login=False):
+    """Ask for the password and return the files install.sh creates the account from."""
     if not re.fullmatch("[a-z][a-z0-9_]{0,30}", name) or name in {"root", "daemon", "nobody", "guest"}:
         raise ValueError("Use a new short name starting with a lowercase letter")
-    warnings.simplefilter("error", getpass.GetPassWarning)
-    secret = getpass.getpass("New administrator password: ")
-    if not secret or secret != getpass.getpass("Repeat password: "):
-        raise ValueError("Empty or mismatched passwords")
+    secret = prompt_password(auto_login=auto_login)
     salt = os.urandom(32)
     iterations = 210000
     shadow = {"salt": salt, "iterations": iterations,
@@ -88,13 +111,10 @@ def account(name, destination, *, auto_login=False):
                   shell=["/bin/zsh"], generateduid=[str(uuid4()).upper()], passwd=["********"],
                   authentication_authority=[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
                   ShadowHashData=[plistlib.dumps({"SALTED-SHA512-PBKDF2": shadow}, fmt=plistlib.FMT_BINARY)])
-    with destination.open("xb") as f:
-        os.fchmod(f.fileno(), 0o600)
-        plistlib.dump(record, f, fmt=plistlib.FMT_BINARY)
+    files = {"account.plist": plistlib.dumps(record, fmt=plistlib.FMT_BINARY)}
     if auto_login:
-        with destination.with_name("kcpassword").open("xb") as f:
-            os.fchmod(f.fileno(), 0o600)
-            f.write(automatic_login_password(secret))
+        files["kcpassword"] = automatic_login_password(secret)
+    return files
 
 
 SSH_KEY_TYPES = {
@@ -108,8 +128,8 @@ SSH_KEY_TYPES = {
 }
 
 
-def authorized_keys(source, destination):
-    """Validate and stage one or more OpenSSH public keys for authorized_keys."""
+def authorized_keys(source):
+    """Validate one or more OpenSSH public keys and return them for authorized_keys."""
     path = Path(source)
     raw = path.read_bytes()
     if b"\0" in raw:
@@ -135,9 +155,7 @@ def authorized_keys(source, destination):
         keys.append(line)
     if not keys:
         raise ValueError(f"No OpenSSH public keys found in {path}")
-    with destination.open("xb") as f:
-        os.fchmod(f.fileno(), 0o600)
-        f.write(("\n".join(keys) + "\n").encode("utf-8"))
+    return ("\n".join(keys) + "\n").encode("utf-8")
 
 
 def volume(source, image, name, filesystem, size):
@@ -261,11 +279,8 @@ def rosetta(work, release, usr):
         adapt.translate(intel / "System/Library/dyld", system, usr, work / "translations")
 
 
-def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
-             ssh_key=None, hdmi_boot="logo", uart_log="brief", uart_console="debug",
-             fan_curve="default", intel=False):
-    if ssh_key and (not user or not ssh):
-        raise ValueError("--ssh-key requires --account and --ssh")
+def assemble(work, release, runtime, size, private, *, ssh=False, hdmi_boot="logo",
+             uart_log="brief", uart_console="debug", fan_curve="default", intel=False):
     root = uuid4()
     primary, secondary, parts = partition_map(size, root)
     boot = work / "boot"
@@ -277,6 +292,7 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
     config_path.write_text(boot_config(config_path.read_text(), uart_log=uart_log,
                                        uart_console=uart_console, fan_curve=fan_curve))
     (boot / ".metadata_never_index").touch()
+    (boot / "nvram.bin").write_bytes(empty_banks())
     fat = work / "boot.cdr"
     volume(boot, fat, "BOOT", "MS-DOS FAT32", BOOT)
     isc = work / "isc.raw"
@@ -287,12 +303,12 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
                     ignore=shutil.ignore_patterns(".DS_Store"))
     if intel:
         rosetta(work, release, runtime / "Library/Apple/usr")
-    if user:
-        account(user, work / "account.plist", auto_login=auto_login)
+    for name, data in private.items():
+        with (work / name).open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
     if ssh:
         (work / "enable-ssh").touch()
-    if ssh_key:
-        authorized_keys(ssh_key, work / "authorized_keys")
     image = apfs.system(work, release, parts[2][3] - parts[2][2])
     # Zero the persistent store even on reused media. Publish the primary GPT last.
     (work / "start").write_bytes(primary.ljust(2*MIB, b"\0"))

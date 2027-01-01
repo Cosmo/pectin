@@ -85,6 +85,7 @@ enum {
    MF_AIR_TEX_2D_MS = 10,          /* texture2d_ms: read(coord, sample) -> nir_texop_txf_ms */
    MF_AIR_TEX_2D_MS_DEPTH = 11,    /* depth2d_ms */
    MF_AIR_TEX_CUBE_ARRAY_DEPTH = 12, /* depthcube_array */
+   MF_AIR_TEX_BUFFER = 13,         /* texture_buffer: read, written and measured like a 1D texture */
 };
 
 struct mf_air_varyings {
@@ -127,7 +128,7 @@ struct mf_air_info {
    /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] */
    bool writes_point_size, reads_point_coord;
    /* reads pointers from an argument buffer (loads go to GPU addresses, not to the buffers bound);
-    * writes_addresses: a kernel that also stores through them */
+    * writes_addresses: a kernel or fragment function that also stores through them */
    bool reads_addresses, writes_addresses;
    /* textures and samplers read from an argument buffer, each given a slot no argument has: the caller
     * finds what the bound buffer holds at 'offset' and binds it there */

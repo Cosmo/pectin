@@ -26,13 +26,15 @@ struct UncachedDmaRegion {
         *this = {};
     }
 
-    // A device that can't address all memory passes the highest address it can use.
+    // A device that can't address all memory passes the highest address it can use. macOS ignores that for a single
+    // page, so such a request gets two.
     bool alloc(size_t bytes, size_t alignment = 4096, uint64_t reach = 0) noexcept {
         release();
         constexpr size_t limit = 36 * 1024 * 1024;
         if (!bytes || bytes > limit) return false;
         constexpr size_t mask = 4095;
-        const size_t capacity = (bytes + mask) & ~mask;
+        const size_t least = reach ? 2 * kHostPageSize : 0;
+        const size_t capacity = bytes < least ? least : (bytes + mask) & ~mask;
         constexpr IOOptionBits contiguous = 0x10;      // kIOMemoryPhysicallyContiguous
         constexpr IOOptionBits write_combine = 0x400;  // kIOMapWriteCombineCache
         constexpr IOOptionBits options = contiguous | write_combine | kIODirectionInOut;

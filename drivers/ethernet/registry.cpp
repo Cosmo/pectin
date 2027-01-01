@@ -114,6 +114,17 @@ void set_eth_medium_dict(void *service) noexcept {
         if (power::stopping(specifier)) pectin::eth::shutdown();
         kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
     });
+    // The messages for sleep and wake leave out a wake with the screen off. The power state doesn't.
+    set_vslot(g_eth_ctrl_vptr, kpi::kSlotSetPowerState, +[](void *, uint64_t state, IOService *) noexcept -> IOReturn {
+        pectin::eth::set_power(state != 0);
+        return kIOReturnSuccess;   // kIOPMAckImplied
+    });
+    // IOEthernetInterface takes the setting from here too.
+    set_vslot(g_eth_ctrl_vptr, kpi::kSlotSetAggressiveness, +[](void *, uint64_t type, uint64_t level) noexcept -> IOReturn {
+        constexpr uint64_t ethernet_wake_on_lan = 4, magic_packet = 1;   // kPMEthernetWakeOnLANSettings
+        if (type == ethernet_wake_on_lan) pectin::eth::set_wake_on_lan(level & magic_packet);
+        return kIOReturnSuccess;
+    });
     auto *ctrl = static_cast<IOService *>(g_eth_ctrl_instance);
     kpi_IOService_ctor(ctrl, g_eth_ctrl_meta.as_meta());
     install_vptr(ctrl, g_eth_ctrl_vptr);

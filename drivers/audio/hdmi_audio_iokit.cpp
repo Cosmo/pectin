@@ -22,6 +22,8 @@ constexpr uint32_t kThreadUninterruptible = 0;
 constexpr LpcmRates kNoSinkRates{{{cta_rates::flag(48000)}}}; // 16-bit stereo
 
 struct Engine {
+    struct Output *output;
+    Port *port;
     uint32_t sink; // The connection that it plays to
     AudioStream *stream;
     IOBufferMemoryDescriptor *pcm_desc;
@@ -41,33 +43,39 @@ struct Engine {
     uint32_t volume, muted, applied_gain;
 };
 
-// The output exists while a monitor that takes sound is connected, as on a Mac. The display driver only
+// Each port has an output while a monitor that takes sound is connected, as on a Mac. The display driver only
 // reports changes. One thread acts on them, outside the locks of that driver.
 struct Output {
-    IOLock *lock;
-    uint32_t changes, seen;
     uint32_t sink; // The connection that the output belongs to
     AudioDevice *device;
     AudioEngine *engine;
     bool leaving; // The previous engine still has the hardware.
+    char id[39]; // A UUID and "_1"
+};
+
+struct Changes {
+    IOLock *lock;
+    uint32_t reported, seen;
 };
 
 constinit Classes g_classes{};
-constinit Output g_output{};
+constinit Output g_outputs[kPortCount]{};
+constinit Changes g_changes{};
+uint32_t g_publishing; // The port whose device starts. Only one thread publishes.
 
 Engine &self(AudioEngine *engine) noexcept { return state_of<Engine>(engine); }
 
 // Another monitor belongs to the next engine.
-bool own_link(const Engine &e) noexcept { return e.sink == connected_sink() && link_ok(); }
-bool own_stream(const Engine &e) noexcept { return e.sink == connected_sink() && link_clock_unchanged(); }
+bool own_link(const Engine &e) noexcept { return e.sink == connected_sink(*e.port) && link_ok(*e.port); }
+bool own_stream(const Engine &e) noexcept { return e.sink == connected_sink(*e.port) && link_clock_unchanged(*e.port); }
 
 bool follow_monitor(AudioEngine *engine) noexcept;
 
 void on_sink_change(void *) noexcept {
-    kpi_IOLockLock(g_output.lock);
-    ++g_output.changes;
-    kpi_IOLockWakeup(g_output.lock, &g_output.changes, true);
-    kpi_IOLockUnlock(g_output.lock);
+    kpi_IOLockLock(g_changes.lock);
+    ++g_changes.reported;
+    kpi_IOLockWakeup(g_changes.lock, &g_changes.reported, true);
+    kpi_IOLockUnlock(g_changes.lock);
 }
 
 void release_timers(AudioEngine *engine) noexcept {
@@ -80,7 +88,7 @@ void release_timers(AudioEngine *engine) noexcept {
 void stop_service(AudioEngine *engine, IOService *provider) noexcept {
     release_timers(engine);
     kpi_IOAudioEngine_stop(engine, provider);
-    if (__atomic_exchange_n(&g_output.leaving, false, __ATOMIC_ACQ_REL)) on_sink_change(nullptr);
+    if (__atomic_exchange_n(&self(engine).output->leaving, false, __ATOMIC_ACQ_REL)) on_sink_change(nullptr);
 }
 
 void free_engine(AudioEngine *engine) noexcept {
@@ -155,7 +163,7 @@ IOReturn clip(AudioEngine *engine, const void *mix, void *pcm, uint32_t first, u
             if (format->width == 16) static_cast<int16_t *>(pcm)[index] = static_cast<int16_t>(sample);
             else static_cast<int32_t *>(pcm)[index] = sample << (32 - format->depth);
         }
-        if (!e.silent) write_frame(frame, samples);
+        if (!e.silent) write_frame(*e.port, frame, samples);
     }
     write_barrier();
     return kIOReturnSuccess;
@@ -168,7 +176,7 @@ IOReturn erase(AudioEngine *engine, const void *mix, void *pcm, uint32_t first, 
     const IOReturn ret = kpi_IOAudioEngine_eraseOutputSamples(engine, mix, pcm, first, count, format, stream);
     if (ret != kIOReturnSuccess || e.silent) return ret;
     constexpr int32_t silence[kMaxChannels]{};
-    for (uint32_t frame = first; frame < first + count; ++frame) write_frame(frame, silence);
+    for (uint32_t frame = first; frame < first + count; ++frame) write_frame(*e.port, frame, silence);
     write_barrier();
     return kIOReturnSuccess;
 }
@@ -177,7 +185,7 @@ void stop_failed_stream(AudioEngine *engine, const char *why, bool hdmi_active) 
     Engine &e = self(engine);
     __atomic_store_n(&e.running, 0, __ATOMIC_RELEASE);
     e.restart_after_fault = true;
-    log_transport_state(hdmi_active);
+    log_transport_state(*e.port, hdmi_active);
     vlog("[pectin:audio] watchdog: %s, last frame=%u\n", why, e.last_polled_frame);
     // On the engine's work loop, use IOAudioFamily's stop path. It cancels
     // this timer via performAudioEngineStop, then updates state and notifies HAL.
@@ -224,7 +232,7 @@ void timer_tick(OSObject *target, IOTimerEventSource *timer) noexcept {
     auto *engine = reinterpret_cast<AudioEngine *>(target);
     Engine &e = self(engine);
     if (__atomic_load_n(&e.running, __ATOMIC_ACQUIRE) == 0) return;
-    if (e.sink != connected_sink()) return; // The monitor has gone, and the output with it.
+    if (e.sink != connected_sink(*e.port)) return; // The monitor has gone, and the output with it.
     if (e.silent) return silent_tick(engine, timer);
     if (!own_stream(e)) {
         if (!follow_monitor(engine)) restart_engine(engine);
@@ -232,10 +240,10 @@ void timer_tick(OSObject *target, IOTimerEventSource *timer) noexcept {
     }
     const uint64_t now = kpi_mach_absolute_time();
     uint32_t frame = e.last_polled_frame;
-    const bool advanced = dma_frame(frame) && frame != e.last_polled_frame;
+    const bool advanced = dma_frame(*e.port, frame) && frame != e.last_polled_frame;
     if (advanced) {
         __atomic_store_n(&e.last_progress, now, __ATOMIC_RELAXED);
-        if (!irq_active() && frame < e.last_polled_frame) {
+        if (!irq_active(*e.port) && frame < e.last_polled_frame) {
             uint64_t elapsed = 0;
             kpi_nanoseconds_to_absolutetime(static_cast<uint64_t>(frame) * 1000000000ULL / e.format.hz, &elapsed);
             uint64_t timestamp = now >= elapsed ? now - elapsed : now;
@@ -249,7 +257,7 @@ void timer_tick(OSObject *target, IOTimerEventSource *timer) noexcept {
         if (!own_link(e)) return restart_engine(engine);
         return stop_failed_stream(engine, "DMA position stalled", true);
     }
-    const uint32_t interval_ms = irq_active() ? 100u : kWatchdogIntervalMs;
+    const uint32_t interval_ms = irq_active(*e.port) ? 100u : kWatchdogIntervalMs;
     if (kpi_IOTimerEventSource_setTimeoutMS(timer, interval_ms) != kIOReturnSuccess) {
         stop_failed_stream(engine, "could not rearm watchdog", true);
     }
@@ -260,7 +268,7 @@ uint32_t current_frame(AudioEngine *engine) noexcept {
     uint32_t frame;
     if (__atomic_load_n(&e.running, __ATOMIC_ACQUIRE) != 0) {
         if (e.silent) return silent_clock::Ring{e.format.hz, kRingFrames}.frame(e.silence.ns());
-        if (dma_frame(frame)) return frame;
+        if (dma_frame(*e.port, frame)) return frame;
     }
     return __atomic_load_n(&e.frame, __ATOMIC_RELAXED);
 }
@@ -293,11 +301,11 @@ IOReturn start_engine(AudioEngine *engine) noexcept {
     e.last_polled_frame = 0;
     __atomic_store_n(&e.frame, 0, __ATOMIC_RELAXED);
     mem_zero(e.pcm, kPcmBytes);
-    set_wrap_callback(on_dma_wrap, engine);
-    e.silent = !own_link(e) || !start(e.format);
+    set_wrap_callback(*e.port, on_dma_wrap, engine);
+    e.silent = !own_link(e) || !start(*e.port, e.format);
     // The link may have gone in between. If it is still there, the start failed.
     if (e.silent && own_link(e)) {
-        set_wrap_callback(nullptr, nullptr);
+        set_wrap_callback(*e.port, nullptr, nullptr);
         return kPlaybackOffline;
     }
     if (e.silent) vlog("[pectin:audio] no HDMI link, playing silently\n");
@@ -307,11 +315,11 @@ IOReturn start_engine(AudioEngine *engine) noexcept {
     e.silence.begin(now);
     kpi_nanoseconds_to_absolutetime(kStallIntervalNs, &e.stall_interval);
     const uint32_t interval_ms = e.silent ? silent_clock::Ring{e.format.hz, kRingFrames}.ms_to_next_wrap(0)
-                                 : irq_active() ? 100u : kWatchdogIntervalMs;
+                                 : irq_active(*e.port) ? 100u : kWatchdogIntervalMs;
     const IOReturn ret = kpi_IOTimerEventSource_setTimeoutMS(e.watchdog, interval_ms);
     if (ret != kIOReturnSuccess) {
         vlog("[pectin:audio] start rejected: could not arm DMA watchdog rc=0x%08x\n", ret);
-        if (!e.silent) (void)stop();
+        if (!e.silent) (void)stop(*e.port);
         return ret;
     }
     e.timer_armed = true;
@@ -327,10 +335,10 @@ IOReturn stop_engine(AudioEngine *engine) noexcept {
         kpi_IOTimerEventSource_cancelTimeout(e.watchdog);
         e.timer_armed = false;
     }
-    set_wrap_callback(nullptr, nullptr);
-    const bool stopped = e.silent || stop_transport();
+    set_wrap_callback(*e.port, nullptr, nullptr);
+    const bool stopped = e.silent || stop_transport(*e.port);
     // After an error, IOAudioFamily stops the engine again. It must not do that once the next one plays.
-    return stopped || e.sink != connected_sink() ? kIOReturnSuccess : kIOReturnIOError;
+    return stopped || e.sink != connected_sink(*e.port) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 IOReturn volume_changed(OSObject *target, AudioControl *, int32_t, int32_t level) noexcept {
@@ -379,7 +387,7 @@ void publish_speakers(AudioEngine *engine) noexcept {
 bool follow_monitor(AudioEngine *engine) noexcept {
     Engine &e = self(engine);
     LpcmRates rates;
-    if (!e.stream || !own_link(e) || !offered_rates(rates)) return false;
+    if (!e.stream || !own_link(e) || !offered_rates(*e.port, rates)) return false;
     const bool restart = e.timer_armed && (e.silent || !own_stream(e));
     if (rates == e.rates) {
         if (restart) restart_engine(engine);
@@ -405,12 +413,14 @@ void refresh_output(OSObject *target, IOTimerEventSource *) noexcept {
 }
 
 bool engine_init_hardware(AudioEngine *engine, IOService *provider) noexcept {
-    if (!kpi_IOAudioEngine_initHardware(engine, provider)) return false;
     Engine &e = self(engine);
-    e.sink = g_output.sink;
+    e.output = &g_outputs[g_publishing];
+    e.port = &hdmi_port(g_publishing);
+    e.sink = e.output->sink;
+    if (!kpi_IOAudioEngine_initHardware(engine, provider)) return false;
     e.volume = e.applied_gain = volume::kUnity;
-    if (!offered_rates(e.rates)) e.rates = kNoSinkRates;
-    kpi_IOAudioEngine_setDescription(engine, sink_name());
+    if (!offered_rates(*e.port, e.rates)) e.rates = kNoSinkRates;
+    kpi_IOAudioEngine_setDescription(engine, sink_name(*e.port));
     kpi_IOAudioEngine_setNumSampleFramesPerBuffer(engine, kRingFrames);
     // Give CoreAudio enough lead to stay ahead of the DMA read pointer and FIFO.
     kpi_IOAudioEngine_setSampleOffset(engine, kBlockFrames);
@@ -421,7 +431,7 @@ bool engine_init_hardware(AudioEngine *engine, IOService *provider) noexcept {
     mem_zero(e.pcm, kPcmAllocation);
     auto *stream = kpi_IOAudioStream_alloc(&kpi_gMetaClass_IOAudioStream);
     if (!stream) return false;
-    bool ok = kpi_IOAudioStream_initWithAudioEngine(stream, engine, kDirectionOutput, 1, sink_name(), nullptr);
+    bool ok = kpi_IOAudioStream_initWithAudioEngine(stream, engine, kDirectionOutput, 1, sink_name(*e.port), nullptr);
     if (ok) {
         e.stream = stream;
         kpi_IOAudioStream_setSampleBuffer(stream, e.pcm, kPcmBytes);
@@ -438,12 +448,14 @@ bool engine_init_hardware(AudioEngine *engine, IOService *provider) noexcept {
 
 bool device_init_hardware(AudioDevice *device, IOService *provider) noexcept {
     if (!kpi_IOAudioDevice_initHardware(device, provider)) return false;
-    kpi_IOAudioDevice_setDeviceName(device, sink_name());
+    Output &o = g_outputs[g_publishing];
+    const Port &p = hdmi_port(g_publishing);
+    kpi_IOAudioDevice_setDeviceName(device, sink_name(p));
     kpi_IOAudioDevice_setManufacturerName(device, "Broadcom");
-    kpi_IOAudioDevice_setDeviceModelName(device, controller_compatible());
+    kpi_IOAudioDevice_setDeviceModelName(device, controller_compatible(p));
     kpi_IOAudioDevice_setDeviceTransportType(device, kHdmiTransport);
-    g_output.engine = add_engine(g_classes, device);
-    return g_output.engine != nullptr;
+    o.engine = add_engine(g_classes, device, o.id);
+    return o.engine != nullptr;
 }
 
 bool make() noexcept {
@@ -465,38 +477,66 @@ bool make() noexcept {
     return true;
 }
 
-void follow_connection() noexcept {
-    const uint32_t sink = connected_sink();
-    if (g_output.device && g_output.sink != sink) {
-        auto *device = g_output.device;
-        g_output.device = nullptr;
-        g_output.engine = nullptr;
-        g_output.sink = 0;
-        klog("[pectin:audio] HDMI output removed\n");
+// macOS keeps the volume and the chosen output under the engine's ID. A Mac derives it from the monitor, as the
+// UUID of its EDID, and tells two identical monitors apart by a suffix.
+void identify(Output &o, const Port &p) noexcept {
+    const uint8_t *identity = sink_identity(p);
+    char id[sizeof(o.id)]{};
+    size_t n = 0;
+    for (size_t i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) id[n++] = '-';
+        id[n++] = "0123456789ABCDEF"[identity[i] >> 4];
+        id[n++] = "0123456789ABCDEF"[identity[i] & 15];
+    }
+    for (const Output &other : g_outputs) {
+        if (&other == &o || !other.device) continue;
+        size_t same = 0;
+        while (same <= n && other.id[same] == id[same]) ++same;
+        if (same > n) mem_copy(id + n, "_1", 3);
+    }
+    mem_copy(o.id, id, sizeof(id));
+}
+
+void follow_connection(uint32_t number) noexcept {
+    Output &o = g_outputs[number];
+    Port &p = hdmi_port(number);
+    const uint32_t sink = connected_sink(p);
+    if (o.device && o.sink != sink) {
+        auto *device = o.device;
+        o.device = nullptr;
+        o.engine = nullptr;
+        o.sink = 0;
+        klog("[pectin:audio] HDMI%u output removed\n", number);
         // IOAudioFamily stops the engine and its clients. CoreAudio then moves apps to another output.
-        __atomic_store_n(&g_output.leaving, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&o.leaving, true, __ATOMIC_RELEASE);
         kpi_IOService_terminate(reinterpret_cast<IOService *>(device), 0);
         release(device);
     }
-    if (g_output.device) {
-        (void)kpi_IOTimerEventSource_setTimeoutMS(self(g_output.engine).refresh, 1);
+    if (o.device) {
+        (void)kpi_IOTimerEventSource_setTimeoutMS(self(o.engine).refresh, 1);
         return;
     }
     // The engine that leaves reports when it is done.
-    if (!sink || g_output.sink == sink || __atomic_load_n(&g_output.leaving, __ATOMIC_ACQUIRE)) return;
-    g_output.sink = sink;
-    if (prepare()) g_output.device = publish(g_classes, "PectinBCM2712HDMIAudio", controller_compatible());
-    klog("[pectin:audio] HDMI output for '%s' %s\n", sink_name(), g_output.device ? "registered" : "failed");
+    if (!sink || o.sink == sink || __atomic_load_n(&o.leaving, __ATOMIC_ACQUIRE)) return;
+    o.sink = sink;
+    identify(o, p);
+    g_publishing = number;
+    if (prepare(p)) o.device = publish(g_classes, "PectinBCM2712HDMIAudio", controller_compatible(p));
+    klog("[pectin:audio] HDMI%u output for '%s' %s\n", number, sink_name(p), o.device ? "registered" : "failed");
+}
+
+void follow_connections() noexcept {
+    for (uint32_t number = 0; number < kPortCount; ++number) follow_connection(number);
 }
 
 void output_thread(void *) noexcept {
     for (;;) {
-        kpi_IOLockLock(g_output.lock);
-        while (g_output.seen == g_output.changes)
-            (void)kpi_IOLockSleep(g_output.lock, &g_output.changes, kThreadUninterruptible);
-        g_output.seen = g_output.changes;
-        kpi_IOLockUnlock(g_output.lock);
-        follow_connection();
+        kpi_IOLockLock(g_changes.lock);
+        while (g_changes.seen == g_changes.reported)
+            (void)kpi_IOLockSleep(g_changes.lock, &g_changes.reported, kThreadUninterruptible);
+        g_changes.seen = g_changes.reported;
+        kpi_IOLockUnlock(g_changes.lock);
+        follow_connections();
     }
 }
 
@@ -505,14 +545,14 @@ void output_thread(void *) noexcept {
 void register_device() noexcept {
     static bool attempted = false;
     if (!enabled() || __atomic_exchange_n(&attempted, true, __ATOMIC_ACQ_REL)) return;
-    g_output.lock = kpi_IOLockAlloc();
-    if (!g_output.lock || !make()) {
+    g_changes.lock = kpi_IOLockAlloc();
+    if (!g_changes.lock || !make()) {
         klog("[pectin:audio] HDMI output unavailable\n");
         return;
     }
     set_sink_callback(on_sink_change, nullptr);
-    follow_connection(); // The monitor that was there at startup
-    if (!kpi_IOCreateThread(output_thread, nullptr)) klog("[pectin:audio] HDMI output stays as it is\n");
+    follow_connections(); // The monitors that were there at startup
+    if (!kpi_IOCreateThread(output_thread, nullptr)) klog("[pectin:audio] HDMI outputs stay as they are\n");
 }
 
 } // namespace pectin::hdmi_audio
