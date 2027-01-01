@@ -17,6 +17,13 @@ PAYLOADS = {
         81674240,
         "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142",
     ),
+    # For the USB serial drivers, see kernel/usb_serial.py.
+    "MacKernelCache": (
+        "mac_raw.img",
+        b"krnl",
+        123961344,
+        "2d5bd65de9a4e6b6df5bea206b782fc81dd4f7506c7f201c7f4073a6c6ef429c",
+    ),
     "DeviceTree": (
         "DeviceTree.vma2macosap.bin",
         b"dtre",
@@ -32,6 +39,7 @@ def fetch():
     decoder = LzfseDecoder()
     with stream.Ipsw() as ipsw:
         manifest = check_release(ipsw.archive.read("BuildManifest.plist"))
+        ipsw.manifest = manifest  # also names the Mac kernelcache
         for key in restore.CACHES:
             name = Path(manifest[key]["Info"]["Path"]).name
             (out / name).write_bytes(ipsw.part(key))

@@ -30,7 +30,9 @@ def fetch():
         raise ValueError("Run unprivileged with a private work directory")
     with stream.Ipsw() as ipsw:
         manifest = ipsw.archive.read("BuildManifest.plist")
-        if check_release(manifest) != ipsw.manifest:
+        identity = check_release(manifest)
+        del identity["MacKernelCache"]  # from another device, only the kernel build needs it
+        if identity != ipsw.manifest:
             raise ValueError("Apple build identities differ")
         (WORK / "BuildManifest.plist").write_bytes(manifest)
         resume = stream.Resume(WORK / "resume.json", media.BUILD)

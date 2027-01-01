@@ -40,14 +40,19 @@ RADIO = {
 }
 
 
-def main():
+def fetch_gcc():
     toolchain = WORK / "toolchain"
+    toolchain.mkdir(parents=True, exist_ok=True)
     archive = sources.fetch(toolchain / "arm.tar.xz", *ARM)
     if not (toolchain / "gcc/bin/aarch64-none-elf-gcc").is_file():
         with tempfile.TemporaryDirectory(dir=toolchain) as tmp:
             subprocess.run(["tar", "-xf", archive, "-C", tmp, "--strip-components=1"], check=True)
             Path(tmp).rename(toolchain / "gcc")
             Path(tmp).mkdir()
+
+
+def main():
+    fetch_gcc()
     firmware = WORK / "inputs/firmware"
     for name, (url, digest) in RADIO.items():
         sources.fetch(firmware / name, url, digest)

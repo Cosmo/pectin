@@ -3,7 +3,7 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 bundle=$work/cross/output/Library/GPUBundles/PectinMetal.bundle
-for need in "$bundle" $work/inputs/apple/vma2_raw.img $work/firmware/armstub8-2712.bin; do
+for need in "$bundle" $work/inputs/apple/{vma2,mac}_raw.img $work/firmware/armstub8-2712.bin; do
     [[ -e $need ]] || { echo "Missing $need. See README.md." >&2; exit 1; }
 done
 ./setup.sh

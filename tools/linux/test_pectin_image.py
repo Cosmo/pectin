@@ -64,6 +64,7 @@ class ImageTest(unittest.TestCase):
             self.assertIn(f"root=PARTUUID={str(root).upper()}".encode(), contents("cmdline.txt"))
             self.assertIn(b"Do not boot", contents("INCOMPLETE.txt"))
             self.assertEqual(contents("overlays/dwc2.dtbo"), b"overlays/dwc2.dtbo")
+            self.assertEqual(contents("nvram.bin"), pi.layout.empty_banks())
 
     def test_isc(self):
         isc = pi.layout.partition_map(SIZE, uuid.uuid4())[2][3]

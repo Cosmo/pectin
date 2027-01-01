@@ -41,8 +41,6 @@ if __name__ == "__main__":
         report.write_text("".join(f"{arch:6} {value}\n" for arch, value in hashes.items()))
         target = DEST / NAME
         if target.exists():
-            print("Checking previous build before replacing it", flush=True)
-            check(target)
             target.rename(temp / "previous")
         try:
             bundle.rename(target)

@@ -1,6 +1,6 @@
 # Prepare a drive on Linux
 
-**Experimental. No drive made this way has started a Pi yet.** This builds the runtime and a complete drive image on an x86-64 Linux PC, without a Mac. It supports macOS 27.2.1 (26B131) only.
+**Experimental. A drive made with an earlier version of these scripts started a Pi 5 and reached Setup Assistant.** This builds the runtime and a complete drive image on an x86-64 Linux PC, without a Mac. It supports macOS 27.2.1 (26B131) only.
 
 [pectin-prepare](../prepare/README.md) on an Apple silicon Mac remains the supported way to prepare a drive.
 
@@ -29,7 +29,7 @@ python3 -B tools/linux/pectin_image.py --runtime build/linux/runtime \
     --bytes "$(lsblk -bdno SIZE "$DRIVE")" build/linux/pectin.img
 ```
 
-1. `build.sh` builds the startup firmware, PectinMetal and the kernel image. It reads only the kernel and device tree from Apple's restore file.
+1. `build.sh` builds the startup firmware, PectinMetal and the kernel image. It reads only the boot files and a Mac's kernel from Apple's restore file.
 2. `fetch_system.py` downloads the three macOS images from Apple, about 17 GB, and verifies them. Run it again if the download stops.
 3. `pectin_image.py` creates the partitions, both APFS containers and the volume group in a new sparse file and reads them back. It never opens a drive.
 

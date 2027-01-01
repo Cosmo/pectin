@@ -162,6 +162,7 @@ def write_boot(file, part, root, boot, staging):
     template = (PECTIN / "config/cmdline.txt").read_text()
     files["cmdline.txt"] = layout.boot_command(template, root, hdmi_boot="verbose").encode()
     files[".metadata_never_index"] = b""
+    files["nvram.bin"] = layout.empty_banks()
     if staging:
         files["INCOMPLETE.txt"] = b"Layout test only. No kernel or Metal driver. Do not boot.\n"
 
