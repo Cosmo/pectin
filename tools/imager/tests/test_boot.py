@@ -117,6 +117,26 @@ class BootTests(unittest.TestCase):
         self.assertEqual((self.root / pkg.CONFIG).read_bytes(), self.config)
         self.assertEqual((self.root / pkg.CMDLINE).read_bytes(), self.cmd)
 
+    def test_v3_preserve_existing_overlay_and_reject_concurrent_edits(self):
+        blob = self.firmware_archive()
+        name = sorted(pkg.AUDIO)[0]
+        overlay = self.root / name
+        overlay.write_bytes(self.after[name] + b"local")
+        with self.assertRaisesRegex(ValueError, "existing audio overlay"):
+            self.action(data=blob)
+        overlay.write_bytes(self.after[name])
+        self.apply("package", blob)
+        backup, = self.backups
+        (self.root / pkg.STUB).write_bytes(self.after[pkg.STUB])
+        review = self.action("restore", backup)
+        overlay.write_bytes(b"local")
+        with self.assertRaisesRegex(ValueError, "Unknown firmware"):
+            self.action("restore", backup, review["token"])
+        self.assertEqual(overlay.read_bytes(), b"local")
+        overlay.write_bytes(self.after[name])
+        self.apply("restore", backup)
+        self.assertEqual(overlay.read_bytes(), self.after[name])
+
     def test_v3_reject_damaged_or_extra_files(self):
         blob = self.firmware_archive()
         for key in ("boot/" + pkg.STUB, "boot/../config.txt", "boot/overlays/user.dtbo", "boot/nvram.bin"):

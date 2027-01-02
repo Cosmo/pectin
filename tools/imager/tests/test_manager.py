@@ -37,9 +37,10 @@ class ManagerArchiveTests(unittest.TestCase):
         return digest
 
     def test_manager_is_optional_and_pinned_on_review(self):
-        self.assertNotIn("manager", service.plan("build-image"))
+        output = self.path.with_name("test.img.xz")
+        self.assertNotIn("manager", service.plan("build-image", output=output))
         digest = self.archive()
-        selected = service.plan("build-image", manager=self.path)["manager"]
+        selected = service.plan("build-image", output=output, manager=self.path)["manager"]
         self.assertEqual(selected["sha256"], digest)
         _, files = manager.read(self.path, digest)
         self.assertIn(manager.EXECUTABLE, files)

@@ -59,7 +59,10 @@ def validate_kernel(kernel, metal):
 
 def firmware_files(root, *, repair=False):
     directory = root / "overlays"
-    require(not directory.is_symlink() and not directory.is_junction(), "Unexpected overlays link")
+    if os.path.lexists(directory):
+        attrs = getattr(directory.lstat(), "st_file_attributes", 0)
+        require(not directory.is_symlink() and not (attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                "Unexpected overlays link")
     files = {}
     for name in sorted({STUB, *DEVICE_TREES} | package.AUDIO):
         if name in package.AUDIO or repair:
@@ -72,7 +75,7 @@ def firmware_files(root, *, repair=False):
 def firmware(root):
     files = firmware_files(root)
     require(files[STUB][240:244] == bytes.fromhex("0b57fe5a") and
-            all(files[n][:4] == b"\xd0\x0d\xfe\xed" for n in DEVICE_TREES), "Invalid firmware or device tree")
+            all(files[n][:4] == b"\xd0\x0d\xfe\xed" for n in files if n != STUB), "Invalid firmware or device tree")
     return hashes(files)
 
 
