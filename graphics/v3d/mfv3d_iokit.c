@@ -389,6 +389,26 @@ sync_handles_spread(struct mf_iokit *k, const uint32_t *handles, uint32_t n, uin
    return true;
 }
 
+bool
+mf_iokit_sync_written(struct mf_iokit *k, struct mf_sync_batch *b, uint32_t handle)
+{
+   if (!handle) {
+      if (!sync_handles_spread(k, b->written, b->written_count, 0))
+         return false;
+      b->written_count = 0;
+      return true;
+   }
+   for (uint32_t i = 0; i < b->written_count; i++) {
+      if (b->written[i] != handle)
+         continue;
+      if (!sync_handles_spread(k, &handle, 1, 0))
+         return false;
+      b->written[i] = b->written[--b->written_count];
+      return true;
+   }
+   return true;
+}
+
 /* Waits until half of the queued jobs are done, so that the GPU still has work when the next one arrives. They can
  * all belong to other clients, whose failures do not matter here. False: the queue does not move. */
 static bool

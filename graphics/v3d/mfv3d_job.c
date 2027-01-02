@@ -2925,6 +2925,51 @@ csd_add_bo(struct mf_submit_csd *sub, struct mf_bo *bo, bool writable,
    }
 }
 
+static _Thread_local struct mf_sync_batch *t_sync_batch;
+
+void
+mf_compute_batch(struct mf_sync_batch *batch)
+{
+   t_sync_batch = batch;
+}
+
+/* true: it is in the list, or was added. false: the list is full. */
+static bool
+batch_add(uint32_t *list, uint32_t *count, uint32_t handle, bool *known)
+{
+   *known = false;
+   for (uint32_t i = 0; i < *count; i++) {
+      if (list[i] == handle) {
+         *known = true;
+         return true;
+      }
+   }
+   if (*count == MF_SYNC_BATCH_BUFFERS)
+      return false;
+   list[(*count)++] = handle;
+   return true;
+}
+
+/* Leaves out the syncs of the application's buffers that a batch makes unnecessary. The driver's own buffers change from
+ * job to job. */
+static void
+batch_syncs(struct mf_submit_csd *sub, struct mf_bo *const *bos)
+{
+   struct mf_sync_batch *const b = t_sync_batch;
+   if (!b)
+      return;
+   for (uint32_t i = 0; i < sub->bo_handle_count && i < 64; i++) {
+      const uint64_t bit = 1ull << i;
+      if (!bos[i] || !bos[i]->client_mapped)
+         continue;
+      bool known;
+      if (!(sub->bo_pre_nosync_mask & bit) && batch_add(b->synced, &b->synced_count, sub->bo_handles[i], &known) && known)
+         sub->bo_pre_nosync_mask |= bit;
+      if (!(sub->bo_post_nosync_mask & bit) && batch_add(b->written, &b->written_count, sub->bo_handles[i], &known))
+         sub->bo_post_nosync_mask |= bit;
+   }
+}
+
 bool
 mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
 {
@@ -3271,6 +3316,7 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          if (disp->not_last)
             sub.bo_post_nosync_mask |= 1ull << i;
       }
+      batch_syncs(&sub, csd_bos);
       {
          uint64_t sb = 0, skb = 0;
          for (uint32_t i = 0; i < sub.bo_handle_count && i < 64; i++) {
@@ -3286,6 +3332,8 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
       }
 
       ok = dev->ops->submit_csd(dev->backend, &sub);
+      if (!ok && t_sync_batch)
+         t_sync_batch->synced_count = 0;   /* maybe not all of them were */
       if (!ok)
          fprintf(stderr, "mfv3d csd: the kernel refused or failed the job (%u workgroups of %u, %u shared bytes, %u BOs)\n",
                  num_wgs, wg_size, cpd->shared_size, sub.bo_handle_count);

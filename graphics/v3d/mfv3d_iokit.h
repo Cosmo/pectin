@@ -61,6 +61,9 @@ uint64_t mf_iokit_submit_tfu_async(struct mf_iokit *k, const struct mf_submit_tf
  * that writes a buffer, for all renderers. wait_writer waits for it, false if it is still running. */
 void mf_iokit_note_write(uint32_t handle, uint64_t seqno);
 bool mf_iokit_wait_writer(struct mf_iokit *k, uint32_t handle);
+/* Syncs for the CPU what the compute jobs of a batch have written: one buffer, or all with handle 0. */
+struct mf_sync_batch;
+bool mf_iokit_sync_written(struct mf_iokit *k, struct mf_sync_batch *batch, uint32_t handle);
 
 #ifdef __cplusplus
 }

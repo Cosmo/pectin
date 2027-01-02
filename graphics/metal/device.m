@@ -1075,6 +1075,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     rv_handlers_free(h);
 }
 @class PectinV3DCommandBuffer;
+@class PectinV3DComputeCommandEncoder;
 @interface PectinV3DCommandBuffer : NSObject {
 @public
     PectinV3DDevice *_device;
@@ -1117,6 +1118,12 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
     int _rvHeldCount, _rvHeldCap;
     struct rv_cb_op *_rvOps;
     int _rvNops, _rvCapOps, _rvPc;
+    /* applications: dispatches that run together, at the next work of another kind or at -commit (rv_cs_flush) */
+    PectinV3DComputeCommandEncoder **_rvDispatches;
+    NSUInteger _rvDispatchCount, _rvDispatchCap;
+    id *_rvKept;   /* resources they reach through argument buffers */
+    NSUInteger _rvKeptCount, _rvKeptCap;
+    BOOL _rvStopped;   /* applications: one of its compute jobs failed, and those after it don't run (rv_cb_stop) */
     PectinV3DCommandBuffer *_rvNext;
     NSUInteger _rvProtection, _rvErrorOptions;   /* what the application set */
 }
@@ -1141,6 +1148,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
 @public
     PectinV3DCommandBuffer *_cb;
     NSString *_label;
+    BOOL _rvOpen;   /* it counts in gOpenBlits */
 }
 - (void)copyFromBuffer:(PectinV3DBuffer *)src sourceOffset:(NSUInteger)srcOff
               toBuffer:(PectinV3DBuffer *)dst destinationOffset:(NSUInteger)dstOff
@@ -1155,6 +1163,7 @@ static void rv_handlers_run(struct rv_handlers h, id cb) {
 
 /* The buffers useResource: and useHeap: name. A function reaches them by addresses it reads from an argument
  * buffer, so a job is told of them (they are in GPU memory anyway) to keep the CPU's and GPU's caches in step. */
+struct rv_used_copy;
 struct rv_used_set {
     struct mfcs_buffer *gpu;
     PectinV3DBuffer **b;   /* retained */
@@ -1185,6 +1194,13 @@ struct rv_used_set {
     NSUInteger _dispatchType;   /* MTLDispatchType the encoder was made with */
     BOOL _usesIndirect;         /* useResource / useHeap: kernels may reach more than the bound resources */
     struct rv_used_set _used;   /* the buffers among those */
+    struct rv_used_copy *_rvUsedCopy;   /* a copy of it, which the waiting dispatches share, or theirs */
+    BOOL _rvBatches;            /* the application's encoder: its dispatches wait in _cb (rv_cs_later) */
+    /* such a dispatch: a copy of the encoder as it was then, and */
+    MTLSize _rvGrid, _rvGroup, _rvThreads;
+    BOOL _rvByThreads, _rvWaited;
+    PectinV3DBuffer *_rvArguments;   /* of an indirect dispatch, for _rvGrid */
+    NSUInteger _rvArgumentsOff;
 }
 - (void)setComputePipelineState:(PectinV3DComputePipelineState *)pso;
 - (void)setBuffer:(PectinV3DBuffer *)buf offset:(NSUInteger)offset atIndex:(NSUInteger)idx;
@@ -4083,6 +4099,7 @@ static BOOL rv_owned_buffer(PectinV3DBuffer *b);
 static BOOL rv_buf_gpu(PectinV3DBuffer *b, uint32_t *handle, uint32_t *va);
 /* The CPU's view of a buffer, mapped when first asked for; NULL if there is none. */
 static void *rv_buf_cpu(PectinV3DBuffer *b) {
+    if (b && !gIsWindowServer) mfcs_batch_read(b->_boHandle);
     if (gIsWindowServer && b && b->_iosurface) mfrp_desktop_barrier();
     /* WindowServer fills the free part of a buffer while passes still read the rest, as Metal allows. */
     if (gIsWindowServer && rv_owned_buffer(b)) mfrp_wait_writes(b->_boHandle, b->_gpuVa);
@@ -4513,6 +4530,23 @@ static void rv_used_free(struct rv_used_set *us) {
     free(us->b);
     free(us->gpu);
     memset(us, 0, sizeof(*us));
+}
+/* A set that does not change anymore, for the dispatches that wait in a command buffer */
+struct rv_used_copy { uint32_t refs; struct rv_used_set set; };
+static struct rv_used_copy *rv_used_copy(const struct rv_used_set *us) {
+    struct rv_used_copy *c = calloc(1, sizeof(*c));
+    if (c) { c->set.gpu = malloc(us->n * sizeof(*c->set.gpu)); c->set.b = malloc(us->n * sizeof(*c->set.b)); }
+    if (!c || !c->set.gpu || !c->set.b) { if (c) rv_used_free(&c->set); free(c); return NULL; }
+    memcpy(c->set.gpu, us->gpu, us->n * sizeof(*us->gpu));
+    for (uint32_t i = 0; i < us->n; ++i) c->set.b[i] = [us->b[i] retain];
+    c->set.n = c->set.cap = us->n;
+    c->refs = 1;
+    return c;
+}
+static void rv_used_drop(struct rv_used_copy *c) {
+    if (!c || __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) return;
+    rv_used_free(&c->set);
+    free(c);
 }
 /* The word at a place in an argument buffer: the ID the application, or its argument encoder, put there. */
 static uint64_t rv_arg_word(const struct mfcs_arg_resource *r, PectinV3DBuffer *buf, NSUInteger off, const uint8_t *bytes,
@@ -5798,10 +5832,19 @@ static BOOL rv_submit_tfu_v2(uint32_t conn, const PectinTfuJob *tfu,
     }
     return NO;
 }
+static void rv_cs_flush(PectinV3DCommandBuffer *cb);
+static void rv_cs_flush_all(void);
+static int gOpenBlits;   /* blit encoders, whose copies run one by one: dispatches do not wait meanwhile */
+static void rv_cb_keep(PectinV3DCommandBuffer *cb, id object);
+extern void *pthread_self(void);
 @implementation PectinV3DBlitCommandEncoder
 PECTIN_APP_FALLBACK("blit command encoder")
 - (void)rvUnsupported:(const char *)m { rv_blit_fail(_cb, m, "(the command buffer fails)"); }
-- (void)dealloc { if (_label) [_label release]; [super dealloc]; }
+- (void)dealloc { [self rvClose]; if (_label) [_label release]; [super dealloc]; }
+- (void)rvClose {
+    if (_rvOpen) __atomic_sub_fetch(&gOpenBlits, 1, __ATOMIC_RELAXED);
+    _rvOpen = NO;
+}
 - (id)device { return _cb ? (id)_cb->_device : nil; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { if (l) [l retain]; if (_label) [_label release]; _label = l; }
@@ -6226,7 +6269,7 @@ static NSUInteger rv_lvl_w(PectinV3DTexture *t, NSUInteger level) {
         NSRange r = {0, 0}; [res didModifyRange:r];
     }
 }
-- (void)endEncoding { mfws_submit_async(); }
+- (void)endEncoding { [self rvClose]; mfws_submit_async(); }
 @end
 
 /* ---- QuartzCore blur compute kernels: uniforms of the GPU hand paths ---------------------------------------------------
@@ -6301,6 +6344,17 @@ static void rv_cs_tex_writeback(PectinV3DTexture *t) {
     memcpy(t->_contents, t->_csMirMap, t->_csMirLen);
 }
 
+static BOOL rv_cs_later(PectinV3DComputeCommandEncoder *e, MTLSize grid, MTLSize group, const MTLSize *threads,
+                        PectinV3DBuffer *arguments, NSUInteger argumentsOff);
+/* A job or a sync failed, so what follows in the command buffer could work with wrong data: how many groups to run, for
+ * example. The application's dispatches, copies and fills after it don't run, as in Metal. A dispatch that was refused
+ * before it got to the GPU, for something a kernel uses, doesn't stop the others. */
+static void rv_cb_stop(PectinV3DCommandBuffer *cb, const char *why) {
+    cb->_rvStopped = YES;
+    if (!cb->_rvErr[0]) snprintf(cb->_rvErr, sizeof(cb->_rvErr), "%s", why);
+}
+#define RV_SYNC_FAILED "the results of a compute dispatch could not be synced for the CPU"
+
 @implementation PectinV3DComputeCommandEncoder
 PECTIN_APP_FALLBACK("compute command encoder")
 - (void)rvUnsupported:(const char *)m {
@@ -6317,7 +6371,12 @@ PECTIN_APP_FALLBACK("compute command encoder")
 - (void)waitForFence:(id)f { (void)f; }
 - (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b { (void)a; (void)b; }
 /* residency: every buffer, texture and heap of this device is in GPU memory while it exists */
-- (void)rvUse:(id)r { _usesIndirect = YES; (void)rv_used_note(&_used, r); }
+- (void)rvUse:(id)r {
+    _usesIndirect = YES;
+    if (rv_used_note(&_used, r)) { rv_used_drop(_rvUsedCopy); _rvUsedCopy = NULL; }
+    /* a dispatch that waits looks a texture up by the ID in its argument buffer only when it runs */
+    if (_rvBatches) rv_cb_keep(_cb, r);
+}
 - (void)useHeaps:(const id *)h count:(NSUInteger)c { for (NSUInteger i = 0; h && i < c; ++i) [self rvUse:h[i]]; }
 /* the stage-in region feeds a pipeline's stage_in inputs; pipelines with a stageInputDescriptor are
  * refused when they are made, and for any other pipeline Metal ignores the region */
@@ -6334,7 +6393,10 @@ PECTIN_APP_FALLBACK("compute command encoder")
         if (_boundTexs[i]) [_boundTexs[i] release];
         if (_boundSamps[i]) [_boundSamps[i] release];
     }
+    if (_rvWaited) memset(&_used, 0, sizeof(_used));   /* the copy's */
     rv_used_free(&_used);
+    rv_used_drop(_rvUsedCopy);
+    [_rvArguments release];
     [super dealloc];
 }
 - (void)setComputePipelineState:(PectinV3DComputePipelineState *)pso {
@@ -6452,6 +6514,11 @@ PECTIN_APP_FALLBACK("compute command encoder")
 /* Run an AIR kernel (mfcs): resolve the bound resources to GPU memory and dispatch on the
  * CSD; the job has finished and the caches are synchronised when this returns. */
 - (void)rvDispatchAir:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg threads:(const MTLSize *)threads {
+    if (!gIsWindowServer) {
+        /* of a dispatch that waited: the sync of its indirect arguments. Otherwise it is left from a render pass. */
+        if (mfcs_take_gpu_failure() && _rvWaited) rv_cb_stop(_cb, RV_SYNC_FAILED);
+        if (_cb->_rvStopped) return;
+    }
     struct mfcs_bindings *b = calloc(1, sizeof(*b));
     struct rv_mirror_set mir = { 0 };
     uint32_t texMir = 0;   /* bit i: texture i runs from its host-memory mirror */
@@ -6581,6 +6648,12 @@ PECTIN_APP_FALLBACK("compute command encoder")
         if (threads) {
             gthreads[0] = (uint32_t)threads->width; gthreads[1] = (uint32_t)threads->height; gthreads[2] = (uint32_t)threads->depth;
         }
+        if (!gIsWindowServer && mfcs_take_gpu_failure()) {   /* of an argument buffer */
+            rv_cb_stop(_cb, RV_SYNC_FAILED);
+            snprintf(emsg, sizeof(emsg), "%s", RV_SYNC_FAILED);
+            goto fail;
+        }
+        if (_cb->_rvStopped) { snprintf(emsg, sizeof(emsg), "the copy of a texture failed"); goto fail; }
         rv_mirror_upload(&mir);
         const double t0 = rv_host_seconds();
         int ok = mfcs_dispatch((struct mfcs_pipeline *)_pso->_mfcs, b, tgs, tpg, threads ? gthreads : NULL,
@@ -6591,15 +6664,19 @@ PECTIN_APP_FALLBACK("compute command encoder")
             if (!gIsWindowServer && tgs[0] && tgs[1] && tgs[2] &&
                 !__atomic_exchange_n(&firstCompute, 1, __ATOMIC_RELAXED))
                 pectin_public_log("V3D app compute dispatch completed");
-            rv_mirror_writeback(&mir);
+            BOOL synced = YES;
+            for (NSUInteger i = 0; i < mir.n; ++i) synced &= mfcs_batch_read(mir.b[i]->_mirHandle) != 0;
+            if (synced) rv_mirror_writeback(&mir);
             rv_mirror_free(&mir);
             const uint32_t wmask = mfcs_pipeline_tex_write_mask((struct mfcs_pipeline *)_pso->_mfcs);
             for (int i = 0; i < 16; ++i) {
                 PectinV3DTexture *t = texs[i];
                 if (!t) continue;
                 if (wmask & (1u << i)) {
+                    /* its readers see its seed go up */
+                    if (!gIsWindowServer && rv_tex_surface(t)) mfcs_batch_read(b->textures[i].handle);
                     if (texMir & (1u << i)) {
-                        rv_cs_tex_writeback(t);
+                        if (mfcs_batch_read(t->_csMirH)) rv_cs_tex_writeback(t);
                         rv_tex_mark_cpu_wrote(t);
                     } else {
                         rv_tex_mark_gpu_wrote(t, rv_tex_syncs_late(t));
@@ -6613,6 +6690,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
                         r->_cpuDirty = 0;
                 }
             }
+            if (!gIsWindowServer && mfcs_take_gpu_failure()) rv_cb_stop(_cb, RV_SYNC_FAILED);
             if (_cb->_gpuStart == 0.0) _cb->_gpuStart = t0;
             _cb->_gpuEnd = t1;
             _cb->_gpuDurationSec += t1 - t0;
@@ -6625,6 +6703,7 @@ fail:
     rv_mirror_free(&mir);
     free(b);
     mfcs_log_failure(emsg);
+    if (!gIsWindowServer && mfcs_take_gpu_failure()) rv_cb_stop(_cb, emsg);
     if (!_cb->_rvErr[0]) snprintf(_cb->_rvErr, sizeof(_cb->_rvErr), "%s", emsg);
     if (gIsWindowServer) {
         /* the kernel did not run: its outputs hold stale data, so mark them as a kernel we
@@ -6643,7 +6722,12 @@ fail:
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
     if (!_cb || !_pso) return;
-    if (_pso->_mfcs) { [self rvDispatchAir:grid threadsPerThreadgroup:tg threads:NULL]; return; }
+    if (_pso->_mfcs) {
+        if (_rvBatches && rv_cs_later(self, grid, tg, NULL, nil, 0)) return;
+        [self rvDispatchAir:grid threadsPerThreadgroup:tg threads:NULL];
+        return;
+    }
+    if (_rvBatches) rv_cs_flush_all();
     for (int i = 0; i < 31; ++i)
         if (_boundBufs[i]) rv_buf_cpu(_boundBufs[i]);
     if (gIsWindowServer) {
@@ -6819,7 +6903,11 @@ fail:
         (threads.depth  + (tg.depth  ? tg.depth  : 1) - 1) / (tg.depth  ? tg.depth  : 1)
     };
     /* non-uniform threadgroups: the threads past the grid do not run */
-    if (_cb && _pso && _pso->_mfcs) { [self rvDispatchAir:grid threadsPerThreadgroup:tg threads:&threads]; return; }
+    if (_cb && _pso && _pso->_mfcs) {
+        if (_rvBatches && rv_cs_later(self, grid, tg, &threads, nil, 0)) return;
+        [self rvDispatchAir:grid threadsPerThreadgroup:tg threads:&threads];
+        return;
+    }
     [self dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 /* MTLDispatchThreadgroupsIndirectArguments (3 x uint32): V3D's CSD takes the threadgroup counts
@@ -6829,6 +6917,7 @@ fail:
                          threadsPerThreadgroup:(MTLSize)tg {
     if (!_cb) return;
     PectinV3DBuffer *buf = (b && pectin_is_cls(b, "PectinV3DBuffer")) ? (PectinV3DBuffer *)b : nil;
+    if (buf && _rvBatches && _pso && _pso->_mfcs && rv_cs_later(self, (MTLSize){ 0, 0, 0 }, tg, NULL, buf, o)) return;
     if (!buf || (o & 3u) || o + 12u > buf->_length || !rv_buf_cpu(buf)) {
         char m[160];
         snprintf(m, sizeof(m), "indirect dispatch: no 12-byte arguments at offset %lu of the buffer", (unsigned long)o);
@@ -6842,7 +6931,174 @@ fail:
     [self dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 - (void)endEncoding { mfws_submit_async(); }
+/* A dispatch that waited in the command buffer */
+- (void)rvRunLater {
+    if (_rvArguments) [self dispatchThreadgroupsWithIndirectBuffer:_rvArguments indirectBufferOffset:_rvArgumentsOff
+                                             threadsPerThreadgroup:_rvGroup];
+    else [self rvDispatchAir:_rvGrid threadsPerThreadgroup:_rvGroup threads:_rvByThreads ? &_rvThreads : NULL];
+}
 @end
+
+/* An application's dispatches don't run while it encodes them, but together: when the command buffer gets work of
+ * another kind, or at -commit. As in Metal, they see what the CPU has written until then, and the CPU has to leave their
+ * buffers alone until they are done. So the CPU's caches of a buffer are synced once for all of them. With buffers of
+ * many megabytes, that takes longer than most dispatches.
+ *
+ * Everything else runs while it is encoded, and may use what a dispatch of another command buffer has written that is
+ * committed first. All waiting dispatches, in the order of their command buffers, therefore run before it.
+ *
+ * gLater: the command buffers with waiting dispatches. They are not retained. Only the thread with the lock touches the
+ * list and the dispatches, and -dealloc takes both out. */
+static uint32_t gLaterLock;
+static void *gLaterOwner;
+static int gLaterDepth, gLaterRuns;
+static PectinV3DCommandBuffer **gLater;
+static NSUInteger gLaterCount, gLaterCap;
+#define RV_LATER_MOST 4096u   /* dispatches of one command buffer, then they run */
+static void rv_later_lock(void) {
+    void *const me = pthread_self();
+    if (__atomic_load_n(&gLaterOwner, __ATOMIC_RELAXED) != me) {
+        os_unfair_lock_lock(&gLaterLock);
+        __atomic_store_n(&gLaterOwner, me, __ATOMIC_RELAXED);
+    }
+    ++gLaterDepth;
+}
+static void rv_later_unlock(void) {
+    if (--gLaterDepth) return;
+    __atomic_store_n(&gLaterOwner, NULL, __ATOMIC_RELAXED);
+    os_unfair_lock_unlock(&gLaterLock);
+}
+static void rv_later_forget(PectinV3DCommandBuffer *cb) {
+    for (NSUInteger i = 0; i < gLaterCount; ++i)
+        if (gLater[i] == cb) {
+            memmove(&gLater[i], &gLater[i + 1], (gLaterCount - 1 - i) * sizeof(gLater[0]));
+            __atomic_sub_fetch(&gLaterCount, 1, __ATOMIC_RELEASE);
+            return;
+        }
+}
+/* What a command buffer's work needs besides what is bound, until it has run */
+static void rv_cb_keep(PectinV3DCommandBuffer *cb, id object) {
+    if (!object || (cb->_rvKeptCount && cb->_rvKept[cb->_rvKeptCount - 1] == object)) return;
+    if (cb->_rvKeptCount == cb->_rvKeptCap) {
+        const NSUInteger cap = cb->_rvKeptCap ? cb->_rvKeptCap * 2 : 32;
+        id *kept = realloc(cb->_rvKept, cap * sizeof(id));
+        if (!kept) __builtin_trap();
+        cb->_rvKept = kept;
+        cb->_rvKeptCap = cap;
+    }
+    cb->_rvKept[cb->_rvKeptCount++] = [object retain];
+}
+static void rv_cb_drop_kept(PectinV3DCommandBuffer *cb) {
+    for (NSUInteger i = 0; i < cb->_rvKeptCount; ++i) [cb->_rvKept[i] release];
+    free(cb->_rvKept);
+    cb->_rvKept = NULL;
+    cb->_rvKeptCount = cb->_rvKeptCap = 0;
+}
+static PectinV3DComputeCommandEncoder *rv_cs_copy(PectinV3DComputeCommandEncoder *e) {
+    if (e->_used.n && !e->_rvUsedCopy && !(e->_rvUsedCopy = rv_used_copy(&e->_used))) return nil;
+    PectinV3DComputeCommandEncoder *d = [[PectinV3DComputeCommandEncoder alloc] init];
+    if (!d) return nil;
+    d->_cb = e->_cb;
+    d->_rvWaited = YES;
+    d->_pso = [e->_pso retain];
+    BOOL ok = YES;
+    for (int i = 0; i < 31; ++i) {
+        d->_tgLen[i] = e->_tgLen[i];
+        if (e->_csBytesLen[i]) {
+            d->_csBytes[i] = malloc(e->_csBytesLen[i]);
+            if (!d->_csBytes[i]) { ok = NO; continue; }
+            memcpy(d->_csBytes[i], e->_csBytes[i], e->_csBytesLen[i]);
+            d->_csBytesLen[i] = d->_csBytesCap[i] = e->_csBytesLen[i];
+        } else if (e->_boundBufs[i]) {
+            d->_boundBufs[i] = [e->_boundBufs[i] retain];
+            d->_boundOffs[i] = e->_boundOffs[i];
+        }
+    }
+    for (int i = 0; i < 16; ++i) {
+        d->_boundTexs[i] = [e->_boundTexs[i] retain];
+        d->_boundSamps[i] = [e->_boundSamps[i] retain];
+        d->_sampLodSet[i] = e->_sampLodSet[i];
+        d->_sampLodMin[i] = e->_sampLodMin[i];
+        d->_sampLodMax[i] = e->_sampLodMax[i];
+    }
+    d->_ibWidth = e->_ibWidth;
+    d->_ibHeight = e->_ibHeight;
+    d->_dispatchType = e->_dispatchType;
+    d->_usesIndirect = e->_usesIndirect;
+    if (e->_rvUsedCopy) {
+        __atomic_add_fetch(&e->_rvUsedCopy->refs, 1, __ATOMIC_RELAXED);
+        d->_rvUsedCopy = e->_rvUsedCopy;
+        d->_used = e->_rvUsedCopy->set;
+    }
+    if (!ok) { [d release]; return nil; }
+    return d;
+}
+/* NO: the dispatch has to run now, all that waited has run. */
+static BOOL rv_cs_later(PectinV3DComputeCommandEncoder *e, MTLSize grid, MTLSize group, const MTLSize *threads,
+                        PectinV3DBuffer *arguments, NSUInteger argumentsOff) {
+    PectinV3DCommandBuffer *cb = e->_cb;
+    PectinV3DComputeCommandEncoder *d = nil;
+    rv_later_lock();
+    if (__atomic_load_n(&gOpenBlits, __ATOMIC_RELAXED) > 0) goto now;
+    if (cb->_rvDispatchCount == cb->_rvDispatchCap) {
+        const NSUInteger cap = cb->_rvDispatchCap ? cb->_rvDispatchCap * 2 : 16;
+        PectinV3DComputeCommandEncoder **list = realloc(cb->_rvDispatches, cap * sizeof(*list));
+        if (!list) goto now;
+        cb->_rvDispatches = list;
+        cb->_rvDispatchCap = cap;
+    }
+    if (!cb->_rvDispatchCount && gLaterCount == gLaterCap) {
+        const NSUInteger cap = gLaterCap ? gLaterCap * 2 : 8;
+        PectinV3DCommandBuffer **list = realloc(gLater, cap * sizeof(*list));
+        if (!list) goto now;
+        gLater = list;
+        gLaterCap = cap;
+    }
+    if (!(d = rv_cs_copy(e))) goto now;
+    d->_rvGrid = grid;
+    d->_rvGroup = group;
+    if (threads) { d->_rvThreads = *threads; d->_rvByThreads = YES; }
+    d->_rvArguments = [arguments retain];
+    d->_rvArgumentsOff = argumentsOff;
+    if (!cb->_rvDispatchCount) {
+        gLater[gLaterCount] = cb;
+        __atomic_add_fetch(&gLaterCount, 1, __ATOMIC_RELEASE);
+    }
+    cb->_rvDispatches[cb->_rvDispatchCount++] = d;
+    if (cb->_rvDispatchCount >= RV_LATER_MOST) rv_cs_flush(cb);
+    rv_later_unlock();
+    return YES;
+now:
+    rv_cs_flush_all();
+    rv_later_unlock();
+    return NO;
+}
+/* cb's waiting dispatches run now. */
+static void rv_cs_flush(PectinV3DCommandBuffer *cb) {
+    if (gIsWindowServer || !cb) return;
+    rv_later_lock();
+    if (!cb->_rvDispatchCount || gLaterRuns) { rv_later_unlock(); return; }
+    __atomic_store_n(&gLaterRuns, 1, __ATOMIC_RELEASE);   /* before gLaterCount goes down */
+    rv_later_forget(cb);
+    PectinV3DComputeCommandEncoder **const d = cb->_rvDispatches;
+    const NSUInteger n = cb->_rvDispatchCount;
+    cb->_rvDispatches = NULL;
+    cb->_rvDispatchCount = cb->_rvDispatchCap = 0;
+    mfcs_batch_begin();
+    for (NSUInteger i = 0; i < n && !cb->_rvStopped; ++i) @autoreleasepool { [d[i] rvRunLater]; }
+    if (!mfcs_batch_end()) rv_cb_stop(cb, RV_SYNC_FAILED);
+    __atomic_store_n(&gLaterRuns, 0, __ATOMIC_RELEASE);
+    for (NSUInteger i = 0; i < n; ++i) [d[i] release];
+    free(d);
+    rv_later_unlock();
+}
+/* Work that runs at once comes next: all waiting dispatches run now. */
+static void rv_cs_flush_all(void) {
+    if (!__atomic_load_n(&gLaterCount, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gLaterRuns, __ATOMIC_ACQUIRE)) return;
+    rv_later_lock();   /* and wait for those that another thread runs */
+    while (gLaterCount && !gLaterRuns) rv_cs_flush(gLater[0]);
+    rv_later_unlock();
+}
 
 /* -[MTLBlitCommandEncoder generateMipmapsForTexture:] on the GPU. Level l is made from level
  * l - 1 by kernel pectin_generate_mip (graphics/compiler/mfcs_mip.metal: each texel the bilinear
@@ -10232,6 +10488,7 @@ RV_TILE_SETTERS
     _pass = NULL;
     if (!p) return !_failed;
     if (_failed) { mfrp_pass_abort(p); return NO; }
+    rv_cs_flush_all();
     char err[360];
     uint64_t us = 0;
     /* the results are written when the pass ends: earlier work that uses the buffer has to be done */
@@ -10528,6 +10785,7 @@ static void rv_rec_replay(PectinV3DRecEncoder *r, PectinV3DCommandBuffer *cb) {
     } else if (r->_kind == 1) {
         PectinV3DComputeCommandEncoder *e = [[PectinV3DComputeCommandEncoder alloc] init];
         e->_cb = cb;
+        e->_rvBatches = YES;
         real = e;
     }
     else {
@@ -10546,7 +10804,9 @@ static void rv_rec_replay(PectinV3DRecEncoder *r, PectinV3DCommandBuffer *cb) {
         [r->_inv[i] invokeWithTarget:real];
     }
     [real endEncoding];
+    rv_cs_flush(cb);
     [real release];
+    rv_cb_drop_kept(cb);
 }
 
 static inline void rv_q_lock(PectinV3DCommandQueue *q) { os_unfair_lock_lock(&q->_rvLock); }
@@ -11284,6 +11544,14 @@ PECTIN_APP_FALLBACK("command buffer")
     if (sLogs < 20) { ++sLogs; pectin_public_log(m); }
 }
 - (void)dealloc {
+    if (!gIsWindowServer) {
+        rv_later_lock();   /* another thread can be running them */
+        rv_later_forget(self);
+        rv_later_unlock();
+        for (NSUInteger i = 0; i < _rvDispatchCount; ++i) [_rvDispatches[i] release];   /* never committed */
+        free(_rvDispatches);
+        rv_cb_drop_kept(self);
+    }
     mfrp_finish(&_renderTicket);
     rv_handlers_free(_scheduled);
     rv_handlers_free(_completed);
@@ -11335,11 +11603,14 @@ PECTIN_APP_FALLBACK("command buffer")
         _aheadLeft = YES;
         mfrp_desktop_barrier();
     }
+    rv_cs_flush_all();
     rv_render_barrier(self);
     PECTIN_TRACE("blitEnc");
     if (rv_cb_defers(self)) return rv_rec_make(self, 0, nil);
     PectinV3DBlitCommandEncoder *e = [[PectinV3DBlitCommandEncoder alloc] init];
     e->_cb = self;
+    e->_rvOpen = YES;
+    __atomic_add_fetch(&gOpenBlits, 1, __ATOMIC_RELAXED);
     return [e autorelease];
 }
 - (id)blitCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self blitCommandEncoder]; }
@@ -11351,6 +11622,7 @@ PECTIN_APP_FALLBACK("command buffer")
     if (rv_cb_defers(self)) return rv_rec_make(self, 1, nil);
     PectinV3DComputeCommandEncoder *e = [[PectinV3DComputeCommandEncoder alloc] init];
     e->_cb = self;
+    e->_rvBatches = !gIsWindowServer;
     return [e autorelease];
 }
 - (id)computeCommandEncoderWithDispatchType:(NSUInteger)dt {
@@ -11369,6 +11641,7 @@ PECTIN_APP_FALLBACK("command buffer")
 static int gPectinCommitLog = 0;
 - (id)parallelRenderCommandEncoderWithDescriptor:(id)desc {
     if (!gDev.isWindowServer) {
+        rv_cs_flush_all();
         PectinV3DParallelRenderEncoder *p = [[PectinV3DParallelRenderEncoder alloc] init];
         p->_cb = self;
         p->_desc = desc ? [desc copy] : nil; /* Metal copies the pass descriptor */
@@ -11389,6 +11662,7 @@ static int gPectinCommitLog = 0;
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
     /* applications draw with their own (AIR) render pipelines */
     if (!gDev.isWindowServer) {
+        rv_cs_flush_all();
         if (rv_cb_defers(self)) return rv_rec_make(self, 2, desc);
         return [[[PectinV3DAppRenderEncoder alloc] initWithCommandBuffer:self device:_device descriptor:desc] autorelease];
     }
@@ -11553,6 +11827,7 @@ static int gPectinCommitLog = 0;
         mf_stream_drain();
         _aheadLeft = YES;
     }
+    rv_cs_flush_all();
     rv_render_barrier(self);
     PECTIN_TRACE("cb sigEv ev=%p val=%llu", ev, (unsigned long long)val);
     if (ev && strcmp(object_getClassName(ev), "PectinV3DEvent") == 0 && _status < 2 && rv_cb_defers(self)) {
@@ -11579,6 +11854,7 @@ static int gPectinCommitLog = 0;
  * dead-lock the common pattern "encode wait, commit, signal from the CPU later". WindowServer
  * never defers (its compositor presents at -commit): an unreached wait is reported there. */
 - (void)encodeWaitForEvent:(id)ev value:(uint64_t)val {
+    rv_cs_flush_all();
     rv_render_barrier(self);
     PECTIN_TRACE("cb waitEv ev=%p val=%llu", ev, (unsigned long long)val);
     if (!ev || strcmp(object_getClassName(ev), "PectinV3DEvent") != 0) return;
@@ -12405,6 +12681,8 @@ static int pectin_present_timing_fd(void) {
 }
 
 - (void)commit {
+    rv_cs_flush(self);
+    rv_cb_drop_kept(self);
     PectinV3DTexture *capture = _rvCapture;
     if (capture) [self retain];
     if (_aheadUsed && !_aheadLeft) {
