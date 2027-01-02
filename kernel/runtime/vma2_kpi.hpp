@@ -41,6 +41,13 @@ inline void mem_zero(void *dst, size_t len) noexcept {
     for (size_t i = 0; i < len; ++i) p[i] = 0;
 }
 
+/* The same for whole cache lines, which write-combined memory takes in one burst each. */
+inline void line_zero(void *dst, size_t len) noexcept {
+    for (auto p = reinterpret_cast<uintptr_t>(dst), end = p + len; p < end; p += 64)
+        __asm__ volatile("stp xzr, xzr, [%0]\n stp xzr, xzr, [%0, #16]\n"
+                         "stp xzr, xzr, [%0, #32]\n stp xzr, xzr, [%0, #48]" :: "r"(p) : "memory");
+}
+
 inline void mem_copy(void *dst, const void *src, size_t len) noexcept {
     auto *d = static_cast<uint8_t *>(dst);
     const auto *s = static_cast<const uint8_t *>(src);
