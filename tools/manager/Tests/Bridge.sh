@@ -127,6 +127,20 @@ render
 transaction() {
     /usr/bin/osascript -e "$authorize" -- "$pair" Pectin-Manager "$lab" "$sys" "$part" "$vol" "$1" "${2:-$identity}"
 }
+cp "$boot/armstub8-2712.bin" "$lab/original-stub"
+cp "$boot/config.txt" "$lab/original-config"
+cp "$boot/cmdline.txt" "$lab/original-cmdline"
+echo 'private' > "$boot/overlays/user.dtbo"
+check_target() {
+    [[ $(cat "$boot/armstub8-2712.bin") == target-armstub8-2712.bin ]]
+    [[ $(cat "$boot/overlays/i2s-dac.dtbo") == target-overlays/i2s-dac.dtbo ]]
+}
+check_original() {
+    cmp "$boot/armstub8-2712.bin" "$lab/original-stub"
+    cmp "$boot/config.txt" "$lab/original-config"
+    cmp "$boot/cmdline.txt" "$lab/original-cmdline"
+    [[ ! -e "$boot/overlays/i2s-dac.dtbo" && $(cat "$boot/overlays/user.dtbo") == private ]]
+}
 touch "$lab/mounted"
 if transaction check wrong > "$lab/result" 2>&1; then exit 1; fi
 grep -q 'Drive changed' "$lab/result"
@@ -138,11 +152,13 @@ grep -q 'Package changed' "$lab/result"
 cp "$lab/pristine" "${installer[0]}"
 [[ $(transaction check) == *'PECTIN_STATE=old'* ]]
 transaction install > "$lab/result"
+check_target
 [[ ! -e $lab/mounted && $(cat "$boot/kernel_2712.img") == 'new kernel' ]]
 cmp "$lab/driver" "$lab/new/PectinMetal.bundle/Contents/MacOS/PectinMetal"
 touch "$lab/mounted"
 [[ $(transaction check) == *'PECTIN_STATE=new'* ]]
 transaction restore > "$lab/result"
+check_original
 [[ ! -e $lab/mounted && $(cat "$boot/kernel_2712.img") == 'old kernel' ]]
 cmp "$lab/driver" "$lab/old/PectinMetal.bundle/Contents/MacOS/PectinMetal"
 touch "$lab/mounted"
@@ -150,6 +166,7 @@ cp "$lab/new/PectinMetal.bundle/Contents/MacOS/PectinMetal" "$lab/driver"
 [[ $(transaction check) == *'PECTIN_STATE=mixed'* ]]
 if transaction install > "$lab/result" 2>&1; then exit 1; fi
 transaction restore > "$lab/result"
+check_original
 cmp "$lab/driver" "$lab/old/PectinMetal.bundle/Contents/MacOS/PectinMetal"
 echo 'Imager staging, Manager parsing, signed pair check, install, restore and mixed-pair recovery passed.'
 sed -n '/let guardLocal = """/,/^        """$/p' "$source_file" | sed '1d;$d' > "$lab/guard.sh"
@@ -161,10 +178,12 @@ offline() {
 touch "$lab/mounted"
 [[ $(offline check) == *'PECTIN_STATE=old'* ]]
 offline install > "$lab/result"
+check_target
 [[ ! -e $lab/mounted && $(cat "$boot/kernel_2712.img") == 'new kernel' ]]
 touch "$lab/mounted"
 [[ $(offline check) == *'PECTIN_STATE=new'* ]]
 offline restore > "$lab/result"
+check_original
 [[ ! -e $lab/mounted && $(cat "$boot/kernel_2712.img") == 'old kernel' ]]
 cmp "$lab/driver" "$lab/old/PectinMetal.bundle/Contents/MacOS/PectinMetal"
 echo 'OTA installation and offline recovery passed.'

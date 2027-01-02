@@ -72,9 +72,48 @@ extension PairChecks {
         try newKernel.write(to: blob)
         let copy = try await stage()
         let path = target.appendingPathComponent(copy.id)
-        let kit = try PairKit(recovery: path, sums: sums, root: root, selected: "kernel_2712.img", copy: copy)
+        _ = try PairKit(recovery: path, sums: sums, root: root, selected: "kernel_2712.img", copy: copy)
+        var source = fixture.firmware
+        source[PairStore.stubName] = trial.sha256
+        var files: [String: String] = [:]
+        for name in Catalog.managed {
+            let bytes = Data(("target-" + name).utf8)
+            try bytes.write(to: feed.appendingPathComponent(bytes.sha256))
+            files[name] = bytes.sha256
+        }
+        let next = Catalog(format: "Pectin-OTA-2", version: "test2", build: "26B131",
+                           previousKernel: c.previousKernel, previousDriver: c.previousDriver,
+                           kernel: c.kernel, driver: c.driver, stamp: stamp, nvram: nvram,
+                           resources: c.resources, firmware: files, previousFirmware: source, previousStamp: stamp)
+        let body = try JSONEncoder().encode(next)
+        let signed = try JSONEncoder().encode(["payload": body, "signature": key.signature(for: body)])
+        let verified = try Catalog.verified(signed, publicKey: pub)
+        let upgrade = NetworkUpdate(catalog: verified, envelope: signed, base: server)
+        let snapshot = try PairStore.inventory(boot)
+        let installedVersion = InstalledPair(kernel: c.previousKernel, driver: c.previousDriver,
+                                              firmware: snapshot.mapValues(\.sha256), stub: snapshot[PairStore.stubName])
+        precondition(installedVersion.state(for: upgrade) == .old)
+        precondition(InstalledPair(kernel: c.kernel, driver: c.driver, firmware: source).state(for: upgrade) == .mixed)
+        precondition(InstalledPair(kernel: c.kernel, driver: c.driver, firmware: files).state(for: upgrade) == .new)
+        let expected = try PairStore.checksums(verified, boot: boot, config: config)
+        func stageFirmware() async throws -> Recovery {
+            try await PairStore.stage(upgrade, at: target, kernel: active, installed: installed, driver: oldDriver,
+                                      sums: expected, progress: { _ in }, verify: {})
+        }
+        let stub = feed.appendingPathComponent(files[PairStore.stubName]!)
+        let good = try Data(contentsOf: stub)
+        try Data("damaged".utf8).write(to: stub)
+        do { _ = try await stageFirmware(); preconditionFailure() }
+        catch { precondition(error.localizedDescription.contains("Checksum mismatch")) }
+        try good.write(to: stub)
+        let backup = try await stageFirmware()
+        let folder = target.appendingPathComponent(backup.id)
+        let offline = try PairStore.checksums(verified, boot: boot, config: config, backup: folder)
+        precondition(offline == expected)
+        let kit = try PairKit(recovery: folder, sums: offline, root: root, selected: "kernel_2712.img", copy: backup)
+        precondition(kit.firmwareCount == 13)
         try kit.program.write(to: lab.appendingPathComponent("ota.sh"), atomically: true, encoding: .utf8)
-        try path.path.write(to: lab.appendingPathComponent("ota-path"), atomically: true, encoding: .utf8)
+        try folder.path.write(to: lab.appendingPathComponent("ota-path"), atomically: true, encoding: .utf8)
         print("Release sorting, trust, network limits, tampering, backup and OTA staging passed.")
     }
 }

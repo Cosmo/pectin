@@ -40,13 +40,16 @@ exe.symlink_to(lab / "driver")
 texts = {pkg.CONFIG: (repo / "config/config.txt").read_bytes(),
          pkg.CMDLINE: (repo / "config/cmdline.txt").read_text().replace("{root_uuid}", part).encode()}
 firmware = {name: name.encode() for name in (pkg.STUB, *DEVICE_TREES)}
+firmware[pkg.STUB] = b"Built : 21:15:49, Jan  1 2027\0"
+replacement = {name: ("target-" + name).encode() for name in pkg.MANAGED}
 files = {**texts, pkg.KERNEL: b"old kernel", **firmware}
 for name, content in files.items():
     (boot / name).parent.mkdir(parents=True, exist_ok=True)
     (boot / name).write_bytes(content)
 metal = {k: (old / k.split("PectinMetal.bundle/")[1]).read_bytes() for k in payload.FILES if k != payload.KERNEL}
 folder, items = paired.kit(part, pkg.KERNEL, texts, pkg.hashes(firmware),
-                           files[pkg.KERNEL], b"new kernel", metal, (new / "Contents/MacOS/PectinMetal").read_bytes())
+                           files[pkg.KERNEL], b"new kernel", metal, (new / "Contents/MacOS/PectinMetal").read_bytes(),
+                           firmware=(firmware, replacement))
 launcher = paired.launcher(folder, pkg.sha(items[paired.ENTRY]))
 paired.publish(boot, folder, items, lambda: None, None, launcher)
 
