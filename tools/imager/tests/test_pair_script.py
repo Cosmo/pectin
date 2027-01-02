@@ -30,8 +30,16 @@ class PairScriptTests(unittest.TestCase):
             (self.boot / name).write_bytes(data)
         (self.boot / pkg.STUB).write_bytes(b"stub")
         metal = {k: b"old driver" for k in paired.payload.FILES}
+        self.before = {pkg.STUB: b"stub", "overlays/dwc2.dtbo": b"old dt"}
+        self.after = {pkg.STUB: b"new stub", "overlays/dwc2.dtbo": b"new dt",
+                      **{n: n.encode() for n in pkg.AUDIO}}
+        (self.boot / "overlays").mkdir()
+        (self.boot / "overlays/dwc2.dtbo").write_bytes(b"old dt")
+        (self.boot / "overlays/user.dtbo").write_bytes(b"custom")
+        (self.boot / "nvram.bin").write_bytes(b"nvram")
+        firmware = (self.before, self.after) if self._testMethodName.startswith("test_v3") else ()
         folder, files = paired.kit(str(uuid4()), pkg.KERNEL, texts, {pkg.STUB: pkg.sha(b"stub")},
-                                   b"old kernel", b"new kernel", metal, b"new driver")
+                                   b"old kernel", b"new kernel", metal, b"new driver", firmware)
         self.paired = paired
         self.launch = self.boot / "update.sh"
         self.launch.write_bytes(paired.launcher(folder, pkg.sha(files["update.sh"])))
@@ -68,6 +76,7 @@ sudo() {
         mkdir|mktemp|chmod|cp|unlink|rmdir) "$@" ;;
         install) cp "$8" "$9" ;;
         mv)
+            if [[ $fault == firmware && $3 == "$ktmp/f1-new" ]]; then return 54; fi
             if [[ $fault == between && $3 == "$ktmp/new" ]]; then return 55; fi
             "$@"
             ;;
@@ -142,6 +151,46 @@ sync() { :; }
         self.action(ok=False)
         self.action("restore")
         self.assert_pair(b"old")
+
+    def assert_firmware(self, files):
+        for name in self.after:
+            path = self.boot / name
+            if name in files:
+                self.assertEqual(path.read_bytes(), files[name])
+            else:
+                self.assertFalse(path.exists())
+        self.assertEqual((self.boot / "overlays/user.dtbo").read_bytes(), b"custom")
+        self.assertEqual((self.boot / "nvram.bin").read_bytes(), b"nvram")
+
+    def test_v3_switch(self):
+        self.action("check")
+        self.action()
+        self.assert_pair(b"new")
+        self.assert_firmware(self.after)
+        self.action("restore", fault="between", ok=False)
+        self.assert_pair(b"new")
+        self.assert_firmware(self.after)
+        self.action("restore")
+        self.assert_pair(b"old")
+        self.assert_firmware(self.before)
+        (self.boot / pkg.STUB).write_bytes(self.after[pkg.STUB])
+        self.action(ok=False)
+        self.action("restore")
+        self.assert_firmware(self.before)
+
+    def test_v3_failure(self):
+        for fault in ("firmware", "between", "remount"):
+            self.assertIn("Original pair restored", self.action(fault=fault, ok=False))
+            self.assert_pair(b"old")
+            self.assert_firmware(self.before)
+        overlay = self.boot / sorted(pkg.AUDIO)[0]
+        overlay.write_bytes(b"custom")
+        self.action("restore", ok=False)
+        self.assertEqual(overlay.read_bytes(), b"custom")
+        overlay.unlink()
+        (self.kit / "old/boot" / pkg.STUB).write_bytes(b"broken")
+        self.action(ok=False)
+        self.assert_firmware(self.before)
 
     def test_rollback_and_refusal(self):
         for fault in ("between", "remount"):

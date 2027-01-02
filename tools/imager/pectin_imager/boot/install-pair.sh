@@ -82,8 +82,90 @@ verify_boot() {
         fi
     done <<<"$checksums"
 }
+# BOOT v3 only. Each destination comes from the fixed profile checked by
+# Imager or Manager. An absent old audio overlay is a real rollback state.
+count=0
+firmware_matches() {
+    local side=$1 name=$2
+    if [[ $side == old && -z $(expected "old/boot/$name") ]]; then
+        [[ ! -e $boot/$name && ! -L $boot/$name ]]
+    else
+        verify "$boot/$name" "$side/boot/$name"
+    fi
+}
+inspect_firmware() {
+    local hash path name
+    while read -r hash path; do
+        [[ $path == new/boot/* ]] || continue
+        name=${path#new/boot/}
+        [[ ! -L $boot/overlays && -d $boot/overlays ]] || fail 'Invalid overlay directory'
+        verify "$kit/$path" "$path" || fail "Invalid target firmware $name"
+        if [[ -n $(expected "old/boot/$name") ]]; then
+            verify "$kit/old/boot/$name" "old/boot/$name" || fail "Invalid firmware backup $name"
+        else
+            case "$name" in
+                overlays/hifiberry-dac.dtbo|overlays/i2s-dac.dtbo|overlays/max98357a.dtbo|overlays/googlevoicehat-soundcard.dtbo) ;;
+                *) fail "Missing firmware backup $name" ;;
+            esac
+        fi
+        paths[count]=$name
+        if firmware_matches old "$name"; then origin[count]=old
+        elif firmware_matches new "$name"; then origin[count]=new
+        else fail "Unrecognized BOOT file $name"; fi
+        count=$((count + 1))
+    done <<<"$checksums"
+}
+verify_firmware() {
+    local i which=$1
+    for ((i=0; i<count; ++i)); do
+        if [[ $1 == original ]]; then which=${origin[i]}; fi
+        firmware_matches "$which" "${paths[i]}" || return 1
+    done
+    return 0
+}
+prepare_firmware() {
+    local i name source target
+    for ((i=0; i<count; ++i)); do
+        name=${paths[i]}
+        source=${origin[i]}/boot/$name
+        target=$side/boot/$name
+        if [[ -n $(expected "$source") ]]; then
+            sudo cp "$boot/$name" "$ktmp/f$i-old"
+            verify "$ktmp/f$i-old" "$source" || fail "Firmware backup failed for $name"
+        fi
+        if [[ -n $(expected "$target") ]]; then
+            sudo cp "$kit/$target" "$ktmp/f$i-new"
+            verify "$ktmp/f$i-new" "$target" || fail "Firmware copy failed for $name"
+        fi
+    done
+}
+switch_firmware() {
+    local i name desired source slot rc=0
+    for ((i=0; i<count; ++i)); do
+        name=${paths[i]}
+        source=${origin[i]}
+        desired=$side
+        slot=$ktmp/f$i-new
+        if [[ $1 == undo ]]; then
+            desired=${origin[i]}
+            source=$side
+            slot=$ktmp/f$i-old
+        fi
+        firmware_matches "$desired" "$name" && continue
+        if [[ -L $boot/overlays ]] || ! firmware_matches "$source" "$name"; then
+            rc=1
+        elif [[ -z $(expected "$desired/boot/$name") ]]; then
+            sudo unlink "$boot/$name" || rc=1
+        else
+            verify "$slot" "$desired/boot/$name" && sudo mv -f "$slot" "$boot/$name" || rc=1
+        fi
+        firmware_matches "$desired" "$name" || rc=1
+        if [[ $rc != 0 && $1 != undo ]]; then return 1; fi
+    done
+    return "$rc"
+}
 verify_live() {
-    identify && verify_boot && verify "$boot/$active" "$1/kernel.img" &&
+    identify && verify_boot && verify_firmware "$1" && verify "$boot/$active" "$1/kernel.img" &&
         verify "$data" "$1/$bundle/$exe" && [[ $driver -ef $data ]]
 }
 remount() {
@@ -93,6 +175,7 @@ remount() {
 }
 identify || fail 'Mount BOOT from the same Pectin disk first'
 verify_boot || fail 'Settings or firmware changed after staging'
+inspect_firmware
 work=$(mktemp -d /private/tmp/pectin-pair.XXXXXXXX)
 ktmp=
 mtmp=
@@ -111,6 +194,12 @@ discard() {
     for name in old new; do
         if [[ -f $dir/$name ]]; then sudo unlink "$dir/$name" || return 1; fi
     done
+    local i
+    for ((i=0; i<count; ++i)); do
+        for name in "f$i-old" "f$i-new"; do
+            if [[ -f $dir/$name ]]; then sudo unlink "$dir/$name" || return 1; fi
+        done
+    done
     sudo rmdir "$dir"
 }
 cleanup() {
@@ -123,6 +212,8 @@ cleanup() {
         if identify && verify_boot; then
             ktmp=$boot/${ktmp##*/}
             undo "$ktmp" "$boot/$active" "$old_k" || failed=1
+            switch_firmware undo || failed=1
+            verify_firmware original || failed=1
             undo "$mtmp" "$data" "$old_m" || failed=1
             sync
         else
@@ -176,7 +267,7 @@ if [[ $mode == check ]]; then
         if verify_live old; then echo 'PECTIN_STATE=old'
         elif verify_live new; then echo 'PECTIN_STATE=new'
         else
-            identify && verify_boot && verify "$boot/$active" "$old_k" && verify "$data" "$old_m" ||
+            identify && verify_boot && verify_firmware original && verify "$boot/$active" "$old_k" && verify "$data" "$old_m" ||
                 fail 'Installation changed while checking'
             echo 'PECTIN_STATE=mixed'
         fi
@@ -199,18 +290,21 @@ locked=1
 ktmp=$(sudo mktemp -d "$boot/.pectin.XXXXXXXX")
 mtmp=$(sudo mktemp -d "$(dirname "$data")/.pectin.XXXXXXXX")
 sudo chmod 711 "$mtmp"
+prepare_firmware
 sudo cp "$boot/$active" "$ktmp/old"
 sudo cp -p "$data" "$mtmp/old"
 sudo cp "$kit/$side/kernel.img" "$ktmp/new"
 sudo install -o root -g wheel -m 755 "$work/$side/$bundle/$exe" "$mtmp/new"
 verify "$ktmp/old" "$old_k" && verify "$mtmp/old" "$old_m" || fail 'Backup verification failed'
 verify "$ktmp/new" "$side/kernel.img" && verify "$mtmp/new" "$side/$bundle/$exe" || fail 'Temporary file mismatch'
-identify && verify_boot && verify "$boot/$active" "$old_k" && verify "$data" "$old_m" ||
+identify && verify_boot && verify_firmware original && verify "$boot/$active" "$old_k" && verify "$data" "$old_m" ||
     fail 'Installation changed during preparation'
 sync
 pending=1
 sudo mv -f "$mtmp/new" "$data"
 verify "$data" "$side/$bundle/$exe" || fail 'Metal read-back failed'
+sync
+switch_firmware apply || fail 'Firmware replacement failed'
 sync
 sudo mv -f "$ktmp/new" "$boot/$active"
 verify_live "$side" || fail 'Pair read-back failed'

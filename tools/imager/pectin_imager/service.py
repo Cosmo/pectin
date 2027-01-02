@@ -187,7 +187,7 @@ def execute(options, emit=print):
             if action == "build-image":
                 report("To write this image, choose Flash and verify in Pectin Imager.")
             elif action == "build-boot":
-                report("Verified kernel and Metal package. No device was modified.")
+                report("Verified kernel, Metal and BOOT firmware. No device was modified.")
             else:
                 report("This update requires the exact 53baed0 baseline. No device was modified.")
         report(TITLES[action] + " completed.")

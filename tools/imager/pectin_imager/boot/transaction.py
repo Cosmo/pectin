@@ -57,9 +57,20 @@ def validate_kernel(kernel, metal):
     return payload.check_pair(files, notices_sha256=sha(metal[payload.NOTICES]), project=PROJECT)
 
 
+def firmware_files(root, *, repair=False):
+    directory = root / "overlays"
+    require(not directory.is_symlink() and not directory.is_junction(), "Unexpected overlays link")
+    files = {}
+    for name in sorted({STUB, *DEVICE_TREES} | package.AUDIO):
+        if name in package.AUDIO or repair:
+            if not os.path.lexists(root / name):
+                continue
+        files[name] = read(root, name, package.FW_LIMIT)
+    return files
+
+
 def firmware(root):
-    require(not (root / "overlays").is_symlink(), "Unexpected overlays link")
-    files = {name: read(root, name, 2 << 20) for name in (STUB, *DEVICE_TREES)}
+    files = firmware_files(root)
     require(files[STUB][240:244] == bytes.fromhex("0b57fe5a") and
             all(files[n][:4] == b"\xd0\x0d\xfe\xed" for n in DEVICE_TREES), "Invalid firmware or device tree")
     return hashes(files)
@@ -144,12 +155,12 @@ def listing(root):
 
 
 def run(root, part, metal, operation, blob, approval, refresh, save, identity):
+    if operation == "restore" and package.paired_backup(blob):
+        from . import paired
+        return paired.recover(root, part, metal, blob, identity, approval, refresh)
     fw = firmware(root)
     saved = None
     if operation == "restore":
-        if package.paired_backup(blob):
-            from . import paired
-            return paired.recover(root, part, metal, fw, blob, identity, approval, refresh)
         meta, saved = recovery(blob, part, metal, fw)
     texts = {}
     for name in TEXT:
@@ -203,7 +214,7 @@ def run(root, part, metal, operation, blob, approval, refresh, save, identity):
         require(config({**texts, name: blob}, part) == (active, nvram), "Keep the active kernel and NVRAM")
         desired = blob
     elif operation == "package":
-        meta, new, driver = package.read(blob)
+        meta, new, driver, target_fw = package.read_full(blob)
         changed = meta["metal"] != hashes(metal)
         if changed:
             require(driver, "Metal differs. Use Build new to include the signed driver.")
@@ -212,6 +223,16 @@ def run(root, part, metal, operation, blob, approval, refresh, save, identity):
         require(meta["nvram"] == nvram, "Incompatible NVRAM layout")
         expected = dict(fw)
         expected[STUB] = package.firmware_hash(read(root, STUB, 2 << 20), meta["tf_a_time"])
+        if target_fw and expected != meta["firmware"]:
+            from . import paired
+            original = firmware_files(root)
+            package.validate_firmware(original)
+            require(hashes(original) == fw, "Firmware changed during review")
+            require(original.keys() <= target_fw.keys(), "Update would remove installed overlays")
+            for path in package.AUDIO & original.keys():
+                require(original[path] == target_fw[path], "Refusing to replace an existing audio overlay " + path)
+            return paired.stage(root, part, active, texts, fw, kernel, new, metal, driver,
+                                identity, approval, refresh, save, report, firmware=(original, target_fw))
         for component in sorted(set(fw) | set(meta["firmware"])):
             if expected.get(component) != meta["firmware"].get(component):
                 raise ValueError(f"{component} differs. Installed {fw.get(component)}, "

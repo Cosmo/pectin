@@ -75,6 +75,62 @@ class BootTests(unittest.TestCase):
                          metal=pkg.hashes({**self.metal, self.tx.payload.DRIVER: self.next_driver}))
         return pkg.pack(self.meta, {pkg.KERNEL: self.new, pkg.METAL: self.next_driver})
 
+    def firmware_archive(self):
+        self.pair_archive()
+        self.enterContext(patch.object(self.tx, "DEVICE_TREES", tuple(pkg.BASE - {pkg.STUB})))
+        self.before = {n: b"\xd0\x0d\xfe\xed" + n.encode() for n in pkg.BASE}
+        self.before[pkg.STUB] = self.stub
+        (self.root / "overlays").mkdir()
+        for n, data in self.before.items():
+            (self.root / n).write_bytes(data)
+        self.after = {n: b"\xd0\x0d\xfe\xed" + n.encode() + b"2" for n in pkg.MANAGED}
+        self.after[pkg.STUB] = self.stub + b"new"
+        self.meta.update(format=pkg.V3, firmware=pkg.hashes(self.after), tf_a_time=pkg.timestamp(self.stub))
+        self.members = {pkg.KERNEL: self.new, pkg.METAL: self.next_driver,
+                        **{"boot/" + k: v for k, v in self.after.items()}}
+        return pkg.pack(self.meta, self.members)
+
+    def test_v3_verify_and_repair_both_directions(self):
+        blob = self.firmware_archive()
+        custom = self.root / "overlays/custom.dtbo"
+        custom.write_bytes(b"private")
+        review = self.action(data=blob)
+        self.assertEqual(review["firmwareCount"], 13)
+        self.action(data=blob, token=review["token"])
+        self.assertEqual(self.tx.firmware_files(self.root), self.before)
+        backup, = self.backups
+        self.assertEqual(self.action("restore", backup)["message"], "No changes")
+        added = self.root / sorted(pkg.AUDIO)[0]
+        added.write_bytes(b"custom")
+        with self.assertRaisesRegex(ValueError, "Unknown firmware"):
+            self.action("restore", backup)
+        added.write_bytes(self.after[sorted(pkg.AUDIO)[0]])
+        (self.root / pkg.STUB).unlink()
+        self.apply("restore", backup)
+        self.assertEqual(self.tx.firmware_files(self.root), self.before)
+        self.metal[self.tx.payload.DRIVER] = self.next_driver
+        self.apply("restore", backup)
+        self.assertEqual(self.tx.firmware_files(self.root), self.after)
+        self.assertEqual((self.root / pkg.KERNEL).read_bytes(), self.new)
+        self.assertEqual(self.action(data=blob)["message"], "Already installed")
+        self.assertEqual(custom.read_bytes(), b"private")
+        self.assertEqual((self.root / pkg.CONFIG).read_bytes(), self.config)
+        self.assertEqual((self.root / pkg.CMDLINE).read_bytes(), self.cmd)
+
+    def test_v3_reject_damaged_or_extra_files(self):
+        blob = self.firmware_archive()
+        for key in ("boot/" + pkg.STUB, "boot/../config.txt", "boot/overlays/user.dtbo", "boot/nvram.bin"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.action(data=pkg.pack(self.meta, {**self.members, key: self.stub}))
+        self.members.pop("boot/" + pkg.STUB)
+        with self.assertRaises(ValueError):
+            self.action(data=pkg.pack(self.meta, self.members))
+        token = self.action(data=blob)["token"]
+        (self.root / pkg.STUB).write_bytes(self.stub + b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.action(data=blob, token=token)
+        self.assertFalse(self.backups)
+
     def test_pair_stage_backup_and_repair(self):
         blob = self.pair_archive()
         review = self.action(data=blob)

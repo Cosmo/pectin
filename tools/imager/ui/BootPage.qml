@@ -298,6 +298,7 @@ ColumnLayout {
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: page.result.launcherOnly ? qsTr("Keep both versions and add the launcher to BOOT.") :
+              page.result.firmwareCount ? qsTr("Back up kernel, Metal and %1 firmware files. Finish on the Pi.").arg(page.result.firmwareCount) :
               qsTr("Save a backup here and copy both versions to BOOT. Install on the Pi.")
     }
     LabelText {
