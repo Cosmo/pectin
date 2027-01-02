@@ -61,6 +61,25 @@ class ControllerBindings(unittest.TestCase):
             el1.check_fresh(image, (pair[0], pair[0]))
 
 
+class KeyCalls(unittest.TestCase):
+    def test_answer_0_without_the_hypervisor(self):
+        image = bytearray(el1.off(el1.KEY_CALLS[-1][0]) + 8)
+        for call, function in el1.KEY_CALLS:
+            struct.pack_into("<5I", image, el1.off(call) - 12, 0xf2b82000, 0xf2800000 | function << 5, 0xd503201f,
+                             0xd4000002, 0xb5000000)
+        changed = image.copy()
+        el1.skip_key_calls(changed)
+        different = [at for at in range(el1.off(el1.KEY_CALLS[0][0]) - 12, len(image), 4)
+                     if changed[at:at + 4] != image[at:at + 4]]
+        self.assertEqual(different, [el1.off(call) for call, _ in el1.KEY_CALLS])
+        self.assertTrue(all(el1.rd32(changed, call) == 0xd2800000 for call, _ in el1.KEY_CALLS))
+        for offset in (-12, -8, 0, 4):   # another call, or none
+            other = image.copy()
+            other[el1.off(el1.KEY_CALLS[3][0]) + offset] ^= 0x20
+            with self.assertRaisesRegex(ValueError, "hypervisor call"):
+                el1.skip_key_calls(other)
+
+
 class RecoverableFaults(unittest.TestCase):
     def test_free_an_entry_for_the_platform(self):
         first = el1.COPYOUT_4
