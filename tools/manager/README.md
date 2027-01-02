@@ -1,6 +1,6 @@
 # Pectin Manager
 
-Pectin Manager runs on the Raspberry Pi. Use it to inspect the running Mac, mount BOOT, edit startup settings and install or restore a kernel and Metal pair. The current update profile targets **macOS 27.2.1 (26B131)**.
+Pectin Manager runs on the Raspberry Pi. Use it to inspect the running Mac, mount BOOT, edit startup settings and install or restore the kernel, Metal and BOOT firmware. The current update profile targets **macOS 27.2.1 (26B131)**.
 
 [Install](#try-it-on-an-existing-pi) · [Update](#update-over-the-network) · [Restore](#boot-configuration-and-backups) · [Private feed](#prepare-a-private-feed) · [Development](#build-and-test-on-macos)
 
@@ -15,6 +15,8 @@ New [Pectin Imager builds](../imager/README.md#build-a-disk-image) include Manag
 macOS requests administrator approval for mounting, unmounting and writing changes. Manager installs no privileged service and leaves `sudoers` unchanged.
 
 ## Try it on an existing Pi
+
+**BOOT v3 requires Manager 0.3.0 or later.** If the public release is older, use a trusted [local ARM64 build](#build-and-test-on-macos) with its checksum. Replacing Manager leaves BOOT and saved updates intact.
 
 **Already have the app?** In Finder, open Applications. Hold **Option + Command** while dragging **PectinManager.app** to the Desktop to [create an alias](https://support.apple.com/guide/mac-help/create-and-remove-aliases-on-mac-mchlp1046/mac). Removing the alias leaves the app in Applications. Older home folders do not inherit changes to the new image template.
 
@@ -34,22 +36,22 @@ Require an `OK` result. Quit Manager, unpack the ZIP with Archive Utility and mo
 | Section | Source | What to do |
 | --- | --- | --- |
 | **Pectin Manager** | Stable `manager-vX.Y.Z` GitHub releases with both ARM64 assets | Review **Release Notes** and choose **Download for ARM64 ↗**. [Replace the app](#try-it-on-an-existing-pi) in Finder. |
-| **Kernel & Metal** | A [private signed feed](#prepare-a-private-feed) for this installation | Download and install both files on the Pi. Keep the drive connected. |
+| **Pectin system files** | A [private signed feed](#prepare-a-private-feed) for this installation | Download and install the verified set on the Pi. Keep the drive connected. |
 | **Package on BOOT** | A pair staged by Pectin Imager | [Compare the six groups](#install-or-restore-an-imager-package-on-boot) and install or restore offline. |
 
 App replacement stays in Finder so the running ad hoc signed app needs no separate privileged updater. **Pectin Manager is up to date** refers to the app alone.
 
-### Install a kernel and Metal update
+### Install a system update
 
-1. In **Settings → Kernel & Metal server**, enter your private server's base address, including the scheme and port. Choose **Save & Check**. Use a trusted network and a URL without credentials.
-2. In **Software Update**, mount BOOT to compare both files. **Last verified** is a cached reading. **Up to date** means the on-disk hashes match the feed's target. An unknown source pair, changed firmware or an unsupported OS build blocks installation.
-3. At **Update available**, select **Download & Review…**. Allow about 320 MB for each saved transition plus working space on Data and BOOT. Manager backs up the installed pair on APFS and verifies the downloads before offering installation.
+1. In **Settings → System update server**, enter your private server's base address, including the scheme and port. Choose **Save & Check**. Use a trusted network and a URL without credentials.
+2. In **Software Update**, mount BOOT to compare the installed files. **Last verified** is a cached reading. **Up to date** means the on-disk hashes match the feed's target. For BOOT v3 this comparison includes firmware. Manager requires a matching source profile, OS build and NVRAM layout.
+3. At **Update available**, select **Download & Review…**. Allow about 320 MB for each saved transition plus working space on Data and BOOT. Manager backs up the installed files on APFS and verifies the downloads before offering installation.
 4. Close files on BOOT, confirm **Install** and approve the macOS prompt. Keep power connected. Wait for verification and unmount, then restart manually. Reopen Manager and mount BOOT to check the pair again.
 
 Manager uses its bundled installer, checks the active physical store and Metal link, and validates the signed bundles. A verified write changes the files on disk. The running kernel changes at the next boot. Restart reminders track this account's changes during the current boot session.
 
 > [!IMPORTANT]
-> If the kernel and driver do not match, keep the Pi running and restore the pair before restarting. Save the error if recovery fails. Keep a separate backup of personal data. Power loss between writes to FAT32 and APFS can require recovery from another machine.
+> If a change leaves mixed versions, keep the Pi running and restore the saved set before restarting. Save the error if recovery fails. Keep a separate backup of personal data. Power loss between writes to FAT32 and APFS can require recovery from another machine.
 
 ## Boot Configuration and Backups
 
@@ -58,7 +60,7 @@ In **Boot Configuration**, edit `config.txt` or `cmdline.txt` with BOOT mounted.
 | What changed | How to undo it | What to keep |
 | --- | --- | --- |
 | Manager configuration | **Backups → Restore…** loads a draft. Review it in the editor and choose **Save…**. | `Backups/<BOOT partition UUID>/` |
-| Manager network update | **Backups → Kernel & Metal → Review…** rechecks the saved pair offline. Choose **Restore** for a known target or mixed pair. | `Updates/<BOOT partition UUID>/` with both versions and the signed manifest |
+| Manager network update | **Backups → Pectin system files → Review…** rechecks the saved pair offline. Choose **Restore** for a known target or mixed pair. | `Updates/<BOOT partition UUID>/` with both versions and the signed manifest |
 | Imager stage | **Software Update → Check Imager Package… → Restore…** | Original BOOT folder, launcher and host backup |
 | Imager direct edit or **Apply** | [Restore the matching backup on the computer](../imager/docs/boot-updates.md#recovery). | Host `.recovery.zip` |
 
@@ -66,21 +68,25 @@ Manager's local folders are under `~/Library/Application Support/Pectin Manager/
 
 ## Install or restore an Imager package on BOOT
 
-1. [Stage a paired package](../imager/docs/boot-updates.md#desktop) on Windows or Ubuntu. Record all six groups of the code and retain the backup. **Apply** already handles a matching Metal driver on the computer.
+1. [Stage a paired package](../imager/docs/boot-updates.md#desktop) on Windows or Ubuntu. Record all six groups of the code and retain the backup. Imager uses **Apply** when both Metal and firmware already match.
 2. Boot the same drive. Choose **Software Update → Mount BOOT → Check Imager Package…**. Compare all six groups with the staging computer. The code identifies the staged installer. Stop if any group differs.
 3. At **Ready to install**, confirm the match and choose **Install…**. Approve the prompt. Wait until Manager verifies the pair and unmounts BOOT, then restart.
-4. To undo, mount BOOT again, check the package and compare the code. At **New pair installed**, choose **Restore…**. A known mixed pair only permits recovery. Restart after verification.
+4. To undo, mount BOOT again, check the package and compare the code. At **Installed on disk**, choose **Restore…**. A known mixed pair only permits recovery. Restart after verification.
 
 Manager validates the disk identity, settings, known templates and file hashes before using its bundled installer. Keep the original staged files and BOOT settings intact. See [Terminal and interrupted update recovery](../imager/docs/boot-updates.md#finish-a-staged-update-on-the-pi).
 
 ## Prepare a private feed
 
-This step runs on the build computer. Each feed describes **one exact source pair and one target pair**. A fresh build generates a new device-tree seed, even for the same commit. Keep the original files from the image you actually flashed.
+This step runs on the build computer. For [BOOT v3](../imager/docs/boot-updates.md#pectin-boot-v3), the publisher produces a signed `Pectin-OTA-2` descriptor. It binds the original and target kernel, Metal and firmware hashes. Manager checks each download against this descriptor and revalidates it during offline recovery. The source TF-A may differ only in its embedded build time when using a build package. Manager saves the actual bytes for rollback.
+
+The original and replacement firmware sets live beside the kernels in `old/boot/` and `new/boot/` in the local backup. Restoring removes only matching overlays introduced by this transition. BOOT v3 leaves settings, NVRAM and other files in place.
+
+Each feed describes **one exact source pair and one target pair**. A fresh build generates a new device-tree seed, even for the same commit. Keep the original files from the image you actually flashed.
 
 | Input | Required artifact |
 | --- | --- |
-| `--previous` | Imager `build/baselines/<kernel SHA-256>.boot.zip`, a prior paired ZIP, a paired Imager recovery ZIP for the source, or the matching Pectin Installer `.update.tar.gz` |
-| `--update` | A new Imager `build-boot` paired ZIP for 26B131 |
+| `--previous` | Imager `build/baselines/<kernel SHA-256>.boot.zip`, a prior paired ZIP, a paired Imager recovery ZIP for the source, or a matching Installer `.update.tar.gz` for legacy OTA only. V3 requires a BOOT ZIP or paired recovery with source firmware hashes |
+| `--update` | A new Imager `build-boot` ZIP for 26B131. Rebuild older packages to include firmware |
 | `--resources` | The compiled Metal ZIP with the four bundle files in Imager layout |
 | `--key` | The private Ed25519 key matching the public key pinned in `Catalog.signingKey` |
 

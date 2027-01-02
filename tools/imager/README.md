@@ -123,8 +123,8 @@ For a working Pi, [Manager OTA](../manager/README.md#update-over-the-network) ke
 
 Choose **Update a drive → Update Pectin**, select a verified `.boot.zip` or **Build new**, and choose **Check**. Imager reads the installed APFS volume and saves a local recovery archive before writing BOOT.
 
-- **Apply** writes and selects a new kernel when the installed Metal driver matches.
-- **Stage** keeps the original pair active and copies both versions to BOOT. Save the comparison code. [Install or restore on the Pi](docs/boot-updates.md#finish-a-staged-update-on-the-pi).
+- **Apply** writes and selects a new kernel when Metal and firmware match.
+- **Stage** backs up the installation and copies both versions to BOOT when Metal or firmware changes. [Pectin BOOT v3](docs/boot-updates.md#pectin-boot-v3) carries TF-A, device trees and overlays. Use Manager 0.3.0 or later on the Pi. Save the comparison code. [Install or restore on the Pi](docs/boot-updates.md#finish-a-staged-update-on-the-pi).
 - **View files** lists BOOT. **Edit** opens a temporary copy of a startup file. [Saving in the editor writes to BOOT](docs/boot-updates.md#edit-boot-settings).
 - **Restore backup** checks a host recovery ZIP against the current installation. [Read the recovery steps](docs/boot-updates.md#recovery) before changing a mixed pair.
 
