@@ -5,6 +5,8 @@
 //   graphics/compiler/mfcs_mip.metal -> graphics/compiler/mfcs_mip3d_air.h pectin_generate_mip3d MFCS_MIP3D (kMfcsMip3DAir; 3D textures)
 //   graphics/compiler/mfcs_fill_buffer.metal -> graphics/compiler/mfcs_fill_buffer_air.h pectin_fill_buffer MFCS_FILL (kMfcsFillAir)
 //   graphics/compiler/mfcs_copy_bytes.metal -> graphics/compiler/mfcs_copy_bytes_air.h pectin_copy_bytes MFCS_COPY (kMfcsCopyAir)
+//   graphics/compiler/mfcs_blocks.metal -> graphics/compiler/mfcs_copy_blocks_air.h pectin_copy_blocks MFCS_COPY_BLOCKS (kMfcsCopyBlocksAir)
+//   graphics/compiler/mfcs_blocks.metal -> graphics/compiler/mfcs_fill_blocks_air.h pectin_fill_blocks MFCS_FILL_BLOCKS (kMfcsFillBlocksAir)
 //   graphics/compiler/mfcs_decode_bc.metal -> graphics/compiler/mfcs_decode_bc_air.h pectin_decode_bc MFCS_DECODE (kMfcsDecodeAir)
 //   graphics/compiler/mfcs_texels.metal -> graphics/compiler/mfcs_texels_air.h pectin_texels MFCS_TEXELS (kMfcsTexelsAir)
 //   graphics/compiler/mfcs_texels.metal -> graphics/compiler/mfcs_pvrtc_air.h pectin_decode_pvrtc MFCS_PVRTC (kMfcsPvrtcAir)
@@ -54,6 +56,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                   : [kernel isEqual:@"pectin_generate_mip3d"] ? @"-[MTLBlitCommandEncoder generateMipmapsForTexture:] on 3D textures"
                   : [kernel isEqual:@"pectin_fill_buffer"] ? @"-[MTLBlitCommandEncoder fillBuffer:range:value:]"
                   : [kernel isEqual:@"pectin_copy_bytes"] ? @"the MTLBlitCommandEncoder buffer and texture copies"
+                  : [kernel isEqual:@"pectin_copy_blocks"] || [kernel isEqual:@"pectin_fill_blocks"] ? @"the fast part of the blit copies and fills"
                   : [kernel isEqual:@"pectin_decode_bc"] ? @"BC6H and BC7 blocks to texels"
                   : [kernel isEqual:@"pectin_texels"] ? @"ETC and ASTC blocks to texels"
                   : [kernel isEqual:@"pectin_decode_pvrtc"] ? @"PVRTC blocks to texels"

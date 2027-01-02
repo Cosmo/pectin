@@ -5848,7 +5848,7 @@ PECTIN_APP_FALLBACK("blit command encoder")
                  (unsigned long)size, (unsigned long)dst->_length);
     } else {
         mfws_flush();
-        if (src->_boHandle && dst->_boHandle && src->_gpuVa && dst->_gpuVa) {
+        if (gIsWindowServer && src->_boHandle && dst->_boHandle && src->_gpuVa && dst->_gpuVa) {
             if ((srcOff & 3u) == 0 && (dstOff & 3u) == 0 && (size & 3u) == 0 && size >= 1024) {
                 uint32_t pixels = (uint32_t)(size >> 2);
                 uint32_t w = (pixels >= 1024 && (pixels % 1024) == 0) ? 1024u :
@@ -5955,11 +5955,12 @@ PECTIN_APP_FALLBACK("blit command encoder")
         const NSUInteger bpp = pectin_bpp(dst->_pixelFormat);
         BOOL done = NO;
         mfws_flush();
-        // The TFU takes 64-byte aligned addresses. Other starts take the copy below.
+        // The TFU takes 64-byte aligned addresses. Other starts take the copy below, and so do applications, as the
+        // TFU copies about 3 GB/s and the kernel 6.
         const uint64_t sVa = (uint64_t)src->_gpuVa + rv_tex_gpu_offset(src);
         const uint64_t dVa = (uint64_t)dst->_gpuVa + rv_tex_gpu_offset(dst);
-        if (sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) && src->_boHandle && dst->_boHandle &&
-            src->_gpuVa && dst->_gpuVa && so.x == 0 && so.y == 0 && do_.x == 0 && do_.y == 0 && bpp == 4 &&
+        if (gIsWindowServer && sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) &&
+            src->_boHandle && dst->_boHandle && src->_gpuVa && dst->_gpuVa && so.x == 0 && so.y == 0 && do_.x == 0 && do_.y == 0 && bpp == 4 &&
             !((sVa | dVa) & 63u) && sVa <= UINT32_MAX && dVa <= UINT32_MAX) {
             PectinTfuJob tfu;
             memset(&tfu, 0, sizeof(tfu));
@@ -6859,6 +6860,8 @@ fail:
 #include "mfcs_mip3d_air.h"
 #include "mfcs_fill_buffer_air.h"
 #include "mfcs_copy_bytes_air.h"
+#include "mfcs_copy_blocks_air.h"
+#include "mfcs_fill_blocks_air.h"
 #include "mfcs_decode_bc_air.h"
 #include "mfcs_resolve_air.h"
 #include "mfcs_texels_air.h"
@@ -6866,8 +6869,8 @@ fail:
 /* The plug-in's built-in kernels (graphics/compiler/mfcs_*.metal, AIR built in): translated once
  * by mfcs and run through the compute encoder like an application kernel. */
 enum { RV_BUILTIN_MIP = 0, RV_BUILTIN_FILL = 1, RV_BUILTIN_COPY = 2, RV_BUILTIN_MIP3D = 3, RV_BUILTIN_DECODE_BC = 4,
-       RV_BUILTIN_RESOLVE = 5, RV_BUILTIN_TEXELS = 6, RV_BUILTIN_PVRTC = 7,
-       RV_BUILTIN_COUNT };
+       RV_BUILTIN_RESOLVE = 5, RV_BUILTIN_TEXELS = 6, RV_BUILTIN_PVRTC = 7, RV_BUILTIN_COPY_BLOCKS = 8,
+       RV_BUILTIN_FILL_BLOCKS = 9, RV_BUILTIN_COUNT };
 static const struct { const unsigned char *air; size_t size; const char *name; } kRvBuiltin[RV_BUILTIN_COUNT] = {
     { kMfcsMipAir, sizeof(kMfcsMipAir), MFCS_MIP_KERNEL },
     { kMfcsFillAir, sizeof(kMfcsFillAir), MFCS_FILL_KERNEL },
@@ -6877,6 +6880,8 @@ static const struct { const unsigned char *air; size_t size; const char *name; }
     { kMfcsResolveAir, sizeof(kMfcsResolveAir), MFCS_RESOLVE_KERNEL },
     { kMfcsTexelsAir, sizeof(kMfcsTexelsAir), MFCS_TEXELS_KERNEL },
     { kMfcsPvrtcAir, sizeof(kMfcsPvrtcAir), MFCS_PVRTC_KERNEL },
+    { kMfcsCopyBlocksAir, sizeof(kMfcsCopyBlocksAir), MFCS_COPY_BLOCKS_KERNEL },
+    { kMfcsFillBlocksAir, sizeof(kMfcsFillBlocksAir), MFCS_FILL_BLOCKS_KERNEL },
 };
 static pectin_unfair_lock gRvBuiltinLock = PECTIN_UNFAIR_LOCK_INIT;
 static PectinV3DComputePipelineState *gRvBuiltinPso[RV_BUILTIN_COUNT];
@@ -7057,6 +7062,31 @@ static void rv_blit_tex_wrote(PectinV3DTexture *t, int host, BOOL done) {
     if (gIsWindowServer && t->_contents) rv_cs_mark(t->_contents, 0);
     if (gIsWindowServer && t->_viewOf && t->_viewOf->_contents) rv_cs_mark(t->_viewOf->_contents, 0);
 }
+/* What rv_blit_copy_rows does, 16 bytes at a time, by kernel pectin_copy_blocks (graphics/compiler/mfcs_blocks.metal).
+ * NO: nothing was copied, as something is not a multiple of 16, or the kernel can't run. */
+static BOOL rv_blit_blocks(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, NSUInteger dOff, NSUInteger dPitch,
+                           PectinV3DBuffer *src, NSUInteger sOff, NSUInteger sPitch, NSUInteger rowBytes, NSUInteger rows) {
+    const NSUInteger most = 65535u * 64u * 16u;   /* per row and dispatch: the CSD's limit of groups */
+    if (!rowBytes || ((dOff | sOff | rowBytes) & 15u) || (rows > 1 && (((dPitch | sPitch) & 15u) || rowBytes > most)) ||
+        (uint64_t)dPitch * rows > UINT32_MAX || (uint64_t)sPitch * rows > UINT32_MAX || cb->_rvErr[0]) return NO;
+    char why[300];
+    PectinV3DComputePipelineState *pso = rv_builtin_pipeline(RV_BUILTIN_COPY_BLOCKS, dst->_device, why, sizeof(why));
+    if (!pso) return NO;
+    PectinV3DComputeCommandEncoder *ce = [[PectinV3DComputeCommandEncoder alloc] init];
+    ce->_cb = cb;
+    [ce setComputePipelineState:pso];
+    const uint32_t pitch[2] = { rows > 1 ? (uint32_t)(dPitch >> 4) : 0, rows > 1 ? (uint32_t)(sPitch >> 4) : 0 };
+    [ce setBytes:pitch length:sizeof(pitch) atIndex:2];
+    for (NSUInteger at = 0; at < rowBytes && !cb->_rvErr[0]; at += most)
+        for (NSUInteger r = 0; r < rows && !cb->_rvErr[0]; r += 65535u) {
+            [ce setBuffer:dst offset:dOff + at + r * dPitch atIndex:0];
+            [ce setBuffer:src offset:sOff + at + r * sPitch atIndex:1];
+            const MTLSize threads = { (rowBytes - at < most ? rowBytes - at : most) >> 4, rows - r < 65535u ? rows - r : 65535u, 1 };
+            [ce dispatchThreads:threads threadsPerThreadgroup:(MTLSize){ 64, 1, 1 }];
+        }
+    [ce release];
+    return YES;
+}
 /* 'rows' rows of 'rowBytes' bytes from src+sOff (sPitch apart) to dst+dOff (dPitch apart) by
  * kernel pectin_copy_bytes (graphics/compiler/mfcs_copy_bytes.metal; on Apple's GPU it writes the same
  * bytes as Apple's blits, tests/graphics/mfcs/copy_check.m): each side bound at the word of its first byte,
@@ -7066,6 +7096,13 @@ static BOOL rv_blit_copy_rows(PectinV3DCommandBuffer *cb, PectinV3DBuffer *dst, 
                               PectinV3DBuffer *src, NSUInteger sOff, NSUInteger sPitch, NSUInteger rowBytes,
                               NSUInteger rows, char *why, size_t whyLen) {
     if (!rows || !rowBytes) return YES;
+    if (rv_blit_blocks(cb, dst, dOff, dPitch, src, sOff, sPitch, rowBytes & ~(NSUInteger)15u, rows)) {
+        const NSUInteger done = rowBytes & ~(NSUInteger)15u;
+        dOff += done;
+        sOff += done;
+        rowBytes -= done;
+        if (!rowBytes || cb->_rvErr[0]) return YES;
+    }
     PectinV3DComputePipelineState *pso = rv_builtin_pipeline(RV_BUILTIN_COPY, dst->_device, why, whyLen);
     if (!pso) return NO;
     PectinV3DComputeCommandEncoder *ce = [[PectinV3DComputeCommandEncoder alloc] init];
@@ -7293,6 +7330,27 @@ static PectinV3DTexture *rv_tex_texels(PectinV3DCommandBuffer *cb, PectinV3DText
         if (sLogs < 20) { ++sLogs; pectin_public_log(m); }
     }
 }
+/* 'bytes' bytes at 'off', both multiples of 16, by kernel pectin_fill_blocks. NO: the kernel can't run, nothing was
+ * written. */
+static BOOL rv_fill_blocks(PectinV3DCommandBuffer *cb, PectinV3DBuffer *buf, NSUInteger off, NSUInteger bytes,
+                           uint32_t value) {
+    const NSUInteger most = 65535u * 64u * 16u;
+    char why[300];
+    if (cb->_rvErr[0]) return NO;
+    PectinV3DComputePipelineState *pso = rv_builtin_pipeline(RV_BUILTIN_FILL_BLOCKS, buf->_device, why, sizeof(why));
+    if (!pso) return NO;
+    PectinV3DComputeCommandEncoder *ce = [[PectinV3DComputeCommandEncoder alloc] init];
+    ce->_cb = cb;
+    [ce setComputePipelineState:pso];
+    [ce setBytes:&value length:sizeof(value) atIndex:1];
+    for (NSUInteger at = 0; at < bytes && !cb->_rvErr[0]; at += most) {
+        [ce setBuffer:buf offset:off + at atIndex:0];
+        const MTLSize threads = { (bytes - at < most ? bytes - at : most) >> 4, 1, 1 };
+        [ce dispatchThreads:threads threadsPerThreadgroup:(MTLSize){ 64, 1, 1 }];
+    }
+    [ce release];
+    return YES;
+}
 /* -fillBuffer:range:value: on V3D: kernel pectin_fill_buffer (graphics/compiler/mfcs_fill_buffer.metal;
  * on Apple's GPU it writes the same bytes as Apple's fillBuffer, tests/graphics/mfcs/fill_check.m). The
  * buffer is bound at the word holding the range's first byte; one thread per 4-byte word, the
@@ -7319,6 +7377,16 @@ static PectinV3DTexture *rv_tex_texels(PectinV3DCommandBuffer *cb, PectinV3DText
                 const int hadErr = _cb->_rvErr[0] != 0;
                 /* at most 65535 threadgroups of 64 words per dispatch (the CSD's limit) */
                 const NSUInteger chunkWords = 65535u * 64u;
+                if (range.length >= 1024u) {   /* most of it 16 bytes at a time, and the ends below */
+                    const NSUInteger to16 = (16u - (range.location & 15u)) & 15u, from = range.location + to16;
+                    const NSUInteger bytes = (range.length - to16) & ~(NSUInteger)15u, tail = range.length - to16 - bytes;
+                    if (rv_fill_blocks(_cb, buf, from, bytes, value * 0x01010101u)) {
+                        [ce release];
+                        const NSRange ends[2] = { { range.location, to16 }, { from + bytes, tail } };
+                        for (int i = 0; i < 2 && !_cb->_rvErr[0]; ++i) [self fillBuffer:buffer range:ends[i] value:value];
+                        return;
+                    }
+                }
                 NSUInteger word = range.location & ~(NSUInteger)3u;      /* byte offset of the bound word */
                 NSUInteger head = range.location & 3u, left = range.length;
                 while (left) {
