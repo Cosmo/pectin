@@ -8,6 +8,7 @@ public struct PairReview: Equatable, Sendable {
     public let digest: String
     public let state: PairState
     public let before, after: String
+    public var firmwareCount: Int = 0
     public var code: String {
         let chars = Array(digest.prefix(24).uppercased())
         return stride(from: 0, to: chars.count, by: 4).map { String(chars[$0..<$0 + 4]) }.joined(separator: " ")
@@ -20,8 +21,10 @@ public struct PairReview: Equatable, Sendable {
 struct PairKit {
     let program, digest, folder, before, after: String
     let recovery: URL?
+    let firmwareCount: Int
     static let launcher = "b52c972a39147894731fb3162145d43d48608482d9d427f110de17eed128a031"
-    static let installer = "15d2627b822865382d07c2abf06225121c3955068765b3fba6c4b144bc0fc1cb"
+    static let installer = "2b7cbd7bf5521c9502a4ef9cc6610d15b60a5194d209c5358329f15072c71e68"
+    static let legacy = "15d2627b822865382d07c2abf06225121c3955068765b3fba6c4b144bc0fc1cb"
     static let previous = "20d0c4da3cfe35a012c34fe8badf196f62bb4c4b1723995d5eb4f04fb54234bd"
 
     static func text(_ url: URL) throws -> String {
@@ -74,7 +77,8 @@ struct PairKit {
                     fields[1] == selected, "This update belongs to another installation or kernel.")
         let entries = fields[3].components(separatedBy: "\n")
         var sums: [String: String] = [:]
-        var required: Set<String> = ["config.txt", "cmdline.txt", "boot/armstub8-2712.bin"]
+        var required: Set<String> = ["config.txt", "cmdline.txt"]
+        var source = Set<String>(), target = Set<String>(), fixed = Set<String>()
         for side in ["old", "new"] {
             required.insert(side + "/kernel.img")
             for leaf in ["Info.plist", "MacOS/PectinMetal", "Resources/THIRD_PARTY_NOTICES.txt",
@@ -85,12 +89,22 @@ struct PairKit {
         for line in entries {
             let item = try Self.match(#"^([a-f0-9]{64})  ([A-Za-z0-9._/-]{1,160})$"#, in: line)
             let name = item[1]
-            let tree = name.range(of: #"^boot/([a-zA-Z0-9_-]+\.dtb|overlays/[a-zA-Z0-9_-]+\.dtbo)$"#,
-                                  options: .regularExpression) != nil
-            try require(sums[name] == nil && (required.contains(name) || tree), "Unexpected manifest entry.")
+            try require(sums[name] == nil, "Duplicate manifest entry.")
+            if name.hasPrefix("old/boot/") { source.insert(String(name.dropFirst(9))) }
+            else if name.hasPrefix("new/boot/") { target.insert(String(name.dropFirst(9))) }
+            else if name.hasPrefix("boot/") { fixed.insert(String(name.dropFirst(5))) }
+            else { try require(required.contains(name), "Unexpected manifest entry.") }
             sums[name] = item[0]
         }
         try require(required.isSubset(of: Set(sums.keys)), "The update is incomplete.")
+        firmwareCount = target.count
+        if target.isEmpty {
+            try require(source.isEmpty && Catalog.base.isSubset(of: fixed) && fixed.isSubset(of: Catalog.managed),
+                        "Unexpected BOOT requirements.")
+        } else {
+            try require(fixed.isEmpty && Catalog.validFirmware(source: source, target: target),
+                        "Unexpected BOOT firmware layout.")
+        }
         let placeholders = ["@PART@", "@KERNEL@", "@FOLDER@", "@CHECKSUMS@"]
         var layout = script
         var trusted = try Self.resource("install-pair", hash: Self.installer)
@@ -98,7 +112,8 @@ struct PairKit {
             layout = layout.replacingOccurrences(of: value, with: placeholder)
             trusted = trusted.replacingOccurrences(of: placeholder, with: value)
         }
-        try require(script == trusted || Data(layout.utf8).sha256 == Self.previous,
+        let legacy = target.isEmpty && [Self.previous, Self.legacy].contains(Data(layout.utf8).sha256)
+        try require(script == trusted || legacy,
                     "Unsupported installer version. Stage the pair again.")
         program = trusted
         before = String(sums["old/kernel.img"]!.prefix(12))
@@ -126,7 +141,7 @@ extension BootService {
         let state = try PairKit.match(#"(?m)^PECTIN_STATE=(old|new|mixed)$"#, in: result)
         guard let current = PairState(rawValue: state[0]) else { throw ManagerError("Unknown installed pair.") }
         return PairReview(volume: volume, digest: package.digest, state: current,
-                          before: package.before, after: package.after)
+                          before: package.before, after: package.after, firmwareCount: package.firmwareCount)
     }
 
     public func applyPair(_ approved: PairReview, recovery: Recovery? = nil) throws -> Volume {

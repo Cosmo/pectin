@@ -332,7 +332,7 @@ enum Page: String, CaseIterable, Identifiable {
     func applyPair() {
         guard let approval = review, canApply, approval.volume == volume else { return }
         let recovery = chosen
-        phase = approval.operation == .install ? "Installing and verifying both files…" : "Restoring and verifying both files…"
+        phase = approval.operation == .install ? "Installing and verifying system files…" : "Restoring and verifying system files…"
         matched = false
         review = nil
         perform {
@@ -341,7 +341,8 @@ enum Page: String, CaseIterable, Identifiable {
                 self.markRestart()
                 self.remember(approval.operation == .install ? recovery?.target : recovery?.previous)
                 await self.inventory()
-                self.receipt = approval.operation == .install ? "New kernel and Metal installed" : "Original kernel and Metal restored"
+                let scope = approval.firmwareCount > 0 ? "Kernel, Metal and firmware" : "Kernel and Metal"
+                self.receipt = scope + (approval.operation == .install ? " installed" : " restored")
             } catch {
                 self.volume = nil
                 self.staged = false

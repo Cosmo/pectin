@@ -23,12 +23,12 @@ struct UpdateView: View {
             }
         }
         .disabled(model.busy)
-        .alert(model.review?.operation == .install ? "Install kernel and Metal?" : "Restore kernel and Metal?",
+        .alert(model.review?.operation == .install ? "Install this update?" : "Restore this backup?",
                isPresented: $model.confirmPair) {
             Button("Cancel", role: .cancel) {}
             Button(model.review?.operation == .install ? "Install" : "Restore") { model.applyPair() }
         } message: {
-            Text("Close files on BOOT and keep power connected. Both files will be checked again before BOOT is unmounted. Restart to apply the change.")
+            Text("Close files on BOOT and keep power connected. All files will be verified again before BOOT is unmounted. Restart to apply the change.")
         }
     }
 
@@ -78,7 +78,7 @@ struct UpdateView: View {
                     .frame(width: 42, height: 42)
                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Kernel & Metal").font(.title3.bold())
+                    Text("Pectin system files").font(.title3.bold())
                     Text("macOS \(model.board.os) · \(model.board.build)").foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -113,7 +113,9 @@ struct UpdateView: View {
                 case .old:
                     Label("Update available · \(update.version)", systemImage: "arrow.down.circle.fill")
                         .font(.headline).foregroundStyle(Color.accentColor)
-                    Text("A verified backup is saved on this Pi before installation.")
+                    Text(update.includesFirmware
+                         ? "Includes kernel, Metal and BOOT firmware. A verified backup stays on this Pi."
+                         : "A verified backup is saved on this Pi before installation.")
                         .foregroundStyle(.secondary)
                     Button("Download & Review…") { model.prepare() }.buttonStyle(.borderedProminent)
                 case .mixed:
@@ -127,7 +129,7 @@ struct UpdateView: View {
                         Text("Server version \(update.version)").fontWeight(.medium)
                     }
                     if model.installed != nil {
-                        Text("This package requires kernel \(update.previous.prefix(12)) and its matching Metal driver.")
+                        Text("This package requires kernel \(update.previous.prefix(12)) and compatible Metal and firmware files.")
                             .foregroundStyle(.orange)
                     }
                 }
@@ -144,7 +146,7 @@ struct UpdateView: View {
                 Text(model.checking ? "Checking the update source…" : "Check for updates when ready.").foregroundStyle(.secondary)
             }
             if !model.copies.isEmpty {
-                Button("View Saved Pairs…") { model.select(.backups) }
+                Button("View Backups…") { model.select(.backups) }
             }
         }
     }
@@ -163,12 +165,17 @@ struct UpdateView: View {
                   systemImage: approval.state == .mixed ? "exclamationmark.triangle" : "checkmark.shield.fill")
                 .font(.headline).foregroundStyle(approval.state == .mixed ? Color.orange : Color.green)
             if approval.state == .mixed {
-                Text("Kernel and Metal do not match. Restore both before restarting.").foregroundStyle(.orange)
+                Text("System files do not match. Restore the backup before restarting.").foregroundStyle(.orange)
             }
             if let copy = model.chosen {
                 Row(title: "Verified package", value: copy.version)
-                Text("Both pairs are saved locally. You can restore the previous pair offline in Backups.")
+                Text("Both versions are saved locally. You can restore the previous version offline in Backups.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if approval.firmwareCount > 0 {
+                Row(title: "BOOT firmware", value: "TF-A and \(approval.firmwareCount - 1) device trees and overlays")
+                Text("Your settings and NVRAM stay in place. Restart after verification.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             Row(title: "Original kernel", value: approval.before)
             Row(title: "New kernel", value: approval.after)
@@ -197,7 +204,7 @@ struct UpdateSettings: View {
             Text("Checks GitHub and your configured server at launch and every six hours while open. Installation always requires confirmation.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
-            Label("Kernel & Metal server", systemImage: "network").font(.headline)
+            Label("System update server", systemImage: "network").font(.headline)
             TextField("https://server.example/updates/", text: $model.address).textFieldStyle(.roundedBorder)
                 .disabled(model.checking || model.busy)
             Text("Enter the folder containing the signed manifest, or leave it blank to disconnect. For local testing you can use a private IPv4 address.")
@@ -218,7 +225,7 @@ struct SavedPairs: View {
     var body: some View {
         if let error = model.pairError { Text(error).foregroundStyle(.orange) }
         if !model.copies.isEmpty {
-            Text("Kernel & Metal").font(.headline)
+            Text("Pectin system files").font(.headline)
             Card {
                 ForEach(model.copies) { copy in
                     HStack {

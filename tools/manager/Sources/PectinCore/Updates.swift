@@ -109,9 +109,19 @@ struct Catalog: Codable, Sendable {
     static let firmwareFiles = ["armstub8-2712.bin", "bcm2712-rpi-5-b.dtb", "bcm2712-rpi-500.dtb",
         "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb", "bcm2712d0-rpi-5-b.dtb",
         "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo", "overlays/vc4-kms-dsi-generic.dtbo"]
+    static let audio = Set(["hifiberry-dac", "i2s-dac", "max98357a", "googlevoicehat-soundcard"]
+        .map { "overlays/" + $0 + ".dtbo" })
+    static let base = Set(firmwareFiles)
+    static let managed = base.union(audio)
     let format, version, build, previousKernel, previousDriver, kernel, driver, stamp: String
     let nvram: Bool
     let resources, firmware: [String: String]
+    var previousFirmware: [String: String]?
+    var previousStamp: String?
+
+    static func validFirmware(source: Set<String>, target: Set<String>) -> Bool {
+        base.isSubset(of: source) && source.isSubset(of: target) && (target == base || target == managed)
+    }
 
     static func verified(_ data: Data, publicKey: String = signingKey) throws -> Catalog {
         struct Envelope: Decodable { let payload, signature: Data }
@@ -120,10 +130,19 @@ struct Catalog: Codable, Sendable {
         try require(key.isValidSignature(envelope.signature, for: envelope.payload),
                     "Invalid update signature. Check the address and publisher.")
         let c = try JSONDecoder().decode(Self.self, from: envelope.payload)
-        let hashes = [c.previousKernel, c.previousDriver, c.kernel, c.driver] + Array(c.resources.values) + Array(c.firmware.values)
-        try require(c.format == "Pectin-OTA-1" && c.build == "26B131" && c.previousKernel != c.kernel &&
+        let target = Set(c.firmware.keys)
+        var hashes = [c.previousKernel, c.previousDriver, c.kernel, c.driver] + Array(c.resources.values) + Array(c.firmware.values)
+        if let previous = c.previousFirmware {
+            try require(c.format == "Pectin-OTA-2" && validFirmware(source: Set(previous.keys), target: target),
+                        "Unsupported BOOT firmware upgrade.")
+            hashes += previous.values
+        } else {
+            try require(c.format == "Pectin-OTA-1" && target == base && c.previousStamp == nil,
+                        "Unsupported update layout.")
+        }
+        try require(c.build == "26B131" && c.previousKernel != c.kernel &&
                     c.version.range(of: #"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\z"#, options: .regularExpression) != nil &&
-                    Set(c.resources.keys) == Set(leaves) && Set(c.firmware.keys) == Set(firmwareFiles) &&
+                    Set(c.resources.keys) == Set(leaves) &&
                     hashes.allSatisfy { $0.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil },
                     "This update has an unsupported build or layout.")
         return c
@@ -135,6 +154,7 @@ public struct NetworkUpdate: Sendable {
     let envelope: Data
     let base: URL
     public var version: String { catalog.version }
+    public var includesFirmware: Bool { catalog.previousFirmware != nil }
     public var kernel: String { catalog.kernel }
     public var driver: String { catalog.driver }
     public var previous: String { catalog.previousKernel }
