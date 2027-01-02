@@ -1,0 +1,263 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import "controls"
+
+Dialog {
+    id: dialog
+    objectName: "flashDialog"
+    required property var controller
+    property bool hasManager: false
+    readonly property var stateInfo: controller ? controller.view : ({stage: "idle", busy: false, items: [], selected: 0})
+    readonly property string stage: stateInfo.stage
+    readonly property bool confirm: stage === "confirm"
+    readonly property bool choosing: stage === "choose"
+    readonly property bool preparing: stage === "preparing"
+    readonly property bool writing: stage === "writing"
+    readonly property bool failed: stage === "failed"
+    readonly property bool completed: stage === "done"
+    readonly property bool busy: stateInfo.busy
+    anchors.centerIn: parent
+    width: Math.min(parent.width - 44, 670)
+    padding: 19
+    modal: true
+    focus: true
+    closePolicy: busy ? Popup.NoAutoClose : Popup.CloseOnEscape
+    background: Rectangle { radius: 15; color: "white" }
+    onClosed: {
+        consent.clear()
+        controller.dismiss()
+    }
+    onStageChanged: {
+        consent.clear()
+        if (stage === "confirm") Qt.callLater(() => { if (dialog.confirm) consent.forceActiveFocus() })
+    }
+    contentItem: ColumnLayout {
+        spacing: 10
+        LabelText {
+            visible: !!text
+            Layout.fillWidth: true
+            text: dialog.stateInfo.cleanup || ""
+            color: Style.raspberryRed
+            wrapMode: Text.Wrap
+        }
+        RowLayout {
+            spacing: 14
+            Rectangle {
+                implicitHeight: 48
+                implicitWidth: 48
+                radius: 12
+                color: dialog.completed ? Style.green : Style.tint
+                Image {
+                    anchors.centerIn: parent
+                    source: dialog.completed ? "assets/check.svg" : "assets/card.svg"
+                    sourceSize: Qt.size(28, 28)
+                }
+            }
+            ColumnLayout {
+                spacing: 2
+                Layout.fillWidth: true
+                LabelText {
+                    font.pixelSize: 23
+                    font.weight: Font.Bold
+                    text: dialog.confirm ? qsTr("Erase this drive?") :
+                          dialog.writing ? qsTr("Writing and verifying") :
+                          dialog.completed ? qsTr("Drive verified") :
+                          dialog.failed ? qsTr("Flash stopped") :
+                          dialog.preparing ? qsTr("Preparing image") : qsTr("Sparse Flash")
+                }
+            }
+        }
+        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Style.line }
+        ColumnLayout {
+            spacing: 4
+            Layout.fillWidth: true
+            LabelText { text: qsTr("Disk image"); color: Style.muted; font.pixelSize: 13 }
+            LabelText {
+                Layout.fillWidth: true
+                text: dialog.stateInfo.file || ""
+                wrapMode: Text.WrapAnywhere
+                maximumLineCount: 2
+                font.weight: Font.DemiBold
+            }
+            LabelText {
+                Layout.fillWidth: true
+                elide: Text.ElideMiddle
+                text: dialog.stateInfo.folder || ""
+                color: Style.muted
+                font.pixelSize: 13
+            }
+        }
+        ColumnLayout {
+            visible: dialog.choosing || dialog.stage === "scanning"
+            Layout.fillWidth: true
+            spacing: 8
+            LabelText { text: qsTr("Destination drive"); font.weight: Font.DemiBold }
+            RowLayout {
+                spacing: 10
+                ImComboBox {
+                    id: drive
+                    objectName: "flashDrive"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 1
+                    Layout.preferredWidth: 1
+                    Layout.preferredHeight: 44
+                    Accessible.name: qsTr("Select a drive to erase")
+                    model: [qsTr("Choose an external drive")].concat(dialog.stateInfo.items)
+                    currentIndex: dialog.stateInfo.selected
+                    enabled: dialog.choosing && count > 1
+                    displayText: dialog.choosing ? currentText : qsTr("Looking for drives…")
+                }
+                ImButton { text: qsTr("Refresh"); enabled: dialog.choosing; onClicked: dialog.controller.refresh() }
+            }
+            LabelText {
+                visible: !!text
+                Layout.fillWidth: true
+                color: Style.muted
+                font.pixelSize: 14
+                wrapMode: Text.Wrap
+                text: dialog.stateInfo.message || ""
+            }
+        }
+        Rectangle {
+            visible: !dialog.choosing && dialog.stage !== "scanning" && !!dialog.stateInfo.target
+            Layout.fillWidth: true
+            implicitHeight: details.implicitHeight + 28
+            color: dialog.confirm ? Style.tint : "#f5f7f9"
+            border.color: dialog.confirm ? "#f2cad4" : "#e3e8ed"
+            radius: 9
+            ColumnLayout {
+                id: details
+                anchors.centerIn: parent
+                width: parent.width - 28
+                spacing: 6
+                LabelText {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: dialog.confirm ? qsTr("Replaces all partitions. Free space may retain old data.") : qsTr("Destination drive")
+                    color: dialog.confirm ? Style.raspberryRed : Style.muted
+                    font.weight: Font.DemiBold
+                    font.pixelSize: 14
+                }
+                LabelText {
+                    objectName: "flashTarget"
+                    text: dialog.stateInfo.target || ""
+                    font.pixelSize: 16
+                    font.weight: Font.Bold
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
+                }
+                LabelText {
+                    visible: dialog.confirm
+                    objectName: "flashScope"
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: dialog.stateInfo.device || ""
+                    color: Style.muted
+                    font.pixelSize: 13
+                }
+            }
+        }
+        ColumnLayout {
+            visible: dialog.confirm
+            Layout.fillWidth: true
+            spacing: 9
+            LabelText {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Type ERASE to confirm.")
+            }
+            ImTextField {
+                id: consent
+                objectName: "eraseConfirmation"
+                Layout.fillWidth: true
+                placeholderText: "ERASE"
+                maximumLength: 12
+                Accessible.name: qsTr("Type ERASE to confirm")
+            }
+        }
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: dialog.writing || dialog.preparing
+            spacing: 9
+            RowLayout {
+                LabelText {
+                    Layout.fillWidth: true
+                    font.weight: Font.DemiBold
+                    text: dialog.stateInfo.phase || qsTr("Preparing the destination")
+                }
+                LabelText {
+                    visible: dialog.stateInfo.percent >= 0
+                    text: dialog.stateInfo.percent + "%"
+                }
+            }
+            LabelText {
+                objectName: "transferStats"
+                text: dialog.stateInfo.detail || ""
+                visible: !!text
+                color: Style.muted
+                Layout.fillWidth: true
+                font.pixelSize: 14
+            }
+            ProgressBar {
+                Layout.fillWidth: true
+                from: 0
+                to: 100
+                value: Math.max(0, dialog.stateInfo.percent || 0)
+                indeterminate: dialog.busy && dialog.stateInfo.percent < 0
+                palette.highlight: Style.raspberryRed
+            }
+            LabelText {
+                visible: dialog.writing
+                color: Style.muted
+                font.pixelSize: 14
+                text: qsTr("Keep the drive connected.")
+            }
+        }
+        LabelText {
+            visible: dialog.failed || dialog.completed
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            maximumLineCount: 7
+            color: dialog.failed ? Style.raspberryRed : Style.green
+            text: dialog.failed ? dialog.stateInfo.message :
+                  dialog.hasManager ? qsTr("Verified. Eject the drive, start your Pi and open Pectin Manager on the Desktop.") :
+                  qsTr("Verified. Safely eject the drive.")
+            Accessible.role: Accessible.AlertMessage
+        }
+        RowLayout {
+            Layout.topMargin: 4
+            spacing: 9
+            ImButton {
+                visible: !!dialog.stateInfo.log
+                text: qsTr("Open log")
+                onClicked: dialog.controller.showLog()
+            }
+            Item { Layout.fillWidth: true }
+            ImButton {
+                objectName: "flashCancel"
+                visible: !dialog.completed && !dialog.writing
+                enabled: !dialog.busy || dialog.preparing
+                text: dialog.failed ? qsTr("Close") : qsTr("Cancel")
+                onClicked: dialog.preparing ? dialog.controller.cancel() : dialog.close()
+            }
+            ImButtonRed {
+                objectName: "flashAction"
+                visible: !dialog.busy
+                enabled: dialog.choosing ? drive.currentIndex > 0 :
+                         dialog.confirm ? consent.text === "ERASE" : dialog.failed || dialog.completed
+                text: dialog.choosing ? qsTr("Next") :
+                      dialog.confirm ? qsTr("Erase and flash") :
+                      dialog.failed ? qsTr("Select again") : qsTr("Done")
+                onClicked: {
+                    if (dialog.choosing) dialog.controller.select(drive.currentIndex)
+                    else if (dialog.confirm) dialog.controller.confirm(consent.text)
+                    else if (dialog.failed) dialog.controller.refresh()
+                    else if (dialog.completed) dialog.close()
+                }
+            }
+        }
+    }
+}

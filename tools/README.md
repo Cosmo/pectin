@@ -5,6 +5,8 @@ Run the examples from the repository root. The table shows which tools run on th
 | Task | Where to start | What it does |
 | --- | --- | --- |
 | Prepare an external drive | [pectin-prepare](prepare/README.md) on an Apple silicon Mac | Guide a new installation or build the runtime without writing a drive. |
+| Build and flash an image | [Pectin Imager](imager/README.md) on Windows, Linux or macOS | Build an image or a Pi update. Writing requires a separate confirmation. |
+| Manage BOOT and software updates | [Pectin Manager](manager/README.md) on the Pi | Inspect the running system. Authorize mounting, editing BOOT settings, or installing and restoring a signed kernel and Metal update from a private server or Pectin Imager. |
 | Find, inspect or mount BOOT | [pectin-boot](storage/boot/README.md) on the Pi | List drives or read status without setup. Select a drive or use the current macOS drive. Mounting requires explicit setup. |
 | Adapt Rosetta 2 | [adapt.py](rosetta/adapt.py) on the Mac | The kernel build and the installer use it to prepare [Intel app support](../docs/rosetta.md). |
 | Prepare the Intel system libraries | [libraries.py](rosetta/libraries.py) on the Mac | Makes the `Rosetta` folder for an [existing installation](../docs/rosetta.md#existing-installations). |

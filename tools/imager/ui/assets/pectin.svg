@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="1034 265 164 164">
+  <g id="fruit">
+    <circle id="berry" cx="1091" cy="370" r="42" fill="#ff525e"/>
+    <path id="leaf" fill="#98d669" d="
+      M1116 327
+      C1119 299 1143 282 1183 280
+      C1181 311 1156 332 1116 327
+      Z"/>
+  </g>
+</svg>
