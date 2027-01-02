@@ -208,6 +208,24 @@ def check_recover_entries(image):
         raise ValueError("Unexpected table of recoverable faults")
 
 
+# Where XNU hands pointer signing keys to the hypervisor, and the number of the function it calls
+KEY_CALLS = ((0xFFFFFE0009ED4504, 3), (0xFFFFFE0009ED4548, 4), (0xFFFFFE0009ED45E4, 3), (0xFFFFFE0009ED4628, 4),
+             (0xFFFFFE0009ED4824, 3), (0xFFFFFE0009ED4868, 4), (0xFFFFFE0009ED4B3C, 3), (0xFFFFFE0009ED4B80, 4),
+             (0xFFFFFE0009ED5140, 5), (0xFFFFFE0009ED5170, 5))
+
+
+def skip_key_calls(kc: bytearray) -> None:
+    """A thread of another program brings other keys: up to two calls per switch, and a pair around work with the kernel's
+    own. The cores have no pointer authentication, and EL2 only answers 0. Do the same without the trap. Function 1 also
+    returns values, so its calls stay."""
+    for call, function in KEY_CALLS:
+        # movk x0, #0xc100, lsl #16; movk x0, #function; one more register; hvc #0; cbnz x0, .
+        words = struct.unpack_from("<5I", kc, off(call) - 12)
+        if words[:2] + words[3:] != (0xF2B82000, 0xF2800000 | function << 5, 0xD4000002, 0xB5000000):
+            raise ValueError(f"Unexpected hypervisor call at {call:#x}")
+        wr32(kc, call, 0xD2800000)   # mov x0, #0
+
+
 def one_time_patches(kc: bytearray) -> None:
     """Boot patches applied once to a fresh kernelcache (not shim relocation)."""
     def patch(va: int, expect: int, new_words: tuple[int, ...]) -> None:
@@ -248,5 +266,6 @@ def one_time_patches(kc: bytearray) -> None:
     for vector in (0xFFFFFE0009ECDB54, 0xFFFFFE0009ECDD94, 0xFFFFFE0009ECDFD8, 0xFFFFFE0009ECE21C):
         patch(vector, 0xD53EF860, (0xD2800000,))       # mrs x0, S3_6_C15_C8_3 -> mov x0, #0
         patch(vector + 12, 0xD53EF2A0, (0xD2800000,))  # mrs x0, S3_6_C15_C2_5 -> mov x0, #0
+    skip_key_calls(kc)
     patch(0xFFFFFE0009ECE94C, 0xD51EF860, (0xD503201F,))
     patch(0xFFFFFE0009ECE954, 0xD51EF2A0, (0xD503201F,))
