@@ -1,5 +1,8 @@
 """Run from tools/manager with python3 -B -m unittest discover -s Tests."""
 import io
+import json
+import zipfile
+from unittest.mock import patch
 from pathlib import Path
 import tarfile
 import tempfile
@@ -46,6 +49,50 @@ class Publisher(unittest.TestCase):
         self.files[ota.payload.DRIVER] = b"modified"
         with self.assertRaisesRegex(ValueError, "Runtime pair checksum"):
             ota.baseline(self.runtime())
+
+    def test_signed_transition_includes_only_managed_payloads(self):
+        pkg, payload = ota.pkg, ota.payload
+        old = {name: b"\xd0\x0d\xfe\xed" + name.encode() for name in pkg.BASE}
+        old[pkg.STUB] = b"\0" * 240 + bytes.fromhex("0b57fe5a") + b"Built : 21:15:46, Jan  1 2027\0"
+        new = {**old, pkg.STUB: old[pkg.STUB] + b"target",
+               **{n: b"\xd0\x0d\xfe\xed" + n.encode() for n in pkg.AUDIO}}
+        resources = self.folder / "metal.zip"
+        metal = {n: self.files[n] for n in payload.FILES if n != payload.KERNEL}
+        with zipfile.ZipFile(resources, "w") as z:
+            for n, data in metal.items():
+                z.writestr(n, data)
+
+        def package(name, files, version):
+            kernel = name.encode()
+            path = self.folder / (name + ".boot.zip")
+            meta = dict(format=version, build=pkg.BUILD, kernel=pkg.sha(kernel), metal=pkg.hashes(metal),
+                        firmware=pkg.hashes(files), tf_a_time=pkg.timestamp(files[pkg.STUB]), nvram=True)
+            members = {pkg.KERNEL: kernel, pkg.METAL: metal[payload.DRIVER]}
+            if version == pkg.V3:
+                members.update({"boot/" + k: data for k, data in files.items()})
+            data = pkg.pack(meta, members)
+            path.write_bytes(data)
+            path.with_name(path.name + ".sha256").write_text(f"{pkg.sha(data)}  {path.name}\n")
+            return path
+
+        previous = package("source", old, "Pectin-BOOT-2")
+        update = package("target", new, pkg.V3)
+        with patch.object(ota.paired, "validate") as validate:
+            data, blobs = ota.prepare(previous, update, resources, "test")
+            validate.assert_called_once()
+            self.assertEqual(len(blobs), 15)
+            signed = json.loads(data)
+            self.assertEqual(signed["format"], "Pectin-OTA-2")
+            self.assertEqual(signed["previousFirmware"], pkg.hashes(old))
+            self.assertEqual(signed["previousStamp"], pkg.timestamp(old[pkg.STUB]))
+            self.assertEqual(signed["firmware"], pkg.hashes(new))
+            self.assertCountEqual([pkg.sha(b) for b in blobs[2:]], signed["firmware"].values())
+            with self.assertRaisesRegex(ValueError, "known firmware"):
+                ota.prepare(self.runtime(), update, resources, "test")
+            legacy = package("legacy", old, "Pectin-BOOT-2")
+            data, blobs = ota.prepare(previous, legacy, resources, "test")
+            self.assertEqual(json.loads(data)["format"], "Pectin-OTA-1")
+            self.assertEqual(len(blobs), 2)
 
     def test_recovery_name_binds_archive(self):
         path = self.folder / ("backup-" + "0" * 64 + ".recovery.zip")

@@ -1,4 +1,4 @@
-"""Build a private two-file Pectin feed. No upload or access to a mounted drive."""
+"""Build a private signed Pectin feed. No upload or access to a mounted drive."""
 import argparse
 import base64
 import hashlib
@@ -17,7 +17,6 @@ imager = repo / "tools/imager"
 sys.path[:0] = [str(imager), str(imager / "recipes"), str(repo)]
 from engine.core import boot_package as pkg, payload
 from engine.core.boot_package import require, sha
-from kernel.image import DEVICE_TREES
 from pectin_imager.boot import paired
 
 
@@ -54,10 +53,14 @@ def installer_pair(path):
 
 
 def baseline(path):
+    return source_profile(path)[:2]
+
+
+def source_profile(path):
     if not path.name.endswith(".recovery.zip"):
         checked_artifact(path)
     if path.name.endswith(".tar.gz"):
-        return installer_pair(path)
+        return *installer_pair(path), {}
     require(0 < path.stat().st_size <= pkg.ARCHIVE_LIMIT, "Unexpected baseline size")
     raw = path.read_bytes()
     if path.name.endswith(".recovery.zip"):
@@ -65,21 +68,19 @@ def baseline(path):
     if pkg.paired_backup(raw):
         with zipfile.ZipFile(path) as archive:
             if pkg.TARGET in archive.namelist():
-                meta, saved = pkg.unpack(raw, paired.MEMBERS)
-                require(meta["format"] == paired.FORMAT and meta["files"] == pkg.hashes(saved),
-                        "Invalid Imager recovery archive")
-                return saved[pkg.KERNEL], saved[pkg.METAL]
-    _, kernel, driver = pkg.read(raw)
+                meta, saved = paired.unpack_backup(raw)
+                return saved[pkg.KERNEL], saved[pkg.METAL], meta
+    meta, kernel, driver = pkg.read(raw)
     require(driver, "Use a paired BOOT package as the baseline")
-    return kernel, driver
+    return kernel, driver, meta
 
 
 def prepare(previous, update, resources, version):
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}", version), "Invalid version")
-    old, current = baseline(previous)
+    old, current, profile = source_profile(previous)
     checked_artifact(update)
-    meta, kernel, driver = pkg.read(update.read_bytes())
-    require(driver and old != kernel and set(meta["firmware"]) == {pkg.STUB, *DEVICE_TREES},
+    meta, kernel, driver, firmware = pkg.read_full(update.read_bytes())
+    require(driver and old != kernel and (firmware or set(meta["firmware"]) == pkg.BASE),
             "Expected a new paired kernel and matching firmware layout")
     with zipfile.ZipFile(resources) as archive:
         metal = {n: archive.read(n) for n in (payload.INFO, payload.NOTICES, payload.RESOURCES)}
@@ -90,7 +91,17 @@ def prepare(previous, update, resources, version):
                     previousKernel=sha(old), previousDriver=sha(current), kernel=sha(kernel), driver=sha(driver),
                     resources={n.removeprefix(payload.BUNDLE): sha(v) for n, v in metal.items()},
                     firmware=meta["firmware"], stamp=meta["tf_a_time"], nvram=meta["nvram"])
-    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode(), (kernel, driver)
+    if firmware:
+        previous_fw = profile.get("firmware", {})
+        require(pkg.BASE <= previous_fw.keys() <= firmware.keys()
+                and all(re.fullmatch("[0-9a-f]{64}", h) for h in previous_fw.values()),
+                "BOOT v3 needs a previous BOOT package or Imager pair backup with known firmware")
+        require(profile.get("nvram", meta["nvram"]) == meta["nvram"], "NVRAM layout changed")
+        manifest.update(format="Pectin-OTA-2", previousFirmware=previous_fw)
+        # Recovery archives bind exact bytes. Build packages permit just the TF-A timestamp to vary.
+        if profile["format"] in (pkg.V3, "Pectin-BOOT-2"):
+            manifest["previousStamp"] = profile["tf_a_time"]
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode(), (kernel, driver, *firmware.values())
 
 
 def publish(args):
