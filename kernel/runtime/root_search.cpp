@@ -13,6 +13,7 @@
 #include "rp1.hpp"
 #include "nvram_controller.hpp"
 #include "hdmi_audio_bcm2712.hpp"
+#include "i2s_audio.hpp"
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
@@ -58,6 +59,7 @@ int32_t addon_display_target(uint32_t display, uintptr_t owner, addon_scanout *o
     }
 }
 
+int addon_display_off(uint32_t display) { return display::addon_off(display); }
 int addon_display_flip(uint32_t display, uintptr_t owner, uint32_t index) { return display::addon_flip(display, owner, index); }
 int32_t addon_target(uintptr_t owner, addon_scanout *out) { return addon_display_target(0, owner, out); }
 int addon_flip(uintptr_t owner, uint32_t index) { return addon_display_flip(0, owner, index); }
@@ -78,6 +80,7 @@ addon_host g_addon_host = {
     .display_flip = addon_display_flip,
     .displays = 2, // until they are registered
     .displays_in_ram = 2,
+    .display_off = addon_display_off,
 };
 
 void start_addon() {
@@ -180,6 +183,7 @@ void finish_search(bool selected) {
     panic_log::publish();
     dummy_audio::register_device();
     hdmi_audio::register_device();
+    i2s_audio::register_device();
     cam::init();
     usb::port::start();
     usb::host::start();

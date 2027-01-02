@@ -24,16 +24,22 @@ static unsigned failures;
 enum { BUFFER = 2, TEXTURE = 3 };   /* the slots in fragment_writes.ll */
 
 static struct mfrp_pipeline *
-pipeline(const char *fragment)
+create(const char *fragment, bool deferred)
 {
    const struct mfrp_pipeline_desc d = {
       .vs_bitcode = bc, .vs_size = bc_size, .vs_name = "position",
       .fs_bitcode = bc, .fs_size = bc_size, .fs_name = fragment,
       .color[0] = { .pixel_format = 70, .write_mask = 15 },
-      .rasterization_enabled = 1, .sample_count = 1,
+      .rasterization_enabled = 1, .sample_count = 1, .defer_translation = deferred,
    };
    err[0] = 0;
    return mfrp_pipeline_create(&d, err, sizeof(err));
+}
+
+static struct mfrp_pipeline *
+pipeline(const char *fragment)
+{
+   return create(fragment, false);
 }
 
 static struct mfrp_pass *
@@ -72,6 +78,31 @@ written_slot(const struct v3d_prog_data *p)
       if (p->uniforms.contents[i] == QUNIFORM_SSBO_OFFSET)
          return (int)p->uniforms.data[i];
    return -1;
+}
+
+/* WindowServer asks about a shader that no thread has translated yet. Skipping the draw would leave a hole in its
+ * picture. */
+static void
+untranslated(void)
+{
+   static const struct {
+      const char *name;
+      int writes;
+   } cases[] = { { "reads", 0 }, { "samples", 0 }, { "stores", 1 }, { "paints", 1 } };
+   const unsigned threads = g_rpq_threads;
+   g_rpq_threads = 16;   /* as if all were busy: nothing is translated in the background */
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const char *name = cases[i].name;
+      struct mfrp_pipeline *p = create(name, true);
+      CHECK(p, "%s: %s", name, err);
+      if (!p)
+         continue;
+      CHECK(p->xlate != RP_X_DONE, "%s: already translated", name);
+      const int writes = mfrp_pipeline_fragment_writes(p);
+      CHECK(writes == cases[i].writes, "%s: untranslated, writes %d", name, writes);
+   }
+   mfrp_cancel_background();
+   g_rpq_threads = threads;
 }
 
 static void
@@ -153,6 +184,7 @@ main(void)
    bc_size = fread(bc, 1, sizeof(bc), f);
    fclose(f);
    memory = mf_bo_create(&g_dev, 4 << 20, "memory");
+   untranslated();
    shaders();
    textures();
    if (!failures)

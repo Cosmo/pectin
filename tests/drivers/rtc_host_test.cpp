@@ -4,6 +4,7 @@
  */
 
 #include <assert.h>
+#include <initializer_list>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -598,6 +599,51 @@ void test_scheduled_start() {
     assert(turn_on(now + 95) == start && resumed());
 }
 
+// A deep sleep that the alarm or the power button ends. The memory keeps the start.
+void test_deep_sleep() {
+    using F = TestFirmware;
+    using C = Clock<F>;
+    constexpr uint32_t now = 1798460000, start = now - 90000;
+    Parked memory{};
+    const auto sleep = [&](uint32_t wanted) {
+        F::refused = 0;
+        F::registers[kRegTime] = now;
+        F::registers[kRegAlarm] = start - kMinValidEpoch;
+        F::registers[kRegAlarmEnable] = 0;
+        F::registers[kRegAlarmPending] = 1; // of an earlier alarm
+        assert(C::set_alarm(wake_alarm(wanted, now), start * int64_t{1000000},
+                            [&](const Parked &copy) { memory = copy; return true; }) == Alarm::set);
+        assert(!C::alarm_rang(C::sample()));
+    };
+    const auto awake = [&](uint32_t at) {
+        F::registers[kRegTime] = at;
+        return C::end_alarm(C::sample(), memory) == start && !C::alarm_rang(C::sample()) && !C::holds_alarm() &&
+               F::registers[kRegAlarmEnable] == 0 && C::start(C::sample()) == start;
+    };
+
+    sleep(now + 600);
+    assert(F::registers[kRegAlarm] == now + 600 && F::registers[kRegAlarmEnable] == 1);
+    F::registers[kRegTime] = now + 600;
+    F::registers[kRegAlarmPending] = 0; // as the bootloader leaves it
+    assert(C::alarm_rang(C::sample()) && awake(now + 601));
+
+    sleep(now + 600);
+    F::registers[kRegTime] = now + 30;
+    assert(!C::alarm_rang(C::sample()) && awake(now + 30)); // the button
+
+    // The board has to be asleep before the alarm goes off, also if the time is already up.
+    for (const uint32_t wanted : {now + 5, now + 1, now, now - 60}) {
+        sleep(wanted);
+        assert(F::registers[kRegAlarm] == now + 5 && awake(now + 6));
+    }
+
+    sleep(now + 600);
+    F::registers[kRegTime] = now + 600;
+    F::missing = 1u << kRegTime;
+    assert(!C::alarm_rang(C::sample()));
+    F::missing = 0;
+}
+
 // The values timed wrote on a Mac: the offset plus kern.monotonicclock_usecs is the calendar.
 void test_calendar_offset() {
     constexpr uint64_t monotonic = 24658550877227u;
@@ -631,6 +677,7 @@ int main() {
     test_sleep();
     test_power_date();
     test_scheduled_start();
+    test_deep_sleep();
     printf("[RTC-TEST] PASS: all Pi 5 hardware RTC framing, epoch/Y2038, battery, and write-back tests passed!\n");
     return 0;
 }

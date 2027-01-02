@@ -9,5 +9,9 @@ namespace rp1 {
 void initialize() noexcept;
 uint64_t base() noexcept;
 IOService *provider() noexcept;
+// Puts all data from RP1 ahead of the GPU, until the next restart. The firmware leaves it at the lowest priority.
+// Only for drivers that can't wait for memory, such as sound and displays, because Ethernet and USB also go ahead
+// then, and a busy network slows down the GPU.
+void prioritize() noexcept;
 } // namespace rp1
 } // namespace pectin

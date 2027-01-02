@@ -22,6 +22,7 @@
 #include "request.hpp"
 #include "power_plane.hpp"
 #include "media.hpp"
+#include "rp1.hpp"
 #include "rp1_msi.hpp"
 
 namespace pectin::nvme {
@@ -46,24 +47,29 @@ inline constexpr uint32_t kPcieVendorSpec1 = 0x0188u;
 inline constexpr uint32_t kPciePriv1IdVal3 = 0x043Cu;
 inline constexpr uint32_t kPciePriv1LinkCap = 0x04DCu;
 inline constexpr uint32_t kPciePhyCtl15 = 0x184Cu;
-inline constexpr uint32_t kPcieMiscMemWin0Lo = 0x400Cu;
-inline constexpr uint32_t kPcieMiscMemWin0Hi = 0x4010u;
 inline constexpr uint32_t kPcieMiscRcRetryTo = 0x405Cu;
-inline constexpr uint32_t kPcieMiscWin0BaseLim = 0x4070u;
-inline constexpr uint32_t kPcieMiscWin0BaseHi = 0x4080u;
-inline constexpr uint32_t kPcieMiscWin0LimHi = 0x4084u;
 inline constexpr uint32_t kPcieMiscCtrl1 = 0x40A0u;
 inline constexpr uint32_t kPcieMiscUbusCtrl = 0x40A4u;
 inline constexpr uint32_t kPcieMiscUbusTo = 0x40A8u;
 inline constexpr uint32_t kPcieMiscAxiIntfCtrl = 0x416Cu;
 inline constexpr uint32_t kPcieMiscAxiRdErr = 0x4170u;
 
+// Only for programming a link we train ourselves. Always read the live
+// windows back for BAR translation, including on firmware-trained links.
 inline constexpr uint64_t kPcie1Win0CpuBase = 0x1B80000000ULL;
 inline constexpr uint64_t kPcie1Win0PciBase = 0x0080000000ULL;
 inline constexpr uint64_t kPcie1Win0Size = 0x0080000000ULL;
 inline constexpr uint64_t kPcie1Win1CpuBase = 0x1800000000ULL;
 inline constexpr uint64_t kPcie1Win1PciBase = 0x0400000000ULL;
 inline constexpr uint64_t kPcie1Win1Size = 0x0380000000ULL;
+
+inline constexpr uint32_t kControllerBytes = 0x10000;
+
+constexpr uint64_t controller_bar(uint32_t lo, uint32_t hi) {
+    if ((lo & 7) == 4) return (uint64_t(hi) << 32) | (lo & ~15u);
+    if ((lo & 7) == 0) return lo & ~15u;
+    return 0;
+}
 
 // Memory window of the root port, inside outbound window 0.
 inline constexpr uint32_t kRootMemoryBase = kPcie1Win0PciBase;
@@ -669,7 +675,7 @@ bool setup_msix(NvmeDriver &d) noexcept {
     const uint32_t header = config.read(d.where, cap);
     const uint32_t table = config.read(d.where, cap + 4);
     const uint32_t entry = table & ~7u;
-    if ((table & 7u) != 0 || entry > 0x10000u - 16u) return false;   // in BAR0, inside the mapping
+    if ((table & 7u) != 0 || entry > kControllerBytes - 16u) return false;   // in BAR0, inside the mapping
 
     // MIP1 vector: edge-triggered for the host, kept from the VPU.
     MmioRegion mip;
@@ -1541,8 +1547,13 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
 // sleep. A drive that stays powered while the PCIe bridge loses its power doesn't bring the link up after the first
 // reset. So its power goes off after the link and comes back once the bridge is ready, as in Linux's
 // brcm_pcie_suspend_noirq() and brcm_pcie_resume_noirq().
-constexpr uint64_t slot_power = 0x1c000e4000; // registered IO of GPIO 28 to 33
+constexpr uint64_t slot_power = 0xe4000; // in RP1: registered IO of GPIO 28 to 33
 constexpr uint32_t line = 1, level = 0x0000, output = 0x0004, turn_on = 0x2000, turn_off = 0x3000;
+
+static bool map_slot(MmioRegion &slot) noexcept {
+    const auto rp1 = rp1::base();
+    return rp1 && slot.map(rp1 + slot_power, 0x4000);
+}
 
 void system_sleep() noexcept {
     if (!g_nvme) return;
@@ -1550,7 +1561,7 @@ void system_sleep() noexcept {
     if (!hold_requests(d) || !d.link.save(d.rc)) return;
     platform::pcie::turn_off(d.rc, pause_us);
     MmioRegion slot;
-    if (slot.map(slot_power, 0x4000) && (slot.rd32(level) & slot.rd32(output) & line)) slot.wr32(turn_off, line);
+    if (map_slot(slot) && (slot.rd32(level) & slot.rd32(output) & line)) slot.wr32(turn_off, line);
 }
 
 void system_wake(bool rp1) noexcept {
@@ -1562,7 +1573,7 @@ void system_wake(bool rp1) noexcept {
         pause_us(100000); // PCIe CEM: from stable power to the end of the reset
     };
     const bool back = rp1 && d.online && resets.map(platform::pcie::bridge_resets, 0x30) &&
-                      slot.map(slot_power, 0x4000) &&
+                      map_slot(slot) &&
                       d.link.restore(d.rc, resets, platform::pcie::pcie1_reset, pause_us, power_on, &slot);
     if (back) write_msix_entry(d);
     else if (d.online) klog("[pectin:nvme] the drive did not come back after sleep\n");
@@ -1681,15 +1692,15 @@ bool raw_sync_cache(const storage::RawDiskRef &ref) noexcept {
 
 void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uint64_t pcie_addr,
                             uint64_t size) noexcept {
-    rc.wr32(kPcieMiscMemWin0Lo + win * 8u, static_cast<uint32_t>(pcie_addr));
-    rc.wr32(kPcieMiscMemWin0Hi + win * 8u, static_cast<uint32_t>(pcie_addr >> 32));
+    rc.wr32(platform::kPcieWin0PciLo + win * 8u, static_cast<uint32_t>(pcie_addr));
+    rc.wr32(platform::kPcieWin0PciHi + win * 8u, static_cast<uint32_t>(pcie_addr >> 32));
     const uint64_t cpu_mb = cpu_addr >> 20;
     const uint64_t lim_mb = (cpu_addr + size - 1ULL) >> 20;
     const uint32_t base_lim =
         (static_cast<uint32_t>(cpu_mb & 0xFFFu) << 4) | (static_cast<uint32_t>(lim_mb & 0xFFFu) << 20);
-    rc.wr32(kPcieMiscWin0BaseLim + win * 4u, base_lim);
-    rc.wr32(kPcieMiscWin0BaseHi + win * 8u, static_cast<uint32_t>((cpu_mb >> 12) & 0xFFu));
-    rc.wr32(kPcieMiscWin0LimHi + win * 8u, static_cast<uint32_t>((lim_mb >> 12) & 0xFFu));
+    rc.wr32(platform::kPcieWin0BaseLimit + win * 4u, base_lim);
+    rc.wr32(platform::kPcieWin0BaseHi + win * 8u, static_cast<uint32_t>((cpu_mb >> 12) & 0xFFu));
+    rc.wr32(platform::kPcieWin0LimitHi + win * 8u, static_cast<uint32_t>((lim_mb >> 12) & 0xFFu));
 }
 
 /* Bring up BCM2712 PCIe1 (0x1000110000) after firmware "NVME off" / cold handoff.
@@ -1787,22 +1798,17 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     Config config{rc};
     const uint32_t id = config.read(where, pci::identity);
     const uint32_t subsys = config.read(where, pci::subsystem);
-    const uint32_t bar0_lo = config.read(where, pci::bar0) & ~0xFu;
-    const uint32_t bar0_hi = config.read(where, pci::bar1);
-    config.write(where, pci::command, (config.read(where, pci::command) & 0xFFFFu) | pci::memory_and_bus_master);
-
-    uint64_t bar0_pa = (static_cast<uint64_t>(bar0_hi) << 32) | bar0_lo;
-    if (bar0_pa >= kPcie1Win0PciBase && bar0_pa < (kPcie1Win0PciBase + kPcie1Win0Size)) {
-        bar0_pa = kPcie1Win0CpuBase + (bar0_pa - kPcie1Win0PciBase);
-    } else if (bar0_pa >= kPcie1Win1PciBase && bar0_pa < (kPcie1Win1PciBase + kPcie1Win1Size)) {
-        bar0_pa = kPcie1Win1CpuBase + (bar0_pa - kPcie1Win1PciBase);
-    } else if (bar0_pa < platform::kPcie1MemBase) {
-        bar0_pa = platform::kPcie1MemBase | (bar0_pa & 0xFFFFFFFFULL);
+    const auto bar = controller_bar(config.read(where, pci::bar0), config.read(where, pci::bar1));
+    const auto bar0_pa = platform::pcie::outbound(rc, bar, kControllerBytes);
+    if (!bar || !bar0_pa) {
+        klog("[pectin:nvme] No unambiguous outbound mapping for BAR0 0x%llx\n", bar);
+        return nullptr;
     }
+    config.write(where, pci::command, (config.read(where, pci::command) & 0xFFFFu) | pci::memory_and_bus_master);
     const uint8_t link_gen = link & 0xFu, link_width = (link >> 4) & 0x3Fu;
     klog("[pectin:nvme] PCIe1 %02x:%02x.0 Gen%u x%u NVMe %04x:%04x BAR0 pci=0x%llx -> cpu=0x%llx\n", where.bus,
          where.device, link_gen, link_width, id & 0xFFFFu, id >> 16,
-         (static_cast<uint64_t>(bar0_hi) << 32) | bar0_lo, bar0_pa);
+         bar, bar0_pa);
 
     auto *drv = static_cast<NvmeDriver *>(kpi_IOMallocData(sizeof(NvmeDriver)));
     if (!drv) return nullptr;
@@ -1819,7 +1825,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     drv->info.subsys_id = (subsys != 0xFFFFFFFFu) ? static_cast<uint16_t>(subsys >> 16) : 0u;
     drv->info.link_status = link;
 
-    if (!drv->lock || !drv->bar0.map(bar0_pa, 0x10000u) || !drv->scratch_dma.alloc(4096u, 4096u) ||
+    if (!drv->lock || !drv->bar0.map(bar0_pa, kControllerBytes) || !drv->scratch_dma.alloc(4096u, 4096u) ||
         !drv->prp_list_dma.alloc(NvmeDriver::kPages * protocol::page_size, 4096u) ||
         !drv->admin_q.allocate(0) || !drv->io_q.allocate(1)) {
         klog("[pectin:nvme] Failed to map BAR0 @ 0x%llx or allocate DMA rings\n", bar0_pa);
@@ -1918,10 +1924,17 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     /* Program proven BCM2712 64 GiB hole-free inbound DMA (RC_BAR4=0x15 + UBUS_BAR4_REMAP) */
     platform::configure_bcm2712_inbound_dma(rc);
 
-    constexpr pci::Location first{1, 0};
+    pci::Location first{1, 0};
     Config config{rc};
     uint32_t id = 0, kind = 0;
     const auto identify = [&]() noexcept {
+        // Firmware may leave the bus unnumbered, as on PCIe2.
+        const auto buses = rc.rd32(platform::kPcieBusNumbers);
+        if (!platform::pcie::valid_buses(buses)) {
+            kind = 0;
+            return;
+        }
+        first.bus = buses ? static_cast<uint8_t>(buses >> 8) : 1;
         for (uint32_t ms = 0u; ms < 100u; ms += 5u) {
             id = config.read(first, pci::identity);
             if (id != 0u && (id & 0xFFFFu) != 0xFFFFu) break;
@@ -1943,11 +1956,20 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     const uint16_t link = static_cast<uint16_t>(rc.rd32(kPcieCapLinkStatusOff) >> 16);
     NvmeDriver *drv = nullptr;
     if (kind == pci::nvme_class) {
-        const bool unassigned = !(config.read(first, pci::bar0) & ~0xFu) && !config.read(first, pci::bar1);
-        if (brought_up || unassigned) {
-            /* Freshly trained link: assign BAR0 at PCIe 0x8000_0000 (Outbound Window 0 -> CPU 0x1B_8000_0000). */
-            config.write(first, pci::bar0, static_cast<uint32_t>(kPcie1Win0PciBase));
-            config.write(first, pci::bar1, 0u);
+        const auto low = config.read(first, pci::bar0);
+        if ((low & 7) != 0 && (low & 7) != 4) return false;
+        if (brought_up || !controller_bar(low, config.read(first, pci::bar1))) {
+            // Use the root port's non-prefetchable memory range. On a live
+            // firmware link this need not start at the address we program.
+            const auto range = rc.rd32(pci::memory_window);
+            const uint32_t start = (range & 0xfff0u) << 16;
+            if (!start || start > (range & 0xfff00000u) ||
+                !platform::pcie::outbound(rc, start, kControllerBytes)) {
+                klog("[pectin:nvme] No address range for the SSD (memory window 0x%08x)\n", range);
+                return false;
+            }
+            config.write(first, pci::bar0, start);
+            if (low & 4) config.write(first, pci::bar1, 0u);
         }
         drv = open_drive(rc, first, link);
     } else if (kind == pci::bridge_class) {

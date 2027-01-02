@@ -1,7 +1,7 @@
-// EL1 side of the fast path test, on QEMU's virt machine with a Cortex-A76 and the MMU off, so that AT
-// returns the address it was given. The vector table has platform_el0_sync where the kernel has it.
+// EL1 side of the fast path test, on QEMU's virt machine with a Cortex-A76. fast_path.c maps
+// every address to itself. The vector table has platform_el0_sync where the kernel has it.
 // xnu_el0_sync stands in for XNU: it saves all registers and calls user_exception in C.
-.equ FRAME, 800                         // struct user in fast_path.c
+.equ FRAME, 816                         // struct user in fast_path.c
 
 .macro registers op
     \op     x2, x3, [x0, #16]
@@ -90,6 +90,8 @@ xnu_el0_sync:
     mrs     x2, fpcr
     stp     x1, x2, [x0, #272]
     vectors stp
+    mrs     x1, sp_el0
+    str     x1, [x0, #800]
     bl      user_exception              // 0 to resume, 1 to leave run_user
     cbnz    w0, 2f
     mov     x0, sp
@@ -119,6 +121,8 @@ run_user:
     mov     x2, sp
     str     x2, [x1, #96]
 enter:
+    ldr     x1, [x0, #800]
+    msr     sp_el0, x1
     vectors ldp
     ldp     x1, x2, [x0, #272]
     msr     fpsr, x1

@@ -51,6 +51,9 @@ bool kpi_IORegistryEntry_setPropU64(void *, const char *, uint64_t, unsigned) { 
 bool kpi_IORegistryEntry_setPropBool(void *, const char *key, bool value) { return flags[key] = value; }
 }
 
+static uint32_t priorities = 0xbbaa9888;
+uint32_t bootdev::rp1_priorities() noexcept { return priorities; }
+
 int main(int, char **argv) {
     const std::string order = argv[1];
     MmioRegion host;
@@ -69,14 +72,65 @@ int main(int, char **argv) {
     config(rp1::pci::capabilities, 0x40);
     config(0x40, (60u << 16) | rp1::pci::msixId);
 
+    if (order == "invalid-bus") {
+        host.wr32(platform::kPcieBusNumbers, 0x20300);
+        assert(!rp1::acquire().base && !rp1::msi::prepare(0x1c00000000));
+        assert(host.rd32(platform::kPcieBusNumbers) == 0x20300);
+        return 0;
+    }
+    if (order == "split") {
+        host.wr32(platform::kPcieWin0PciLo + 8, 0x90000000);
+        host.wr32(platform::kPcieWin0BaseHi + 8, 0x1f);
+        host.wr32(platform::kPcieWin0LimitHi + 8, 0x1f);
+        host.wr32(platform::kPcieWin0BaseLimit + 4, 0xf00000);
+        config(rp1::pci::bar0, 0x90010000);
+        assert(rp1::msi::prepare(rp1::acquire().base));
+        assert(memory.count(0x1f00010000) && !memory.count(0x1c00410000));
+        return 0;
+    }
+    if (order == "short") {
+        // A 4 MiB window starting at CPU MiB 8 covers BAR1 but not BAR0.
+        host.wr32(platform::kPcieWin0BaseLimit, 0xb00080);
+        const auto base = rp1::acquire().base;
+        assert(base == 0x1c00800000 && !rp1::msi::prepare(base));
+        assert(!memory.count(base + 0x410000));
+        return 0;
+    }
+    if (order == "moved") {
+        host.wr32(platform::kPcieBusNumbers, 0x30300);
+        host.wr32(platform::kPcieExtCfgIndex, 0xc0ffee);
+        config(rp1::pci::bar1, 0x80400000);
+        config(rp1::pci::bar0, 0x80200000);
+    }
+    if (order == "overlap") {
+        config(rp1::pci::bar0, 0x80100000);
+        assert(!rp1::msi::prepare(rp1::acquire().base));
+        assert(!memory.count(0x1c00100000));
+        return 0;
+    }
     if (order == "usb") assert(rp1::msi::prepare(rp1::acquire().base));
     rp1::initialize();
+    // The firmware's priorities stay until a driver asks for others, and if its tree has none.
+    if (order == "moved") {
+        priorities = 0;
+        rp1::prioritize();
+    }
+    assert(!host.rd32(0x40a0) && !host.rd32(0x416c) && !host.rd32(0x4168) && !host.rd32(0x4164) && !host.rd32(0xa20));
+    if (order == "board") {
+        rp1::prioritize();
+        assert(host.rd32(0x40a0) == 1u << 5 && host.rd32(0x4168) == priorities && host.rd32(0x4164) == priorities);
+    }
     assert(registered && rp1::provider() && reported == (order == "usb"));
     if (order == "off") {   // MSI-X stays off if something else already set it up
         config(0x40, (60u << 16) | rp1::pci::msixId | rp1::pci::msixEnabled);
         assert(!rp1::msi::prepare(rp1::base()) && !flags["IOPCIMSIMode"]);
     } else {
         assert(rp1::msi::prepare(rp1::base()) && flags["IOPCIMSIMode"]);
+    }
+    if (order == "moved") {
+        assert(memory.count(0x1c00200000) && rp1::base() == 0x1c00400000);
+        assert(host.rd32(platform::kPcieBusNumbers) == 0x30300);
+        assert(host.rd32(platform::kPcieExtCfgIndex) == 0xc0ffee);
     }
     printf("PASS RP1 reports MSI-X (%s)\n", order.c_str());
 }

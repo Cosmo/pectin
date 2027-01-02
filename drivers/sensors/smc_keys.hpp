@@ -16,6 +16,7 @@ inline constexpr uint32_t kTypeSp78 = fourcc('s', 'p', '7', '8');
 inline constexpr uint32_t kTypeUi32 = fourcc('u', 'i', '3', '2');
 inline constexpr uint32_t kTypeSi32 = fourcc('s', 'i', '3', '2');
 inline constexpr uint32_t kTypeUi8  = fourcc('u', 'i', '8', ' ');
+inline constexpr uint32_t kTypeHex  = fourcc('h', 'e', 'x', '_');
 
 enum class KeyKind : uint8_t {
     KeyCount,
@@ -30,6 +31,8 @@ enum class KeyKind : uint8_t {
     FanTargetRpm,
     FanMode,
     HeatLevel,
+    HighPowerSupport,
+    PowerModes,
 };
 
 struct KeyDef {
@@ -57,6 +60,8 @@ inline constexpr KeyDef kAllKeys[] = {
     {fourcc('F', '0', 'T', 'g'), kTypeFlt,  4u,  KeyKind::FanTargetRpm, false, true},
     {fourcc('F', '0', 'm', 'd'), kTypeUi8,  1u,  KeyKind::FanMode,      false, true},
     {fourcc('m', 'T', 'P', 'L'), kTypeSi32, 4u,  KeyKind::HeatLevel,    false, false},
+    {fourcc('M', 'S', 'H', 'P'), kTypeUi8,  1u,  KeyKind::HighPowerSupport, false, false},
+    {fourcc('z', 'E', 'T', 'M'), kTypeHex,  120u, KeyKind::PowerModes,  false, false},
 };
 
 
@@ -66,7 +71,8 @@ inline bool key_active(const KeyDef &k, bool has_nvme, const fan::Telemetry &ft)
     if (k.require_fan && !ft.measured) return false;
     if (k.kind == KeyKind::FanMinRpm || k.kind == KeyKind::FanMaxRpm || k.kind == KeyKind::FanTargetRpm)
         return ft.max_rpm != 0;
-    if (k.kind == KeyKind::FanMode) return ft.automatic;
+    // High Power cools earlier, so macOS offers it only where the fan follows our curve.
+    if (k.kind == KeyKind::FanMode || k.kind == KeyKind::HighPowerSupport) return ft.automatic;
     return true;
 }
 
@@ -102,6 +108,7 @@ inline uint8_t attributes(KeyKind kind, const fan::Telemetry &ft) noexcept {
     if (kind == KeyKind::FanMaxRpm || kind == KeyKind::HeatLevel) return 0x85;
     if (kind == KeyKind::FanMode && (ft.controllable || ft.manual)) return 0xd0;
     if (kind == KeyKind::FanTargetRpm) return ft.controllable ? 0xd4 : 0x84;
+    if (kind == KeyKind::PowerModes) return 0x40; // 0xc0 on a Mac, but nothing reads it back
     return kSmcAttrReadable;
 }
 
@@ -116,6 +123,23 @@ inline uint32_t target_rpm(const uint8_t *bytes) noexcept {
     if (exponent < 127 || exponent > 150) return UINT32_MAX;
     const auto shift = 150 - exponent;
     return ((bits & 0x7fffff) + 0x800000 + ((1u << shift) >> 1)) >> shift;
+}
+
+// thermalmonitord hands the energy mode on in zETM: the number of entries, a counter, and one
+// little-endian float per entry, which is 1 for a mode that is on. The other entries aren't used here.
+struct EnergyMode {
+    bool low, high;
+};
+
+inline bool energy_mode(const uint8_t *modes, EnergyMode &mode) noexcept {
+    constexpr unsigned kLowPower = 18, kHighPower = 27;
+    if (modes[0] <= kHighPower) return false;
+    const auto on = [modes](unsigned entry) {
+        const auto *value = modes + 4 + 4*entry;
+        return !value[0] && !value[1] && value[2] == 0x80 && value[3] == 0x3f;
+    };
+    mode = {on(kLowPower), on(kHighPower)};
+    return true;
 }
 
 } // namespace pectin::smc

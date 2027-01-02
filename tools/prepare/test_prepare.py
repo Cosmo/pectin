@@ -19,6 +19,7 @@ import layout
 import prepare
 import restore
 import sources
+from kernel import image
 from rosetta import adapt
 
 ROSETTA = prepare.ROOT / "inputs/apple" / adapt.PACKAGE
@@ -31,7 +32,9 @@ class Tests(unittest.TestCase):
         (boot / "config.txt").write_bytes((prepare.ROOT / "config/config.txt").read_bytes())
         for name in ("armstub8-2712.bin", "bcm2712-rpi-500.dtb", "bcm2712-rpi-5-b.dtb",
                      "bcm2712d0-rpi-5-b.dtb", "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb",
-                     "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo", "overlays/vc4-kms-dsi-generic.dtbo"):
+                     "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo", "overlays/vc4-kms-dsi-generic.dtbo",
+                     "overlays/hifiberry-dac.dtbo", "overlays/i2s-dac.dtbo", "overlays/max98357a.dtbo",
+                     "overlays/googlevoicehat-soundcard.dtbo"):
             (boot / name).write_bytes(b"fixture")
         return boot
 
@@ -48,6 +51,33 @@ class Tests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, tree.name):
                         prepare.verify_boot_files(boot)
                     tree.write_bytes(b"fixture")
+
+    def test_missing_device_trees_are_downloaded(self):
+        self.assertEqual(set(sources.DEVICE_TREES), set(image.DEVICE_TREES))
+
+        def curl(command, check):
+            Path(command[command.index("-o") + 1]).write_bytes(b"original")
+        names = ("there.dtb", "missing.dtb", "overlays/missing.dtbo", "overlays/empty.dtbo", "overlays/changed.dtbo")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(image, "DEVICE_TREES", names), \
+             patch.object(sources, "DEVICE_TREES", dict.fromkeys(names, hashlib.sha256(b"original").hexdigest())), \
+             patch.object(sources.subprocess, "run", side_effect=curl) as run, patch("builtins.print") as printed:
+            firmware = Path(tmp)
+            (firmware / "overlays").mkdir()
+            (firmware / "there.dtb").write_bytes(b"original")
+            (firmware / "overlays/empty.dtbo").touch()
+            changed = firmware / "overlays/changed.dtbo"
+            changed.write_bytes(b"changed")
+            with self.assertRaisesRegex(SystemExit, ": missing.dtb, overlays/missing.dtbo, overlays/empty.dtbo\n.*make device-trees"):
+                image.check_device_trees(firmware)
+            for downloads in (3, 3):  # The second time, nothing is missing.
+                sources.device_trees(firmware, keep=True)
+                self.assertEqual(run.call_count, downloads)
+                self.assertEqual(changed.read_bytes(), b"changed")
+            self.assertIn(changed, printed.call_args.args)
+            image.check_device_trees(firmware)
+            # The installer only uses originals.
+            sources.device_trees(firmware)
+            self.assertEqual(changed.read_bytes(), b"original")
 
     def test_prebuilt_runtime_requires_license_resource(self):
         with tempfile.TemporaryDirectory() as tmp:

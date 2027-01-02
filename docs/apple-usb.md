@@ -4,6 +4,8 @@ Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each contro
 
 ## USB startup
 
+The firmware does not give RP1 the same PCIe address on every board. The boot code [reads it](../platform/bcm2712/rp1_endpoint.hpp) from the PCIe controller and enters the USB controllers and the header UART in macOS's device tree. Without an answer from RP1, both stay off. The firmware can place RP1's interrupt table in another address window, so the interrupt router looks that up on its own.
+
 - Drives from older versions of `pectin-prepare` all have the same APFS container UUID. With two of them connected, macOS can mix them up and stop at startup, so connect only one. Newly prepared drives each have their own.
 - When booting from USB, the startup keystore persists in the drive's keystore partition. pectin reads and writes it through Apple's `IOBlockStorageDriver`, below the mounted volumes. A drive without that partition keeps the keystore in memory, and credentials stored there are lost on restart.
 

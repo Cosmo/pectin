@@ -58,7 +58,9 @@ inline constexpr uint8_t kSmcCmdGetKeyInfo      = 9u;
 
 inline constexpr uint8_t kSmcResultSuccess     = 0x00u;
 inline constexpr uint8_t kSmcResultKeyNotFound = 0x84u;
+inline constexpr uint8_t kSmcResultNotReadable = 0x85u;
 inline constexpr uint8_t kSmcResultNotWritable = 0x86u;
+inline constexpr uint8_t kSmcResultWrongSize   = 0x87u;
 /* GetKeyFromIndex past the last key. libSMC's SMCGetKeyFromIndex() reports the end of the list for this value only. */
 inline constexpr uint8_t kSmcResultIndexPastEnd = 0xb8u;
 struct SmcKeyDataVers {
@@ -225,6 +227,12 @@ void fill_key_value(const KeyDef &def, uint32_t key_count, const fan::Telemetry 
         case KeyKind::HeatLevel:
             put_le32(out.bytes, mbox::heat_level());
             break;
+        case KeyKind::HighPowerSupport:
+            out.bytes[0] = 1u;
+            break;
+        case KeyKind::PowerModes:
+            out.result = kSmcResultNotReadable;
+            break;
     }
 }
 
@@ -336,12 +344,29 @@ IOReturn uc_externalMethod(void *, uint32_t selector, IOExternalMethodArguments 
         case kSmcCmdWriteKey: {
             const KeyDef *def = find_key_by_code(in.key,has_nvme,ft);
             if (!def) { out.result = kSmcResultKeyNotFound; break; }
+            if (def->kind == KeyKind::PowerModes) {
+                // Too long for the 80-byte request, so the data reaches beyond SmcKeyData.
+                constexpr uint32_t kData = offsetof(SmcKeyData, bytes);
+                if (kpi_kauth_getuid() != 0) return kIOReturnNotPrivileged;
+                if (in.key_info.data_size != def->data_size ||
+                    args->structureInputSize != kData + def->data_size) {
+                    out.result = kSmcResultWrongSize;
+                    break;
+                }
+                EnergyMode energy;
+                if (!energy_mode(static_cast<const uint8_t *>(args->structureInput) + kData, energy))
+                    return kIOReturnBadArgument;
+                mbox::set_low_power(energy.low);
+                fan::set_high_power(energy.high);
+                out.key = in.key;
+                break;
+            }
             const bool mode = def->kind == KeyKind::FanMode;
             if (!mode && def->kind != KeyKind::FanTargetRpm) {
                 out.result = kSmcResultNotWritable;
                 break;
             }
-            if (in.key_info.data_size != def->data_size) { out.result = 0x87; break; }
+            if (in.key_info.data_size != def->data_size) { out.result = kSmcResultWrongSize; break; }
             if (in.key_info.data_type && in.key_info.data_type != def->data_type)
                 return kIOReturnBadArgument;
             const auto value = mode ? in.bytes[0] : target_rpm(in.bytes);
@@ -440,6 +465,8 @@ bool start_smc_service(IOService *resources) noexcept {
         klog("[pectin:smc] OSMetaClass init failed\n");
         return false;
     }
+    // Sandbox profiles, such as the one of the Energy settings, name the class of the user client.
+    if (!g->uc_meta.rename("AppleSMCClient")) return false;
 
     g->uc_vptr = clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient);
     const uint32_t smc_slots = (kpi::kVtableSlotsAppleSMC > kpi::kVtableSlotsIOService)

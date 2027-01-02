@@ -3234,6 +3234,14 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
          num_wgs, wg_size);
       const uint32_t batches_per_sg = DIV_ROUND_UP_U(wgs_per_sg * wg_size, 16);
       const uint32_t whole_sgs = num_wgs / wgs_per_sg;
+      /* Up to 64, but with shared memory only as many as fit on the QPUs: each has its own piece of it, and
+       * fewer pieces are quicker. A filter down 256 rows takes 17.9 instead of 19.5 ms. Not if the threads of
+       * a group finish at different times: then the next group moves in early, which is worth 3 %. */
+      uint32_t sgs_at_once = 64u;
+      if (cpd->shared_size && !p->uneven) {
+         const uint32_t fit = dev->devinfo->qpu_count * cpd->base.threads / batches_per_sg;
+         sgs_at_once = fit < 1u ? 1u : fit < 64u ? fit : 64u;
+      }
       const uint32_t rem_wgs = num_wgs - whole_sgs * wgs_per_sg;
       const uint32_t num_batches = batches_per_sg * whole_sgs + DIV_ROUND_UP_U(rem_wgs * wg_size, 16);
 
@@ -3245,7 +3253,7 @@ mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp)
                    ((wg_size & 0xffu) << V3D_CSD_CFG3_WG_SIZE_SHIFT) |
                    /* how many supergroups may run at once, less one. 0 (what Mesa leaves here) runs them one
                     * after the other: measured on the Pi 5 (7.1.7), 16x1 groups 46.6 -> 4.6 ms, 16x16 6.6 -> 4.7 */
-                   (0x3fu << V3D_CSD_CFG3_MAX_SG_ID_SHIFT);
+                   ((sgs_at_once - 1u) << V3D_CSD_CFG3_MAX_SG_ID_SHIFT);
       /* V3D 7.1.6+ takes exact num_batches (earlier revs took num_batches - 1). */
       sub.cfg[4] = (dev->devinfo->ver > 71 || (dev->devinfo->ver == 71 && dev->devinfo->rev >= 6))
                       ? num_batches : (num_batches - 1u);

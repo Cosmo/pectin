@@ -23,7 +23,6 @@ RD_IMG = WORK / "ramdisk_gpt.raw"
 STAGE_ADDR      = 0x00080000
 MBOX_BUF_PA     = 0x06000000
 INITRD_STAGE_PA = 0x08000000  # Firmware load address for restore.raw
-RP1_UART0_PA    = 0x1c00030000
 BCM_UART10_PA   = 0x107d001000
 VC_MBOX_PA      = 0x107c013880
 
@@ -444,14 +443,15 @@ def main():
 
     # BCM2712 MIP0 translates MSI-X writes to edge-triggered GIC SPIs.
     # Reserve vectors 0..5 for bank 0 and the five header UARTs, 6 for Ethernet,
-    # 7..8 for RP1 CSI0/CSI1, 9..10 for header I2C1/SPI0, 11..14 for I2C0..3 and 15 for SPI1 on other header pins.
+    # 7..8 for RP1 CSI0/CSI1, 9..10 for header I2C1/SPI0, 11..14 for I2C0..3 and 15 for SPI1 on other header pins,
+    # and 16 for RP1's DMA controller.
     mip_path = "/device-tree/arm-io/rp1-msi"
     dt.nodes[mip_path] = {
         "name": Property("name", b"rp1-msi\x00"),
         "compatible": Property("compatible", b"brcm,bcm2712-mip\x00"),
         "reg": Property("reg", struct.pack("<QQ", 0x130000, 0xc0)),
         "interrupt-parent": Property("interrupt-parent", gic_phandle),
-        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(16))),
+        "interrupts": Property("interrupts", b"".join(struct.pack("<II", 160+i, 0) for i in range(17))),
     }
     dt.children["/device-tree/arm-io"].append(mip_path)
     dt.children[mip_path] = []
@@ -618,6 +618,10 @@ def main():
     if wifi_descriptor:
         dt.put("/device-tree/chosen", "pi5-wifi-firmware", wifi_descriptor)
     dt_blob, dt_offs = dt.serialize_indexed()
+    usb_range, usb_len = dt_offs["/device-tree/arm-io/pcie/ranges"]
+    if usb_range % 4 or usb_len != 28 or dt_blob[usb_range:usb_range + usb_len] != struct.pack(
+            "<I3Q", 0x02000000, 0x40000000, 0, 0):
+        raise ValueError("Invalid RP1 USB bridge range")
     uart_reg, uart_len = dt_offs["/device-tree/arm-io/uart0/reg"]
     if uart_reg % 4 or uart_len != 16:
         raise ValueError("Invalid PL011 register layout")
@@ -653,7 +657,7 @@ nvram_done:
                                    DT_PA + dt_offs["/device-tree/chosen/pectin-watchdog-reset"][0])
     (WORK / "vma2_pi5.dt").write_bytes(dt_blob)
 
-    # 2. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 @ 0x1c00030000 + Aff1 PSCI)
+    # 2. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 from PCIe2 + Aff1 PSCI)
     # PECTIN_EL2_SRC_DIR: build the EL2 stub from another directory (local diagnostic copy).
     el2_src = Path(os.environ.get("PECTIN_EL2_SRC_DIR", str(SRC)))
     ld_script = el2_src / "resident.ld"
@@ -1145,21 +1149,22 @@ real_start:
     mov     x19, x0
     adr     x1, console_stack_top
     mov     sp, x1
+    bl      boot_rp1
+    mov     x20, x0                   /* physical UART0, or zero */
+    mov     x29, x1                   /* arm-io relative xHCI0, independent of console */
+    mov     x0, x19
     ldr     x1, ={hex(EL2_PA)}
     bl      boot_console
     mov     x25, x1                   /* console::Boot requests, preserved across firmware queries */
     mov     x17, x19
-    mov     x20, xzr
     cmp     w0, #2
-    b.ne    check_debug
-    ldr     x20, ={hex(RP1_UART0_PA)}
-    b       check_transmitter
-check_debug:
+    b.eq    check_transmitter
     cmp     w0, #1
-    b.ne    uart_banner
+    b.ne    uart_skip
     /* TF-A has already configured UART10 at 115200. Keep its clock and FIFO. */
     ldr     x20, ={hex(BCM_UART10_PA)}
 check_transmitter:
+    cbz     x20, uart_skip
     ldr     w2, [x20, #0x30]          /* PL011 UARTCR */
     tbz     w2, #0, uart_skip         /* UARTEN */
     tbnz    w2, #8, uart_banner       /* TXE */
@@ -1337,6 +1342,15 @@ mbox_done:
 {layout.transfer("el2", EL2_PA, EL2_PA + EL2_BYTES)}
 {layout.transfer("records", TC_PA, KC_PA)}
 {layout.transfer("tree", DT_PA, BA_PA)}
+    /* The packed PCI range is only word-aligned before MMU enable. */
+    cbz     x29, usb_range_done
+    ldr     x9, ={hex(DT_PA + usb_range + 12)}
+    str     w29, [x9]
+    lsr     x10, x29, #32
+    str     w10, [x9, #4]
+    mov     w10, #0x200000
+    str     w10, [x9, #8]
+usb_range_done:
     /* XNU uses the same PL011 as the boot console. The reg address is
      * relative to arm-io. A silent route has no usable range, which tells
      * the drivers not to log. XNU itself would still map that empty range

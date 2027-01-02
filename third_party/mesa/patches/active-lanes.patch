@@ -1,0 +1,295 @@
+Keep the mask of active lanes where they stay together in Mesa 26.3.2
+
+Once some lanes were inactive, such as those outside an image, Mesa updated
+the mask of active lanes at every if and every turn of a loop. That is only
+needed where the active lanes part. Elsewhere, test the condition together
+with the mask and jump, in compute shaders. A loop is skipped if no lane is
+active, because none would end it.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4764,10 +4764,22 @@
+ 
+         /* Set up the flags for the IF condition (taking the THEN branch). */
+         enum v3d_qpu_cond cond = ntq_emit_bool_to_cond(c, if_stmt->condition);
++
++        /* Only some lanes may be active here. They agree on the condition, the
++         * others can have any value for it: A becomes "active and THEN".
++         */
++        const bool masked = vir_in_nonuniform_control_flow(c);
++        if (masked) {
++                vir_set_uf(c, vir_MOV_dest(c, vir_nop_reg(), c->execute),
++                           cond == V3D_QPU_COND_IFA ? V3D_QPU_UF_ANDZ :
++                                                      V3D_QPU_UF_NORNZ);
++        }
+ 
+         if (!conditional_jump) {
+                 /* Jump to ELSE. */
+-                struct qinst *branch = vir_BRANCH(c, cond == V3D_QPU_COND_IFA ?
++                struct qinst *branch = vir_BRANCH(c,
++                           masked ? V3D_QPU_BRANCH_COND_ALLNA :
++                           cond == V3D_QPU_COND_IFA ?
+                            V3D_QPU_BRANCH_COND_ANYNA :
+                            V3D_QPU_BRANCH_COND_ANYA);
+                 /* Pixels that were not dispatched or have been discarded
+@@ -4780,7 +4792,10 @@
+ 
+                 /* Process the THEN block. */
+                 vir_set_emit_block(c, then_block);
++                const bool save_mask_has_lanes = c->mask_has_lanes;
++                c->mask_has_lanes = masked;     /* or it would be skipped */
+                 ntq_emit_cf_list(c, &if_stmt->then_list);
++                c->mask_has_lanes = save_mask_has_lanes;
+ 
+                 if (!empty_else_block) {
+                         /* At the end of the THEN block, jump to ENDIF, unless
+@@ -4807,7 +4822,9 @@
+                        (conditional_jump->type == nir_jump_continue ||
+                         conditional_jump->type == nir_jump_break));
+ 
+-                struct qinst *branch = vir_BRANCH(c, cond == V3D_QPU_COND_IFA ?
++                struct qinst *branch = vir_BRANCH(c,
++                           masked ? V3D_QPU_BRANCH_COND_ANYA :
++                           cond == V3D_QPU_COND_IFA ?
+                            (conditional_jump->type == nir_jump_break ?
+                             V3D_QPU_BRANCH_COND_ALLA :
+                             V3D_QPU_BRANCH_COND_ANYA) :
+@@ -4932,6 +4949,38 @@
+                 c->execute = c->undef;
+         else
+                 ntq_activate_execute_for_block(c);
++}
++
++static bool
++ntq_has_jump(struct exec_list *cf_list)
++{
++        foreach_list_typed(nir_cf_node, node, node, cf_list) {
++                if (node->type == nir_cf_node_if) {
++                        nir_if *nif = nir_cf_node_as_if(node);
++                        if (ntq_has_jump(&nif->then_list) ||
++                            ntq_has_jump(&nif->else_list))
++                                return true;
++                } else if (node->type == nir_cf_node_block &&
++                           nir_block_ends_in_jump(nir_cf_node_as_block(node))) {
++                        return true;
++                }
++        }
++        return false;
++}
++
++/**
++ * Whether the lanes that are active take the same way through an if, although
++ * others aren't active: kernels often return early for threads outside of an
++ * image, and the rest of the kernel would otherwise update the mask of active
++ * lanes at each if and each turn of a loop. The mask only has to change where
++ * the active lanes part. A jump in a loop where they do is such a place.
++ */
++static bool
++ntq_if_keeps_mask(struct v3d_compile *c, nir_if *nif)
++{
++        return c->s->info.stage == MESA_SHADER_COMPUTE &&
++               (c->loop_keeps_mask || (!ntq_has_jump(&nif->then_list) &&
++                                       !ntq_has_jump(&nif->else_list)));
+ }
+ 
+ static void
+@@ -4939,11 +4988,15 @@
+ {
+         bool was_in_control_flow = c->in_control_flow;
+         c->in_control_flow = true;
+-        if (!vir_in_nonuniform_control_flow(c) &&
+-            !nir_src_is_divergent(&nif->condition)) {
++        if (!nir_src_is_divergent(&nif->condition) &&
++            (!vir_in_nonuniform_control_flow(c) ||
++             ntq_if_keeps_mask(c, nif))) {
+                 ntq_emit_uniform_if(c, nif);
+         } else {
++                const bool save_mask_has_lanes = c->mask_has_lanes;
++                c->mask_has_lanes = false;
+                 ntq_emit_nonuniform_if(c, nif);
++                c->mask_has_lanes = save_mask_has_lanes;
+         }
+         c->in_control_flow = was_in_control_flow;
+ }
+@@ -5036,7 +5089,7 @@
+                  * same reasons as in ntq_emit_block.
+                  */
+                 ntq_flush_tmu(c);
+-                if (vir_in_nonuniform_control_flow(c))
++                if (vir_in_nonuniform_control_flow(c) && !c->loop_keeps_mask)
+                         ntq_emit_jump(c, nir_instr_as_jump(instr));
+                 else
+                         ntq_emit_uniform_jump(c, nir_instr_as_jump(instr));
+@@ -5113,6 +5166,18 @@
+                 ntq_activate_execute_for_block(c);
+ }
+ 
++/** Whether an instruction only sets flags, from the mask of active lanes alone */
++static bool
++vir_is_mask_test(struct v3d_compile *c, const struct qinst *inst)
++{
++        return (vir_is_add((struct qinst *)inst) ||
++                vir_is_mul((struct qinst *)inst)) &&
++               inst->dst.file == QFILE_NULL &&
++               vir_get_nsrc((struct qinst *)inst) == 1 &&
++               inst->src[0].file == c->execute.file &&
++               inst->src[0].index == c->execute.index;
++}
++
+ /**
+  * A loop that ends with "if (done) break;" jumps twice per turn, out of the
+  * loop or over that jump and then back, and every jump costs three more
+@@ -5139,27 +5204,56 @@
+         if (branch->qpu.type != V3D_QPU_INSTR_TYPE_BRANCH)
+                 return false;
+         const bool all_a = branch->qpu.branch.cond == V3D_QPU_BRANCH_COND_ALLA;
+-        if (!all_a && branch->qpu.branch.cond != V3D_QPU_BRANCH_COND_ALLNA)
++
++        /* With a mask of active lanes, A is "active and done", and the moves
++         * after the break have a condition already, "active". They get "active
++         * and not done" from the instruction that made A.
++         */
++        struct qinst *mask = NULL;
++        if (vir_in_nonuniform_control_flow(c)) {
++                if (branch->link.prev == &prev->instructions)
++                        return false;
++                mask = list_entry(branch->link.prev, struct qinst, link);
++                if (branch->qpu.branch.cond != V3D_QPU_BRANCH_COND_ANYA ||
++                    !vir_is_mask_test(c, mask) ||
++                    (mask->qpu.flags.auf != V3D_QPU_UF_ANDZ &&
++                     mask->qpu.flags.auf != V3D_QPU_UF_NORNZ &&
++                     mask->qpu.flags.muf != V3D_QPU_UF_ANDZ &&
++                     mask->qpu.flags.muf != V3D_QPU_UF_NORNZ))
++                        return false;
++        } else if (!all_a &&
++                   branch->qpu.branch.cond != V3D_QPU_BRANCH_COND_ALLNA) {
+                 return false;
++        }
+ 
+         unsigned count = 0;
+         vir_for_each_inst(inst, last) {
++                if (mask && vir_is_mask_test(c, inst) &&
++                    (inst->qpu.flags.apf == V3D_QPU_PF_PUSHZ ||
++                     inst->qpu.flags.mpf == V3D_QPU_PF_PUSHZ))
++                        continue;
+                 /* A value with one definition isn't read after the loop
+                  * unless it was before the break, so it may be written
+                  * either way.
+                  */
+                 if (++count > 8 || inst->qpu.type != V3D_QPU_INSTR_TYPE_ALU ||
+                     inst->dst.file != QFILE_TEMP ||
+-                    inst->qpu.flags.ac != V3D_QPU_COND_NONE ||
+-                    inst->qpu.flags.mc != V3D_QPU_COND_NONE ||
++                    (inst->qpu.flags.ac != V3D_QPU_COND_NONE &&
++                     (!mask || inst->qpu.flags.ac != V3D_QPU_COND_IFA)) ||
++                    (inst->qpu.flags.mc != V3D_QPU_COND_NONE &&
++                     (!mask || inst->qpu.flags.mc != V3D_QPU_COND_IFA)) ||
+                     inst->qpu.flags.apf != V3D_QPU_PF_NONE ||
+                     inst->qpu.flags.mpf != V3D_QPU_PF_NONE ||
+                     inst->qpu.flags.auf != V3D_QPU_UF_NONE ||
+                     inst->qpu.flags.muf != V3D_QPU_UF_NONE)
+                         return false;
+                 const bool alu = vir_is_add(inst) || vir_is_mul(inst);
+-                if (c->defs[inst->dst.index] != inst && !alu)
++                const bool once = c->defs[inst->dst.index] == inst;
++                if (!once && !alu)
+                         return false;
++                if (!once && mask && inst->qpu.flags.ac == V3D_QPU_COND_NONE &&
++                    inst->qpu.flags.mc == V3D_QPU_COND_NONE)
++                        return false;
+                 /* A conditional write leaves out lanes without a pixel. The
+                  * first one may be such a lane, and the address of a uniform
+                  * stream is taken from there (ntq_emit_load_unifa).
+@@ -5177,7 +5271,9 @@
+         }
+ 
+         vir_for_each_inst_safe(inst, last) {
+-                if (c->defs[inst->dst.index] != inst) {
++                if (mask && inst->dst.file != QFILE_TEMP)
++                        continue;
++                if (!mask && c->defs[inst->dst.index] != inst) {
+                         vir_set_cond(inst, all_a ? V3D_QPU_COND_IFNA :
+                                                    V3D_QPU_COND_IFA);
+                 }
+@@ -5185,8 +5281,15 @@
+                 list_addtail(&inst->link, &branch->link);
+         }
+ 
+-        branch->qpu.branch.cond = all_a ? V3D_QPU_BRANCH_COND_ANYNA :
+-                                          V3D_QPU_BRANCH_COND_ANYA;
++        if (mask) {
++                enum v3d_qpu_uf *uf = vir_is_add(mask) ? &mask->qpu.flags.auf :
++                                                         &mask->qpu.flags.muf;
++                *uf = *uf == V3D_QPU_UF_ANDZ ? V3D_QPU_UF_NORNZ :
++                                               V3D_QPU_UF_ANDZ;
++        } else {
++                branch->qpu.branch.cond = all_a ? V3D_QPU_BRANCH_COND_ANYNA :
++                                                  V3D_QPU_BRANCH_COND_ANYA;
++        }
+         list_del(&last->link);
+         prev->successors[0] = c->loop_cont_block;
+         prev->successors[1] = c->loop_break_block;
+@@ -5199,11 +5302,27 @@
+ {
+         c->loop_cont_block = vir_new_block(c);
+         c->loop_break_block = vir_new_block(c);
++
++        /* Only an active lane ends the loop, and there may be none: all may
++         * have left a loop around this one, or the lanes that came here may
++         * not be dispatched. The loop would never end then, so skip it.
++         */
++        if (vir_in_nonuniform_control_flow(c) && !c->mask_has_lanes) {
++                vir_set_pf(c, vir_MOV_dest(c, vir_nop_reg(), c->execute),
++                           V3D_QPU_PF_PUSHZ);
++                struct qinst *skip = vir_BRANCH(c, V3D_QPU_BRANCH_COND_ALLNA);
++                skip->qpu.branch.msfign = V3D_QPU_MSFIGN_P;
++                vir_link_blocks(c->cur_block, c->loop_break_block);
++        }
+ 
+         vir_link_blocks(c->cur_block, c->loop_cont_block);
+         vir_set_emit_block(c, c->loop_cont_block);
+ 
++        /* No lane leaves before the others: this stays true in the loop. */
++        const bool save_mask_has_lanes = c->mask_has_lanes;
++        c->mask_has_lanes = true;
+         ntq_emit_cf_list(c, &loop->body);
++        c->mask_has_lanes = save_mask_has_lanes;
+ 
+         if (!ntq_join_loop_jumps(c) && !c->cur_block->branch_emitted) {
+                 vir_BRANCH(c, V3D_QPU_BRANCH_COND_ALWAYS);
+@@ -5241,12 +5360,21 @@
+         struct qblock *save_loop_cont_block = c->loop_cont_block;
+         struct qblock *save_loop_break_block = c->loop_break_block;
+ 
+-        if (vir_in_nonuniform_control_flow(c) || nir_loop_is_divergent(loop)) {
++        const bool save_loop_keeps_mask = c->loop_keeps_mask;
++        c->loop_keeps_mask = !nir_loop_is_divergent(loop) &&
++                             (!vir_in_nonuniform_control_flow(c) ||
++                              c->s->info.stage == MESA_SHADER_COMPUTE);
++
++        if (!c->loop_keeps_mask) {
++                const bool save_mask_has_lanes = c->mask_has_lanes;
++                c->mask_has_lanes = false;
+                 ntq_emit_nonuniform_loop(c, loop);
++                c->mask_has_lanes = save_mask_has_lanes;
+         } else {
+                 ntq_emit_uniform_loop(c, loop);
+         }
+ 
++        c->loop_keeps_mask = save_loop_keeps_mask;
+         c->loop_break_block = save_loop_break_block;
+         c->loop_cont_block = save_loop_cont_block;
+ 
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -890,6 +890,10 @@
+         struct qblock *cur_block;
+         struct qblock *loop_cont_block;
+         struct qblock *loop_break_block;
++        /* The lanes active in the innermost loop stay together in it. */
++        bool loop_keeps_mask;
++        /* At least one lane is active here (ntq_emit_uniform_loop). */
++        bool mask_has_lanes;
+         /**
+          * Which temp, if any, do we currently have in the flags?
+          * This is set when processing a comparison instruction, and

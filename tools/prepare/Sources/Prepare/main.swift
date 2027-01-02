@@ -190,6 +190,7 @@ func run(_ args: [String]) throws {
     guard FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/brew") else {
         throw SetupError("Install Homebrew from https://brew.sh and run this command again.")
     }
+    if action == "prepare" { try Preparation.requireCloning(in: file(".")) }
     let runtime = options["--runtime"].map(file)
     func installTools() throws {
         let tools = Requirements.missing(prebuilt: runtime != nil, intelApps: intelApps)
@@ -377,6 +378,14 @@ func run(_ args: [String]) throws {
     if let account {
         print("If the login screen appears, enter \(account) and the password you chose for the Pi.")
     }
+    print("""
+
+    Things to watch out for:
+      • macOS updates: don't install them, the Pi may not start afterwards.
+      • FileVault: leave it off, or the Pi won't start again.
+      • Apple Account: iCloud, the App Store and other services that need one don't work.
+      • FairPlay: protected music and videos don't play.
+    """)
 }
 
 do { try run(Array(CommandLine.arguments.dropFirst())) }

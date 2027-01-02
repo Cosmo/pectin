@@ -52,7 +52,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(dt.get(self.pci, "reg"), dt.get(self.gic, "reg")[32:])
         self.assertEqual(dt.get(self.pci, "device-interrupt-parent"), dt.get(self.gic, "AAPL,phandle"))
         self.assertEqual(struct.unpack("<I3Q", dt.get(self.pci, "ranges")),
-                         (0x02000000, 0x40000000, 0xc00200000, 0x200000))
+                         (0x02000000, 0x40000000, 0, 0))
         with self.assertRaises(ValueError):
             add_usb_bridge(self.dt, 0x200000)
 

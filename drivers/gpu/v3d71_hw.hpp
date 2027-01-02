@@ -57,6 +57,8 @@ inline constexpr uintptr_t kKernelOwner = 0u;
 bool create_bo(size_t req_size, uintptr_t owner, BoCreateResult &out) noexcept;
 IOSurfaceRoot *surface_root() noexcept;
 bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreateResult &out) noexcept;
+/* Gives the GPU a program's own memory, without a copy. The address must start a 4 KiB page. */
+bool import_memory(uint64_t address, uint64_t length, task_t task, uintptr_t owner, BoCreateResult &out) noexcept;
 /* one of the two buffers of a display */
 bool map_screen_buffer(uint32_t display, uint32_t index, uint64_t phys_addr, size_t size_bytes,
                        BoCreateResult &out) noexcept;
@@ -75,7 +77,8 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
 bool destroy_bo(uint32_t handle, uintptr_t owner) noexcept;
 uint32_t release_owner(uintptr_t owner) noexcept;
 IOMemoryDescriptor *retain_bo_memory(uint32_t handle, uintptr_t owner) noexcept;
-bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept;
+/* Cleans one of 'parts' parts of a buffer. bytes: the size of the whole buffer, 0 if nothing had to be cleaned */
+bool cache_sync_bo(uint32_t handle, uintptr_t owner, uint32_t part, uint32_t parts, uint64_t &bytes) noexcept;
 /* A buffer held for the HEVC decoder. It can be in one decoder session only and cannot be
  * freed until codec_unpin. With abandon it stays allocated until reboot, owned by nobody. */
 struct CodecPin {

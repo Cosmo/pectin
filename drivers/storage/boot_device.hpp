@@ -51,6 +51,8 @@ bool ethernet_interrupt() noexcept;
 const header::Config &ports() noexcept;
 // Displays on CAM/DISP 0 and 1.
 const dsi::Config &display_port() noexcept;
+// RP1's PCIe priorities as the firmware tree gives them, or 0.
+uint32_t rp1_priorities() noexcept;
 const fan::Config &cooling() noexcept;
 // ACT LED wiring and trigger; not valid when the tree describes another layout.
 const led::Config &activity_led() noexcept;

@@ -17,12 +17,15 @@ struct Range {
     }
 };
 
+// The limits of the Low Power mode of macOS.
+inline constexpr Rates kLowPower{1800000000u, 600000000u};
+
 // A zero boot option requests the firmware maximum. A zero in a later
 // request leaves that clock alone and asks for its current rate.
 struct Policy {
     Range arm, v3d;
     Rates requested;
-    bool asleep;
+    bool asleep, low_power;
 
     void start(Rates mhz) noexcept {
         requested = {arm.high, v3d.high};
@@ -37,6 +40,8 @@ struct Policy {
     Rates limits(bool hot) const noexcept {
         if (asleep) return {arm.low, v3d.low};
         Rates hz = requested;
+        if (low_power && hz.arm > kLowPower.arm) hz.arm = kLowPower.arm;
+        if (low_power && hz.v3d > kLowPower.v3d) hz.v3d = kLowPower.v3d;
         if (hot && hz.arm > 2400000000u) hz.arm = 2400000000u;
         if (hot && hz.v3d > 800000000u) hz.v3d = 800000000u;
         return hz;

@@ -1,6 +1,6 @@
 # Deep sleep
 
-A sleeping Pi [keeps most of its power](runtime.md#sleep), so that a key press can wake it. In deep sleep little more than the memory stays on, and only the power button wakes the Pi. It works on a Pi 500+ with an NVMe SSD. Other boards and starting from a microSD card are untested. It is off until you turn it on.
+A sleeping Pi [keeps most of its power](runtime.md#sleep), so that a key press can wake it. In deep sleep little more than the memory stays on, and only the power button and [scheduled wakes](runtime.md#scheduled-wakes) wake the Pi. It works with an NVMe SSD. Starting from a microSD card is in testing. It is off until you turn it on.
 
 ## Turn it on
 
@@ -17,9 +17,9 @@ Scheduled wakes with the screen off don't start the delay again. When it is over
 ## Requirements and limits
 
 - The bootloader has to be from 2 December 2026 or later, [installed once with the full recovery image](memory.md). It then reports `/chosen/bootloader/suspend-to-ram = 1`.
-- **It doesn't work together with [faster memory](memory.md).** With `SDRAM_BANKLOW=3`, the bootloader of the Pi 500+ reported a memory error on waking and the Pi restarted, so everything that was open was lost. Pectin only offers deep sleep with the default value.
+- **It needs the default [memory setting](memory.md) of the bootloader.** With `SDRAM_BANKLOW=3`, the bootloader of the Pi 500+ reported a memory error on waking and the Pi restarted, so everything that was open was lost. Pectin only offers deep sleep with the default value.
 - [Pectin's TF-A](../third_party/tf-a/) has to be the one built from this tree.
-- The keyboard, the mouse, the network and [scheduled wakes](runtime.md#scheduled-wakes) don't end a deep sleep. If a scheduled wake matters, leave deep sleep off.
+- The keyboard, the mouse and the network don't end a deep sleep.
 - Not available if macOS runs from a USB drive, if the USB-C port takes USB devices, or if the SSD sits behind a PCIe switch. The Pi then stays in normal sleep. The log names the reason at startup: `[pectin:sleep] no deep sleep`.
 - Bluetooth and a running camera stop too. Bluetooth and Wi-Fi need a few seconds after waking.
 - A picture that still comes from the firmware (`pi5_kms=0`) stays dark after a deep sleep.
@@ -39,6 +39,10 @@ macOS on Apple silicon never asks for a deeper sleep itself, so Pectin does. At 
 | Wake | Threads run. Apple's drivers are still stopped. | Set each block up again and release its lock. The mailbox is first. |
 
 Requests that arrive in between wait instead of failing. Active always does its full work, so a sleep that the firmware refuses takes the same path as a real one.
+
+For a [scheduled wake](runtime.md#scheduled-wakes), the [clock driver](../drivers/rtc/pmic_clock.hpp) sets the alarm of the DA9091, the only wake source of suspend to RAM besides the power button. The alarm takes the register that otherwise holds the start of the monotonic clock, so the driver keeps the start in memory, and on the startup drive in case the power fails. After waking it puts the start back. The bootloader clears the mark of the alarm, so the driver compares the time to tell a scheduled wake from the button.
+
+After a wake with the screen off, macOS sets the USB devices up again, and some report something then. Such a report doesn't end the next sleep. Only one that arrives while macOS falls asleep does.
 
 RP1 keeps its own clocks and pins, as in Raspberry Pi OS. Its PCIe link, MSI table and Ethernet and USB controllers are set up again.
 
@@ -65,5 +69,6 @@ Read the log on the [debug connector](uart.md). Start from NVMe or SD, with no u
 5. Check the clock, the display, USB devices, Ethernet, Wi-Fi, Bluetooth, disk reads and writes, HDMI audio, a Metal app and an HEVC video.
 6. Set `standbydelay` to 60 and sleep again. A key press within the minute should wake the Pi. Without one, it should go into deep sleep about 15 seconds after that, and the screen should stay dark.
 7. Sleep for an hour and compare the time with another clock, because the firmware adjusts the counter for the time asleep.
+8. Run `sudo pmset schedule wake` with a time in two minutes and sleep again with `standbydelay` at 0. The Pi should wake by itself and turn the screen on.
 
 If the Pi does not come back, the last line in the log says how far it got. Hold the power button to turn it off.

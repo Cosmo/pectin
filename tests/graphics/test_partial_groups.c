@@ -262,10 +262,10 @@ pipeline(const char *kernel)
    return p;
 }
 
-/* amount: threads (dispatchThreads:) or threadgroups. boxes: how many shaders the dispatch takes, 0: the one it
- * always took, guarded where threads are asked for. */
+/* amount: threads (dispatchThreads:) or threadgroups. boxes: how many shaders the dispatch takes. guarded: whether
+ * one of them tests each thread against the grid. */
 static void
-check(const char *kernel, bool threads, const uint32_t amount[3], const uint32_t tg[3], unsigned boxes)
+check(const char *kernel, bool threads, const uint32_t amount[3], const uint32_t tg[3], unsigned boxes, bool guarded)
 {
    uint32_t grid[3], groups[3];
    char err[512] = "";
@@ -293,9 +293,11 @@ check(const char *kernel, bool threads, const uint32_t amount[3], const uint32_t
    }
    if (sizes)
       limits = 0;   /* it may ask for them */
-   if (boxes ? p->nvariants != boxes || limits : p->nvariants != 1 || p->variants->key.bounded != threads) {
-      snprintf(err, sizeof(err), "%u shaders that read the grid's size %u times, want %u%s", p->nvariants, limits,
-               MAX2(boxes, 1), boxes ? " that do not" : ", as for any other grid");
+   unsigned guards = 0;
+   for (const struct variant *v = p->variants; v; v = v->next) guards += v->key.bounded;
+   if (p->nvariants != boxes || guards != guarded || (limits && !guarded)) {
+      snprintf(err, sizeof(err), "%u shaders, %u with a guard, that read the grid's size %u times, want %u, %u",
+               p->nvariants, guards, limits, boxes, guarded);
       fail(err);
    }
    unsigned bad = 0;
@@ -341,32 +343,34 @@ main(void)
    rounds = mf_bo_create(&g_dev, 4096, "rounds");
    writes = malloc(out->size / 16);
    *(uint32_t *)rounds->map = ROUNDS;
-   static const struct { uint32_t threads[3], group[3]; unsigned boxes; } partial[] = {
-      { { 40, 8, 1 }, { 32, 8, 1 }, 2 }, { { 16, 50, 1 }, { 16, 8, 1 }, 2 }, { { 100, 50, 1 }, { 16, 8, 1 }, 4 },
-      { { 13, 11, 7 }, { 4, 4, 4 }, 8 }, { { 5, 3, 1 }, { 8, 8, 1 }, 1 }, { { 5, 18, 1 }, { 8, 8, 1 }, 2 },
+   /* boxes: with a barrier; plain: without, where the whole groups get a shader without the guard if they are many */
+   static const struct { uint32_t threads[3], group[3]; unsigned boxes, plain; } partial[] = {
+      { { 40, 8, 1 }, { 32, 8, 1 }, 2, 1 }, { { 16, 50, 1 }, { 16, 8, 1 }, 2, 1 }, { { 100, 50, 1 }, { 16, 8, 1 }, 4, 2 },
+      { { 13, 11, 7 }, { 4, 4, 4 }, 8, 1 }, { { 5, 3, 1 }, { 8, 8, 1 }, 1, 1 }, { { 5, 18, 1 }, { 8, 8, 1 }, 2, 1 },
+      { { 100, 60, 7 }, { 16, 8, 2 }, 8, 2 }, { { 128, 60, 7 }, { 16, 8, 1 }, 2, 2 },
       /* over 256 threads, which run as rounds of 256; the partial groups have fewer or not */
-      { { 45, 21, 1 }, { 32, 16, 1 }, 4 }, { { 50, 40, 1 }, { 32, 32, 1 }, 4 },
+      { { 45, 21, 1 }, { 32, 16, 1 }, 4, 4 }, { { 50, 40, 1 }, { 32, 32, 1 }, 4, 4 },
    };
    static const uint32_t whole[3] = { 48, 16, 1 }, count[3] = { 3, 2, 1 }, group[3] = { 16, 8, 1 };
    static const uint32_t large[3] = { 64, 32, 1 }, large_count[3] = { 2, 2, 1 }, large_group[3] = { 32, 16, 1 };
    for (unsigned i = 0; i < ARRAY_SIZE(partial); ++i) {
-      check("once", true, partial[i].threads, partial[i].group, partial[i].boxes);
-      check("loop", true, partial[i].threads, partial[i].group, partial[i].boxes);
-      check("sizes", true, partial[i].threads, partial[i].group, partial[i].boxes);
+      check("once", true, partial[i].threads, partial[i].group, partial[i].boxes, false);
+      check("loop", true, partial[i].threads, partial[i].group, partial[i].boxes, false);
+      check("sizes", true, partial[i].threads, partial[i].group, partial[i].boxes, false);
       /* without a barrier a guard is enough, but a group of over 256 threads has none */
       const uint32_t *tg = partial[i].group;
-      check("plain", true, partial[i].threads, tg, tg[0] * tg[1] * tg[2] > V3D_MAX_WG ? partial[i].boxes : 0);
+      check("plain", true, partial[i].threads, tg, partial[i].plain, tg[0] * tg[1] * tg[2] <= V3D_MAX_WG);
    }
    static const char *const kernels[] = { "once", "loop", "sizes", "plain" };
    for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k) {
-      check(kernels[k], true, whole, group, 0);
-      check(kernels[k], false, count, group, 0);
+      check(kernels[k], true, whole, group, 1, false);
+      check(kernels[k], false, count, group, 1, false);
       if (!strcmp(kernels[k], "plain")) continue;
-      check(kernels[k], true, large, large_group, 0);
-      check(kernels[k], false, large_count, large_group, 0);
+      check(kernels[k], true, large, large_group, 1, false);
+      check(kernels[k], false, large_count, large_group, 1, false);
    }
    if (failed) return 1;
    puts("PASS partial groups: with a barrier each hardware thread comes to it, each thread of the grid runs once "
-        "and knows its place; whole groups, and small ones without a barrier, take one shader as before");
+        "and knows its place; only groups that the grid cuts test for it, and only without a barrier");
    return 0;
 }

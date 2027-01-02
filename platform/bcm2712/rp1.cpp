@@ -1,6 +1,8 @@
 #include "rp1.hpp"
+#include "boot_device.hpp"
 #include "rp1_endpoint.hpp"
 #include "rp1_msi.hpp"
+#include "rp1_qos.hpp"
 #include "platform.hpp"
 #include "vma2_kpi.hpp"
 
@@ -113,6 +115,18 @@ Endpoint acquire() noexcept {
         if (endpoint.base) platform::configure_bcm2712_inbound_dma(host);
     }
     return endpoint;
+}
+
+void prioritize() noexcept {
+    const auto map = bootdev::rp1_priorities();
+    auto *lock = configuration_lock();
+    if (!map) return;
+    if (lock) {
+        platform::ScopedIoLock held(lock);
+        MmioRegion host;
+        if (host.map(platform::kPcie2RcBase, 0x10000) && enable_priorities(host, map)) return;
+    }
+    klog("[pectin:rp1] cannot confirm the PCIe priorities\n");
 }
 
 void initialize() noexcept {

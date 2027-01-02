@@ -67,6 +67,50 @@ static void check_intervals(struct ra_regs *regs, struct ra_class *cl, unsigned 
     ralloc_free(g);
 }
 
+/* The search for the first implicit write in each interval, against a visit of every write. */
+static void check_implicit_writes(struct ra_regs *regs, struct ra_class *cl, unsigned trial)
+{
+    enum { Insts = 67 };
+    struct v3d_device_info dev = { .ver = 71 };
+    int start[Temps], end[Temps];
+    struct ra_graph *g = graph(regs, cl, Temps + 1);
+    struct qblock block = { 0 };
+    struct qinst insts[Insts] = { 0 };
+    struct v3d_compile c = {
+        .devinfo = &dev, .g = g, .num_temps = Temps,
+        .temp_start = start, .temp_end = end,
+    };
+
+    list_inithead(&c.blocks);
+    list_inithead(&block.instructions);
+    list_addtail(&block.link, &c.blocks);
+    for (int i = 0; i < Insts; ++i) {
+        insts[i].ip = i;
+        insts[i].qpu.type = V3D_QPU_INSTR_TYPE_ALU;
+        /* no write at all in the first trial, one at every instruction in the second */
+        insts[i].qpu.sig.ldvary = trial && (i * 5 + trial) % trial == 0;
+        CHECK(v3d_qpu_writes_rf0_implicitly(&dev, &insts[i].qpu) == insts[i].qpu.sig.ldvary);
+        list_addtail(&insts[i].link, &block.instructions);
+    }
+    for (unsigned i = 0; i < Temps; ++i) {
+        start[i] = (i * 47 + trial * 17) % Insts;
+        end[i] = start[i] + (trial * 31 + 13 * i) % 11;
+        if ((trial + i) % 13 == 0) {
+            start[i] = 1 << 30;
+            end[i] = -1;
+        }
+    }
+
+    add_implicit_rf0_edges(&c, 0);
+    for (unsigned i = 0; i < Temps; ++i) {
+        bool across = false;
+        for (int ip = 0; ip < Insts; ++ip)
+            across |= insts[ip].qpu.sig.ldvary && start[i] < ip && end[i] > ip;
+        CHECK(ra_test_adjacency_bit(g, 0, i + 1) == across);
+    }
+    ralloc_free(g);
+}
+
 static void check_growth(struct ra_regs *regs, struct ra_class *cl)
 {
     struct ra_graph *g = graph(regs, cl, DenseLimit);
@@ -97,8 +141,10 @@ int main(void)
     ra_set_finalize(regs, NULL);
     for (unsigned trial = 0; trial < 64; ++trial)
         check_intervals(regs, cl, trial);
+    for (unsigned trial = 0; trial < 64; ++trial)
+        check_implicit_writes(regs, cl, trial);
     check_growth(regs, cl);
     ralloc_free(regs);
-    puts("PASS live intervals, register assignments and sparse graph growth");
+    puts("PASS live intervals, implicit writes, register assignments and sparse graph growth");
     return 0;
 }

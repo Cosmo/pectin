@@ -539,6 +539,36 @@ static void check_complex(void) {
     }
 }
 
+// LDRAA and LDRAB with every offset, in code that EL0 can't write, where they become plain loads, and that it can.
+static void check_signed_loads(void) {
+    static struct context got;
+    const uint64_t address = USER + Data * PAGE + 64;
+    unsigned plain = 0;
+    for (uint32_t i = 0; i < 1u << 13; ++i) {
+        const uint32_t key = i >> 10 & 1, writeback = i >> 11 & 1, writable = i >> 12;
+        const int64_t offset = (int64_t)((i & 1023) ^ 512) * 8 - 4096;
+        const uint32_t word = 0xf8200400 | key << 23 | (i >> 9 & 1) << 22 | (i & 511) << 12 | writeback << 11 | RN << 5 | RT;
+        const uint32_t code[2] = {word, SVC};
+        const uint64_t value = next();
+        memcpy(memory[Data] + 64, &value, 8);
+        if (!(i & 4095)) map(Code, memory[Code], writable ? ReadWrite : ReadOnly);
+        set_code(Code, 0, code, 2);
+        for (unsigned times = 0; times < 2; ++times) {
+            random_context(&got);
+            struct context want = got;
+            got.ss.x[RN] = address - (uint64_t)offset;
+            want.ss.x[RN] = writeback ? address : address - (uint64_t)offset;
+            want.ss.x[RT] = value;
+            check(run(&got) == Done && got.ss.pc == USER + 8 && same(got.ss.x, want.ss.x, sizeof got.ss.x), "signed load");
+        }
+        const int replaced = !same(memory[Code], code, 4);
+        plain += replaced;
+        check(replaced == (!writable && offset >= -256 && (offset < 256 || !writeback)), "plain load");
+    }
+    check(plain == 2 * (544 + 64), "number of plain loads");
+    map(Code, memory[Code], ReadOnly);
+}
+
 void test(void) {
     __asm__ volatile("msr tpidr_el1, %0\nisb" :: "r"(&threads[0]));
     map(Code, memory[Code], ReadOnly);
@@ -558,6 +588,7 @@ void test(void) {
           kernel_fault(0x35, 0) == 3, "fault codes of the kernel");
     reset_pages(ReadWrite, Refuse);
     check_complex();
+    check_signed_loads();
     for (uint64_t cpu = 1; cpu < Cpus; ++cpu) {
         register uint64_t x0 __asm__("x0") = 0xc4000003;  // PSCI CPU_ON
         register uint64_t x1 __asm__("x1") = cpu;

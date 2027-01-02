@@ -71,6 +71,7 @@ Follow the language's filename conventions and nearby examples, such as `snake_c
 
 - **Describe how Pectin works now.** Who did what, when, and how it was tested belongs in Git: in the authors, the history and the commit messages.
 - **[docs/status.md](docs/status.md) says what works and what doesn't, by feature.** Don't add results of single apps, tests or frame rates. If a test changes what is known about a feature, change the line of that feature.
+- **If something works on the hardware we have, the docs say it works.** We can't test every device. Don't list boards, brands or untested combinations. Name hardware only when the reader needs it.
 
 ## Third-party work and licenses
 

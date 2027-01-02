@@ -15,5 +15,6 @@ enum class Result { Success, Invalid, Unavailable, Denied };
 bool init() noexcept;
 void query_telemetry(Telemetry &out) noexcept;
 Result request(bool mode, uint32_t value) noexcept;
+void set_high_power(bool on) noexcept;
 
 } // namespace pectin::fan

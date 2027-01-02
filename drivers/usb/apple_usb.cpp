@@ -69,11 +69,18 @@ bool bring_up() {
 
 // macOS suspends its keyboard and mouse driver shortly before the board sleeps. A report in between
 // is received, but nobody asks the device for the next one, so the device could not end the sleep.
-// A USB disk is written to and switched off in that time. Its events don't count.
+// A USB disk is written to and switched off in that time. Its events don't count. Neither do those of
+// a wake with the screen off: after a deep sleep, macOS sets the devices up again, and some then report.
 bool falling_asleep;
 
 // The frame counter's wraps would end every sleep within two seconds.
-IOReturn system_power(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
+IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
+    if (type == power::capability_change && argument) {
+        const auto &change = *static_cast<const sleep::CapabilityChange *>(argument);
+        if (change.falls_asleep() || change.wakes())
+            __atomic_store_n(&falling_asleep, change.falls_asleep(), __ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }
     const bool sleeps = type == power::will_sleep;
     if (!sleeps && type != power::will_not_sleep && type != power::will_wake) return kIOReturnSuccess;
     __atomic_store_n(&falling_asleep, false, __ATOMIC_RELEASE);

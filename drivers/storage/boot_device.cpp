@@ -12,6 +12,7 @@
 #include "header_config.hpp"
 #include "dsi_tree.hpp"
 #include "rp1_interrupts.hpp"
+#include "rp1_qos.hpp"
 #include "dwc3_tree.hpp"
 #include "console.hpp"
 #include "pcie.hpp"
@@ -65,6 +66,7 @@ struct State {
     sd::Queueing sd_queueing;
     header::Config ports;
     dsi::Config display_port;
+    uint32_t rp1_priorities;
     bool have_boot_mode;
     bool have_partition;
     bool have_rsts, have_power_reset;
@@ -461,6 +463,7 @@ const char *read_firmware_fdt() noexcept {
         if (g.have_rtc_charge) g.rtc_charge_uv = firmware::load_be32(charge.bytes);
         g.ports=header::discover(tree,console::select(tree)==console::Route::header,targets);
         g.display_port = dsi::discover(tree, g.ports);
+        g.rp1_priorities = rp1::priorities(tree);
     }
     if (!g.ports.valid) while (targets) {
         auto *d=targets;
@@ -569,6 +572,7 @@ bool ethernet_interrupt() noexcept {
 
 const header::Config &ports() noexcept { return g.ports; }
 const dsi::Config &display_port() noexcept { return g.display_port; }
+uint32_t rp1_priorities() noexcept { return g.rp1_priorities; }
 
 uint32_t pcie1_link_speed() noexcept {
     return g.pcie1_speed ? g.pcie1_speed : platform::pcie::default_link_speed;

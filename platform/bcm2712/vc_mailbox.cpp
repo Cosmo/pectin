@@ -352,7 +352,9 @@ HoldResult hold_once(HoldReport &r,uint32_t id) noexcept {
     if (!r.temperature || r.temperature>=75000u ||
         __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::healthUnsafe;
     if (!clock_pair(r.initial,id) || r.initial.rate>r.maximum) return HoldResult::initialState;
-    if (id==kClkHevc && (r.maximum!=910000000u || r.initial.rate!=500000000u)) return HoldResult::initialState;
+    // The firmware can keep the rate of an earlier hold through a deep sleep.
+    if (id==kClkHevc && (r.maximum!=910000000u || (r.initial.rate!=500000000u && r.initial.rate!=r.maximum)))
+        return HoldResult::initialState;
     // The decoder needs its full rate, the ISP keeps the one it has. Firmware counts
     // a clock as on only after a request for a rate, the state alone is not enough.
     // No disable, zero rate or retry.
@@ -2033,6 +2035,20 @@ void set_asleep(bool asleep) noexcept {
         const uint32_t v3d_ack = clock_locked<kClkV3d>(cap.v3d);
         klog("[pectin:clock] %s: ARM/V3D %u/%u MHz\n", asleep ? "falling asleep" : "awake",
              arm_ack / 1000000u, v3d_ack / 1000000u);
+    }
+    kpi_IOLockUnlock(g.lock);
+}
+
+// While the governor owns the ARM clock, it follows the new ceiling with its next sample.
+void set_low_power(bool on) noexcept {
+    if (!g.ready) return;
+    kpi_IOLockLock(g.lock);
+    if (g.clocks.low_power != on) {
+        g.clocks.low_power = on;
+        const Rates cap = g.clocks.limits(clock_limited());
+        apply_locked(true, true, false);
+        klog("[pectin:clock] Low Power %s: ARM/V3D limits %u/%u MHz\n", on ? "on" : "off",
+             cap.arm / 1000000u, cap.v3d / 1000000u);
     }
     kpi_IOLockUnlock(g.lock);
 }

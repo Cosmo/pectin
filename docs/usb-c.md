@@ -4,7 +4,7 @@ Besides power, the port has two uses: a network connection to a computer, or [US
 
 One cable from the Pi’s USB-C port to a computer powers the Pi and makes a network connection between the two. Use it to reach a Pi with no display and no other network, for example with `ssh name@my-pi.local`.
 
-It works between a Pi 500+ and a Mac at about 300 Mbit/s in each direction. Windows and Linux are untested.
+It works with a Mac, at about 300 Mbit/s in each direction. Windows and Linux are in testing.
 
 ## Turning it on
 

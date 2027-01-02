@@ -1,0 +1,33 @@
+Read a value of threadgroup memory that all lanes want only once (pectin_share_reads.h), in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2410,6 +2410,7 @@
+ 
+ #include "pectin_packed_dot.h"
+ #include "pectin_unroll_reads.h"
++#include "pectin_share_reads.h"
+ 
+ void
+ v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s)
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1124,6 +1124,7 @@
+ void v3d_compiler_free(const struct v3d_compiler *compiler);
+ void v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s);
+ bool v3d_unroll_reads(struct nir_shader *s);
++bool v3d_share_reads(struct nir_shader *s);
+ bool v3d_flatten_reads(struct nir_shader *s);
+ bool v3d_skip_empty_atomics(struct nir_shader *s);
+ 
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2132,6 +2132,8 @@
+                 c->unrolled_any_loops = true;
+                 v3d_optimize_nir(c, c->s);
+         }
++        if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 && v3d_share_reads(c->s))
++                v3d_optimize_nir(c, c->s);
+ 
+         const unsigned lower_flrp =
+                 (c->s->options->lower_flrp16 ? 16 : 0) |

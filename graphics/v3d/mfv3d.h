@@ -246,6 +246,7 @@ struct mf_compute_pipeline {
    struct mf_shader cs;
    uint32_t local_size[3];
    uint32_t shared_size;
+   bool uneven;            /* its threads finish at different times. Set by the caller after compiling */
    /* register spilling (QUNIFORM_SPILL_*): TMU scratch, as for render pipelines */
    struct mf_bo *spill_bo;
    uint32_t spill_size_per_thread;

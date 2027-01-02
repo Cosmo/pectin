@@ -1,0 +1,33 @@
+Have several reads under way at once (pectin_batch_reads.h), in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2411,6 +2411,7 @@
+ #include "pectin_packed_dot.h"
+ #include "pectin_unroll_reads.h"
+ #include "pectin_share_reads.h"
++#include "pectin_batch_reads.h"
+ 
+ void
+ v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s)
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1125,6 +1125,7 @@
+ void v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s);
+ bool v3d_unroll_reads(struct nir_shader *s);
+ bool v3d_share_reads(struct nir_shader *s);
++bool v3d_batch_reads(struct nir_shader *s, unsigned most_values);
+ bool v3d_flatten_reads(struct nir_shader *s);
+ bool v3d_skip_empty_atomics(struct nir_shader *s);
+ 
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2204,6 +2204,8 @@
+         };
+         if (!c->keep_order)
+                 NIR_PASS(_, c->s, nir_schedule, &schedule_options);
++        if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 && !c->disable_tmu_pipelining)
++                NIR_PASS(_, c->s, v3d_batch_reads, 16 / c->threads);
+ 
+         if (!c->disable_constant_ubo_load_sorting)
+                 NIR_PASS(_, c->s, v3d_nir_sort_constant_ubo_loads, c);

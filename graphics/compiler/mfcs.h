@@ -533,7 +533,7 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
 /* Whether a draw so far used a pipeline that stores to memory other than the attachments. */
 int mfrp_pass_writes_memory(const struct mfrp_pass *pass);
 int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p);   /* its shaders store to buffers or textures */
-int mfrp_pipeline_fragment_writes(const struct mfrp_pipeline *p);
+int mfrp_pipeline_fragment_writes(struct mfrp_pipeline *p);
 uint32_t mfrp_pipeline_written_textures(struct mfrp_pipeline *p);   /* the slots its fragment function writes */
 void mfrp_pass_abort(struct mfrp_pass *pass);
 /* For tests: the vertex stride the last mfrp_draw put in its first vertex buffer's

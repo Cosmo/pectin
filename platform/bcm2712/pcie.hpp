@@ -8,7 +8,6 @@ namespace pectin::platform {
 // windows have the same bus address on Pi 5, Pi 5 D0, CM5 and CM5 Lite.
 constexpr uint64_t kPcie1RcBase = 0x10'0011'0000;
 constexpr uint64_t kPcie2RcBase = 0x10'0012'0000;
-constexpr uint64_t kPcie1MemBase = 0x1b'0000'0000;
 constexpr uint32_t kPcieExtCfgData = 0x8000;
 constexpr uint32_t kPcieExtCfgIndex = 0x9000;
 constexpr uint32_t kPcieMiscCtrl = 0x4008;
@@ -22,6 +21,34 @@ constexpr uint32_t kPcieWin0BaseHi = 0x4080;
 constexpr uint32_t kPcieWin0LimitHi = 0x4084;
 
 namespace pcie {
+
+// Whether a bus lies behind the root port. 0 means that the firmware did not number it.
+constexpr bool valid_buses(uint32_t buses) {
+    const auto secondary = (buses >> 8) & 255;
+    return !buses || (secondary && secondary <= ((buses >> 16) & 255));
+}
+
+// BCM2712 CPU-to-PCI windows have inclusive CPU limits in MiB, but a
+// byte-addressed PCI base. A BAR must fit in a single live window.
+// See pcie-brcmstb.c, brcm_pcie_set_outbound_win.
+template<class Registers>
+uint64_t outbound(Registers &host, uint64_t address, uint64_t bytes) noexcept {
+    if (!bytes || bytes - 1 > UINT64_MAX - address) return 0;
+    uint64_t result = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto limits = host.rd32(kPcieWin0BaseLimit + 4 * i);
+        const uint64_t first = ((host.rd32(kPcieWin0BaseHi + 8 * i) & 255) << 12) | ((limits >> 4) & 4095);
+        const uint64_t last = ((host.rd32(kPcieWin0LimitHi + 8 * i) & 255) << 12) | (limits >> 20);
+        if (!first || last < first) continue;
+        const uint64_t pci = (uint64_t(host.rd32(kPcieWin0PciHi + 8 * i)) << 32) |
+                             host.rd32(kPcieWin0PciLo + 8 * i);
+        const uint64_t size = (last - first + 1) << 20;
+        if (address < pci || bytes > size || address - pci > size - bytes) continue;
+        if (result) return 0;  // ambiguous PCI mapping
+        result = (first << 20) + (address - pci);
+    }
+    return result;
+}
 
 constexpr uint64_t dma_base = uint64_t{1} << 36;
 

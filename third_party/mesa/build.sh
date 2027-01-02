@@ -13,7 +13,7 @@ OUT="$ROOT/out"
 mkdir -p "$ROOT"
 hash=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)
 test "$hash" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d || { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
-patches=("$DEPS"/patches/{render,register-pressure,byte-dot,snorm8,rgb9e5,unread-attributes}.patch)
+patches=("$DEPS"/patches/{render,register-pressure,byte-dot,snorm8,rgb9e5,unread-attributes,large-shaders,unifa-sequence,joined-comparisons,loop-jumps,active-lanes,unaligned-vectors,unroll-reads,small-vectors,pack-bytes,flatten-reads,predicates,uneven-loops,skip-atomics,unrolled-pressure,written-order,unrolled-threads,share-reads,batch-reads,divide,late-shuffles}.patch)
 revision=$(cat "${patches[@]}" | shasum -a 256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")

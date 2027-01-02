@@ -269,8 +269,8 @@ bool make_class() noexcept {
 
 }  // namespace
 
-// Only the button ends a deep sleep, and the firmware keeps the press. Report
-// one, so that macOS turns the display on as well.
+// When the button ends a deep sleep, the firmware keeps the press. Report one, so
+// that macOS turns the display on as well.
 void system_wake() noexcept {
     if (!g.started) return;
     __atomic_store_n(&g.woken, true, __ATOMIC_RELEASE);

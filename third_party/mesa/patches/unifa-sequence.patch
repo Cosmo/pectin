@@ -1,0 +1,131 @@
+Read in sequence from a changing address through the uniform stream in Mesa 26.3.2
+
+The stream (ldunifa) reads the next word without a new address. Mesa used
+that only for reads at constant offsets, so a loop over a table wrote the
+address again for every read. Split an offset into a base and a constant, and
+go on reading while the base stays the same.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -854,6 +854,9 @@
+                 struct hash_entry *entry =
+                         _mesa_hash_table_search(c->def_ht, reg);
+                 struct qreg *qregs = entry->data;
++
++                if (c->current_unifa_base.def == reg)
++                        c->current_unifa_block = NULL;
+ 
+                 /* If the previous instruction can't be predicated for
+                  * the store into the nir_register, then emit a MOV
+@@ -3491,6 +3494,25 @@
+                  */
+                 return true;
+         };
++}
++
++/* The register that def loads, if nothing writes it between there and instr. */
++static nir_def *
++reg_loaded_unchanged(nir_def *def, nir_instr *instr)
++{
++        nir_instr *load = nir_def_instr(def);
++        if (load->type != nir_instr_type_intrinsic || load->block != instr->block ||
++            nir_instr_as_intrinsic(load)->intrinsic != nir_intrinsic_load_reg)
++                return NULL;
++
++        nir_def *reg = nir_instr_as_intrinsic(load)->src[0].ssa;
++        for (nir_instr *i = nir_instr_next(load); i && i != instr; i = nir_instr_next(i)) {
++                if (i->type == nir_instr_type_intrinsic &&
++                    nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_store_reg &&
++                    nir_instr_as_intrinsic(i)->src[1].ssa == reg)
++                        return NULL;
++        }
++        return reg;
+ }
+ 
+ static bool
+@@ -3547,7 +3569,37 @@
+         if (is_uniform && dynamic_src && c->s->scratch_size > 0)
+                 return false;
+ 
+-        uint32_t const_offset = dynamic_src ? 0 : nir_src_as_uint(offset);
++        /* Split base + constant, so that reads in sequence from one base share
++         * a write to unifa as well.
++         */
++        uint32_t const_offset;
++        nir_scalar base = { 0 };
++        if (dynamic_src) {
++                const_offset = 0;
++                base = nir_scalar_resolved(offset.ssa, 0);
++                while (nir_scalar_is_alu(base) &&
++                       nir_scalar_alu_op(base) == nir_op_iadd) {
++                        nir_scalar lhs = nir_scalar_chase_alu_src(base, 0);
++                        nir_scalar rhs = nir_scalar_chase_alu_src(base, 1);
++                        if (nir_scalar_is_const(rhs)) {
++                                const_offset += nir_scalar_as_uint(rhs);
++                                base = nir_scalar_chase_movs(lhs);
++                        } else if (nir_scalar_is_const(lhs)) {
++                                const_offset += nir_scalar_as_uint(lhs);
++                                base = nir_scalar_chase_movs(rhs);
++                        } else {
++                                break;
++                        }
++                }
++                /* Loads of a register are the same value until it is written
++                 * (ntq_store_def ends the sequence then).
++                 */
++                nir_def *reg = reg_loaded_unchanged(base.def, &instr->instr);
++                if (reg)
++                        base.def = reg;
++        } else {
++                const_offset = nir_src_as_uint(offset);
++        }
+         if (is_uniform)
+                 const_offset += nir_intrinsic_base(instr);
+ 
+@@ -3595,26 +3647,28 @@
+          */
+         bool skip_unifa = false;
+         uint32_t ldunifa_skips = 0;
+-        if (dynamic_src) {
+-                c->current_unifa_block = NULL;
+-        } else if (c->cur_block == c->current_unifa_block &&
+-                   c->current_unifa_is_ubo == !is_ssbo &&
+-                   c->current_unifa_index == index &&
+-                   c->current_unifa_offset <= const_offset &&
+-                   c->current_unifa_offset + max_unifa_skip_dist >= const_offset) {
++        if (c->cur_block == c->current_unifa_block &&
++            c->current_unifa_is_ubo == !is_ssbo &&
++            c->current_unifa_index == index &&
++            c->current_unifa_base.def == base.def &&
++            c->current_unifa_base.comp == base.comp &&
++            (int32_t)(const_offset - c->current_unifa_offset) >= 0 &&
++            (int32_t)(const_offset - c->current_unifa_offset) <= max_unifa_skip_dist) {
+                 skip_unifa = true;
+                 ldunifa_skips = (const_offset - c->current_unifa_offset) / 4;
+         } else {
+                 c->current_unifa_block = c->cur_block;
+                 c->current_unifa_is_ubo = !is_ssbo;
+                 c->current_unifa_index = index;
++                c->current_unifa_base = base;
+                 c->current_unifa_offset = const_offset;
+         }
+ 
+         if (!skip_unifa) {
+                 struct qreg base_offset = !is_ssbo ?
+                         vir_uniform(c, QUNIFORM_UBO_ADDR,
+-                                    v3d_unit_data_create(index, const_offset)) :
++                                    v3d_unit_data_create(index, !dynamic_src ? const_offset :
++                                                         is_uniform ? nir_intrinsic_base(instr) : 0)) :
+                         vir_uniform(c, QUNIFORM_SSBO_OFFSET, index);
+ 
+                 struct qreg unifa = vir_reg(QFILE_MAGIC, V3D_QPU_WADDR_UNIFA);
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -750,6 +750,7 @@
+         struct qblock *current_unifa_block;
+         int32_t current_unifa_index;
+         uint32_t current_unifa_offset;
++        nir_scalar current_unifa_base;   /* .def NULL: constant offset */
+         bool current_unifa_is_ubo;
+ 
+         /* State for whether we're executing on each channel currently.  0 if

@@ -1,6 +1,18 @@
 // Runs before the MMU. The firmware pointer must fit below the resident
 // monitor, exactly as required for the later handoff to the guest.
 #include "console.hpp"
+#include "rp1_endpoint.hpp"
+
+// No other CPU is enumerating PCI devices yet. discover restores the
+// firmware bus numbers and configuration selector before returning.
+extern "C" pectin::rp1::BootPorts boot_rp1() {
+    struct Host {
+        volatile uint32_t *regs;
+        uint32_t rd32(unsigned offset) { return regs[offset / 4]; }
+        void wr32(unsigned offset, uint32_t value) { regs[offset / 4] = value; }
+    } host{reinterpret_cast<volatile uint32_t *>(pectin::platform::kPcie2RcBase)};
+    return pectin::rp1::boot_ports(pectin::rp1::discover(host).base);
+}
 
 namespace {
 bool space(uint8_t c) {

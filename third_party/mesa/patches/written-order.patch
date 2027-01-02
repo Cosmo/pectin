@@ -1,0 +1,23 @@
+Try two threads in the order of the code before a shader spills, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2286,7 +2286,8 @@ static const struct v3d_compiler_strategy strategies[]
+         /*3*/ { "lower thread count",             2, 1, false, false, false, false, false, false, -1 },
+         /*4*/ { "disable 2t pressure opts",       2, 1, true,  true,  true,  true,  true,  false, -1 },
+         /*5*/ { "disable TMU pipelining (2t)",    2, 1, true,  true,  true,  true,  true,  true,  -1 },
+-        /*6*/ { "fallback scheduler",             2, 1, true,  true,  true,  true,  true,  true,  -1, true }
++        /*6*/ { "fallback scheduler",             2, 1, true,  true,  true,  true,  true,  true,  -1, true },
++        /*7*/ { "written order (2t)",             2, 1, true,  true,  true,  true,  false, false, -1, false, true }
+ };
+ 
+ /**
+@@ -2412,7 +2413,7 @@ in_pressure_band(const struct v3d_compile *p, uint32_t
+          * from ~2.4x on it always lost with the most expensive
+          * spill loop of all strategies (up to ~50x slower).
+          */
+-        if (p->compile_strategy_idx == ARRAY_SIZE(strategies) - 1)
++        if (p->fallback_scheduler)
+                 return p->max_pressure <= 2 * min_pressure;
+         return p->max_pressure <= min_pressure + V3D_PROBE_PRESSURE_MARGIN;
+ }

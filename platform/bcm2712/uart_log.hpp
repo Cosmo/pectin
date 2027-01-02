@@ -4,7 +4,7 @@
 #include "vma2_kpi.hpp"
 
 namespace pectin::uartlog {
-inline constexpr uint64_t headerPA=0x1c00030000ULL;
+inline constexpr uint64_t headerOffset=0x30000;
 inline constexpr uint64_t debugPA=0x107d001000ULL;
 inline constexpr uint32_t kUartDr=0, kUartFr=0x18, kUartFrTxff=1u<<5;
 
@@ -29,7 +29,8 @@ inline void init() noexcept {
         mem_copy(range,kpi_OSData_getBytesNoCopy(data),sizeof(range));
     kpi_OSObject_release(reg);
     const auto pa=range[0]+(1ULL<<36);
-    if ((pa==debugPA || pa==headerPA) && range[1]==4096 &&
+    const bool header=(pa>>36)==1 && (pa&0x3fffff)==headerOffset;
+    if ((pa==debugPA || header) && range[1]==4096 &&
         g_uart.port.map(pa,0x100) && (g_uart.port.rd32(0x30)&0x101)==0x101)
         g_uart.physical=pa;
 }

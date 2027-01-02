@@ -5,6 +5,7 @@
 #include "boot_device.hpp"
 #include "nvstore_ean.hpp"
 #include "power_plane.hpp"
+#include "sleep.hpp"
 
 namespace pectin::rtc {
 namespace {
@@ -34,6 +35,7 @@ int64_t calendar_offset{};
 bool start_unsaved{};
 uint32_t power_on{}; // when macOS wants the board to start, or zero
 uint32_t wake_on{};  // when macOS wants to wake from the next sleep, or zero
+Parked parked{};     // the clock's start during a deep sleep, and the alarm that ends it
 const OSSymbol *settings[5]{};
 SysctlOid seconds_oid{}, usecs_oid{}, offset_oid{};
 
@@ -200,6 +202,20 @@ void register_calendar() noexcept {
     kpi_sysctl_register_oid(&offset_oid);
 }
 
+bool park(const Parked &copy) noexcept {
+    return nvstore::write_note(&copy, sizeof copy);
+}
+
+// The memory keeps the clock's start during a deep sleep. This copy is for a Pi that loses its power then,
+// and would otherwise start with an alarm that it can't tell from one of another system. The drives have
+// stopped by the time the alarm is set.
+void park_for_sleep() noexcept {
+    const Parked copy{wake_on, static_cast<uint32_t>(clock.start_of(calendar_offset))};
+    if (!wake_on || !sleep::can_turn_deep() || (copy.alarm == parked.alarm && copy.start == parked.start)) return;
+    if (park(copy)) parked = copy;
+    else klog("[pectin:rtc] could not save the monotonic clock's start for a deep sleep\n");
+}
+
 // powerd passes the next start scheduled with pmset or by an app whenever it changes, and the next
 // wake each time the system falls asleep.
 IOReturn schedule(OSObject *, const OSSymbol *setting, OSObject *value, uintptr_t) noexcept {
@@ -210,14 +226,11 @@ IOReturn schedule(OSObject *, const OSSymbol *setting, OSObject *value, uintptr_
     mem_copy(&date, kpi_OSData_getBytesNoCopy(data), sizeof date);
     platform::ScopedIoLock guard(write_lock);
     (setting == settings[0] ? power_on : wake_on) = date.epoch();
+    if (setting != settings[0]) park_for_sleep();
     return kIOReturnSuccess;
 }
 
-bool park(const Parked &parked) noexcept {
-    return nvstore::write_note(&parked, sizeof parked);
-}
-
-// Sets the alarm only when the board turns off.
+// Sets the alarm for a start only when the board turns off.
 // Drives still work here: IOKit stops them after these notifications.
 IOReturn power_changed(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
     if (type != power::will_power_off) return kIOReturnSuccess;
@@ -357,10 +370,31 @@ uint64_t wake_ticks() noexcept {
     return wake_on ? monotonic.ticks(wake_on * offset::kUsecPerSec - calendar_offset, counter_frequency()) : 0;
 }
 
-void slept(bool time_was_up) noexcept {
+void set_wake_alarm() noexcept {
+    if (!has_monotonic) return;
+    platform::ScopedIoLock guard(write_lock);
+    if (!wake_on) return;
+    const uint32_t when = wake_alarm(wake_on, clock.sample().seconds());
+    const auto keep = [](const Parked &copy) { parked = copy; return true; };
+    if (clock.set_alarm(when, calendar_offset, keep) != Alarm::set)
+        klog("[pectin:rtc] nothing but the power button ends this sleep: the alarm for %u was not set\n", when);
+}
+
+bool end_wake_alarm() noexcept {
+    if (!has_monotonic) return false;
+    platform::ScopedIoLock guard(write_lock);
+    if (!clock.holds_alarm()) return false;
+    const auto now = clock.sample();
+    const bool rang = clock.alarm_rang(now);
+    if (!clock.end_alarm(now, parked)) klog("[pectin:rtc] the clock kept the alarm of the last sleep\n");
+    return rang;
+}
+
+void slept(bool time_was_up, bool deep) noexcept {
     const uint64_t wake = wake_ticks();
     wake_on = 0;   // powerd passes it again before the next sleep, unless it was cancelled
-    if (!time_was_up || !wake || counter() < wake) return;
+    // A light sleep also ends when it is time for a deep one.
+    if (!time_was_up || !wake || (!deep && counter() < wake)) return;
     constexpr IOOptionBits is_source = 1;   // kIOPMWakeEventSource
     // The name that a Mac's clock uses. With it, the kernel finds out which kind of wake this is.
     kpi_IOPMrootDomain_claimSystemWakeEvent(kpi_IOService_getPMRootDomain(), service, is_source, "rtc", nullptr);

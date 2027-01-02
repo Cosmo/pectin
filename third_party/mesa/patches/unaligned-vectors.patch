@@ -1,0 +1,17 @@
+Read and write up to four values at any address on V3D 7.1, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2384,6 +2384,12 @@
+         if (align_mul % 4 != 0 || align_offset % 4 != 0)
+                 return false;
+ 
++        /* V3D 7.1 doesn't mind where a vector starts (v3dv offers
++         * scalarBlockLayout there).
++         */
++        if (c->devinfo->ver >= 71)
++                return num_components <= 4;
++
+         /* Vector accesses wrap at 16-byte boundaries so we can't vectorize
+          * if the resulting vector crosses a 16-byte boundary.
+          */

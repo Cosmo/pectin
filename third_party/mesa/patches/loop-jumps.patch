@@ -1,0 +1,106 @@
+End a loop with one jump in Mesa 26.3.2
+
+A loop that ends with "if (done) break;" jumped over the break and then back.
+Every jump costs three more instructions. If only a few moves follow the
+break, make them conditional and jump back while not done.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -5112,7 +5112,88 @@
+         else
+                 ntq_activate_execute_for_block(c);
+ }
++
++/**
++ * A loop that ends with "if (done) break;" jumps twice per turn, out of the
++ * loop or over that jump and then back, and every jump costs three more
++ * instructions. Where only a few moves follow the break, they become
++ * conditional and the one jump left goes back while not done.
++ */
++static bool
++ntq_join_loop_jumps(struct v3d_compile *c)
++{
++        struct qblock *last = c->cur_block;
++        if (last->branch_emitted ||
++            last->predecessors->entries != 1)
++                return false;
+ 
++        struct qblock *prev = (struct qblock *)
++                _mesa_set_next_entry(last->predecessors, NULL)->key;
++        if (prev->successors[0] != c->loop_break_block ||
++            prev->successors[1] != last ||
++            list_is_empty(&prev->instructions))
++                return false;
++
++        struct qinst *branch = list_last_entry(&prev->instructions,
++                                               struct qinst, link);
++        if (branch->qpu.type != V3D_QPU_INSTR_TYPE_BRANCH)
++                return false;
++        const bool all_a = branch->qpu.branch.cond == V3D_QPU_BRANCH_COND_ALLA;
++        if (!all_a && branch->qpu.branch.cond != V3D_QPU_BRANCH_COND_ALLNA)
++                return false;
++
++        unsigned count = 0;
++        vir_for_each_inst(inst, last) {
++                /* A value with one definition isn't read after the loop
++                 * unless it was before the break, so it may be written
++                 * either way.
++                 */
++                if (++count > 8 || inst->qpu.type != V3D_QPU_INSTR_TYPE_ALU ||
++                    inst->dst.file != QFILE_TEMP ||
++                    inst->qpu.flags.ac != V3D_QPU_COND_NONE ||
++                    inst->qpu.flags.mc != V3D_QPU_COND_NONE ||
++                    inst->qpu.flags.apf != V3D_QPU_PF_NONE ||
++                    inst->qpu.flags.mpf != V3D_QPU_PF_NONE ||
++                    inst->qpu.flags.auf != V3D_QPU_UF_NONE ||
++                    inst->qpu.flags.muf != V3D_QPU_UF_NONE)
++                        return false;
++                const bool alu = vir_is_add(inst) || vir_is_mul(inst);
++                if (c->defs[inst->dst.index] != inst && !alu)
++                        return false;
++                /* A conditional write leaves out lanes without a pixel. The
++                 * first one may be such a lane, and the address of a uniform
++                 * stream is taken from there (ntq_emit_load_unifa).
++                 */
++                if (c->defs[inst->dst.index] != inst &&
++                    c->s->info.stage == MESA_SHADER_FRAGMENT)
++                        return false;
++                if (!alu && !inst->qpu.sig.ldunif)
++                        return false;
++                if (inst->qpu.sig.thrsw || inst->qpu.sig.ldunifa ||
++                    inst->qpu.sig.ldtmu || inst->qpu.sig.ldvary ||
++                    inst->qpu.sig.ldvpm || inst->qpu.sig.ldtlb ||
++                    inst->qpu.sig.ldtlbu || inst->qpu.sig.wrtmuc)
++                        return false;
++        }
++
++        vir_for_each_inst_safe(inst, last) {
++                if (c->defs[inst->dst.index] != inst) {
++                        vir_set_cond(inst, all_a ? V3D_QPU_COND_IFNA :
++                                                   V3D_QPU_COND_IFA);
++                }
++                list_del(&inst->link);
++                list_addtail(&inst->link, &branch->link);
++        }
++
++        branch->qpu.branch.cond = all_a ? V3D_QPU_BRANCH_COND_ANYNA :
++                                          V3D_QPU_BRANCH_COND_ANYA;
++        list_del(&last->link);
++        prev->successors[0] = c->loop_cont_block;
++        prev->successors[1] = c->loop_break_block;
++        _mesa_set_add(c->loop_cont_block->predecessors, prev);
++        return true;
++}
++
+ static void
+ ntq_emit_uniform_loop(struct v3d_compile *c, nir_loop *loop)
+ {
+@@ -5124,7 +5205,7 @@
+ 
+         ntq_emit_cf_list(c, &loop->body);
+ 
+-        if (!c->cur_block->branch_emitted) {
++        if (!ntq_join_loop_jumps(c) && !c->cur_block->branch_emitted) {
+                 vir_BRANCH(c, V3D_QPU_BRANCH_COND_ALWAYS);
+                 vir_link_blocks(c->cur_block, c->loop_cont_block);
+         }

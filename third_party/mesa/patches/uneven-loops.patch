@@ -1,0 +1,124 @@
+Only write the mask of active lanes at "if (c) break;", and look for waiting lanes only in loops with a
+continue, in compute shaders, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4855,11 +4855,53 @@ ntq_emit_uniform_if(struct v3d_compile *c, nir_if *if_
+         vir_link_blocks(c->cur_block, after_block);
+ 
+         vir_set_emit_block(c, after_block);
++}
++
++/**
++ * "if (cond) break;" for lanes that don't agree: those that leave only have to
++ * note where they go on, so there is nothing to jump over and nothing to wake
++ * up again after it.
++ */
++static bool
++ntq_emit_nonuniform_jump_if(struct v3d_compile *c, nir_if *if_stmt)
++{
++        nir_block *then_block = nir_if_first_then_block(if_stmt);
++        nir_block *else_block = nir_if_first_else_block(if_stmt);
++        nir_instr *first = nir_block_first_instr(then_block);
++        if (c->s->info.stage != MESA_SHADER_COMPUTE ||
++            !vir_in_nonuniform_control_flow(c) || c->loop_keeps_mask ||
++            else_block != nir_if_last_else_block(if_stmt) ||
++            !exec_list_is_empty(&else_block->instr_list) ||
++            !first || first->type != nir_instr_type_jump)
++                return false;
++
++        struct qblock *target;
++        switch (nir_instr_as_jump(first)->type) {
++        case nir_jump_break:
++                target = c->loop_break_block;
++                break;
++        case nir_jump_continue:
++                target = c->loop_cont_block;
++                break;
++        default:
++                return false;
++        }
++
++        enum v3d_qpu_cond cond = ntq_emit_bool_to_cond(c, if_stmt->condition);
++        struct qinst *inst = vir_MOV_dest(c, vir_nop_reg(), c->execute);
++        vir_set_uf(c, inst, cond == V3D_QPU_COND_IFA ? V3D_QPU_UF_ANDZ :
++                                                       V3D_QPU_UF_NORNZ);
++        vir_MOV_cond(c, V3D_QPU_COND_IFA, c->execute,
++                     vir_uniform_ui(c, target->index));
++        return true;
+ }
+ 
+ static void
+ ntq_emit_nonuniform_if(struct v3d_compile *c, nir_if *if_stmt)
+ {
++        if (ntq_emit_nonuniform_jump_if(c, if_stmt))
++                return;
++
+         nir_block *nir_else_block = nir_if_first_else_block(if_stmt);
+         bool empty_else_block =
+                 (nir_else_block == nir_if_last_else_block(if_stmt) &&
+@@ -5132,9 +5174,33 @@ static void ntq_emit_cf_list(struct v3d_compile *c, st
+ 
+ static void ntq_emit_cf_list(struct v3d_compile *c, struct exec_list *list);
+ 
++static bool
++ntq_has_continue(struct exec_list *cf_list)
++{
++        foreach_list_typed(nir_cf_node, node, node, cf_list) {
++                if (node->type == nir_cf_node_if) {
++                        nir_if *nif = nir_cf_node_as_if(node);
++                        if (ntq_has_continue(&nif->then_list) ||
++                            ntq_has_continue(&nif->else_list))
++                                return true;
++                } else if (node->type == nir_cf_node_block) {
++                        nir_instr *last =
++                                nir_block_last_instr(nir_cf_node_as_block(node));
++                        if (last && last->type == nir_instr_type_jump &&
++                            nir_instr_as_jump(last)->type == nir_jump_continue)
++                                return true;
++                }
++        }
++        return false;
++}
++
+ static void
+ ntq_emit_nonuniform_loop(struct v3d_compile *c, nir_loop *loop)
+ {
++        /* Without one, no lane ever waits for the loop's next turn */
++        const bool has_continue = c->s->info.stage != MESA_SHADER_COMPUTE ||
++                                  ntq_has_continue(&loop->body);
++
+         bool was_uniform_control_flow = false;
+         if (!vir_in_nonuniform_control_flow(c)) {
+                 c->execute = vir_MOV(c, vir_uniform_ui(c, 0));
+@@ -5146,7 +5212,8 @@ ntq_emit_nonuniform_loop(struct v3d_compile *c, nir_lo
+ 
+         vir_link_blocks(c->cur_block, c->loop_cont_block);
+         vir_set_emit_block(c, c->loop_cont_block);
+-        ntq_activate_execute_for_block(c);
++        if (has_continue)
++                ntq_activate_execute_for_block(c);
+ 
+         ntq_emit_cf_list(c, &loop->body);
+ 
+@@ -5155,12 +5222,14 @@ ntq_emit_nonuniform_loop(struct v3d_compile *c, nir_lo
+          *
+          * XXX: Use the .ORZ flags update, instead.
+          */
+-        vir_set_pf(c, vir_XOR_dest(c,
+-                                vir_nop_reg(),
+-                                c->execute,
+-                                vir_uniform_ui(c, c->loop_cont_block->index)),
+-                   V3D_QPU_PF_PUSHZ);
+-        vir_MOV_cond(c, V3D_QPU_COND_IFA, c->execute, vir_uniform_ui(c, 0));
++        if (has_continue) {
++                vir_set_pf(c, vir_XOR_dest(c,
++                                        vir_nop_reg(),
++                                        c->execute,
++                                        vir_uniform_ui(c, c->loop_cont_block->index)),
++                           V3D_QPU_PF_PUSHZ);
++                vir_MOV_cond(c, V3D_QPU_COND_IFA, c->execute, vir_uniform_ui(c, 0));
++        }
+ 
+         vir_set_pf(c, vir_MOV_dest(c, vir_nop_reg(), c->execute), V3D_QPU_PF_PUSHZ);
+ 

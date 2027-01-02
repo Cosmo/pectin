@@ -252,4 +252,11 @@ Result request(bool mode, uint32_t value) noexcept {
     return g_fan.control.request(mode,value,kpi_kauth_getuid() == 0);
 }
 
+void set_high_power(bool on) noexcept {
+    platform::ScopedIoLock guard(g_fan.lock);
+    if (g_fan.control.high_power == on) return;
+    g_fan.control.high_power = on;
+    klog("[pectin:fan] High Power %s\n", on ? "on" : "off");
+}
+
 } // namespace pectin::fan

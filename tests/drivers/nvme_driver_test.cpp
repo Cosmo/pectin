@@ -756,7 +756,33 @@ static void sleep(bool hangs, bool back) {
     for (auto &io : all) end(std::move(io));
 }
 
+static void check_outbound_windows() {
+    alignas(16384) static uint32_t registers[0x10000 / 4]{};
+    MmioRegion rc;
+    CHECK(rc.map(uint64_t(registers), sizeof registers));
+    auto cpu = [&](uint64_t pci) { return platform::pcie::outbound(rc, pci, kControllerBytes); };
+    CHECK(!cpu(0x80000000));
+    pcie1_set_outbound_win(rc, 0, kPcie1Win0CpuBase, kPcie1Win0PciBase, kPcie1Win0Size);
+    pcie1_set_outbound_win(rc, 1, kPcie1Win1CpuBase, kPcie1Win1PciBase, kPcie1Win1Size);
+    CHECK(cpu(controller_bar(0x80010000, 0xffffffff)) == 0x1b80010000);
+    CHECK(cpu(controller_bar(0x20004, 4)) == 0x1800020000);
+    CHECK(!controller_bar(0x80000001, 4) && !controller_bar(0x80000006, 4));
+    CHECK(cpu(0xffff0000) == 0x1bffff0000);
+    CHECK(!cpu(0xffff1000) && !cpu(UINT64_MAX - 1));
+
+    // These high BARs used to alias when the upper word was discarded.
+    CHECK(!cpu(0x100000000) && !cpu(0x800000000));
+    memset(registers, 0, sizeof registers);
+    pcie1_set_outbound_win(rc, 2, 0x1940000000, 0x100000000, 0x100000);
+    pcie1_set_outbound_win(rc, 3, 0x1950000000, 0x800000000, 0x100000);
+    CHECK(cpu(0x100000000) == 0x1940000000 && cpu(0x800000000) == 0x1950000000);
+    CHECK(!cpu(0x100100000));
+    pcie1_set_outbound_win(rc, 3, 0x1950000000, 0x100000000, 0x100000);
+    CHECK(!cpu(0x100000000));
+}
+
 int main() {
+    check_outbound_windows();
     for (uint32_t most : {4096u, 131072u, 2097152u}) {
         boot(most);
         storm(8, 25);

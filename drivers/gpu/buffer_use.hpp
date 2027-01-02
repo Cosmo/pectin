@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace pectin::v3d {
@@ -30,5 +31,18 @@ private:
     uint8_t users_;
     bool released_;
 };
+
+struct ByteRange {
+    size_t from, to;
+};
+
+/* What one of several threads cleans: whole pages, and all parts together are the whole buffer.
+ * part < parts. A small buffer has empty parts. */
+constexpr ByteRange buffer_part(size_t bytes, uint32_t part, uint32_t parts) noexcept {
+    constexpr size_t page = 16384u;
+    const size_t pages = bytes / page + (bytes % page != 0u);
+    const size_t from = pages * part / parts * page, to = pages * (part + 1u) / parts * page;
+    return {from < bytes ? from : bytes, to < bytes ? to : bytes};
+}
 
 }  // namespace pectin::v3d

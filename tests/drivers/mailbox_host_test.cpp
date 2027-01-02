@@ -140,7 +140,7 @@ static void power() {
 
 static void test_clock_policy() {
     using namespace clock_policy;
-    Policy p{{600000000, 2800000000u}, {400000000, 950000000}, {}, false};
+    Policy p{{600000000, 2800000000u}, {400000000, 950000000}, {}, false, false};
     p.start({});
     assert(p.requested.arm == 2800000000u && p.requested.v3d == 950000000);
     assert(!Policy::throttled(false, 81999) && Policy::throttled(false, 82000));
@@ -163,6 +163,19 @@ static void test_clock_policy() {
     assert(p.writes(false, false, true, true).arm == 600000000 && p.writes(false, true, true, true).v3d == 400000000);
     p.asleep = false;
     assert(p.limits(false).arm == 1500000000 && p.limits(false).v3d == 700000000);
+    // Low Power only ever lowers a limit, and the protection against heat and sleep still apply.
+    p.update({2700, 900});
+    p.low_power = true;
+    assert(p.limits(false).arm == kLowPower.arm && p.limits(true).v3d == kLowPower.v3d);
+    assert(p.writes(false, true, true, true).arm == 0 && p.writes(false, true, true, true).v3d == kLowPower.v3d);
+    p.update({1500, 500});
+    assert(p.limits(false).arm == 1500000000 && p.limits(false).v3d == 500000000);
+    p.asleep = true;
+    assert(p.limits(false).arm == 600000000 && p.limits(false).v3d == 400000000);
+    p.asleep = false;
+    p.update({2700, 900});
+    p.low_power = false;
+    assert(p.limits(false).arm == 2700000000u && p.limits(false).v3d == 900000000);
     p.start({1800, 780});
     assert(p.limits(true).arm == 1800000000u && p.limits(true).v3d == 780000000);
     Policy missing{};

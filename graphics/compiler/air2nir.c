@@ -927,6 +927,9 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
             a->res = loc;
             a->offset = nir_imm_int(b, 0);
             c->info->buffer_mask |= 1u << loc;
+            static const char alone[] = "air-buffer-no-alias";
+            if (LLVMGetStringAttributeAtIndex(fn, argi + 1, alone, sizeof(alone) - 1))
+               c->info->buffer_alone_mask |= 1u << loc;
             if (loc < 31)
                c->info->buffer_size[loc] = sz >= 0 ? (uint32_t)md_int(ops[sz + 1], 0) : 0;
          }
@@ -1301,7 +1304,11 @@ make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, struct output
  * What SROA leaves behind (arrays indexed with a run-time index, mostly) lives
  * in a function_temp uint[] variable: byte offsets address its 32-bit words,
  * narrower values are bit fields of a word. Indirect indices are lowered to
- * selects after translation (nir_lower_indirect_derefs_to_if_else_trees), then to SSA. */
+ * selects after translation (nir_lower_indirect_derefs_to_if_else_trees), then to SSA.
+ * In compute functions only up to PRIV_MOST_SELECTED words: a longer array, such as the
+ * stack of a ray tracer, would take most of a thread's 32 or 64 registers and a tree of
+ * selects per access. It goes to memory (nir_lower_vars_to_scratch in the V3D compiler). */
+#define PRIV_MOST_SELECTED 8
 
 static nir_deref_instr *
 priv_word(struct ctx *c, nir_variable *var, nir_def *byte_off)
@@ -1394,6 +1401,14 @@ store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
                      .align_mul = align ? align : 4, .align_offset = 0);
       b->shader->info.writes_memory = true;
    }
+}
+
+/* Another kernel or the CPU may change what a volatile or an atomic load reads, so it has to happen where it is. */
+static void
+mark_shared_load(struct ctx *c, const struct aval *p)
+{
+   if (p->kind == AV_PTR_SSBO)
+      c->info->buffer_alone_mask &= ~(p->cand ? (uint32_t)p->cand : 1u << p->res);
 }
 
 /* Load n x bits through a device / constant / threadgroup / thread-private pointer. */
@@ -3770,6 +3785,7 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
          fail(c, "atomic load of unsupported type: %s", name);
          return true;
       }
+      mark_shared_load(c, ptr);
       set_def(c, inst, atomic_load(b, ptr));
       return true;
    }
@@ -5218,6 +5234,8 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          fail(c, "load from an unsupported pointer or of an unsupported type");
          break;
       }
+      if (LLVMGetVolatile(inst))
+         mark_shared_load(c, p);
       if (bits == 64) {
          nir_def *q[16];
          for (unsigned i = 0; i < n && i < 16; i++) {
@@ -5856,6 +5874,68 @@ drop_extra_arguments(struct ctx *c, LLVMValueRef def, LLVMTypeRef want, const ch
    return w;
 }
 
+/* For mf_air_info.channels_at: the kernel builds the position from x, y, the channel and the image in this order, and
+ * then may shuffle it into the array's order. So the channel is what it put in last, but for the image (component 3).
+ * -1: another shape. fourth: where the last shuffle puts component 3, plus 1, or 0 without a shuffle. */
+static int
+position_channel_of(LLVMValueRef v, uint8_t *fourth)
+{
+   *fourth = 0;
+   for (unsigned i = 0; i < 4 && LLVMIsAShuffleVectorInst(v) && LLVMGetNumMaskElements(v) == 4; i++)
+      if (LLVMGetMaskValue(v, i) == 3)
+         *fourth = i + 1;
+   int to[4] = { 0, 1, 2, 3 };      /* where a component of v ends up; -1: nowhere */
+   for (;; v = LLVMGetOperand(v, 0)) {
+      if (LLVMIsAShuffleVectorInst(v) && LLVMGetNumMaskElements(v) == 4 && LLVMGetVectorSize(LLVMTypeOf(LLVMGetOperand(v, 0))) == 4) {
+         int from[4] = { -1, -1, -1, -1 };
+         for (unsigned i = 0; i < 4; i++) {
+            const int m = LLVMGetMaskValue(v, i);
+            if (m < 0 || m > 3 || from[m] >= 0)
+               return -1;
+            from[m] = to[i];
+         }
+         memcpy(to, from, sizeof(to));
+      } else if (LLVMIsAInsertElementInst(v) && LLVMIsAConstantInt(LLVMGetOperand(v, 2))) {
+         const uint64_t i = LLVMConstIntGetZExtValue(LLVMGetOperand(v, 2));
+         if (i > 3)
+            return -1;
+         if (to[i] != 3)
+            return to[i];
+      } else {
+         return -1;
+      }
+   }
+}
+
+/* Both only where all calls agree */
+static void
+position_channel(LLVMModuleRef mod, const char *fname, uint8_t *channel, uint8_t *fourth)
+{
+   int at = -2;
+   uint8_t last = 0;
+   for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
+      size_t len;
+      const char *name = LLVMGetValueName2(f, &len);
+      if (strncmp(name, fname, strlen(fname)) || name[strlen(fname)] != '.')
+         continue;
+      for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) {
+         LLVMValueRef call = LLVMGetUser(u);
+         if (!LLVMIsACallInst(call) || LLVMGetNumArgOperands(call) < 3)
+            continue;
+         LLVMValueRef v = LLVMGetArgOperand(call, 2);
+         LLVMTypeRef type = LLVMTypeOf(v);
+         if (LLVMGetTypeKind(type) != LLVMVectorTypeKind || LLVMGetVectorSize(type) != 4)
+            return;
+         uint8_t its_last;
+         const int its_at = position_channel_of(v, &its_last);
+         last = at == -2 || last == its_last ? its_last : 0xff;
+         at = at == -2 || at == its_at ? its_at : -1;
+      }
+   }
+   *channel = at >= 0 ? at + 1 : 0;
+   *fourth = last != 0xff ? last : 0;
+}
+
 /* Link the visible functions the module calls from 'linked' (the pipeline's
  * MTLLinkedFunctions) into c->mod. Each definition is renamed to a private
  * name, replaces the declaration its callers use and becomes internal, so the
@@ -6121,6 +6201,30 @@ unroll_private_array_loops(nir_shader *s)
    s->options = own;
 }
 
+/* The arrays that go to scratch memory: the trees of selects took any index, but there it would lead to the values of
+ * other threads or to an address without memory. */
+static void
+limit_private_indices(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *d = nir_instr_as_deref(instr);
+         if (d->deref_type != nir_deref_type_array || !nir_deref_mode_is(d, nir_var_function_temp))
+            continue;
+         const unsigned words = glsl_get_length(nir_deref_instr_parent(d)->type);
+         if (nir_src_is_const(d->arr.index) && nir_src_as_uint(d->arr.index) < words)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_src_rewrite(&d->arr.index, nir_umin_imm(&b, d->arr.index.ssa, words - 1));
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 struct nir_shader *
 mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, const char *name,
                      const struct mf_air_constants *constants, const struct mf_air_linked_function *linked,
@@ -6152,6 +6256,10 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
 
    /* Statically linked visible functions first: they become helpers of the
     * shader like its own, specialised and inlined with them below. */
+   if (linked_count) {
+      position_channel(c.mod, "prefixPrimary_f", &info->channels_at[0], &info->fourth_at[0]);
+      position_channel(c.mod, "postfixPrimary_f", &info->channels_at[1], &info->fourth_at[1]);
+   }
    if (!link_visible_functions(&c, lctx, linked, linked_count)) {
       if (!c.failed)
          snprintf(err, err_size, "linking visible functions failed");
@@ -6281,8 +6389,11 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       if (stage == MESA_SHADER_COMPUTE)
          unroll_private_array_loops(c.b.shader);
       NIR_PASS(_, c.b.shader, nir_opt_constant_folding);
-      NIR_PASS(_, c.b.shader, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
+      NIR_PASS(_, c.b.shader, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp,
+               stage == MESA_SHADER_COMPUTE ? PRIV_MOST_SELECTED : UINT32_MAX);
       NIR_PASS(_, c.b.shader, nir_lower_vars_to_ssa);
+      if (stage == MESA_SHADER_COMPUTE)
+         limit_private_indices(c.b.shader);
    }
    if (!c.failed && c.has_subgroups) {
       /* Lower subgroup reductions and scans (nir_reduce / inclusive_scan /

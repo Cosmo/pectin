@@ -56,7 +56,7 @@ struct State {
 State *state;   // set if the board can sleep deeply
 bool deep;
 uint64_t deep_from; // value of the counter from which on a sleep is deep, or 0
-bool time_was_up;   // that, or a scheduled wake, ended the last sleep
+bool time_was_up;   // that, or a scheduled wake, ended the last sleep. In a deep one, the clock's alarm
 
 // Calls of kernel/shim/el2.c
 constexpr uint64_t kSleepKind = 0x7777000d, kTakeWake = 0x7777000a;
@@ -149,6 +149,7 @@ void start_drivers() noexcept {
     const bool rp1 = state->rp1_back;
     klog("[pectin:sleep] awake, RP1 %s\n", rp1 ? "is back" : "did not come back");
     mbox::system_wake();
+    time_was_up = rtc::end_wake_alarm();
     nvme::system_wake(rp1);
     sdhci::system_wake();
     if (rp1) apple_usb::system_wake();
@@ -158,7 +159,7 @@ void start_drivers() noexcept {
     cam::system_wake(rp1);
     hevc::service::system_wake();
     bt::system_wake();
-    pwrbtn::system_wake();
+    if (!time_was_up) pwrbtn::system_wake();
 }
 
 // Threads still run, and macOS has turned off its devices.
@@ -167,13 +168,15 @@ void begin() noexcept {
     if (!wanted.on) deep_from = 0;
     else if (!deep_from) deep_from = counter() + wanted.seconds * counter_frequency();
     (void)el2_call(kSleepKind, is_deep(), sooner(deep_from, rtc::wake_ticks()));
-    if (is_deep()) stop_drivers();
+    if (!is_deep()) return;
+    rtc::set_wake_alarm();
+    stop_drivers();
 }
 void end() noexcept {
     if (is_deep()) start_drivers();
-    time_was_up = el2_call(kTakeWake, kTimeWasUp) == 1;
+    else time_was_up = el2_call(kTakeWake, kTimeWasUp) == 1;
     if (!time_was_up) deep_from = 0;
-    rtc::slept(time_was_up);
+    rtc::slept(time_was_up, is_deep());
 }
 
 // The kernel calls each action by the name of its property.
@@ -225,7 +228,7 @@ const char *obstacle() noexcept {
     if (bootdev::usb_c_host()) return "the USB-C port takes USB devices";
     if (nvme::behind_switch()) return "the SSD is behind a PCIe switch";
     if (sysinfo::memory_layout == sysinfo::MemoryLayout::changed)
-        return "it needs the default SDRAM_BANKLOW, not the faster memory of docs/memory.md";
+        return "it needs the default SDRAM_BANKLOW, see docs/memory.md";
     if (sysinfo::memory_layout == sysinfo::MemoryLayout::unknown) klog("[pectin:sleep] SDRAM_BANKLOW is unknown, deep sleep needs its default\n");
     return nullptr;
 }
@@ -285,6 +288,8 @@ bool publish() noexcept {
 }
 
 } // namespace
+
+bool can_turn_deep() noexcept { return standby().on; }
 
 bool is_deep() noexcept { return __atomic_load_n(&deep, __ATOMIC_ACQUIRE); }
 

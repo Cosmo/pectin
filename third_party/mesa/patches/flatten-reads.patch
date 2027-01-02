@@ -1,0 +1,23 @@
+Read a[k] where "if (k != self)" guards it, when a[self] has been read (pectin_unroll_reads.h), in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1119,6 +1119,7 @@ bool v3d_unroll_reads(struct nir_shader *s);
+ void v3d_compiler_free(const struct v3d_compiler *compiler);
+ void v3d_optimize_nir(struct v3d_compile *c, struct nir_shader *s);
+ bool v3d_unroll_reads(struct nir_shader *s);
++bool v3d_flatten_reads(struct nir_shader *s);
+ 
+ /* The QPU prefetches the instruction after the one it executes, so the
+  * buffer holding the shader code needs this much space after the last
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2114,6 +2114,8 @@ v3d_attempt_compile(struct v3d_compile *c)
+         NIR_PASS(_, c->s, nir_lower_bit_size, lower_bit_size_cb, c);
+ 
+         v3d_optimize_nir(c, c->s);
++        if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 && v3d_flatten_reads(c->s))
++                v3d_optimize_nir(c, c->s);
+         if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 &&
+             !c->disable_loop_unrolling && v3d_unroll_reads(c->s)) {
+                 c->unrolled_any_loops = true;

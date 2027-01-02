@@ -535,8 +535,27 @@ static void releases() {
     assert(!kept.pin() && kept.users() == 255);
 }
 
+// The parts of a buffer follow each other without gaps, begin at pages and end with the buffer.
+static void parts() {
+    using pectin::v3d::buffer_part;
+    const size_t sizes[] = {0, 1, 64, 16383, 16384, 16385, 5 * 16384, 1 << 20, (16 << 20) + 4096, (size_t{1} << 32) - 4096};
+    for (const size_t bytes : sizes)
+        for (uint32_t parts = 1; parts <= 64; ++parts) {
+            size_t at = 0, most = 0, least = ~size_t{0};
+            for (uint32_t part = 0; part < parts; ++part) {
+                const auto r = buffer_part(bytes, part, parts);
+                assert(r.from == at && r.to >= r.from && (r.from % 16384 == 0 || r.from == bytes));
+                at = r.to;
+                most = most > r.to - r.from ? most : r.to - r.from;
+                least = least < r.to - r.from ? least : r.to - r.from;
+            }
+            assert(at == bytes && most - least <= 2 * 16384);
+        }
+}
+
 int main() {
     releases();
+    parts();
     // A full desktop leaves clients their slots, and the other way round.
     assert(pectin_queue_room(256, 0, 0) && pectin_queue_room(256 + 63, 63, 0));
     assert(!pectin_queue_room(64, 64, 0) && !pectin_queue_room(256 + 64, 64, 0));

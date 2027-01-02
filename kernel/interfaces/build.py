@@ -48,6 +48,9 @@ HOOK_BL_VA = 0xfffffe000a474e8c
 HOOK_EXPECTED_INSN = 0x940d1847  # bl 0xfffffe000a7bafa8 (_IOFindBSDRoot)
 VMM_HOOK_VA = 0xfffffe000a58961c
 VMM_HOOK_EXPECTED_INSN = 0xd503237f  # pacibsp at sysctl_hv_vmm_present
+MODEL_HANDLER_VA = 0xfffffe0007953c80  # oid_handler of hw.model
+MODEL_HANDLER = 0x80100e2e034fe8b8  # signed pointer to sysctl_hw_generic, whose low 30 bits are the offset
+HW_GENERIC_VA = VIRT_BASE + (MODEL_HANDLER & 0x3fffffff)
 
 # The add-on slot (addon_slot.h), empty as built, between the EL1 support and the constants.
 ADDON_SLOT_BYTES = 0x10000
@@ -100,6 +103,9 @@ SOURCES = [
     "hdmi_audio_iokit.cpp",
     "ioaudio.cpp",
     "dummy_audio.cpp",
+    "i2s_audio.cpp",
+    "i2s_rp1.cpp",
+    "rp1_dma.cpp",
     "eth_rp1_macb.cpp",
     "registry.cpp",
     "rp1.cpp",
@@ -393,6 +399,7 @@ def main() -> None:
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_service.cpp", "scaler_service.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
+        "i2s_audio.cpp", "i2s_rp1.cpp", "rp1_dma.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
         "keystore_identity.cpp", "nvstore_ean.cpp", "sleep.cpp", "monitor_service.cpp", "window_surface.cpp",
         "wifi_native_boot.cpp",
@@ -474,7 +481,8 @@ SECTIONS {{
     subprocess.run(
         ["ld.lld", "-T", str(ld_path), "--gc-sections", "--enable-non-contiguous-regions",
          "-z", "max-page-size=16384",
-         "-u", "pectin_hv_vmm_present_hook",
+         "-u", "pectin_hv_vmm_present_hook", "-u", "pectin_hw_model_hook",
+         "--defsym", f"kpi_sysctl_hw_generic={HW_GENERIC_VA:#x}",
          *[str(o) for o in objs], "-o", str(elf_path)],
         check=True,
     )
@@ -558,6 +566,12 @@ SECTIONS {{
     if cur_vmm not in (VMM_HOOK_EXPECTED_INSN, new_vmm) and not branches_to_driver(cur_vmm, VMM_HOOK_VA):
         raise RuntimeError(f"Unexpected instruction at {VMM_HOOK_VA:#x}: {cur_vmm:#010x}")
     struct.pack_into("<I", kc, vmm_off, new_vmm)
+
+    model_off = MODEL_HANDLER_VA - VIRT_BASE
+    handler = struct.unpack_from("<Q", kc, model_off)[0]
+    if handler != MODEL_HANDLER:
+        raise RuntimeError(f"Unexpected handler of hw.model at {MODEL_HANDLER_VA:#x}: {handler:#x}")
+    struct.pack_into("<Q", kc, model_off, handler & ~0x3fffffff | syms["pectin_hw_model_hook"] - VIRT_BASE)
 
     usb_symbols, _ = bindings.load_symbols(args.kc_ref)
     apple_usb.apply(kc, usb_symbols, syms)

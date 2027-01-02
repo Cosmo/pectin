@@ -1,0 +1,119 @@
+Keep a compute shader's loops unrolled with two threads before giving that up for four, in Mesa 26.3.2.
+
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -681,9 +681,6 @@
+         bool fallback_scheduler;
+         bool keep_order;        /* no nir_schedule */
+ 
+-        /* v3d_unroll_reads found a loop */
+-        bool unrolled_reads;
+-
+         /* Disable TMU pipelining. This may increase the chances of being able
+          * to compile shaders with high register pressure that require to emit
+          * TMU spills.
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2129,7 +2129,7 @@
+                 v3d_optimize_nir(c, c->s);
+         if (c->s->info.stage == MESA_SHADER_COMPUTE && c->devinfo->ver >= 71 &&
+             !c->disable_loop_unrolling && v3d_unroll_reads(c->s)) {
+-                c->unrolled_any_loops = c->unrolled_reads = true;
++                c->unrolled_any_loops = true;
+                 v3d_optimize_nir(c, c->s);
+         }
+ 
+@@ -2269,10 +2269,13 @@
+  * scheduler") are kept as separate entries: 5 uses the normal scheduler and
+  * is the best result for a number of shaders, while 6 is the last resort.
+  *
+- * Strategy 1 is for loops that v3d_unroll_reads made four turns of: one turn
+- * after the other, as they were written, needs the fewest registers, while
+- * nir_schedule mixes the turns. Four threads with the unrolled loop are worth
+- * more than what the other optimizations gain.
++ * Strategy 1 is for unrolled loops of compute shaders: one turn after the
++ * other, as they were written, needs the fewest registers, while nir_schedule
++ * mixes the turns. Four threads with the unrolled loop are worth more than
++ * what the other optimizations gain. Strategy 2 gives the unrolling up, so
++ * compile_unrolled_2t() goes first: a loop that picks one of several values
++ * in every turn can take five times as long as its unrolled form, and two more
++ * threads only hide the time that reads take.
+  *
+  * V3D 4.1+ has a min thread count of 2, but we can use 1 here to also
+  * cover previous hardware as well (meaning that we are not limiting
+@@ -2281,7 +2284,7 @@
+  */
+ static const struct v3d_compiler_strategy strategies[] = {
+         /*0*/ { "default",                        4, 4, false, false, false, false, false, false,  0 },
+-        /*1*/ { "unrolled reads, low pressure",   4, 4, true,  true,  false, true,  false, false,  0, false, true },
++        /*1*/ { "unrolled loops, low pressure",   4, 4, true,  true,  false, true,  false, false,  0, false, true },
+         /*2*/ { "disable 4t pressure opts",       4, 4, true,  true,  true,  true,  false, false,  0 },
+         /*3*/ { "lower thread count",             2, 1, false, false, false, false, false, false, -1 },
+         /*4*/ { "disable 2t pressure opts",       2, 1, true,  true,  true,  true,  true,  false, -1 },
+@@ -2316,7 +2319,7 @@
+    switch (idx) {
+    /* Only differs from strategy 2 in those loops */
+    case 1:
+-           return !c->unrolled_reads;
++           return !(c->unrolled_any_loops && c->s->info.stage == MESA_SHADER_COMPUTE);
+    /* "disable 4t pressure opts": disables general TMU scheduling, GCM,
+     * loop unrolling and UBO load sorting at once. Only worth trying if at
+     * least one of those optimizations actually did something; otherwise the
+@@ -2684,6 +2687,35 @@
+         return chosen;
+ }
+ 
++/* The unrolled loops with two threads, in the usual order or as written.
++ * NULL if both would spill.
++ */
++static struct v3d_compile *
++compile_unrolled_2t(const struct v3d_compiler *compiler,
++                    struct v3d_key *key,
++                    nir_shader *s,
++                    void (*debug_output)(const char *msg,
++                                         void *debug_output_data),
++                    void *debug_output_data,
++                    int program_id, int variant_id)
++{
++        static const struct v3d_compiler_strategy unrolled[] = {
++                { "unrolled loops (2t)",               2, 1, false, false, false, false, false, false, 0 },
++                { "unrolled loops, low pressure (2t)", 2, 1, true,  true,  false, true,  false, false, 0, false, true },
++        };
++        for (int i = 0; i < ARRAY_SIZE(unrolled); i++) {
++                struct v3d_compile *c =
++                        vir_compile_init(compiler, key, s, debug_output,
++                                         debug_output_data, program_id,
++                                         variant_id, 3, &unrolled[i]);
++                v3d_attempt_compile(c);
++                if (c->compilation_result == V3D_COMPILATION_SUCCEEDED)
++                        return c;
++                vir_compile_destroy(c);
++        }
++        return NULL;
++}
++
+ uint64_t *v3d_compile(const struct v3d_compiler *compiler,
+                       struct v3d_key *key,
+                       struct v3d_prog_data **out_prog_data,
+@@ -2730,6 +2762,21 @@
+                         assert(c);
+                         if (skip_compile_strategy(c, strat))
+                                 continue;
++                        if (strat == 2 && c->unrolled_any_loops &&
++                            s->info.stage == MESA_SHADER_COMPUTE) {
++                                struct v3d_compile *unrolled =
++                                        compile_unrolled_2t(compiler, key, s,
++                                                            debug_output,
++                                                            debug_output_data,
++                                                            program_id,
++                                                            variant_id);
++                                if (unrolled) {
++                                        vir_compile_destroy(c);
++                                        c = unrolled;
++                                        set_best_compile(&best_c, c);
++                                        break;
++                                }
++                        }
+                         if (c != best_c)
+                                 vir_compile_destroy(c);
+                 }

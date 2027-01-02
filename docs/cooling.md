@@ -66,6 +66,17 @@ The [SMC interface](../drivers/sensors/smc_keys.hpp) provides the fan keys of a 
 
 Key names are case-sensitive. RPM values use four-byte little-endian floats. Manual mode comes first, then the target.
 
+## Energy modes
+
+**System Settings > Energy** and `sudo pmset -a powermode` switch between the modes of macOS: 0 is Automatic, 1 Low Power and 2 High Power. macOS keeps the choice after a restart.
+
+- **Low Power** limits the CPU to 1.8 GHz and the GPU to 600 MHz. Apps can see that it is on.
+- **High Power** starts every step of the fan curve 10 °C sooner. The clocks stay the same. macOS offers it only if the Pi has a fan that Pectin controls.
+
+The protection against overheating works the same in every mode.
+
+Low Power needs one exception. macOS offers it only on certain Mac models, and each program that shows, stores or applies the setting checks the model itself. So the Energy settings, Control Center, `powerd` and `pmset` see a Mac mini (`Mac16,10`). The tradeoff is that these four could also show or do something else that is meant for that Mac. All other programs still see `VirtualMac2,1`, because a new model for the whole system resets the computer name and network preferences.
+
 ## Faults and validation
 
 | Symptom | What to check |

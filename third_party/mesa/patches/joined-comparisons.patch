@@ -1,0 +1,137 @@
+Join comparisons in the flags in Mesa 26.3.2
+
+Mesa turned every comparison of an "and" or "or" into a boolean and joined
+those. V3D can join the result of a comparison with the flags of the one
+before, which takes one instruction each. Tests against the size of an image
+or a grid have up to four.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -1221,6 +1221,27 @@
+ 
+         c->output_slots[decl_offset] =
+                 v3d_slot_from_slot_and_component(slot, swizzle);
++}
++
++/** Whether ntq_emit_comparison() has flags for it */
++static bool
++ntq_is_comparison(const nir_alu_instr *alu)
++{
++        switch (alu->op) {
++        case nir_op_feq32:
++        case nir_op_fneu32:
++        case nir_op_fge32:
++        case nir_op_flt32:
++        case nir_op_ieq32:
++        case nir_op_ine32:
++        case nir_op_ige32:
++        case nir_op_uge32:
++        case nir_op_ilt32:
++        case nir_op_ult32:
++                return true;
++        default:
++                return false;
++        }
+ }
+ 
+ /**
+@@ -1316,6 +1337,90 @@
+         return instr;
+ }
+ 
++/* Collects the comparisons that are all joined by op (iand or ior). */
++static bool
++ntq_collect_comparisons(nir_alu_instr *join, nir_op op,
++                        nir_alu_instr **compares, unsigned *count,
++                        unsigned max)
++{
++        for (unsigned i = 0; i < 2; i++) {
++                nir_alu_instr *alu = ntq_get_alu_parent(join->src[i].src);
++                if (!alu || join->def.num_components != 1)
++                        return false;
++                if (alu->op == op) {
++                        if (!ntq_collect_comparisons(alu, op, compares,
++                                                     count, max))
++                                return false;
++                } else if (*count == max || !ntq_is_comparison(alu)) {
++                        return false;
++                } else {
++                        compares[(*count)++] = alu;
++                }
++        }
++        return true;
++}
++
++/**
++ * Comparisons joined by "and" or "or", such as a test against the size of an
++ * image: each one updates the A flag with one instruction, instead of making
++ * a boolean of every result and joining those.
++ */
++static bool
++ntq_emit_comparisons(struct v3d_compile *c, nir_alu_instr *join,
++                     enum v3d_qpu_cond *out_cond)
++{
++        if (join->op != nir_op_iand && join->op != nir_op_ior)
++                return false;
++
++        nir_alu_instr *compares[4];
++        unsigned count = 0;
++        if (!ntq_collect_comparisons(join, join->op, compares, &count,
++                                     ARRAY_SIZE(compares)))
++                return false;
++
++        /* a || b is !(!a && !b) */
++        const bool any = join->op == nir_op_ior;
++        enum v3d_qpu_cond cond = V3D_QPU_COND_IFA;
++        for (unsigned i = 0; i < count; i++) {
++                const enum v3d_qpu_cond before = cond;
++                if (!ntq_emit_comparison(c, compares[i], &cond))
++                        UNREACHABLE("ntq_is_comparison");
++                if (any)
++                        cond = v3d_qpu_cond_invert(cond);
++                if (i == 0)
++                        continue;
++
++                /* So far before says when all were true, and the last
++                 * instruction pushed this one's result: update A with both
++                 * instead.
++                 */
++                struct qinst *inst = (struct qinst *)c->cur_block->instructions.prev;
++                const bool flag = cond == V3D_QPU_COND_IFA;
++                const bool a = before == V3D_QPU_COND_IFA;
++                enum v3d_qpu_uf uf;
++                switch (inst->qpu.flags.apf) {
++                case V3D_QPU_PF_PUSHZ:
++                        uf = a ? (flag ? V3D_QPU_UF_ANDZ : V3D_QPU_UF_ANDNZ) :
++                                 (flag ? V3D_QPU_UF_NORNZ : V3D_QPU_UF_NORZ);
++                        break;
++                case V3D_QPU_PF_PUSHN:
++                        uf = a ? (flag ? V3D_QPU_UF_ANDN : V3D_QPU_UF_ANDNN) :
++                                 (flag ? V3D_QPU_UF_NORNN : V3D_QPU_UF_NORN);
++                        break;
++                default:
++                        uf = a ? (flag ? V3D_QPU_UF_ANDC : V3D_QPU_UF_ANDNC) :
++                                 (flag ? V3D_QPU_UF_NORNC : V3D_QPU_UF_NORC);
++                        break;
++                }
++                inst->qpu.flags.apf = V3D_QPU_PF_NONE;
++                vir_set_uf(c, inst, uf);
++                cond = V3D_QPU_COND_IFA;
++        }
++
++        *out_cond = any ? v3d_qpu_cond_invert(cond) : cond;
++        return true;
++}
++
+ /* Turns a NIR bool into a condition code to predicate on. */
+ static enum v3d_qpu_cond
+ ntq_emit_bool_to_cond(struct v3d_compile *c, nir_src src)
+@@ -1330,6 +1435,8 @@
+                 goto out;
+ 
+         enum v3d_qpu_cond cond;
++        if (ntq_emit_comparisons(c, compare, &cond))
++                return cond;
+         if (ntq_emit_comparison(c, compare, &cond))
+                 return cond;
+ 

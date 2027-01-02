@@ -20,6 +20,10 @@ inline constexpr uint32_t will_power_off = 0xe0000250u, will_restart = 0xe000031
 // kIOMessageSystemWillSleep, WillNotSleep and WillPowerOn, the first message after a sleep.
 inline constexpr uint32_t will_sleep = 0xe0000280u, will_not_sleep = 0xe0000290u, will_wake = 0xe0000320u;
 
+// kIOMessageSystemCapabilityChange. Unlike the three above, it also reports a wake with the screen off and the
+// sleep after it. Its argument is a sleep::CapabilityChange.
+inline constexpr uint32_t capability_change = 0xe0000340u;
+
 constexpr bool stopping(uint32_t specifier) noexcept {
     return specifier == will_power_off || specifier == will_restart;
 }

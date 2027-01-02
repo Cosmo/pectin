@@ -6,8 +6,8 @@
 #include "rounding.h"
 #include "x86_float.h"
 
-struct user { uint64_t x[31], elr, spsr, esr, fpsr, fpcr, v[32][2]; };
-_Static_assert(sizeof(struct user) == 800, "frame of fast_path_entry.S");
+struct user { uint64_t x[31], elr, spsr, esr, fpsr, fpcr, v[32][2], sp, unused; };
+_Static_assert(sizeof(struct user) == 816, "frame of fast_path_entry.S");
 void run_user(const struct user *user);
 
 // What the fast path reads from the kernel.
@@ -20,7 +20,29 @@ static uint64_t thread[0x280 / 8], kept[KEPT_SITES];
 #define FP_EL1  (1u << 20)
 uint64_t user_cpacr = FP_ON;
 
-static volatile uint32_t code[2] __attribute__((aligned(4096)));
+// Every address is mapped to itself. Only these 2 MiB blocks belong to EL0.
+#define code     ((volatile uint32_t *)0x42000000)
+#define DATA     0x42200000ULL
+#define READONLY 0x42400000ULL
+#define MISSING  0x42600000ULL
+#define UNCACHED 0x42800000ULL
+static uint64_t l1[512] __attribute__((aligned(4096))), l2[512] __attribute__((aligned(4096)));
+
+static void mmu_on(void) {
+    l1[0] = 0x401 | 1 << 2 | 3ULL << 53;  // the UART
+    l1[1] = (uintptr_t)l2 | 3;
+    for (uint64_t i = 0; i < 512; ++i) l2[i] = (0x40000000 + (i << 21)) | 0x701;
+    l2[((uintptr_t)code >> 21) & 511] |= 1 << 6;
+    l2[(DATA >> 21) & 511] |= 1 << 6;
+    l2[(READONLY >> 21) & 511] |= 3 << 6;
+    l2[(MISSING >> 21) & 511] = 0;
+    l2[(UNCACHED >> 21) & 511] |= 1 << 6 | 2 << 2;
+    // Memory types: write-back, device, uncached. 39-bit addresses in TTBR0 only, with the top byte ignored.
+    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\nmsr ttbr0_el1, %2\nisb\ntlbi vmalle1\ndsb nsh\nisb\n"
+                     "mrs x9, sctlr_el1\norr x9, x9, %3\nmsr sctlr_el1, x9\nisb"
+                     :: "r"(0x4400ffULL), "r"(2ULL << 32 | 1ULL << 37 | 1ULL << 23 | 0x3519), "r"(l1), "r"(0x1005ULL)
+                     : "x9", "memory");
+}
 static struct user after;
 static unsigned slow, cases, failures;
 
@@ -51,7 +73,29 @@ void unexpected_exception(uint64_t esr, uint64_t elr) {
     print("\n");
 }
 
+static int reachable;
+
+static void emulate_ordered(struct user *user, uint32_t w) {
+    const unsigned n = (w >> 5) & 31, d = w & 31, bits = 8u << (w >> 30), operation = w >> 22 & 3;
+    user->elr += 4;
+    if (!reachable) return;
+    const uint64_t address = ((n == 31 ? user->sp : user->x[n]) + (uint64_t)(((int64_t)(w >> 12 & 511) ^ 256) - 256)) << 8 >> 8;
+    if (!operation) {
+        const uint64_t value = d == 31 ? 0 : user->x[d];
+        memcpy((void *)address, &value, bits / 8);
+    } else if (d != 31) {
+        uint64_t value = 0;
+        memcpy(&value, (void *)address, bits / 8);
+        if (operation > 1 && value >> (bits - 1)) value |= bits == 64 ? 0 : ~0ULL << bits;
+        user->x[d] = operation == 3 ? (uint32_t)value : value;
+    }
+}
+
 static void emulate(struct user *user, uint32_t w) {
+    if ((w & 0x3f200c00) == 0x19000000) {
+        emulate_ordered(user, w);
+        return;
+    }
     const unsigned n = (w >> 5) & 31, d = w & 31;
     const uint32_t nzcv = translated_flagm_result(w, user->spsr >> 28 & 15, n == 31 ? 0 : user->x[n], TRANSLATED);
     user->elr += 4;
@@ -94,7 +138,8 @@ static uint64_t next(void) {
 
 enum path { Fast, Xnu };
 
-static void check(uint32_t w, enum path path) {
+// With an address, the base register gets the value that makes w access it.
+static void check_at(uint32_t w, enum path path, uint64_t address) {
     code[0] = w;
     code[1] = 0xd4000001;  // SVC #0
     __asm__ volatile("dsb sy\nic iallu\ndsb sy\nisb" ::: "memory");
@@ -106,24 +151,60 @@ static void check(uint32_t w, enum path path) {
         before.v[i / 2][i & 1] = i % 3 == 0 ? r : i % 3 == 1 ? (r & ~(0x7ffULL << 52)) | (1019 + r % 71) << 52
             : (r & ~0x7f8000007f800000ULL) | (123 + r % 71) << 23 | (123 + (r >> 8) % 71) << 55;
     }
+    before.sp = next();
+    uint64_t stored[4], expected[4];
+    uint64_t *const around = (uint64_t *)((address << 8 >> 8 & ~15ULL) - 8);
+    if (address) {
+        *((w >> 5 & 31) == 31 ? &before.sp : &before.x[w >> 5 & 31]) = address - (uint64_t)(((int64_t)(w >> 12 & 511) ^ 256) - 256);
+        if (reachable) for (unsigned i = 0; i < 4; ++i) around[i] = stored[i] = next();
+    }
     before.elr = (uintptr_t)code;
     before.spsr = (next() & 15) << 28;
     before.fpsr = next() & 0x9f;
     before.fpcr = (next() & 7) << 22;
     struct user want = before;
     emulate(&want, w);
+    if (address && reachable) {
+        memcpy(expected, around, 32);
+        memcpy(around, stored, 32);
+    }
     slow = 0;
     run_user(&before);
     ++cases;
 
     int same = after.elr == want.elr + 4 && after.spsr >> 28 == want.spsr >> 28 && after.fpsr == want.fpsr
-        && after.fpcr == want.fpcr && slow == (path == Xnu);
+        && after.fpcr == want.fpcr && after.sp == want.sp && slow == (path == Xnu);
+    if (address && reachable) for (unsigned i = 0; i < 4; ++i) same &= around[i] == expected[i];
     for (unsigned i = 0; i < 31; ++i) same &= after.x[i] == want.x[i];
     for (unsigned i = 0; i < 64; ++i) same &= after.v[i / 2][i & 1] == want.v[i / 2][i & 1];
     if (!same && failures++ < 10) {
         print("FAIL ");
         print_hex(w);
         print(slow ? "in XNU\n" : "in the fast path\n");
+    }
+}
+
+static void check(uint32_t w, enum path path) { check_at(w, path, 0); }
+
+static void check_ordered(enum path path) {
+    for (unsigned i = 0; i < 32 * 64; ++i) {
+        const uint32_t size = next() & 3, operation = next() & 3, offset = next() & 511;
+        const uint32_t registers = i & 32 ? (next() & 31) << 5 | (i & 31) : (i & 31) << 5 | (next() & 31);
+        const uint32_t w = 0x19000000 | size << 30 | operation << 22 | offset << 12 | registers;
+        const uint64_t within = 0x100 + (next() & 0xfff0), aligned = within + ((next() & 15) >> size << size);
+        reachable = operation < 2 || size + operation < 5;
+        const enum path expected = reachable ? path : Xnu;
+        check_at(w, expected, DATA + aligned);
+        reachable = 0;
+        check_at(w, Xnu, MISSING + aligned);
+        check_at(w, Xnu, UNCACHED + aligned);
+        check_at(w, Xnu, 0x43000000 + aligned);  // EL1 only
+        if (size) check_at(w, Xnu, DATA + aligned + 1);
+        if (!operation) check_at(w, Xnu, READONLY + aligned);
+        // A top byte that the CPU ignores
+        reachable = expected == Fast;
+        if (reachable) check_at(w, Fast, (DATA + aligned) | 0xa5ULL << 56);
+        reachable = 0;
     }
 }
 
@@ -170,8 +251,10 @@ static void check_x86(enum path path, unsigned rounds) {
 void test(void) {
     ptov_table[0][0] = ptov_table[0][1] = ptov_table[0][2] = 0x40000000;
     __asm__ volatile("msr tpidr_el1, %0" :: "r"(thread));
+    mmu_on();
     check_flags(Fast);
     check_rounding(Fast, 40);
+    check_ordered(Fast);
 
     // Other undefined instructions, and the reserved form of FRINT32Z.
     check(0x00000000, Xnu);
@@ -185,6 +268,7 @@ void test(void) {
     user_cpacr = 0;
     check_rounding(Xnu, 1);
     check(0xd500401f, Fast);
+    check_ordered(Fast);
     user_cpacr = FP_EL1;
     check_rounding(Xnu, 1);
     user_cpacr = FP_ON;
@@ -193,6 +277,7 @@ void test(void) {
     TRANSLATED = 1;
     check_flags(Xnu);
     check_rounding(Xnu, 1);
+    check_ordered(Xnu);
     check_x86(Xnu, 1);
     BOUND = ~0ULL;
     check_flags(Fast);
@@ -217,6 +302,10 @@ void test(void) {
     gphys_base = gvirt_base = real_phys_size = 0x40000000;
     check(0xd500401f, Fast);
     check_rounding(Fast, 1);
+    check_ordered(Fast);
+    real_phys_size = 0x2000000 + 0x1000;  // the code, not the data
+    check(0xd500401f, Fast);
+    check_ordered(Xnu);
     real_phys_size = 0x1000;
     check(0xd500401f, Xnu);
     real_phys_size = 0x40000000;

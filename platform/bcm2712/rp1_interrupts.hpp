@@ -49,6 +49,17 @@ inline bool ethInterrupt(firmware::Tree t) {
            cells(t.get(node, "interrupts"), {msi::eth, 4u});
 }
 
+// The DMA controller, whose channels share one level-high source.
+inline bool dmaInterrupt(firmware::Tree t) {
+    using namespace firmware;
+    constexpr auto rp = "/axi/pcie@1000120000/rp1";
+    constexpr auto node = "/axi/pcie@1000120000/rp1/dma@188000";
+    return supportsMsi(t) && t.enabled(rp) && t.ph(rp) && cells(t.get(rp, "interrupt-parent"), {t.ph(rp)}) &&
+           t.enabled(node) && text(t.get(node, "compatible"), "snps,axi-dma-1.01a") &&
+           cells(t.get(node, "reg"), {0xc0u, 0x40188000u, 0u, 0x1000u}) &&
+           cells(t.get(node, "interrupts"), {msi::dma, 4u});
+}
+
 inline constexpr const char *usbNodes[2] = {"/axi/pcie@1000120000/rp1/usb@200000",
                                              "/axi/pcie@1000120000/rp1/usb@300000"};
 

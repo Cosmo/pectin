@@ -15,17 +15,20 @@ static void directory() {
     assert(!find_key_by_code(fourcc('F','0','A','c'),false,ft));
     assert(!find_key_by_code(fourcc('F','0','m','d'),false,ft));
     assert(!find_key_by_index(count,false,ft));
+    assert(!find_key_by_code(fourcc('M','S','H','P'),false,ft));
     ft.active = ft.automatic = true;
-    assert(active_key_count(false,ft) == count);
+    assert(active_key_count(false,ft) == count+1);
+    const auto *high = find_key_by_code(fourcc('M','S','H','P'),false,ft);
+    assert(high && high->data_type == kTypeUi8 && high->data_size == 1 && attributes(high->kind,ft) == 0x80);
     ft.measured = true;
-    assert(active_key_count(false,ft) == count+2);
+    assert(active_key_count(false,ft) == count+3);
     assert(attributes(KeyKind::FanMode,ft) == 0x80);
     const auto *ac = find_key_by_code(fourcc('F','0','A','c'),false,ft);
     assert(ac && ac->data_type == kTypeFlt && attributes(ac->kind,ft) == 0x84);
     ft.controllable = true;
     ft.min_rpm = 3000;
     ft.max_rpm = 8000;
-    assert(active_key_count(false,ft) == count+5);
+    assert(active_key_count(false,ft) == count+6);
     for (auto k : {fourcc('F','0','M','n'),fourcc('F','0','M','x')}) {
         const auto *limit = find_key_by_code(k,false,ft);
         assert(limit && limit->data_type == kTypeFlt && limit->data_size == 4);
@@ -36,12 +39,26 @@ static void directory() {
     const auto *target = find_key_by_code(fourcc('F','0','T','g'),false,ft);
     assert(target && target->data_size == 4 && attributes(target->kind,ft) == 0xd4);
     for (auto k : {fourcc('F','0','M','d'),fourcc('F','0','I','D')}) assert(!find_key_by_code(k,false,ft));
-    for (unsigned i=0; i<count+5; ++i) {
+    for (unsigned i=0; i<count+6; ++i) {
         const auto *key = find_key_by_index(i,false,ft);
         assert(key && find_key_by_code(key->key,false,ft) == key);
     }
     const auto *heat = find_key_by_code(fourcc('m','T','P','L'),false,ft);
     assert(heat && heat->data_type == 0x73693332 /* si32, as on a Mac */ && heat->data_size == 4 && attributes(heat->kind,ft) == 0x85);
+    const auto *modes = find_key_by_code(fourcc('z','E','T','M'),false,ft);
+    assert(modes && modes->data_type == 0x6865785f /* hex_, as on a Mac */ && modes->data_size == 120);
+    assert(attributes(modes->kind,ft) == 0x40);
+    // As thermalmonitord of 26B131 writes it: 29 entries, Low Power in the 19th, High Power in the 28th.
+    uint8_t written[120] = {29,1,7,0};
+    EnergyMode energy{true,true};
+    assert(energy_mode(written,energy) && !energy.low && !energy.high);
+    written[114] = 0x80, written[115] = 0x3f;
+    assert(energy_mode(written,energy) && !energy.low && energy.high);
+    written[114] = written[115] = 0;
+    written[78] = 0x80, written[79] = 0x3f;
+    assert(energy_mode(written,energy) && energy.low && !energy.high);
+    written[0] = 27;
+    assert(!energy_mode(written,energy));
     const uint8_t rpm[] = {0,0xd0,0x10,0x45}, nan[] = {0,0,0xc0,0x7f}, neg[] = {0,0,0x80,0xbf}, off[] = {0,0,0,0};
     assert(target_rpm(rpm) == 2317 && target_rpm(off) == 0);
     assert(target_rpm(nan) == UINT32_MAX && target_rpm(neg) == UINT32_MAX);
@@ -140,6 +157,36 @@ static void stats(const Config &c) {
     assert(fan.ctrl.state.duty == 75);
 }
 
+static void high_power_curve(const Config &c) {
+    Fan fan{};
+    fan.run(c,45000,20);
+    assert(!fan.ctrl.state.duty);
+    fan.ctrl.high_power = true;
+    const unsigned temps[] = {39999,40000,50000,57500,65000}, levels[] = {0,75,125,175,250};
+    for (unsigned i=0; i<5; ++i) {
+        fan.run(c,temps[i],1);
+        assert(fan.ctrl.state.duty == levels[i]);
+    }
+    fan.run(c,35000,6);
+    assert(fan.ctrl.state.duty == 75);
+    fan.run(c,34999,6);
+    assert(!fan.ctrl.state.duty);
+
+    // A speed chosen in an app and the emergency keep their temperatures.
+    assert(fan.ctrl.request(true,1,true) == Result::Success && fan.ctrl.request(false,0,true) == Result::Success);
+    fan.run(c,75999,6);
+    assert(fan.ctrl.state.manual && !fan.ctrl.state.duty);
+    assert(fan.ctrl.request(true,0,true) == Result::Success);
+    fan.run(c,81999,2);
+    assert(fan.ctrl.state.duty == 250 && fan.ctrl.condition != Condition::Emergency);
+    fan.run(c,82000,1);
+    assert(fan.ctrl.state.duty == 255 && fan.ctrl.condition == Condition::Emergency);
+
+    fan.ctrl.high_power = false;
+    fan.run(c,62000,6);
+    assert(fan.ctrl.state.duty == 125);
+}
+
 static void controller(const Config &c) {
     Trips t{};
     unsigned previous = 0;
@@ -224,6 +271,7 @@ int main(int argc, char **argv) {
             controller(c);
             measurement(c);
             stats(c);
+            high_power_curve(c);
             directory();
         } else if (test("custom")) {
             Trips t{};

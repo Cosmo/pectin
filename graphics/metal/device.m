@@ -484,6 +484,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     NSUInteger _length;
     void *_contents;
     BOOL _isNoCopy;
+    BOOL _rvImport;   /* newBufferWithBytesNoCopy in an application: rv_import_client_memory still has to ask for it */
     id _deallocator;
     /* newBufferWithBytesNoCopy in WindowServer: the caller's address. _contents is in the driver's own mapping of
      * the same memory (rv_map_client_memory). */
@@ -500,8 +501,8 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     void *_iosurface;
     uint32_t _ioLockOpts;
     mach_vm_address_t _ownedBoMap;   /* only successful IOConnectMapMemory64 of our own BO */
-    /* a buffer in a heap uses a range of the heap's BO; _noMap: a BO of its own the CPU has not
-     * asked for (private storage). Both get _contents from rv_buf_cpu, when something needs it: memory the
+    /* a buffer in a heap uses a range of the heap's BO; _rvNoMap: a BO of its own the CPU has not
+     * asked for yet (every buffer of an application). Both get _contents from rv_buf_cpu, when something needs it: memory the
      * CPU never maps needs no cache maintenance around every GPU job. */
     PectinV3DHeap *_rvHeap;
     NSUInteger _rvHeapOff;
@@ -4207,6 +4208,11 @@ PECTIN_RESOLVE_FALLBACK
         return;
     }
     if (_isNoCopy) {
+        if (_boHandle && _conn) {   /* the GPU lets go of the application's memory before the application frees it */
+            mfrp_wait_resource(_boHandle);
+            mfcs_invalidate_bo(_boHandle);
+            rv_release_bo(_conn, _boHandle);
+        }
         if (_deallocator) {
             struct pectin_block_literal *b = (struct pectin_block_literal *)_deallocator;
             uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
@@ -4322,11 +4328,24 @@ static int rv_gpu_hdr_backdrop_quarter(PectinV3DTexture *src, PectinV3DTexture *
 static int rv_gpu_cs_run_blur(const char *fn, PectinV3DTexture *src, PectinV3DTexture *dst,
                               const uint8_t *u, NSUInteger ul);
 
-/* GPU memory of a buffer. A buffer normally is a BO. One without (newBufferWithBytesNoCopy:
- * wraps memory the application owns, e.g. a constant table in a framework's binary; or a
+/* GPU memory of a buffer. A buffer normally is a BO. newBufferWithBytesNoCopy: wraps memory the
+ * application owns, which the kernel gives to the GPU as it is (IMPORT_MEMORY). One without either
+ * (read-only memory, e.g. a constant table in a framework's binary, WindowServer's buffers, or a
  * host allocation when no BO could be made) gets a mirror BO: the contents are copied into it
  * before every GPU job that uses the buffer (rv_buf_upload) and what the job changed is copied
  * back after it (rv_buf_writeback). Returns NO when the buffer has no GPU memory. */
+static void rv_import_client_memory(PectinV3DBuffer *b) {
+    if (!b->_rvImport || !gDev.conn) return;
+    b->_rvImport = NO;
+    if ((uintptr_t)b->_contents % 4096u) return;
+    const uint64_t in[2] = { (uint64_t)(uintptr_t)b->_contents, b->_length };
+    uint64_t out3[3] = { 0, 0, 0 };
+    uint32_t oc = 3;
+    if (IOConnectCallScalarMethod(gDev.conn, PECTIN_IMPORT_MEMORY, in, 2, out3, &oc) != KERN_SUCCESS || !out3[0]) return;
+    b->_conn = gDev.conn;
+    b->_gpuVa = (uint32_t)out3[1];
+    b->_boHandle = (uint32_t)out3[0];
+}
 static pectin_unfair_lock gMirLock = PECTIN_UNFAIR_LOCK_INIT;
 static inline void rv_mir_lock(void) { os_unfair_lock_lock(&gMirLock); }
 static inline void rv_mir_unlock(void) { os_unfair_lock_unlock(&gMirLock); }
@@ -4335,9 +4354,12 @@ static inline void rv_mir_unlock(void) { os_unfair_lock_unlock(&gMirLock); }
 static BOOL rv_owned_buffer(PectinV3DBuffer *b) {
     return b && b->_boHandle && b->_gpuVa && !b->_isNoCopy && !b->_iosurface && !b->_rvHeap;
 }
-/* The same for the copy an application's buffer has in GPU memory. An upload waits for the passes that read it. */
+/* The same for an application's own memory: the GPU has it under one handle per buffer, or a copy of it. An upload to
+ * the copy waits for the passes that read it. */
 static BOOL rv_stable_buffer(PectinV3DBuffer *b) {
-    return rv_owned_buffer(b) || (!gIsWindowServer && b && b->_mirHandle && !(b->_boHandle && b->_gpuVa));
+    if (rv_owned_buffer(b)) return YES;
+    if (gIsWindowServer || !b) return NO;
+    return b->_boHandle && b->_gpuVa ? b->_isNoCopy && b->_conn : b->_mirHandle != 0;
 }
 static BOOL rv_owned_texture(PectinV3DTexture *t) {
     PectinV3DTexture *root = rv_tex_root(t);
@@ -4350,7 +4372,10 @@ static BOOL rv_buf_gpu(PectinV3DBuffer *b, uint32_t *handle, uint32_t *va) {
     if (b->_boHandle && b->_gpuVa) { *handle = b->_boHandle; *va = b->_gpuVa; return YES; }
     if (!b->_contents || !b->_length) return NO;
     rv_mir_lock();
-    {
+    rv_import_client_memory(b);
+    if (b->_boHandle && b->_gpuVa) {
+        *handle = b->_boHandle; *va = b->_gpuVa;
+    } else {
         if (!b->_mirHandle && (gDev.useHwBo || gDev.isWindowServer) && gDev.conn) {
             uint64_t in1 = b->_length, out3[3] = {0, 0, 0};
             uint32_t oc = 3;
@@ -13415,9 +13440,9 @@ static BOOL rv_known_caller(struct callers *callers, const void *address, int (*
     return q;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options {
-    /* private storage (2 << 4): the app gets no pointer, so the CPU maps it only if the driver needs to */
-    PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length
-                                                           noMap:!gIsWindowServer && (options & 0xF0u) == 0x20u];
+    /* The CPU maps a buffer when the app asks for its contents, or the driver needs them. Many buffers only carry
+     * results from one GPU job to the next, in shared storage too, and then need no cache maintenance. */
+    PectinV3DBuffer *b = [[PectinV3DBuffer alloc] initWithDevice:self conn:gDev.conn length:length noMap:!gIsWindowServer];
     if (b) b->_storageMode = (options >> 4) & 0xFu;
     return b;
 }
@@ -13439,6 +13464,7 @@ static BOOL rv_known_caller(struct callers *callers, const void *address, int (*
         [b release];
         return nil;
     }
+    if (b) b->_rvImport = !gIsWindowServer && gDev.useHwBo;
     return b;
 }
 /* Keep IOSurface failures visible to every client, including WindowServer. */

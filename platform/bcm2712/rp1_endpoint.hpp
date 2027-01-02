@@ -53,33 +53,41 @@ struct Endpoint {
     uint16_t link;
 };
 
+// Stage 1 publishes arm-io offsets relative to its 64 GiB aperture.
+// The peripheral BAR spans 4 MiB and the two USB hosts occupy its upper half.
+struct BootPorts {
+    uint64_t uart, usb;
+};
+constexpr BootPorts boot_ports(uint64_t base) {
+    constexpr uint64_t origin = 1ull << 36;
+    if (base < origin || base >= 2 * origin || (base & 0x3fffff)) return {};
+    return {base + 0x30000, base - origin + 0x200000};
+}
+
 IOLock *configuration_lock() noexcept;
 Endpoint acquire() noexcept;
+
+constexpr uint64_t peripheralSize = 0x400000;
+
+template <class Registers> uint64_t peripheral_base(Access<Registers> &device) {
+    const auto bar = device.read(pci::bar1);
+    if ((bar & 7) || ((bar & pci::barAddress) & (peripheralSize - 1))) return 0;
+    const auto base = platform::pcie::outbound(device.host, bar & pci::barAddress, peripheralSize);
+    return base & (peripheralSize - 1) ? 0 : base;
+}
 
 template <class Registers> Endpoint discover(Registers &host) {
     if ((host.rd32(platform::kPcieMiscPcieStatus) & platform::kPcieLinkReady) != platform::kPcieLinkReady)
         return {};
-    const auto buses = host.rd32(platform::kPcieBusNumbers);
-    const auto secondary = (buses >> 8) & 255;
-    if (buses && (!secondary || secondary > ((buses >> 16) & 255))) return {};
+    if (!platform::pcie::valid_buses(host.rd32(platform::kPcieBusNumbers))) return {};
     Access device(host);
     if (!device.ready()) return {};
 
-    // WIN0 maps a PCI address range to inclusive CPU megabyte limits.
-    // Validate the entire 4 MiB peripheral window before touching any device.
-    const auto limits = host.rd32(platform::kPcieWin0BaseLimit);
-    const uint64_t first = ((host.rd32(platform::kPcieWin0BaseHi) & 255) << 12) | ((limits >> 4) & 4095);
-    const uint64_t last = ((host.rd32(platform::kPcieWin0LimitHi) & 255) << 12) | (limits >> 20);
-    const uint64_t pciBase =
-        (uint64_t(host.rd32(platform::kPcieWin0PciHi)) << 32) | host.rd32(platform::kPcieWin0PciLo);
-    const uint32_t reg = device.read(pci::bar1);
-    const uint64_t bar = reg & pci::barAddress;
-    if ((reg & 7) || !first || last < first + 3 || bar < pciBase ||
-        bar - pciBase > ((last - first - 3) << 20) || ((bar - pciBase) & 0x3fffff))
-        return {};
+    const auto base = peripheral_base(device);
+    if (!base) return {};
     const auto identity = device.read(8);
     if (identity == UINT32_MAX) return {};
-    return {(first << 20) + (bar - pciBase), device.read(0), identity, device.read(0x2c),
+    return {base, device.read(0), identity, device.read(0x2c),
             uint16_t(host.rd32(0xbc) >> 16)};
 }
 } // namespace pectin::rp1
