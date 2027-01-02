@@ -720,8 +720,9 @@ int alloc_bo_slot_locked() noexcept {
 IOBufferMemoryDescriptor *alloc_bo_memory(size_t req_size, void **out_kv) noexcept {
     if (req_size == 0u || req_size > kMaxBoBytes) return nullptr;
     const size_t size = (req_size + kHostPageSize - 1u) & ~(kHostPageSize - 1u);
+    constexpr IOOptionBits write_combine = 0x400u; // kIOMapWriteCombineCache
     auto *mem = kpi_IOBufferMemoryDescriptor_withOptions(
-        kIOMapInhibitCache | kIODirectionInOut, size, kHostPageSize);
+        write_combine | kIODirectionInOut, size, kHostPageSize);
     if (!mem) return nullptr;
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(mem);
     if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) {
@@ -734,8 +735,10 @@ IOBufferMemoryDescriptor *alloc_bo_memory(size_t req_size, void **out_kv) noexce
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(mem));
         return nullptr;
     }
-    mem_zero(kv, size);
-    cpu_cache_clean_inv(kv, size);
+    cpu_cache_clean_inv(kv, size); /* what the CPU's caches still hold of it must not reach the memory later */
+    line_zero(kv, size);
+    __asm__ volatile("dsb sy" ::: "memory");
+    cpu_cache_clean_inv(kv, size); /* nor old contents that they have read again meanwhile reach the client */
     *out_kv = kv;
     return mem;
 }

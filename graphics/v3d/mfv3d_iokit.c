@@ -242,8 +242,7 @@ io_bo_alloc_ex(void *ctx, uint32_t size, const char *name, bool need_map, struct
          return false;
       }
       out->map = (void *)(uintptr_t)addr;
-      out->no_sync = false;
-      memset(out->map, 0, size);
+      out->no_sync = false;   /* the kernel cleared it */
    } else {
       /* GPU-only buffers are zeroed and cleaned at allocation and never mapped by the CPU. */
       out->map = NULL;
