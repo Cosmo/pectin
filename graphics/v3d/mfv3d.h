@@ -913,6 +913,17 @@ struct mf_compute_dispatch {
 /* Encode uniforms/state/shared memory and submit a V3D 7.1 CSD dispatch. */
 bool mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp);
 
+/* Compute jobs of one thread that run one after the other while the CPU leaves their buffers alone, such as those of a
+ * committed command buffer. Between them only the GPU uses the memory, so the CPU's caches of a buffer are synced once:
+ * before the first job that uses it, and at the end if a job wrote to it. */
+enum { MF_SYNC_BATCH_BUFFERS = 256 };
+struct mf_sync_batch {
+   uint32_t synced[MF_SYNC_BATCH_BUFFERS], synced_count;     /* before a job */
+   uint32_t written[MF_SYNC_BATCH_BUFFERS], written_count;   /* by a job, and not synced since */
+};
+/* the calling thread's batch, NULL: each job syncs its buffers */
+void mf_compute_batch(struct mf_sync_batch *batch);
+
 /* ------------------------------------------------------------------------ */
 /* Debug / validation                                                       */
 /* ------------------------------------------------------------------------ */

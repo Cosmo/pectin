@@ -126,9 +126,35 @@ static void large_buffers(void)
    CHECK(spread(1, 0, true) == 16 && spread(1, 0, true) == 1);
 }
 
+/* What the jobs of a batch wrote is synced for one buffer or for all, and stays in the list until that succeeds. */
+static bool sync_written(struct mf_sync_batch *batch, uint32_t handle, uint32_t calls_made, uint32_t left)
+{
+   memset((void *)synced, 0, sizeof(synced));
+   memset((void *)sync_parts, 0, sizeof(sync_parts));
+   sync_calls = 0;
+   const bool ok = mf_iokit_sync_written(&io, batch, handle);
+   CHECK(sync_calls == calls_made && batch->written_count == left);
+   return ok;
+}
+
+static void written_buffers(void)
+{
+   struct mf_sync_batch batch = { .written = { 31, 33, 34 }, .written_count = 3 };
+   for (int i = 0; i < 10; i++)
+      sizes[i] = 4096;
+   CHECK(spread(10, 0, true) && spread(10, 0, true) == 10);
+   CHECK(sync_written(&batch, 32, 0, 3));          /* no job wrote it */
+   CHECK(sync_written(&batch, 33, 1, 2) && sync_written(&batch, 33, 0, 2));
+   sync_fails = 34;
+   CHECK(!sync_written(&batch, 34, 1, 2) && !sync_written(&batch, 0, 2, 2));
+   sync_fails = 0;
+   CHECK(sync_written(&batch, 0, 2, 0) && sync_written(&batch, 0, 0, 0));
+}
+
 int main(void)
 {
    large_buffers();
+   written_buffers();
    const struct mf_submit_tfu copy = { .iia = 0x1000, .ioa = 0x2000, .bo_handles = { 8, 7 },
                                        .bo_pre_nosync_mask = 3, .bo_post_nosync_mask = 3 };
    /* GPU work that follows GPU work */

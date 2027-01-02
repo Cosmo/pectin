@@ -190,6 +190,15 @@ void mfcs_log_failure(const char *what);   /* to the MFCS_LOG file */
 int mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
                   const uint32_t threadgroups[3], const uint32_t threads_per_group[3],
                   const uint32_t *grid, char *err, size_t err_size);
+/* Between these, the calling thread's dispatches sync the CPU's caches of each buffer once instead of each time. Nothing
+ * may write the buffers on the CPU meanwhile, and a thread that reads one calls mfcs_batch_read first. Returns 0 if a sync
+ * failed. */
+void mfcs_batch_begin(void);
+int mfcs_batch_read(uint32_t handle);
+int mfcs_batch_end(void);
+/* Whether a compute job or a sync of the calling thread has failed since the last call. Work that was refused before it
+ * got to the GPU doesn't count. */
+int mfcs_take_gpu_failure(void);
 
 /* ------------------------------------------------------------------------ *
  * Render pipelines (mfrp): application vertex/fragment functions from AIR.

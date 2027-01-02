@@ -4998,6 +4998,8 @@ mfcs_log_failure(const char *what)
    logf_("mfcs: FAILED: %s", what);
 }
 
+static _Thread_local bool t_gpu_failed;   /* see mfcs_take_gpu_failure */
+
 int
 mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t tgs[3],
               const uint32_t tpg[3], const uint32_t *grid, char *err, size_t err_size)
@@ -5195,6 +5197,8 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          rp_wait_access_locked(t->handle, t->va, t->owned_bo &&
                                (p->tex_read_mask & ~p->tex_write_mask & (1u << i)));
       }
+      for (uint32_t i = 0; i < bind->used_count; ++i)
+         rp_wait_access_locked(bind->used[i].handle, 0, false);
    }
    struct variant *v = box[0].v;   /* (every box has the same texture units) */
 
@@ -5374,6 +5378,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          ok = cs_run_sliced(&box[i], !same || i == 0, !same || i + 1 == nboxes, &d, &job_us, &slices);
       }
       if (!ok) {
+         t_gpu_failed = true;
          snprintf(err, err_size, "%s: CSD submit failed (kr 0x%x) in slice %u, %ux%ux%u x local %ux%ux%u, %.0f us per group",
                   p->name, rp_last_kr(), slices, d.all_x, d.all_y, d.all_z, key.local[0], key.local[1], key.local[2],
                   v->us_per_wg);
@@ -5402,6 +5407,53 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
       logf_("mfcs: %s", err);
    pthread_mutex_unlock(&g_lock);
    return ok;
+}
+
+static _Thread_local struct mf_sync_batch t_batch;
+static _Thread_local bool t_batch_ok;   /* every sync of it succeeded */
+
+int
+mfcs_take_gpu_failure(void)
+{
+   const bool failed = t_gpu_failed;
+   t_gpu_failed = false;
+   return failed;
+}
+
+void
+mfcs_batch_begin(void)
+{
+   t_batch.synced_count = t_batch.written_count = 0;
+   t_batch_ok = true;
+   t_gpu_failed = false;
+   mf_compute_batch(&t_batch);
+}
+
+static int
+batch_sync(uint32_t handle)
+{
+   if (!t_batch.written_count || !g_kio_used)
+      return 1;
+   pthread_mutex_lock(&g_lock);
+   const bool ok = mf_iokit_sync_written(g_kio_used, &t_batch, handle);
+   pthread_mutex_unlock(&g_lock);
+   t_batch_ok &= ok;
+   t_gpu_failed |= !ok;
+   return ok;
+}
+
+int
+mfcs_batch_read(uint32_t handle)
+{
+   return !handle || batch_sync(handle);
+}
+
+int
+mfcs_batch_end(void)
+{
+   batch_sync(0);
+   mf_compute_batch(NULL);
+   return t_batch_ok;
 }
 
 /* ---- MetalPerformanceShaders' 2D convolution ----------------------------- *
@@ -8857,6 +8909,7 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
        * re-syncing on every level (dst is an unmapped UIF shadow with no_sync=true). */
       if (!src_l0->bo->no_sync && g_dev.ops->bo_sync &&
           !g_dev.ops->bo_sync(g_dev.backend, src_l0->bo)) {
+         t_gpu_failed = true;
          snprintf(err, err_size, "mip chain source cache sync failed (%ux%u, format %u)", width, height, mtl);
          mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
          return 0;
@@ -8874,9 +8927,11 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
          bool ok = mf_tfu_raster_to_uif(&g_dev, &src, &dst, &tfu);
          if (ok && tfu.bo_handles[1])
             tfu.bo_pre_nosync_mask |= (1u << 1);
-         if (ok)
+         if (ok) {
             ok = receipts ? (receipts[l] = mf_iokit_submit_tfu_async(g_kio_used, &tfu)) != 0
                           : g_dev.ops->submit_tfu(g_dev.backend, &tfu);
+            t_gpu_failed |= !ok;
+         }
          if (!ok) {
             snprintf(err, err_size, "mip level %u copy for sampling failed (%ux%u, format %u)", l, dst.width,
                      dst.height, mtl);
@@ -8888,10 +8943,11 @@ tfu_fill_shadow_locked(const struct mf_surface *src_l0, const struct mf_surface 
       return 1;
    }
    bool ok = mf_tfu_raster_to_uif(&g_dev, src_l0, dst_l0, &tfu);
-   if (ok && receipts)
-      ok = (receipts[0] = mf_iokit_submit_tfu_async(g_kio_used, &tfu)) != 0;
-   else if (ok)
-      ok = g_dev.ops->submit_tfu(g_dev.backend, &tfu);
+   if (ok) {
+      ok = receipts ? (receipts[0] = mf_iokit_submit_tfu_async(g_kio_used, &tfu)) != 0
+                    : g_dev.ops->submit_tfu(g_dev.backend, &tfu);
+      t_gpu_failed |= !ok;
+   }
    if (!ok) {
       snprintf(err, err_size, "texture copy for sampling failed (%ux%u, format %u)", width, height, mtl);
       mf_perf_record_shadow_tfu(mf_perf_now_ns() - t0);
