@@ -10,7 +10,6 @@ imager = repo / "tools/imager"
 sys.path[:0] = [str(imager), str(imager / "recipes"), str(repo)]
 from pectin_imager.boot import paired
 from engine.core import boot_package as pkg, payload
-from kernel.image import DEVICE_TREES
 
 
 def bundle(side):
@@ -39,7 +38,8 @@ exe.rename(lab / "driver")
 exe.symlink_to(lab / "driver")
 texts = {pkg.CONFIG: (repo / "config/config.txt").read_bytes(),
          pkg.CMDLINE: (repo / "config/cmdline.txt").read_text().replace("{root_uuid}", part).encode()}
-firmware = {name: name.encode() for name in (pkg.STUB, *DEVICE_TREES)}
+# Model the pre-audio installation even when the checkout ships all four overlays.
+firmware = {name: name.encode() for name in pkg.BASE}
 firmware[pkg.STUB] = b"Built : 21:15:49, Jan  1 2027\0"
 replacement = {name: ("target-" + name).encode() for name in pkg.MANAGED}
 files = {**texts, pkg.KERNEL: b"old kernel", **firmware}
